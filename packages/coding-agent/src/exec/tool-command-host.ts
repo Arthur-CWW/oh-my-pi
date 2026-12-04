@@ -107,6 +107,15 @@ export function createToolCommandHandler(options: {
 			},
 			async call(_name, args) {
 				throwIfAborted(signal);
+				const dispatchContext = {
+					...(context ?? { settings: session.settings }),
+					[mountedCommandProvenance]: options.parentToolCallId === null ? undefined : Object.freeze({
+						toolCallId: invocationId,
+						parentToolCallId: options.parentToolCallId ?? toolCallId,
+						index,
+						toolName: tool.name,
+					}),
+				} as AgentToolContext & { [mountedCommandProvenance]?: MountedCommandProvenance };
 				const outcome = await dispatchToolCommand(
 					dispatchState,
 					tool.name,
@@ -118,15 +127,7 @@ export function createToolCommandHandler(options: {
 								if (partial.details) onProgress(partial.details, index);
 							}
 						: undefined,
-					{
-						...(context ?? { settings: session.settings }),
-						[mountedCommandProvenance]: options.parentToolCallId === null ? undefined : Object.freeze({
-							toolCallId: invocationId,
-							parentToolCallId: options.parentToolCallId ?? toolCallId,
-							index,
-							toolName: tool.name,
-						}),
-					} satisfies AgentToolContext & { [mountedCommandProvenance]?: MountedCommandProvenance },
+					dispatchContext,
 				);
 				dispatch = outcome.dispatch;
 				throwIfAborted(signal);
