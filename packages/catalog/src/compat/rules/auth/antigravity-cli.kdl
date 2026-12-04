@@ -1,5 +1,4 @@
-// Retain the retired provider id for old session journals and diagnostics.
+// Keep the journal identity; a runtime extension owns transport and sign-in.
 auth "antigravity-cli" {
-	name "Antigravity CLI (retired model provider)"
-	disabled "The Antigravity CLI model provider is retired. Use /agy for native Antigravity sessions."
+	name "Antigravity CLI"
 }

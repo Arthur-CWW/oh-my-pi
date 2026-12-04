@@ -19,7 +19,8 @@ behavior {
 	// `opencode` provider in the picker. `google-gemini-cli` was removed as a
 	// standalone provider; its `google-gemini-cli` API id remains for
 	// Antigravity/custom users.
-	retired-providers "wafer-pass" "wandb" "opencode" "google-gemini-cli"
+	// `antigravity-cli` is registered by its runtime extension only.
+	retired-providers "wafer-pass" "wandb" "opencode" "google-gemini-cli" "antigravity-cli"
 
 	// ClinePass exposes gateway-specific limits, pricing, and reasoning
 	// controls; matching them by bare model id contaminates unrelated proxy

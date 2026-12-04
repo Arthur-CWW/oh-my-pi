@@ -956,8 +956,6 @@ function streamDispatch<TApi extends Api>(
 	options: OptionsForApi<TApi> | undefined,
 	limited: boolean,
 ): AssistantMessageEventStream {
-	// Retired Antigravity transport cannot be revived by aliasing it under another provider id.
-	if (model.api === "antigravity-acp") assertProviderEnabled("antigravity-cli");
 	assertProviderEnabled(model.provider);
 	context = perturbContext(model, context);
 	const requestOptions = withSupportedSamplingParams(

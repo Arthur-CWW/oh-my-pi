@@ -33,13 +33,6 @@ const builtInOAuthProviders: OAuthProviderInfo[] = PROVIDER_REGISTRY.filter(
 
 const customOAuthProviders = new Map<string, OAuthProviderInterface>();
 
-// Unlike a user-reversible pause, none of these model-provider ids can own
-// Antigravity credentials. Native /agy authentication is separate from OAuth in OMP.
-function isRetiredAntigravityProvider(provider: string): boolean {
-	return provider === "antigravity-cli" || provider === "agy-acp";
-}
-const AGY_RETIRED_REASON = "The Antigravity model provider is retired. Use /agy for native Antigravity sessions.";
-
 /** Paused provider ids the end user turned back on (see {@link setUnpausedProviders}). */
 let unpausedProviders: ReadonlySet<string> = new Set();
 
@@ -77,9 +70,6 @@ export function setUnpausedProviders(providers: Iterable<string>): void {
  * Register a custom OAuth provider.
  */
 export function registerOAuthProvider(provider: OAuthProviderInterface): void {
-	if (isRetiredAntigravityProvider(provider.id)) {
-		throw new AIError.ProviderDisabledError(provider.id, AGY_RETIRED_REASON);
-	}
 	customOAuthProviders.set(provider.id, provider);
 	notePauseOverride(provider.id);
 }
@@ -105,7 +95,6 @@ export function getOAuthProvider(id: OAuthProviderId): OAuthProviderInterface | 
  * takes the id back: that is the end user's choice.
  */
 export function providerPauseReason(provider: string): string | undefined {
-	if (isRetiredAntigravityProvider(provider)) return AGY_RETIRED_REASON;
 	if (customOAuthProviders.has(provider) || unpausedProviders.has(provider)) return undefined;
 	return providerDisabledReason(provider);
 }
@@ -217,7 +206,6 @@ export async function getOAuthApiKey(
 	provider: OAuthProvider,
 	credentials: Record<string, OAuthCredentials>,
 ): Promise<{ newCredentials: OAuthCredentials; apiKey: string } | null> {
-	if (isRetiredAntigravityProvider(provider)) return null;
 	let creds = credentials[provider];
 	if (!creds) {
 		return null;
