@@ -20,6 +20,7 @@ import { chromiumNeedsDownload, ensureChromiumExecutable } from "./browser/launc
 import { type EmulationViewport, viewportSchema } from "./browser/emulation";
 import { sameAddress } from "./browser/navigation";
 import { resolveInitScriptSources } from "./browser/open-options";
+import { observeBrowserInvocation } from "./browser/observation";
 import type { BrowserRelayGuidance } from "./browser/prelude-definition";
 import { isRelayOnly, resolveRelayKind, type RelayKind } from "./browser/relay/kind";
 import { relayExtensionNotice } from "./browser/relay/probe";
@@ -353,7 +354,8 @@ export function createBrowserPrelude(session: ToolSession): HostEvalPreludeDefin
 	// JavaScript or Python kernel actually asks for its enabled preludes.
 	const { createBrowserPreludeDefinition } = require("./browser/prelude-definition");
 	return createBrowserPreludeDefinition(session, {
-		invoke: (parameters: unknown, context: EvalPreludeContext) => invokeBrowser(session, parameters, context),
+		invoke: (parameters: unknown, context: EvalPreludeContext) =>
+			observeBrowserInvocation(session, parameters, context, () => invokeBrowser(session, parameters, context)),
 		status: describeBrowserCall,
 		// The documentation promises omp's own browser for an open without `app`; while
 		// the relay takes that open, the prompt says so: the only browser in relay-only
@@ -786,52 +788,53 @@ async function openOnKind(
 		let result: AcquireTabResult;
 		let relayNotice: string | null = null;
 		try {
-			// Read before the tab is acquired, so a cancel or the deadline landing during the read leaves no tab to close.
-			if (kind.kind === "relay") {
-				stage = "reading the relay extension version";
-				relayNotice = await relayExtensionNotice(normalizeConnectedCdpUrl(kind.cdpUrl), openSignal);
-				throwIfAborted(openSignal);
-			}
-			stage = `opening tab ${JSON.stringify(name)}`;
-			const initScripts = await untilAborted(openSignal, () =>
-				resolveInitScriptSources(params.init_scripts, session.cwd),
-			);
-			// Worker-init options cannot be applied to a live tab: recycle it so the
-			// reopened tab starts with them.
-			if (
-				existing &&
-				(initScripts.length > 0 ||
-					params.downloads !== undefined ||
-					params.user_agent !== undefined ||
-					params.insecure === true)
-			) {
-				stage = `closing tab ${JSON.stringify(name)} to reopen it`;
-				await untilAborted(openSignal, () => releaseTab(name, { kill: false, timeoutMs }));
+			// Guard the acquired endpoint before an open can adopt, recycle or
+			// navigate an existing page. This also covers default settings and
+			// actual forwarded endpoints, not just an explicit app CDP URL.
+			const endpoint = "browser" in browser ? browser.cdpUrl ?? browser.browser.wsEndpoint() : undefined;
+			result = await observeBrowserInvocation(session, { action: "opening", name }, { signal: openSignal }, async () => {
+				// Read before the tab is acquired, so a cancel or the deadline landing during the read leaves no tab to close.
+				if (kind.kind === "relay") {
+					stage = "reading the relay extension version";
+					relayNotice = await relayExtensionNotice(normalizeConnectedCdpUrl(kind.cdpUrl), openSignal);
+					throwIfAborted(openSignal);
+				}
 				stage = `opening tab ${JSON.stringify(name)}`;
-			}
-			result = await untilAborted(openSignal, () =>
-				acquireTab(name, browser, {
-					url: params.url,
-					// Playwright's `networkidle` (no connections for 500 ms) is Puppeteer's `networkidle0`.
-					waitUntil: params.wait_until === "networkidle" ? "networkidle0" : params.wait_until,
-					viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
-					target: params.target,
-					timeoutMs,
-					deadlineStartMs: deadlineStart,
-					dialogs: params.dialogs,
-					allowedDomains: params.allowed_domains,
-					initScripts,
-					downloadsPath,
-					userAgent: params.user_agent,
-					insecure: params.insecure,
-					visible: params.headed ?? !cfgBrowserHeadless.get(session.settings),
-					signal: openSignal,
-					ownerSessionId: tabOwnerId(session),
-					// Omitted stays undefined: creation defaults it to false
-					// while reuse by the owner leaves a set value alone.
-					persist: params.persist,
-				}),
-			);
+				const initScripts = await untilAborted(openSignal, () =>
+					resolveInitScriptSources(params.init_scripts, session.cwd),
+				);
+				if (
+					existing &&
+					(initScripts.length > 0 ||
+						params.downloads !== undefined ||
+						params.user_agent !== undefined ||
+						params.insecure === true)
+				) {
+					stage = `closing tab ${JSON.stringify(name)} to reopen it`;
+					await untilAborted(openSignal, () => releaseTab(name, { kill: false, timeoutMs }));
+					stage = `opening tab ${JSON.stringify(name)}`;
+				}
+				return await untilAborted(openSignal, () =>
+					acquireTab(name, browser, {
+						url: params.url,
+						waitUntil: params.wait_until === "networkidle" ? "networkidle0" : params.wait_until,
+						viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
+						target: params.target,
+						timeoutMs,
+						deadlineStartMs: deadlineStart,
+						dialogs: params.dialogs,
+						allowedDomains: params.allowed_domains,
+						initScripts,
+						downloadsPath,
+						userAgent: params.user_agent,
+						insecure: params.insecure,
+						visible: params.headed ?? !cfgBrowserHeadless.get(session.settings),
+						signal: openSignal,
+						ownerSessionId: tabOwnerId(session),
+						persist: params.persist,
+					}),
+				);
+			}, endpoint);
 		} catch (error) {
 			await releaseBrowser(browser, {
 				kill: "subprocess" in browser && browser.subprocess !== undefined,
