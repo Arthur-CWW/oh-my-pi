@@ -147,10 +147,11 @@ function mockCreateAgentSession(): { getOptions: () => CreateAgentSessionOptions
 	return { getOptions: () => capturedOptions };
 }
 
-function mockIsolation(): void {
+async function mockIsolation(): Promise<void> {
+	const repoRoot = await fs.realpath("/tmp");
 	const baseline: WorktreeBaseline = {
 		root: {
-			repoRoot: "/repo",
+			repoRoot,
 			headCommit: "HEAD",
 			staged: "",
 			unstaged: "",
@@ -161,12 +162,13 @@ function mockIsolation(): void {
 	};
 	const isolationHandle: IsolationHandle = {
 		mergedDir: "/tmp/isolated-subagent",
+		repositoryKind: "git",
 		backend: worktreeModule.parseIsolationBackend("rcopy")!,
 		fellBack: false,
 		fallbackReason: null,
 	};
 
-	vi.spyOn(worktreeModule, "getRepoRoot").mockResolvedValue("/repo");
+	vi.spyOn(worktreeModule, "getRepoRoot").mockResolvedValue(repoRoot);
 	vi.spyOn(worktreeModule, "captureBaseline").mockResolvedValue(baseline);
 	vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue(isolationHandle);
 	vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
@@ -242,7 +244,7 @@ describe("subagent LSP availability", () => {
 			source: "bundled",
 			tools: ["lsp"],
 		});
-		mockIsolation();
+		await mockIsolation();
 		const { getOptions } = mockCreateAgentSession();
 
 		const tool = await TaskTool.create(createSession({ isolationEnabled: true }));
@@ -260,7 +262,7 @@ describe("subagent LSP availability", () => {
 			source: "bundled",
 			tools: ["write"],
 		});
-		mockIsolation();
+		await mockIsolation();
 		const { getOptions } = mockCreateAgentSession();
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolated-session-cwd-"));
 		try {

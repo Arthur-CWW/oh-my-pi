@@ -17,7 +17,6 @@ import {
 	mergeTaskBranches,
 	parseIsolationBackend,
 } from "@oh-my-pi/pi-coding-agent/task/worktree";
-import { readRetainedMountBackend } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
@@ -30,6 +29,15 @@ async function runGit(repo: string, args: string[]): Promise<string> {
 		stderr: "pipe",
 		stdout: "pipe",
 		windowsHide: true,
+		env: {
+			...process.env,
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+			GIT_AUTHOR_NAME: "Worktree test",
+			GIT_AUTHOR_EMAIL: "worktree@example.invalid",
+			GIT_COMMITTER_NAME: "Worktree test",
+			GIT_COMMITTER_EMAIL: "worktree@example.invalid",
+		},
 	});
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(proc.stdout).text(),
@@ -40,6 +48,13 @@ async function runGit(repo: string, args: string[]): Promise<string> {
 		throw new Error(stderr.trim() || stdout.trim() || `git ${args.join(" ")} failed with exit code ${exitCode ?? 0}`);
 	}
 	return stdout.trim();
+}
+
+async function runJj(cwd: string, args: string[]): Promise<void> {
+	const child = Bun.spawn(["jj", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+	const [error, exit] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+	await new Response(child.stdout).text();
+	if (exit !== 0) throw new Error(error);
 }
 
 /**
@@ -76,25 +91,6 @@ describe("worktree isolation helpers", () => {
 		expect(parseIsolationBackend("rcopy")).toBe(natives.IsoBackendKind.Rcopy);
 	});
 
-	// #17644: a failed unmount used to be followed by `rm -rf` through the live mount.
-	it("retains a mount workspace with its backend sidecar when native stop fails", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cleanup-"));
-		tempDirs.push(root);
-		const stopError = new Error("fusermount3 -u -z (exit 1): Device or resource busy");
-		vi.spyOn(natives, "isoStop").mockRejectedValue(stopError);
-
-		const mounted = path.join(root, "overlay");
-		await fs.mkdir(path.join(mounted, "m"), { recursive: true });
-		await fs.mkdir(path.join(mounted, "upper"));
-		await cleanupIsolation({
-			mergedDir: path.join(mounted, "m"),
-			backend: natives.IsoBackendKind.Overlayfs,
-			fellBack: false,
-			fallbackReason: null,
-		});
-		expect((await fs.readdir(mounted)).sort()).toEqual([".omp-retained-backend.json", "m", "upper"]);
-		expect(await readRetainedMountBackend(mounted)).toBe(natives.IsoBackendKind.Overlayfs);
-	});
 
 	// Regression for #8939: baseline capture buffered every untracked byte into
 	// one in-memory string, so a multi-GB working tree OOM'd and trapped the
@@ -245,63 +241,26 @@ describe("worktree isolation helpers", () => {
 			vi.restoreAllMocks();
 		});
 
-		it("retries isoResolve candidates when a backend is path-unavailable", async () => {
-			const unavailable = new Error("ISO_UNAVAILABLE: btrfs source is not a subvolume");
-			const isoResolve = vi.spyOn(natives, "isoResolve").mockResolvedValue({
-				kind: natives.IsoBackendKind.Btrfs,
-				candidates: [natives.IsoBackendKind.Btrfs, natives.IsoBackendKind.Rcopy],
-				fellBack: false,
-				reason: undefined,
-			});
-			const isoStart = vi
-				.spyOn(natives, "isoStart")
-				.mockRejectedValueOnce(unavailable)
-				.mockResolvedValueOnce(undefined);
-			vi.spyOn(natives, "isoIsUnavailableError").mockImplementation(message =>
-				message.startsWith("ISO_UNAVAILABLE:"),
-			);
-
-			const handle = await ensureIsolation(repo, "retry-path-unavailable");
-
-			expect(isoResolve).toHaveBeenCalledWith(null);
-			expect(isoStart.mock.calls.map(call => call[0])).toEqual([
-				natives.IsoBackendKind.Btrfs,
-				natives.IsoBackendKind.Rcopy,
-			]);
-			expect(handle.backend).toBe(natives.IsoBackendKind.Rcopy);
-			expect(handle.fellBack).toBe(true);
-			expect(handle.fallbackReason).toBe(unavailable.message);
-		});
-
-		it("uses compact isolation paths that do not embed long task ids", async () => {
-			const originalWorktreeDir = process.env.OMP_WORKTREE_DIR;
-			const worktreeBase = await fs.mkdtemp(path.join(os.tmpdir(), "omp-worktree-base-"));
+		it("creates a registered shared-store task workspace despite a native copy preference", async () => {
+			const worktreeBase = await fs.mkdtemp(path.join(os.tmpdir(), "omp-repository-adapter-"));
 			tempDirs.push(worktreeBase);
+			const previous = process.env.OMP_WORKTREE_DIR;
 			delete process.env.OMP_WORKTREE_DIR;
 			setWorktreesDir(worktreeBase);
-			vi.spyOn(natives, "isoResolve").mockResolvedValue({
-				kind: natives.IsoBackendKind.Rcopy,
-				candidates: [natives.IsoBackendKind.Rcopy],
-				fellBack: false,
-				reason: undefined,
-			});
-			vi.spyOn(natives, "isoStart").mockResolvedValue(undefined);
-
 			try {
-				const longTaskId = "orchestrate-goal-execution.Test1-0982d2a";
-				const handle = await ensureIsolation(repo, longTaskId);
-				const mergedLeaf = path.basename(handle.mergedDir);
-				const isolationSegment = path.basename(path.dirname(handle.mergedDir));
-
-				expect(mergedLeaf).toBe("m");
-				expect(isolationSegment).not.toContain(longTaskId);
-				expect(isolationSegment.length).toBeLessThanOrEqual(12);
+				const sourceHead = await runGit(repo, ["rev-parse", "HEAD"]);
+				const handle = await ensureIsolation(repo, "x".repeat(1000), natives.IsoBackendKind.Btrfs);
+				expect((await fs.stat(path.join(handle.mergedDir, ".git"))).isFile()).toBe(true);
+				expect(await fs.realpath(await runGit(handle.mergedDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])))
+					.toBe(await fs.realpath(await runGit(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])));
+				expect(await runGit(repo, ["worktree", "list", "--porcelain"])).toContain(`worktree ${handle.mergedDir}\n`);
+				await fs.writeFile(path.join(handle.mergedDir, "only-in-task.txt"), "task\n");
+				await cleanupIsolation(handle);
+				expect(await fs.stat(path.join(repo, "only-in-task.txt")).catch(() => null)).toBeNull();
+				expect(await runGit(repo, ["rev-parse", "HEAD"])).toBe(sourceHead);
 			} finally {
-				if (originalWorktreeDir === undefined) {
-					delete process.env.OMP_WORKTREE_DIR;
-				} else {
-					process.env.OMP_WORKTREE_DIR = originalWorktreeDir;
-				}
+				if (previous === undefined) delete process.env.OMP_WORKTREE_DIR;
+				else process.env.OMP_WORKTREE_DIR = previous;
 				setWorktreesDir(undefined);
 			}
 		});
@@ -612,55 +571,44 @@ describe("worktree isolation helpers", () => {
 });
 
 describe("getRepoRoot", () => {
-	it("returns the git root for a plain git checkout", async () => {
+	it("returns the root of an empty Git checkout without requiring a task snapshot", async () => {
 		const repo = await createGitRepo();
 		expect(await getRepoRoot(repo)).toBe(repo);
 	});
 
-	it("returns the git root for a colocated jj-git workspace", async () => {
+	it("discovers a real colocated jj-Git workspace", async () => {
 		const repo = await createGitRepo();
-		await fs.mkdir(path.join(repo, ".jj", "repo", "store"), { recursive: true });
+		await runJj(repo, ["git", "init", "--colocate", repo]);
 		expect(await getRepoRoot(repo)).toBe(repo);
 	});
 
-	it("rejects pure jj workspaces with an actionable Jujutsu message", async () => {
+	it("discovers a real pure-jj workspace instead of requiring colocation", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-purejj-"));
 		tempDirs.push(dir);
-		await fs.mkdir(path.join(dir, ".jj", "repo", "store"), { recursive: true });
-		await expect(getRepoRoot(dir)).rejects.toThrow(/pure Jujutsu/);
-		await expect(getRepoRoot(dir)).rejects.toThrow(/jj git init --colocate/);
+		await runJj(dir, ["git", "init", "--no-colocate", dir]);
+		expect(await getRepoRoot(dir)).toBe(dir);
 	});
 
-	it("preserves the generic git-not-found error for directories without any repo", async () => {
+	it("rejects directories outside a supported repository", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-norepo-"));
 		tempDirs.push(dir);
-		await expect(getRepoRoot(dir)).rejects.toThrow("Git repository not found for isolated task execution.");
+		await expect(getRepoRoot(dir)).rejects.toThrow("Repository-backed task isolation requires a Git checkout or Git-backed jj workspace.");
 	});
 
-	it("rejects a pure jj workspace nested inside an unrelated outer git checkout", async () => {
-		// `git.repo.root(inner)` walks up and finds the outer .git — without
-		// the pure-jj check running first, isolation would silently target the
-		// surrounding git tree behind jj's back.
+	it("stops at the nearest real pure-jj boundary inside an unrelated Git checkout", async () => {
 		const outer = await createGitRepo();
 		const inner = path.join(outer, "nested-jj");
-		await fs.mkdir(path.join(inner, ".jj", "repo", "store"), { recursive: true });
-
-		await expect(getRepoRoot(inner)).rejects.toThrow(/pure Jujutsu/);
-		await expect(getRepoRoot(inner)).rejects.toThrow(/jj git init --colocate/);
+		await runJj(outer, ["git", "init", "--no-colocate", inner]);
+		expect(await getRepoRoot(inner)).toBe(inner);
 	});
 
-	it("returns the nested git root when a git checkout lives under an outer jj workspace", async () => {
-		// Mirror image of the case above: `jj.repo.root(inner)` finds the outer
-		// .jj, but `git.repo.root(inner)` finds the inner .git, so Git
-		// automation targets the nested checkout safely. Isolation must keep
-		// working here exactly as it did before the pure-jj guard landed.
+	it("keeps a nested Git checkout independent of its outer jj workspace", async () => {
 		const outer = await fs.mkdtemp(path.join(os.tmpdir(), "omp-outerjj-"));
 		tempDirs.push(outer);
-		await fs.mkdir(path.join(outer, ".jj", "repo", "store"), { recursive: true });
+		await runJj(outer, ["git", "init", "--no-colocate", outer]);
 		const inner = path.join(outer, "vendor");
-		await fs.mkdir(inner, { recursive: true });
+		await fs.mkdir(inner);
 		await initRepo(inner);
-
 		expect(await getRepoRoot(inner)).toBe(inner);
 	});
 
@@ -946,103 +894,65 @@ describe("detachGitDir", () => {
 		expect(await runGit(wt, ["branch", "--format=%(refname:short)"])).not.toContain("feature/a");
 	});
 
-	it("isolates recursive submodule git state from a linked worktree", async () => {
+	it("isolates recursive submodules through registered shared stores and preserves their commits for apply-back", async () => {
 		const leaf = await createGitRepo();
 		await runGit(leaf, ["config", "user.email", "src@example.com"]);
 		await runGit(leaf, ["config", "user.name", "Source User"]);
 		await fs.writeFile(path.join(leaf, "leaf.txt"), "leaf\n");
 		await runGit(leaf, ["add", "."]);
 		await runGit(leaf, ["commit", "-q", "-m", "leaf"]);
-
 		const middle = await createGitRepo();
 		await runGit(middle, ["config", "user.email", "src@example.com"]);
 		await runGit(middle, ["config", "user.name", "Source User"]);
 		await runGit(middle, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", leaf, "nested"]);
 		await runGit(middle, ["commit", "-q", "-am", "middle"]);
-
 		const { wt } = await makeLinkedWorktree();
 		await runGit(wt, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", middle, "packages/module"]);
 		await runGit(wt, ["commit", "-q", "-am", "submodule"]);
 		await runGit(wt, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive"]);
 		const sourceHead = await runGit(wt, ["rev-parse", "HEAD"]);
 		const sourceStatus = await runGit(wt, ["status", "--porcelain=v1"]);
-
-		vi.spyOn(natives, "isoResolve").mockResolvedValue({
-			kind: natives.IsoBackendKind.Rcopy,
-			candidates: [natives.IsoBackendKind.Rcopy],
-			fellBack: false,
-			reason: undefined,
-		});
-		const worktreeBase = await fs.mkdtemp(path.join(os.tmpdir(), "omp-detach-submodule-base-"));
+		const worktreeBase = await fs.mkdtemp(path.join(os.tmpdir(), "omp-shared-submodule-base-"));
 		tempDirs.push(worktreeBase);
-		const originalWorktreeDir = process.env.OMP_WORKTREE_DIR;
+		const previous = process.env.OMP_WORKTREE_DIR;
 		delete process.env.OMP_WORKTREE_DIR;
 		setWorktreesDir(worktreeBase);
-		let lastBranchName = "";
-		let lastModuleCommit = "";
-		let lastLeafCommit = "";
 		try {
-			for (const backend of ["copy", "rcopy"]) {
-				if (backend === "copy") {
-					vi.spyOn(natives, "isoStart").mockImplementationOnce(async (_kind, source, destination) => {
-						await fs.cp(source, destination, { recursive: true });
-					});
-				}
-				const handle = await ensureIsolation(wt, `recursive-submodule-${backend}`);
-				const root = handle.mergedDir;
-				const module = path.join(root, "packages/module");
-				const nested = path.join(module, "nested");
-				const baseline = await captureIsolationBaseline(root, wt);
-				// git realpaths the admin dir; a symlinked tmpdir (macOS /var -> /private/var) must match.
-				const rootReal = await fs.realpath(root);
-				for (const dir of [module, nested]) {
-					expect(await runGit(dir, ["status", "--porcelain=v1"])).toBe("");
-					// git prints forward slashes on Windows; resolve to the platform form.
-					const admin = path.resolve(await runGit(dir, ["rev-parse", "--absolute-git-dir"]));
-					expect(admin.startsWith(rootReal + path.sep)).toBe(true);
-				}
-				// Submodule clones don't inherit the superproject's identity; CI has no global one.
-				for (const dir of [module, nested]) {
-					await runGit(dir, ["config", "user.email", "src@example.com"]);
-					await runGit(dir, ["config", "user.name", "Source User"]);
-				}
-				await fs.writeFile(path.join(nested, "leaf.txt"), "isolated\n");
-				expect(await runGit(nested, ["diff", "--", "leaf.txt"])).toContain("+isolated");
-				expect(await runGit(wt, ["rev-parse", "HEAD"])).toBe(sourceHead);
-				expect(await runGit(wt, ["status", "--porcelain=v1"])).toBe(sourceStatus);
-				// A Windows checkout may apply core.autocrlf to the source tree.
-				const sourceLeaf = await fs.readFile(path.join(wt, "packages/module/nested/leaf.txt"), "utf8");
-				expect(sourceLeaf.replace(/\r\n/g, "\n")).toBe("leaf\n");
-				await runGit(nested, ["commit", "-q", "-am", "isolated leaf"]);
-				lastLeafCommit = await runGit(nested, ["rev-parse", "HEAD"]);
-				await runGit(module, ["add", "nested"]);
-				await runGit(module, ["commit", "-q", "-m", "isolated module"]);
-				lastModuleCommit = await runGit(module, ["rev-parse", "HEAD"]);
-				await runGit(root, ["add", "packages/module"]);
-				const rootPatch = (await captureDeltaPatch(root, baseline)).rootPatch;
-				expect(rootPatch).toContain(lastModuleCommit);
-				if (backend === "rcopy") {
-					const committed = await commitToBranch(root, baseline, "recursive-submodule-pin", "submodule pin");
-					if (!committed?.branchName) throw new Error("Submodule pin was not captured on a task branch");
-					lastBranchName = committed.branchName;
-				}
-				await cleanupIsolation(handle);
-				expect(await runGit(wt, ["rev-parse", "HEAD"])).toBe(sourceHead);
-				expect(await runGit(wt, ["status", "--porcelain=v1"])).toBe(sourceStatus);
-				expect(await runGit(path.join(wt, "packages/module"), ["cat-file", "-t", lastModuleCommit])).toBe("commit");
-				expect(await runGit(path.join(wt, "packages/module/nested"), ["cat-file", "-t", lastLeafCommit])).toBe(
-					"commit",
-				);
+			const handle = await ensureIsolation(wt, "recursive-submodule");
+			const root = handle.mergedDir;
+			const module = path.join(root, "packages/module");
+			const nested = path.join(module, "nested");
+			const baseline = await captureIsolationBaseline(root, wt);
+			for (const relative of ["packages/module", "packages/module/nested"]) {
+				const target = path.join(root, relative);
+				const source = path.join(wt, relative);
+				expect((await fs.stat(path.join(target, ".git"))).isFile()).toBe(true);
+				expect(await runGit(target, ["status", "--porcelain=v1"])).toBe("");
+				expect(await fs.realpath(await runGit(target, ["rev-parse", "--path-format=absolute", "--git-common-dir"])))
+					.toBe(await fs.realpath(await runGit(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"])));
 			}
-			const merged = await mergeTaskBranches(wt, [
-				{ branchName: lastBranchName, taskId: "recursive-submodule-pin", baseSha: sourceHead },
-			]);
-			expect(merged.merged).toContain(lastBranchName);
-			expect(await runGit(wt, ["ls-tree", "HEAD", "packages/module"])).toContain(lastModuleCommit);
+			await fs.writeFile(path.join(nested, "leaf.txt"), "isolated\n");
+			await runGit(nested, ["commit", "-q", "-am", "isolated leaf"]);
+			const leafCommit = await runGit(nested, ["rev-parse", "HEAD"]);
+			await runGit(module, ["add", "nested"]);
+			await runGit(module, ["commit", "-q", "-m", "isolated module"]);
+			const moduleCommit = await runGit(module, ["rev-parse", "HEAD"]);
+			await runGit(root, ["add", "packages/module"]);
+			expect((await captureDeltaPatch(root, baseline)).rootPatch).toContain(moduleCommit);
+			const committed = await commitToBranch(root, baseline, "recursive-submodule-pin", "submodule pin");
+			if (!committed?.branchName) throw new Error("Submodule pin was not captured");
+			await cleanupIsolation(handle);
+			expect(await runGit(wt, ["rev-parse", "HEAD"])).toBe(sourceHead);
+			expect(await runGit(wt, ["status", "--porcelain=v1"])).toBe(sourceStatus);
+			expect(await runGit(path.join(wt, "packages/module"), ["cat-file", "-t", moduleCommit])).toBe("commit");
+			expect(await runGit(path.join(wt, "packages/module/nested"), ["cat-file", "-t", leafCommit])).toBe("commit");
+			const merged = await mergeTaskBranches(wt, [{ branchName: committed.branchName, taskId: "recursive-submodule-pin", baseSha: sourceHead }]);
+			expect(merged.merged).toContain(committed.branchName);
+			expect(await runGit(wt, ["ls-tree", "HEAD", "packages/module"])).toContain(moduleCommit);
 		} finally {
 			setWorktreesDir(undefined);
-			if (originalWorktreeDir === undefined) delete process.env.OMP_WORKTREE_DIR;
-			else process.env.OMP_WORKTREE_DIR = originalWorktreeDir;
+			if (previous === undefined) delete process.env.OMP_WORKTREE_DIR;
+			else process.env.OMP_WORKTREE_DIR = previous;
 		}
 	}, 30_000);
 
@@ -1055,12 +965,6 @@ describe("detachGitDir", () => {
 		await runGit(leaf, ["commit", "-q", "-m", "leaf"]);
 
 		const { wt } = await makeLinkedWorktree();
-		vi.spyOn(natives, "isoResolve").mockResolvedValue({
-			kind: natives.IsoBackendKind.Rcopy,
-			candidates: [natives.IsoBackendKind.Rcopy],
-			fellBack: false,
-			reason: undefined,
-		});
 		const worktreeBase = await fs.mkdtemp(path.join(os.tmpdir(), "omp-added-submodule-base-"));
 		tempDirs.push(worktreeBase);
 		const originalWorktreeDir = process.env.OMP_WORKTREE_DIR;
@@ -1091,14 +995,8 @@ describe("detachGitDir", () => {
 		}
 	}, 30_000);
 
-	it("keeps ensureIsolation from mutating a linked-worktree parent (rcopy backend)", async () => {
+	it("keeps a linked-worktree parent HEAD and index unchanged while sharing repository refs", async () => {
 		const { wt, baseSha } = await makeLinkedWorktree();
-		vi.spyOn(natives, "isoResolve").mockResolvedValue({
-			kind: natives.IsoBackendKind.Rcopy,
-			candidates: [natives.IsoBackendKind.Rcopy],
-			fellBack: false,
-			reason: undefined,
-		});
 		const worktreeBase = await fs.mkdtemp(path.join(os.tmpdir(), "omp-detach-wtbase-"));
 		tempDirs.push(worktreeBase);
 		const originalWorktreeDir = process.env.OMP_WORKTREE_DIR;
@@ -1111,13 +1009,13 @@ describe("detachGitDir", () => {
 			await runGit(handle.mergedDir, ["add", "a.txt"]);
 			await runGit(handle.mergedDir, ["commit", "-q", "-m", "task a"]);
 
-			// Parent branch, HEAD, and worktree list are all unchanged.
+			// Parent HEAD/index stay isolated; repository refs and registrations are shared.
 			expect(await runGit(wt, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("feature/parent");
-			expect(await runGit(wt, ["branch", "--format=%(refname:short)"])).not.toContain("feature/a");
+			expect(await runGit(wt, ["status", "--porcelain=v1"])).toBe("");
 			const worktrees = (await runGit(wt, ["worktree", "list", "--porcelain"]))
 				.split("\n")
 				.filter(line => line.startsWith("worktree "));
-			expect(worktrees).toHaveLength(2); // main + the linked parent only
+			expect(worktrees).toContain(`worktree ${handle.mergedDir}`);
 			expect(await runGit(handle.mergedDir, ["rev-parse", "HEAD^"])).toBe(baseSha);
 		} finally {
 			setWorktreesDir(undefined);
