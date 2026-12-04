@@ -385,6 +385,51 @@ describe("AgyHost stateful steps", () => {
 		expect(state.host.hasPendingTurn).toBe(false);
 	});
 
+	for (const suffixed of [false, true]) {
+		it(`updates effort in place while a warm ${suffixed ? "effort-suffixed" : "bare-model"} ACP tool call is parked`, async () => {
+			const roster = suffixed ? ["medium", "high", "xhigh"].map(level => `${model.id}-${level}`) : [model.id];
+			const state = await fixture({}, roster);
+			const messages = [user("read a.txt")];
+			const first = step(state.host, messages, {}, undefined, { reasoning: "medium" });
+			const fake = await state.started.next();
+			const prompt = await fake.prompts.next();
+			const conversationId = state.host.conversationId;
+			const lifecycle: string[] = [];
+			const cancel = fake.connection.cancel;
+			const close = fake.connection.closeSession;
+			fake.connection.cancel = async params => {
+				lifecycle.push("cancel");
+				return cancel(params);
+			};
+			fake.connection.closeSession = async params => {
+				lifecycle.push("close");
+				return close(params);
+			};
+			fake.text("Reading now.");
+			const output = fake.call();
+			await first.done;
+
+			const next = step(
+				state.host,
+				[...messages, first.writer.output, result(first.writer.output)],
+				{},
+				undefined,
+				{ reasoning: "xhigh" },
+			);
+			expect(await output).toEqual({ content: [{ type: "text", text: "actual file body" }], isError: false });
+			expect(fake.configurations.at(-1)).toBe(suffixed ? `model:${model.id}-xhigh` : "thought_level:xhigh");
+			expect(state.host.conversationId).toBe(conversationId);
+			expect(fake.created).toEqual([conversationId!]);
+			expect(fake.promptHistory).toHaveLength(1);
+			expect(lifecycle).toEqual([]);
+			expect(state.instances).toHaveLength(1);
+			fake.text("Finished at the new effort.");
+			prompt.response.resolve({ stopReason: "end_turn" });
+			await next.done;
+			expect(next.writer.output.content).toEqual([{ type: "text", text: "Finished at the new effort." }]);
+		});
+	}
+
 	it("accepts steering before returning the held tool result and ignores the old prompt end", async () => {
 		const state = await parked();
 		state.fake.autoSteer = false;

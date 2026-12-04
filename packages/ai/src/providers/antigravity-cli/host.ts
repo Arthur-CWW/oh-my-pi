@@ -147,7 +147,6 @@ interface Conversation {
 	agyModels?: string[];
 	effort?: string;
 	defaultEffort?: string;
-	requestedEffort?: string;
 }
 
 interface ActiveStep {
@@ -267,6 +266,8 @@ export class AgyHost implements ProviderSessionState {
 			const system = (context.systemPrompt ?? []).join("\n\n");
 			const systemKey = system;
 			let plan = planTurn(context.messages, this.#ledger);
+			// Effort is configured in place below, before releasing the parked tool.
+			// Only changes that invalidate the conversation/tool transport require replay.
 			const parkedTurnMoves =
 				this.#pending?.state !== "detached" &&
 				this.#pending !== undefined &&
@@ -274,8 +275,7 @@ export class AgyHost implements ProviderSessionState {
 					this.#process.cwd !== cwd ||
 					this.#process.credentialVersion !== options.credentialVersion ||
 					this.#conversation?.systemKey !== systemKey ||
-					this.#conversation.model !== model.id ||
-					this.#conversation.requestedEffort !== options.reasoning);
+					this.#conversation.model !== model.id);
 			if (
 				plan.kind === "resume" &&
 				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending))
@@ -584,7 +584,6 @@ export class AgyHost implements ProviderSessionState {
 			});
 			conversation.effort = desired;
 		}
-		conversation.requestedEffort = effort;
 	}
 
 	#prompt(blocks: ContentBlock[]): void {

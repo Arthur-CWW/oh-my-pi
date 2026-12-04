@@ -5,6 +5,7 @@
 ### Fixed
 
 - Bound Antigravity CLI checkpoint replay to a safe serialized ACP budget. Keep the latest compaction summary, active tool turn and live user input intact; omit older complete turns with a pointer to the session JSONL. Reject oversized mandatory input explicitly instead of allowing tail truncation.
+- Update Antigravity CLI effort in place while a tool result is pending, preserving the live ACP conversation instead of cancelling it and replaying the checkpoint.
 
 ## [19.1.1] - 2026-11-23
 
