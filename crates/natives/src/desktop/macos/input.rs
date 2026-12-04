@@ -6719,6 +6719,7 @@ mod tests {
 			width:   600,
 			height:  400,
 			focused: false,
+			state: crate::desktop::types::DesktopWindowState::Onscreen,
 		};
 		let posted = std::cell::RefCell::new(Vec::new());
 		let post = |_: Posted, pid, event: &CGEvent| {
@@ -6779,6 +6780,7 @@ mod tests {
 			width:   600,
 			height:  400,
 			focused: false,
+			state: crate::desktop::types::DesktopWindowState::Onscreen,
 		};
 		// The user brings the panel's app forward while the primer runs.
 		let front = std::cell::Cell::new(Some(9));
@@ -7182,7 +7184,7 @@ mod tests {
 	}
 
 	fn record(id: u32, minimized: Option<bool>) -> ax::AxWindowRecord {
-		ax::AxWindowRecord { id: Some(id), minimized }
+		ax::AxWindowRecord { id: Some(id), minimized, title: None, element: None }
 	}
 
 	#[test]
@@ -7210,7 +7212,7 @@ mod tests {
 	#[test]
 	fn ax_window_without_an_id_is_a_sibling_not_a_failure() {
 		// Finder lists its desktop in AXWindows with no window id.
-		let desktop = ax::AxWindowRecord { id: None, minimized: None };
+		let desktop = ax::AxWindowRecord { id: None, minimized: None, title: None, element: None };
 		assert_eq!(
 			keyboard_conflict(10, &[record(10, Some(false)), desktop], || false),
 			Some(KeyboardConflict::Siblings(1)),
@@ -7222,7 +7224,7 @@ mod tests {
 		// Finder's Go to Folder sheet 41740 is attached to window 41732 and
 		// missing from AXWindows, which lists the window, another one and the
 		// desktop: keys for the sheet wait until it is the focused window.
-		let desktop = ax::AxWindowRecord { id: None, minimized: None };
+		let desktop = ax::AxWindowRecord { id: None, minimized: None, title: None, element: None };
 		let records = [record(41732, Some(false)), record(35240, Some(false)), desktop];
 		assert_eq!(keyboard_conflict(41740, &records, || true), Some(KeyboardConflict::Siblings(3)),);
 		assert_eq!(keyboard_conflict(41740, &records, || false), Some(KeyboardConflict::Unmapped));
@@ -7247,6 +7249,7 @@ mod tests {
 			width,
 			height,
 			focused: false,
+			state: crate::desktop::types::DesktopWindowState::Onscreen,
 		}
 	}
 
@@ -7568,6 +7571,7 @@ mod tests {
 			width:   300,
 			height:  200,
 			focused: false,
+			state: crate::desktop::types::DesktopWindowState::Onscreen,
 		};
 		let save = [KeyName::Meta, KeyName::Char('s')];
 		let error = confirm_shortcut_answered(&window, &save, || Ok(true))
@@ -7754,6 +7758,7 @@ mod tests {
 			width:   300,
 			height:  200,
 			focused: false,
+			state: crate::desktop::types::DesktopWindowState::Onscreen,
 		};
 		let scroll = |x| PointerEvent::Scroll { x, y: 80.0, dx: 0.0, dy: -30.0 };
 		for x in [100.0, 101.0, 249.0, 250.0, 398.0, 399.0] {
@@ -7777,6 +7782,7 @@ mod tests {
 			width:   300,
 			height:  200,
 			focused: false,
+			state: crate::desktop::types::DesktopWindowState::Onscreen,
 		}
 	}
 

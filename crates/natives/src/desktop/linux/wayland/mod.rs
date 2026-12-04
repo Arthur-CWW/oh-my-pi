@@ -889,6 +889,7 @@ mod tests {
 				width,
 				height,
 				focused: false,
+				state: crate::desktop::types::DesktopWindowState::Onscreen,
 			},
 			position_known,
 		}

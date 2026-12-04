@@ -186,6 +186,10 @@ impl Backend for MacosBackend {
 		}
 	}
 
+	fn window(&mut self, id: &str) -> CoreResult<DesktopWindow> {
+		self.capture.window(id)
+	}
+
 	fn screen_state(&mut self, display: Option<&DisplaySelector>) -> ScreenState {
 		session::screen_state(display.unwrap_or_else(|| self.capture.selector()))
 	}

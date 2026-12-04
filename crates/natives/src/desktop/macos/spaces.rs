@@ -61,6 +61,23 @@ pub(super) fn supported() -> bool {
 	SPI.is_some() && skylight::takeover_available()
 }
 
+/// Read-only membership query. Unknown SPI/membership falls back to offscreen;
+/// membership on any display's current Space is not another Space (including
+/// windows parked beyond the display edge by tiling window managers).
+pub(super) fn window_on_current_space(wid: u32) -> Option<bool> {
+	let spi = SPI.as_ref()?;
+	// SAFETY: Exact no-argument connection ABI resolved above.
+	let connection = unsafe { (spi.connection)() };
+	if connection <= 0 {
+		return None;
+	}
+	let number = CFNumber::new_i64(i64::from(wid));
+	let windows = CFArray::from_objects(&[&*number]);
+	let memberships = memberships(spi, connection, windows.as_opaque()).ok()?;
+	let current = display_spaces(spi, connection).ok()?;
+	Some(current.iter().any(|(_, id)| memberships.contains(id)))
+}
+
 fn denied(message: impl Into<String>) -> DesktopError {
 	DesktopError::new(ErrorCode::SpaceMoveDenied, message)
 }

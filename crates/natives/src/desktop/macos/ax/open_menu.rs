@@ -1613,6 +1613,7 @@ mod tests {
 			width:   100,
 			height:  100,
 			focused: false,
+			state: crate::desktop::types::DesktopWindowState::Onscreen,
 		}
 	}
 

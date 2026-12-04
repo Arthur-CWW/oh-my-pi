@@ -315,6 +315,9 @@ pub(super) struct AxWindowRecord {
 	pub(super) id:        Option<u32>,
 	/// `AXMinimized`; `None` when the attribute could not be read.
 	pub(super) minimized: Option<bool>,
+	pub(super) title: Option<String>,
+	/// Retain the AX identity for inventory's lifetime without activating it.
+	pub(super) element: Option<CFRetained<AXUIElement>>,
 }
 
 /// The owner of the hit-testable surface at a global point.
@@ -702,6 +705,15 @@ pub(super) fn stopped_answering(pid: libc::pid_t, timeout: f32) -> bool {
 		&& unsafe { libc::kill(pid, 0) } == 0
 }
 
+/// AX queries go to the owning process on every request. Unlike cached
+/// NSRunningApplication flags, they do not need this worker's AppKit run loop.
+pub(super) fn application_visibility(pid: libc::pid_t) -> (Option<bool>, Option<bool>) {
+	let Some(app) = probe_application(pid) else {
+		return (None, None);
+	};
+	(copy_bool(&app, "AXHidden"), copy_bool(&app, "AXFrontmost"))
+}
+
 /// The application's `AXWindows`, mapped through `_AXUIElementGetWindow`.
 ///
 /// Unlike `WindowServer`'s window list, this omits the extra layer-0
@@ -728,6 +740,8 @@ fn window_records_of(windows: &[CFRetained<AXUIElement>]) -> Vec<AxWindowRecord>
 		.map(|window| AxWindowRecord {
 			id:        window_id(window),
 			minimized: copy_bool(window, "AXMinimized"),
+			title: copy_string(window, "AXTitle"),
+			element: Some(window.retain()),
 		})
 		.collect()
 }

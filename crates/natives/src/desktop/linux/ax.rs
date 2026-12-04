@@ -496,6 +496,7 @@ impl AtSpiAx {
 					focused: state.as_ref().is_some_and(|states| {
 						states.contains(State::Focused) || states.contains(State::Active)
 					}),
+					state: crate::desktop::types::DesktopWindowState::Onscreen,
 				},
 				position_known,
 			});
@@ -2965,6 +2966,7 @@ mod tests {
 			width:   100,
 			height:  100,
 			focused: false,
+			state:   crate::desktop::types::DesktopWindowState::Onscreen,
 		};
 		let mut windows = vec![window("1", 10), window("2", 20)];
 		assert_eq!(native_window_for_frame(&windows, 20, "Document").unwrap(), "2");
@@ -2986,6 +2988,7 @@ mod tests {
 				width: 100,
 				height: 100,
 				focused,
+				state: crate::desktop::types::DesktopWindowState::Onscreen,
 			},
 			position_known: false,
 		};
@@ -3775,6 +3778,7 @@ mod tests {
 			width: 890,
 			height: 550,
 			focused: false,
+			state: crate::desktop::types::DesktopWindowState::Onscreen,
 		}
 	}
 
@@ -4376,6 +4380,7 @@ mod tests {
 				width:   300,
 				height:  200,
 				focused: true,
+				state:   crate::desktop::types::DesktopWindowState::Onscreen,
 			};
 			(ax, server, window)
 		}
@@ -4684,6 +4689,7 @@ mod tests {
 				width:   300,
 				height:  200,
 				focused: true,
+				state:   crate::desktop::types::DesktopWindowState::Onscreen,
 			};
 			assert_eq!(
 				ax.menu_items(&window, &[]).err().map(|error| error.code),
@@ -4790,6 +4796,7 @@ mod tests {
 				width:   300,
 				height:  200,
 				focused: true,
+				state:   crate::desktop::types::DesktopWindowState::Onscreen,
 			};
 			let bar = ax.menu_items(&window, &[]).unwrap();
 			assert_eq!(

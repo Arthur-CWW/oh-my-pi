@@ -586,6 +586,7 @@ mod tests {
 			width: 400,
 			height: 300,
 			focused: false,
+			state: crate::desktop::types::DesktopWindowState::Onscreen,
 		}
 	}
 

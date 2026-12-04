@@ -380,6 +380,7 @@ impl X11Capture {
 				width,
 				height,
 				focused: active == Some(id),
+				state: crate::desktop::types::DesktopWindowState::Onscreen,
 			});
 		}
 		Ok(windows)

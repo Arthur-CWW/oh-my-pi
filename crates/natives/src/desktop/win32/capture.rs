@@ -170,6 +170,7 @@ fn window_snapshots(focused_only: bool) -> CoreResult<Vec<DesktopWindow>> {
 			width: physical_width,
 			height: physical_height,
 			focused: focused_only || window.is_focused().unwrap_or(false),
+			state: crate::desktop::types::DesktopWindowState::Onscreen,
 		});
 		if focused_only {
 			break;

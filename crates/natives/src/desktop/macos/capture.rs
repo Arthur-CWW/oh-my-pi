@@ -1,7 +1,7 @@
 mod screen_capture_kit;
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	ffi::c_void,
 	mem,
 	ptr::{self, NonNull},
@@ -27,9 +27,9 @@ use super::{
 	super::{
 		error::{CoreResult, DesktopError},
 		frame::{FrameGeometry, MAX_COMPOSITE_PIXELS, compose},
-		types::{DesktopDisplay, DesktopWindow, DisplaySelector, Target},
+		types::{DesktopDisplay, DesktopWindow, DesktopWindowState, DisplaySelector, Target},
 	},
-	ax, permission, window_order,
+	ax, permission, spaces, window_order,
 };
 
 const MIN_WINDOW_EDGE: u32 = 16;
@@ -217,6 +217,7 @@ impl MacCapture {
 	fn capture_window(&self, id: &str) -> CoreResult<(RgbaImage, FrameGeometry)> {
 		require_capture_permission()?;
 		let mut window = self.window(id)?;
+		require_fresh_window(&window)?;
 		let window_id = id
 			.parse::<u32>()
 			.map_err(|_| DesktopError::invalid_target(format!("invalid macOS window id '{id}'")))?;
@@ -226,6 +227,8 @@ impl MacCapture {
 		}])?
 		.pop()
 		.ok_or_else(|| DesktopError::capture_failed("native window capture returned no image"))?;
+		// Visibility can change during the asynchronous helper acquisition.
+		require_fresh_window(&self.window(id)?)?;
 		(window.x, window.y, window.width, window.height) = logical_bounds(capture.bounds)?;
 		let geometry =
 			FrameGeometry::for_window(&window, capture.image.width(), capture.image.height());
@@ -373,25 +376,82 @@ fn window_snapshot(target: Option<u32>, owner: Option<u32>) -> CoreResult<Vec<De
 	let options = if target.is_some() {
 		CGWindowListOption::OptionIncludingWindow
 	} else {
-		CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements
+		CGWindowListOption::OptionAll | CGWindowListOption::ExcludeDesktopElements
 	};
 	let snapshot = CGWindowListCopyWindowInfo(options, target.unwrap_or(0))
 		.ok_or_else(|| DesktopError::capture_failed("Quartz window enumeration failed"))?;
 	// SAFETY: CoreGraphics returns an immutable array of dictionaries whose
 	// documented window keys are CFStrings and whose values are CFTypes.
 	let snapshot = unsafe { CFRetained::cast_unchecked::<CFArray<WindowDictionary>>(snapshot) };
-	let active_pid = NSWorkspace::sharedWorkspace()
-		.frontmostApplication()
-		.and_then(|app| u32::try_from(app.processIdentifier()).ok());
+	let workspace = NSWorkspace::sharedWorkspace();
+	// NSWorkspace contributes application identity; AX supplies live visibility
+	// because NSRunningApplication flags can be cached off the AppKit run loop.
+	let mut apps = HashMap::new();
+	let mut ax_records = HashMap::new();
+	// Keep each immutable snapshot alive while borrowing its dictionaries.
+	let mut known = HashSet::new();
+	// SAFETY: Quartz's copy-rule dictionary array is retained above.
+	for dictionary in unsafe { snapshot.iter_unchecked() } {
+		if let (Some(id), Some(pid)) = unsafe {
+			(window_number(dictionary, kCGWindowNumber), window_number(dictionary, kCGWindowOwnerPID))
+		} {
+			known.insert((id, pid));
+		}
+	}
+	let mut snapshots = vec![snapshot];
+	for app in workspace.runningApplications().iter() {
+		if let Ok(pid) = u32::try_from(app.processIdentifier()) {
+			if owner.is_some_and(|owner| owner != pid)
+				|| (target.is_some() && !known.iter().any(|(_, owner)| *owner == i64::from(pid))) {
+				continue;
+			}
+			let (hidden, active) = ax::application_visibility(app.processIdentifier());
+			apps.insert(pid, (hidden.unwrap_or(false), active.unwrap_or(false), app.localizedName().map(|name| name.to_string())));
+			let records = ax::window_records(app.processIdentifier()).unwrap_or_default();
+			if target.is_none() {
+				for record in &records {
+					let Some(id) = record.id else { continue };
+					if known.contains(&(i64::from(id), i64::from(pid))) {
+						continue;
+					}
+					if let Some(extra) = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, id) {
+						// SAFETY: Same documented dictionary array type as the initial snapshot.
+						let extra = unsafe { CFRetained::cast_unchecked::<CFArray<WindowDictionary>>(extra) };
+						// A window id may have been recycled after AX enumeration; require its pid too.
+						if unsafe { extra.iter_unchecked() }.any(|dictionary| unsafe {
+							window_number(dictionary, kCGWindowNumber) == Some(i64::from(id))
+								&& window_number(dictionary, kCGWindowOwnerPID) == Some(i64::from(pid))
+						}) {
+							known.insert((i64::from(id), i64::from(pid)));
+							snapshots.push(extra);
+						}
+					}
+				}
+			}
+			ax_records.insert(pid, records);
+		}
+	}
+	// A long-lived worker's runningApplications list can itself lag newly
+	// launched processes. Quartz owner pids still receive live AX enrichment.
+	for (_, quartz_owner) in &known {
+		let Ok(pid) = u32::try_from(*quartz_owner) else { continue };
+		if owner.is_some_and(|owner| owner != pid) || apps.contains_key(&pid) { continue; }
+		let Ok(native_pid) = libc::pid_t::try_from(pid) else { continue };
+		let (hidden, active) = ax::application_visibility(native_pid);
+		apps.insert(pid, (hidden.unwrap_or(false), active.unwrap_or(false), None));
+		ax_records.insert(pid, ax::window_records(native_pid).unwrap_or_default());
+	}
+	let active_pid = apps.iter().find_map(|(pid, (_, active, _))| active.then_some(*pid));
 	let capture_granted = capture_permission();
-	let mut result = Vec::with_capacity(snapshot.len());
+	let mut result = Vec::with_capacity(known.len());
+	let display_bounds = active_display_bounds()?;
 	let mut active = Vec::new();
 	// SAFETY: This copy-rule snapshot remains alive and is never mutated.
-	for dictionary in unsafe { snapshot.iter_unchecked() } {
+	for dictionary in snapshots.iter().flat_map(|snapshot| unsafe { snapshot.iter_unchecked() }) {
 		if !shared(dictionary, capture_granted) {
 			continue;
 		}
-		let Some((id, window)) = window_metadata(dictionary) else {
+		let Some((id, mut window)) = window_metadata(dictionary) else {
 			continue;
 		};
 		if owner.is_some() && window.pid != owner {
@@ -401,7 +461,33 @@ fn window_snapshot(target: Option<u32>, owner: Option<u32>) -> CoreResult<Vec<De
 		if owner.is_some() && window_number(dictionary, unsafe { kCGWindowLayer }) != Some(0) {
 			continue;
 		}
-		if window.pid.is_some() && window.pid == active_pid {
+		let mut hidden = false;
+		let mut minimized = false;
+		let mut app_active = false;
+		if let Some((app_hidden, is_active, name)) = window.pid.and_then(|pid| apps.get(&pid)) {
+			hidden = *app_hidden;
+			app_active = *is_active;
+			if window.app.is_empty() {
+				window.app = name.clone().unwrap_or_default();
+			}
+			let records = ax_records.entry(window.pid.unwrap()).or_default();
+			if let Some(record) = records.iter().find(|record| record.id == Some(id)) {
+				minimized = record.minimized == Some(true);
+				if window.title.is_empty() {
+					window.title = record.title.clone().unwrap_or_default();
+				}
+			}
+		}
+		let onscreen = window.state == DesktopWindowState::Onscreen
+			&& has_visible_extent(capture_bounds(window.x, window.y, window.width, window.height), &display_bounds);
+		window.state = classify_window_state(onscreen, hidden, minimized,
+			(!onscreen && !hidden && !minimized).then(|| spaces::window_on_current_space(id)).flatten());
+		// Application control's existing query only reports visible windows.
+		if owner.is_some() && window.state != DesktopWindowState::Onscreen {
+			continue;
+		}
+		if window.state == DesktopWindowState::Onscreen
+			&& app_active && window.pid.is_some() && window.pid == active_pid {
 			active.push(id);
 		}
 		result.push(window);
@@ -624,10 +710,7 @@ fn listable(dictionary: &WindowDictionary) -> Option<(u32, (i32, i32, u32, u32))
 	// SAFETY: The CoreGraphics key constants are process-lived. Typed
 	// downcasts below reject absent or malformed window metadata.
 	unsafe {
-		let onscreen = window_value(dictionary, kCGWindowIsOnscreen)?
-			.downcast_ref::<CFBoolean>()?
-			.value();
-		if !onscreen {
+		if window_number(dictionary, kCGWindowLayer).unwrap_or(0) != 0 {
 			return None;
 		}
 		let id = u32::try_from(window_number(dictionary, kCGWindowNumber)?).ok()?;
@@ -693,7 +776,82 @@ fn window_metadata(dictionary: &WindowDictionary) -> Option<(u32, DesktopWindow)
 		width,
 		height,
 		focused: false,
+		// SAFETY: The CoreGraphics key constant is process-lived.
+		state: if window_value(dictionary, unsafe { kCGWindowIsOnscreen })
+			.and_then(CFType::downcast_ref::<CFBoolean>).is_some_and(CFBoolean::value)
+			{ DesktopWindowState::Onscreen } else { DesktopWindowState::Offscreen },
 	}))
+}
+
+fn require_fresh_window(window: &DesktopWindow) -> CoreResult<()> {
+	if matches!(window.state, DesktopWindowState::Hidden | DesktopWindowState::Minimized) {
+		return Err(DesktopError::capture_failed(format!(
+			"window {} is {:?}; macOS cannot guarantee a fresh frame without unhiding/restoring it",
+			window.id, window.state)));
+	}
+	if window.state != DesktopWindowState::Onscreen {
+		let hidden = window.pid.and_then(|pid| libc::pid_t::try_from(pid).ok())
+			.and_then(|pid| ax::application_visibility(pid).0);
+		if hidden != Some(false) {
+			return Err(DesktopError::capture_failed(format!(
+				"window {} is hidden or its live application visibility is unavailable; cannot guarantee a fresh offscreen frame",
+				window.id)));
+		}
+		let id = window.id.parse::<u32>().ok();
+		let record = window.pid
+			.and_then(|pid| libc::pid_t::try_from(pid).ok())
+			.and_then(ax::window_records)
+			.and_then(|records| records.into_iter().find(|record| record.id == id));
+		if record.as_ref().and_then(|record| record.minimized) != Some(false) {
+			return Err(DesktopError::capture_failed(format!(
+				"window {} is offscreen and its minimized state is unavailable; cannot guarantee a fresh frame (Accessibility permission may be required)",
+				window.id)));
+		}
+	}
+	Ok(())
+}
+
+fn classify_window_state(onscreen: bool, hidden: bool, minimized: bool, current_space: Option<bool>) -> DesktopWindowState {
+	if minimized {
+		DesktopWindowState::Minimized
+	} else if hidden {
+		DesktopWindowState::Hidden
+	} else if onscreen {
+		DesktopWindowState::Onscreen
+	} else if current_space == Some(false) {
+		DesktopWindowState::OtherSpace
+	} else {
+		DesktopWindowState::Offscreen
+	}
+}
+
+fn active_display_bounds() -> CoreResult<Vec<CGRect>> {
+	let mut count = 0;
+	// SAFETY: A null display buffer with capacity zero requests its size.
+	if unsafe { CGGetActiveDisplayList(0, ptr::null_mut(), &mut count) } != CGError::Success {
+		return Err(DesktopError::capture_failed("could not enumerate active display bounds"));
+	}
+	let mut displays = vec![0; count as usize];
+	// SAFETY: The vector has room for count display IDs; count is writable.
+	if unsafe { CGGetActiveDisplayList(count, displays.as_mut_ptr(), &mut count) } != CGError::Success {
+		return Err(DesktopError::capture_failed("could not read active display bounds"));
+	}
+	displays.truncate(count as usize);
+	// Each ID came from the active display list.
+	Ok(displays.into_iter().map(|id| CGDisplayBounds(id)).collect())
+}
+
+/// Quartz can call a parked window onscreen when only an edge sliver remains.
+/// Use the inventory's existing minimum usable window extent, not a percentage
+/// of its area: enough content must intersect at least one physical display.
+fn has_visible_extent(window: CGRect, displays: &[CGRect]) -> bool {
+	displays.iter().any(|display| {
+		let width = (window.origin.x + window.size.width).min(display.origin.x + display.size.width)
+			- window.origin.x.max(display.origin.x);
+		let height = (window.origin.y + window.size.height).min(display.origin.y + display.size.height)
+			- window.origin.y.max(display.origin.y);
+		width >= f64::from(MIN_WINDOW_EDGE) && height >= f64::from(MIN_WINDOW_EDGE)
+	})
 }
 
 fn scaled_edge(value: u32, scale: f64) -> u32 {
@@ -754,6 +912,39 @@ mod tests {
 	};
 
 	use super::{WindowDictionary, key_window, listed, shared, window_metadata};
+	use super::{classify_window_state, DesktopWindowState, capture_bounds, has_visible_extent};
+
+	#[test]
+	fn window_state_rejects_the_aerospace_parking_sliver_observed_on_mac() {
+		// Mac acceptance: display1 (1728x1117 at scale2), own TextEdit4946
+		// parked by AeroSpace at (1727,1085), leaving only 1x32 logical points.
+		let displays = [capture_bounds(0, 0, 1728, 1117)];
+		let parked = capture_bounds(1727, 1085, 1710, 1083);
+		assert!(!has_visible_extent(parked, &displays));
+		assert_eq!(classify_window_state(has_visible_extent(parked, &displays), false, false, Some(true)),
+			DesktopWindowState::Offscreen);
+		// A neighboring display must count: do not classify against primary only.
+		let external = [capture_bounds(1728, 0, 1728, 1117)];
+		assert!(has_visible_extent(parked, &external));
+	}
+
+	#[test]
+	fn window_state_prioritizes_minimized_and_hidden_over_compositor_visibility() {
+		for onscreen in [false, true] {
+			for current in [None, Some(false), Some(true)] {
+				assert_eq!(classify_window_state(onscreen, true, true, current), DesktopWindowState::Minimized);
+				assert_eq!(classify_window_state(onscreen, true, false, current), DesktopWindowState::Hidden);
+			}
+		}
+	}
+
+	#[test]
+	fn window_state_requires_space_evidence_so_parked_windows_remain_offscreen() {
+		assert_eq!(classify_window_state(false, false, false, Some(true)), DesktopWindowState::Offscreen);
+		assert_eq!(classify_window_state(false, false, false, None), DesktopWindowState::Offscreen);
+		assert_eq!(classify_window_state(false, false, false, Some(false)), DesktopWindowState::OtherSpace);
+		assert_eq!(classify_window_state(true, false, false, Some(false)), DesktopWindowState::Onscreen);
+	}
 
 	struct Record {
 		onscreen: bool,
@@ -819,7 +1010,7 @@ mod tests {
 			(true, true),
 			(false, true),
 			(false, true),
-			(false, false),
+			(true, true),
 			(false, false),
 			(false, false),
 			(false, false),

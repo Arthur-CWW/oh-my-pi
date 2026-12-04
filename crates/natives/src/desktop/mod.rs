@@ -855,22 +855,14 @@ impl Worker {
 
 	fn window(&mut self, target: &Target) -> CoreResult<DesktopWindow> {
 		let backend = self.backend()?;
-		let windows = backend.windows()?;
-		let found = match target {
-			Target::Window(id) => windows.into_iter().find(|window| window.id == *id),
-			Target::Desktop | Target::Display(_) => windows.into_iter().find(|window| window.focused),
-		};
+		if let Target::Window(id) = target {
+			return backend.window(id);
+		}
+		let found = backend.windows()?.into_iter().find(|window| window.focused);
 		found.ok_or_else(|| {
 			backend
 				.missing_window(target)
-				.unwrap_or_else(|| match target {
-					Target::Window(id) => {
-						DesktopError::window_not_found(format!("window '{id}' was not found"))
-					},
-					Target::Desktop | Target::Display(_) => {
-						DesktopError::window_not_found("no focused window was found")
-					},
-				})
+				.unwrap_or_else(|| DesktopError::window_not_found("no focused window was found"))
 		})
 	}
 
@@ -940,6 +932,9 @@ impl Worker {
 			));
 		};
 		match self.window(target) {
+			Ok(window) if window.state == DesktopWindowState::Minimized => {
+				Err(menus::minimized_window(id))
+			},
 			Err(error) if error.code == ErrorCode::WindowNotFound => {
 				if self.minimized_root(id)?.is_some() {
 					Err(menus::minimized_window(id))
@@ -980,6 +975,13 @@ impl Worker {
 
 	fn read_root(&mut self, target: &Target) -> CoreResult<ax::WindowRoot> {
 		match self.window(target) {
+			Ok(window) if window.state == DesktopWindowState::Minimized => {
+				if let Some(root) = self.minimized_root(&window.id)? {
+					Ok(root)
+				} else {
+					ax::WindowRoot::listed(self.ax()?, window)
+				}
+			},
 			Ok(window) => ax::WindowRoot::listed(self.ax()?, window),
 			Err(error) => {
 				if error.code == ErrorCode::WindowNotFound
@@ -1016,14 +1018,17 @@ impl Worker {
 	) -> CoreResult<DesktopCapture> {
 		let selector = target.display_selector();
 		let mut attempt = 1;
-		let (image, geometry, displays, screen_locked, covered, source_width, source_height) = loop {
+		let (image, geometry, displays, screen_locked, covered, source_width, source_height, captured_at, state) = loop {
 			// Bracket the acquisition: a lock on either side marks the frame, so a
 			// later unlock during encoding cannot pass lock-screen pixels as the
 			// app. A cover on either side marks it the same way: an app that
 			// stopped drawing under it needs time to draw again once uncovered.
 			let locked_before = self.backend()?.screen_state(None).locked;
 			let covered_before = self.window_covered(target)?;
+			let _state_before = self.capture_state(target)?;
 			let (image, mut geometry) = self.backend()?.capture(target, caps, selector.as_ref())?;
+			let captured_at = capture_timestamp();
+			let state = self.capture_state(target)?;
 			let screen_locked = locked_before || self.backend()?.screen_state(None).locked;
 			let covered = covered_before || self.window_covered(target)?;
 			let source_width = image.width();
@@ -1041,6 +1046,8 @@ impl Worker {
 						covered,
 						source_width,
 						source_height,
+						captured_at,
+						state,
 					);
 				},
 				// A window that appeared, animated or resized while it was
@@ -1091,7 +1098,24 @@ impl Worker {
 			display_server: capabilities.display_server,
 			screen_locked,
 			covered,
+			captured_at,
+			state,
+			stale: screen_locked && matches!(target, Target::Window(_)),
 		})
+	}
+
+	/// Reject hidden or minimized windows on either side of acquisition.
+	fn capture_state(&mut self, target: &Target) -> CoreResult<DesktopWindowState> {
+		if !matches!(target, Target::Window(_)) {
+			return Ok(DesktopWindowState::Onscreen);
+		}
+		let window = self.window(target)?;
+		if matches!(window.state, DesktopWindowState::Hidden | DesktopWindowState::Minimized) {
+			return Err(DesktopError::capture_failed(format!(
+				"window {} is {:?}; restore/unhide it before requesting a fresh capture",
+				window.id, window.state)));
+		}
+		Ok(window.state)
 	}
 
 	/// Whether `target` is a window that appears fully covered.
@@ -1721,10 +1745,13 @@ impl Worker {
 				token.check()?;
 				let locked_before = self.backend()?.screen_state(None).locked;
 				let covered_before = self.window_covered(target)?;
+				let _state_before = self.capture_state(target)?;
 				let (image, fresh) =
 					self
 						.backend()?
 						.capture(target, &CaptureCaps::default(), selector.as_ref())?;
+				let captured_at = capture_timestamp();
+				let state = self.capture_state(target)?;
 				let screen_locked = locked_before || self.backend()?.screen_state(None).locked;
 				let covered = covered_before || self.window_covered(target)?;
 				let layout = self.backend()?.displays().map_err(|error| {
@@ -1759,6 +1786,9 @@ impl Worker {
 					display_server: capabilities.display_server,
 					screen_locked,
 					covered,
+					captured_at,
+					state,
+					stale: screen_locked && matches!(target, Target::Window(_)),
 				}))
 			},
 			Request::Click { target, x, y, options, .. } => {
@@ -3340,6 +3370,7 @@ mod capture_tests {
 					width:   64,
 					height:  48,
 					focused: true,
+					state:   crate::desktop::types::DesktopWindowState::Onscreen,
 				},
 				overlap: None,
 				window_present: true,

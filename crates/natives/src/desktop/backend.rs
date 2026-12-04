@@ -258,6 +258,14 @@ pub trait Backend: Send {
 	fn capabilities(&mut self) -> DesktopCapabilities;
 	fn displays(&mut self) -> CoreResult<Vec<DesktopDisplay>>;
 	fn windows(&mut self) -> CoreResult<Vec<DesktopWindow>>;
+	/// Resolve an explicit target without requiring a full desktop inventory.
+	fn window(&mut self, id: &str) -> CoreResult<DesktopWindow> {
+		self.windows()?.into_iter().find(|window| window.id == id).ok_or_else(|| {
+			self
+				.missing_window(&Target::Window(id.to_owned()))
+				.unwrap_or_else(|| DesktopError::window_not_found(format!("window '{id}' was not found")))
+		})
+	}
 	/// A minimized window's exact accessibility root, for inspection only.
 	/// This never adds a window to the roster used for input or menu dispatch.
 	fn minimized_root(

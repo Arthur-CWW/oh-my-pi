@@ -20,6 +20,43 @@ pub struct DesktopDisplay {
 	pub is_primary:   bool,
 }
 
+/// Visibility is independent of whether a window can be captured without activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[napi(string_enum)]
+pub enum DesktopWindowState {
+	#[napi(value = "onscreen")]
+	Onscreen,
+	#[napi(value = "offscreen")]
+	Offscreen,
+	#[napi(value = "hidden")]
+	Hidden,
+	#[napi(value = "minimized")]
+	Minimized,
+	#[napi(value = "otherSpace")]
+	OtherSpace,
+}
+
+/// UTC ISO-8601 wall-clock acquisition time without platform timezone state.
+pub(crate) fn capture_timestamp() -> String {
+	let elapsed = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+	let seconds = elapsed.as_secs();
+	// Gregorian civil date from Unix days (400-year era decomposition).
+	let days = (seconds / 86_400) as i64 + 719_468;
+	let era = days.div_euclid(146_097);
+	let day_of_era = days - era * 146_097;
+	let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+	let mut year = year_of_era + era * 400;
+	let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+	let month_prime = (5 * day_of_year + 2) / 153;
+	let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+	let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+	year += i64::from(month <= 2);
+	let clock = seconds % 86_400;
+	format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+		clock / 3600, clock / 60 % 60, clock % 60, elapsed.subsec_millis())
+}
+
 /// One capturable top-level window in global logical desktop coordinates.
 #[napi(object)]
 #[derive(Debug, Clone)]
@@ -41,6 +78,8 @@ pub struct DesktopWindow {
 	pub height:  u32,
 	/// Whether the window currently holds input focus.
 	pub focused: bool,
+	#[napi(ts_type = "'onscreen' | 'offscreen' | 'hidden' | 'minimized' | 'otherSpace'")]
+	pub state: DesktopWindowState,
 }
 
 #[napi(object)]
@@ -71,6 +110,12 @@ pub struct DesktopCapture {
 	/// can stop drawing while covered (Chromium on Windows), so the frame may
 	/// be stale.
 	pub covered:           bool,
+	/// UTC acquisition completion time, before image encoding.
+	pub captured_at: String,
+	#[napi(ts_type = "'onscreen' | 'offscreen' | 'hidden' | 'minimized' | 'otherSpace'")]
+	pub state: DesktopWindowState,
+	/// Locked window captures can contain the last compositor frame.
+	pub stale: bool,
 }
 
 #[napi(object)]
@@ -558,6 +603,7 @@ mod tests {
 			width:   70,
 			height:  50,
 			focused: true,
+			state: DesktopWindowState::Onscreen,
 		};
 		let selected = DisplaySelector::Active
 			.select(displays.clone(), Some(&window))
