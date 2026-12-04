@@ -1,6 +1,18 @@
 import { describe, expect, it } from "bun:test";
+import { imageAttachmentSource, tagImageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
 import { postmortem } from "@oh-my-pi/pi-utils";
-import { createSessionTeardown } from "../../src/modes/session-teardown";
+import { createSessionTeardown, decodeComposerDraft, encodeComposerDraft } from "../../src/modes/session-teardown";
+
+it("round-trips draft attachments and their chip links in the shutdown sidecar", () => {
+	const image = tagImageAttachmentSource({ type: "image", mimeType: "image/png", data: "YQ==" }, "local://shot.png", "image");
+	const draft = { text: " old [Image #2] \n\nnew [Image #1]", images: [image, image], imageLinks: [undefined, "local://chip.png"] };
+	const restored = decodeComposerDraft(encodeComposerDraft(draft));
+	expect(restored?.text).toBe(draft.text);
+	expect(restored?.imageLinks).toEqual(draft.imageLinks);
+	expect(restored?.images?.map(imageAttachmentSource)).toEqual(draft.images.map(imageAttachmentSource));
+	expect(encodeComposerDraft({ text: "plain draft" })).toBe("plain draft");
+	expect(decodeComposerDraft("plain draft")).toBeUndefined();
+});
 
 /**
  * Signal-safe session teardown contract (issue #4080). The callback body

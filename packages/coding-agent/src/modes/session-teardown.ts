@@ -9,7 +9,34 @@
  * Extracted (rather than inlined into `InteractiveMode`) so the callback body
  * is directly unit-testable without instantiating the full TUI stack.
  */
+import { type ImageAttachmentSource, imageAttachmentSource, tagImageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
 import { logger, type postmortem } from "@oh-my-pi/pi-utils";
+import type { ComposerSnapshot } from "../session/agent-session-types";
+
+// Existing draft sidecars are plain text. Only snapshots with attachments need an envelope.
+const COMPOSER_DRAFT_HEADER = "\0omp-composer-draft-v1\n";
+
+export function encodeComposerDraft(draft: ComposerSnapshot): string {
+	if (!draft.images?.length) return draft.text;
+	const imageSources = draft.images.map(imageAttachmentSource);
+	return COMPOSER_DRAFT_HEADER + JSON.stringify({ ...draft, imageSources });
+}
+
+export function decodeComposerDraft(text: string): ComposerSnapshot | undefined {
+	if (!text.startsWith(COMPOSER_DRAFT_HEADER)) return undefined;
+	const { imageSources, ...draft } = JSON.parse(text.slice(COMPOSER_DRAFT_HEADER.length)) as ComposerSnapshot & {
+		imageSources?: (ImageAttachmentSource | null)[];
+	};
+	if (typeof draft.text !== "string" || !Array.isArray(draft.images)) throw new Error("Invalid composer draft snapshot");
+	if (draft.imageLinks) draft.imageLinks = draft.imageLinks.map(link => link ?? undefined);
+	if (imageSources) {
+		draft.images = draft.images.map((image, i) => {
+			const source = imageSources[i];
+			return source ? tagImageAttachmentSource(image, source.path, source.kind) : image;
+		});
+	}
+	return draft;
+}
 
 /** Dependencies the teardown captures at construction time. */
 export interface SessionTeardownDeps {

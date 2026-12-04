@@ -49,7 +49,7 @@ import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensib
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import { openLocalFileInEditor } from "../local-file-editor";
 import { AgentRegistry } from "../../registry/agent-registry";
-import type { DequeuedMessage, RestoredQueuedMessage } from "../../session/agent-session-types";
+import type { ComposerSnapshot, DequeuedMessage, HeldComposerAdmission } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { PINNED_HUD_TOGGLE_ID } from "../../task/output-manager";
 import { pickRecentFocusableAgentId } from "./session-focus-controller";
@@ -338,9 +338,15 @@ export class InputController {
 	/** Submissions (Enter or the follow-up key) the session has not admitted yet and that still dispatch locally. */
 	readonly #submissionDispatches = new Set<Promise<void>>();
 
-	/** Return the last full editor snapshot delivered by its change contract. */
-	getDraftText(): string {
-		return this.#draftText ?? this.ctx.editor.getText();
+	/** Snapshot the live draft after disarming its queued follow-ups for shutdown. */
+	captureShutdownDraft(): ComposerSnapshot {
+		this.ctx.session.restoreHeldComposerFollowUps();
+		const editor = this.ctx.editor;
+		return { text: editor.getExpandedText(), images: editor.pendingImages, imageLinks: editor.pendingImageLinks };
+	}
+
+	restoreSavedComposerDraft(draft: ComposerSnapshot): void {
+		this.#restoreEntriesToEditor([draft], { expandedDraft: true });
 	}
 
 	// Tap counter for the double-← gesture; reset whenever a quiet gap
@@ -1071,7 +1077,7 @@ export class InputController {
 		editor.pendingImages = compacted.keep.map(i => editor.pendingImages[i]);
 		editor.pendingImageLinks = compacted.keep.map(i => editor.pendingImageLinks[i]);
 		editor.imageLinks = editor.pendingImageLinks.length > 0 ? editor.pendingImageLinks : undefined;
-		return compacted.text.trim();
+		return compacted.text;
 	}
 
 	#dropSubmittedPending(images: ImageContent[] | undefined): void {
@@ -1088,12 +1094,36 @@ export class InputController {
 		if (renumbered !== newerDraft) editor.setCollapsedText(renumbered);
 	}
 
+	readonly #restoreHeldComposerFollowUps = (drafts: ComposerSnapshot[]): void => {
+		this.#restoreEntriesToEditor(drafts, { expandedDraft: true });
+		this.ctx.showStatus("Held follow-ups returned to the editor");
+		this.ctx.ui.requestRender();
+	};
+
 	async #runInputHandlers(
 		text: string,
-		images?: ImageContent[],
-		imageLinks?: (string | undefined)[],
-	): Promise<{ text: string; images?: ImageContent[]; imageLinks?: (string | undefined)[] } | undefined> {
-		const result = await this.ctx.session.extensionRunner?.emitInput(text, images, "interactive");
+		snapshot: ComposerSnapshot,
+		admit: HeldComposerAdmission | undefined,
+		detach?: () => void,
+	): Promise<ComposerSnapshot | undefined> {
+		let { images, imageLinks } = snapshot;
+		const result = await this.ctx.session.extensionRunner?.emitInput(
+			text,
+			images?.map(image => ({ ...image })),
+			"interactive",
+		);
+		if (result?.holdFollowUp !== undefined) {
+			detach?.();
+			if (admit?.(snapshot, result.holdFollowUp, this.#restoreHeldComposerFollowUps, result.holdFollowUpSignal)) {
+				this.ctx.editor.addToHistory(snapshot.text);
+				this.ctx.updatePendingMessagesDisplay();
+				this.ctx.ui.requestRender();
+			} else {
+				if (!admit) void Promise.resolve(result.holdFollowUp).catch(() => {});
+				this.#restoreHeldComposerFollowUps([snapshot]);
+			}
+			return undefined;
+		}
 		if (result?.handled) return undefined;
 		if (result?.text !== undefined) text = result.text.trim();
 		if (result?.images !== undefined) {
@@ -1105,7 +1135,7 @@ export class InputController {
 	}
 
 	setupEditorSubmitHandler(): void {
-		const submit = async (text: string) => {
+		const submit = async (text: string, rawText = text) => {
 			const submittedText = text;
 			// The Editor resets before calling onSubmit, so this is normally empty;
 			// different editor text after an await below is a newer draft.
@@ -1114,7 +1144,8 @@ export class InputController {
 			this.#armedBareCommand = undefined;
 			const armedBareCommand =
 				armed && armed.sessionId === this.ctx.sessionManager.getSessionId() ? armed.text : undefined;
-			text = this.#compactDraftImages(text.trim());
+			rawText = this.#compactDraftImages(rawText);
+			text = rawText.trim();
 			const hasPendingImages = this.ctx.editor.pendingImages.length > 0;
 			if ((!isSettingsInitialized() || cfgEmojiAutocomplete.get(settings)) && text) text = expandEmoticons(text);
 			// `? <question>` is the `/btw` shortcut: it runs as the slash command it stands for.
@@ -1183,6 +1214,9 @@ export class InputController {
 				this.ctx.editor.pendingImageLinks.length > 0 ? [...this.ctx.editor.pendingImageLinks] : undefined;
 			let hasInputImages = (inputImages?.length ?? 0) > 0;
 			const submittedImages = inputImages;
+			const admitHeld = !this.ctx.collabGuest && (runner?.hasHandlers("input") || this.ctx.session.hasPendingDeferredExtensions)
+				? this.ctx.session.captureHeldComposerFollowUp?.()
+				: undefined;
 
 			// Input hooks pass in submission order with the follow-up key's (see `#submissionHookOrder`):
 			// `/queue` placement behind a queued `/compact` must follow the order the user sent them.
@@ -1193,14 +1227,21 @@ export class InputController {
 				await earlier;
 				// A startup-deferred extension's input hook must see the first submission.
 				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
-				if (runner?.hasHandlers("input")) {
-					const input = await this.#runInputHandlers(text, inputImages, inputImageLinks);
+				if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
+					let detached = false;
+					const input = await this.#runInputHandlers(
+						text, { text: rawText, images: inputImages, imageLinks: inputImageLinks }, admitHeld,
+						() => {
+							detached = true;
+							this.#dropSubmittedPending(inputImages);
+						},
+					);
 					if (!input) {
 						// The handler consumed the submission. The editor text was reset
 						// before this callback ran, so anything in it now is a newer draft;
 						// only the submitted attachments are dropped, and only while they
 						// are still the live prefix.
-						this.#dropSubmittedPending(inputImages);
+						if (!detached) this.#dropSubmittedPending(inputImages);
 						return;
 					}
 					({ text, images: inputImages, imageLinks: inputImageLinks } = input);
@@ -1538,7 +1579,7 @@ export class InputController {
 		};
 		// A queued `/compact` waits for Enter input taken before it to reach the session (skill
 		// expansion, `/queue`, mode commands), the same as for the follow-up key.
-		this.ctx.editor.onSubmit = text => this.#trackSubmission(() => submit(text));
+		this.ctx.editor.onSubmit = (text, rawText) => this.#trackSubmission(() => submit(text, rawText));
 	}
 
 	/**
@@ -1893,7 +1934,7 @@ export class InputController {
 		// left in the queue keep theirs so their delivery echo is still recognized
 		// as local and does not blank the editor the dequeue just restored to.
 		this.ctx.locallySubmittedUserSignatures.delete(`${popped.text}\u0000${popped.images?.length ?? 0}`);
-		this.#restoreEntriesToEditor([popped], { queued: this.#restoresAsQueued(popped) });
+		this.#restoreEntriesToEditor([popped], { queued: this.#restoresAsQueued(popped), expandedDraft: popped.heldComposer });
 		this.ctx.showStatus("Restored last queued message to editor");
 	}
 
@@ -1905,6 +1946,7 @@ export class InputController {
 	#restoresAsQueued(popped: DequeuedMessage): boolean {
 		return (
 			popped.queue === "followUp" &&
+			!popped.heldComposer &&
 			!this.ctx.focusedAgentId &&
 			!this.#matchesBuiltinSlashCommand(popped.text) &&
 			!isKnownSkillCommand(this.ctx, popped.text)
@@ -2163,7 +2205,8 @@ export class InputController {
 
 	/** Send editor text as a follow-up message (queued behind current stream). */
 	async handleFollowUp(): Promise<void> {
-		let text = this.#compactDraftImages(this.ctx.editor.getExpandedText().trim());
+		const rawText = this.#compactDraftImages(this.ctx.editor.getExpandedText());
+		let text = rawText.trim();
 		let images = this.ctx.editor.pendingImages.length > 0 ? [...this.ctx.editor.pendingImages] : undefined;
 		let imageLinks =
 			images && this.ctx.editor.pendingImageLinks.length > 0 ? [...this.ctx.editor.pendingImageLinks] : undefined;
@@ -2178,6 +2221,10 @@ export class InputController {
 		// Detach before the first await: another Ctrl+Enter cannot submit the
 		// same draft, and later typing belongs to the next submission.
 		this.ctx.editor.clearDraft();
+		const runner = this.ctx.session.extensionRunner;
+		const admitHeld = !this.ctx.collabGuest && (runner?.hasHandlers("input") || this.ctx.session.hasPendingDeferredExtensions)
+			? this.ctx.session.captureHeldComposerFollowUp?.()
+			: undefined;
 		// The conversation this was sent in; a queued `/compact` must not land in another one.
 		const origin = conversationPosition(this.ctx.sessionManager);
 		// Until this submission reaches the session (`prompt()` admits it synchronously) or finishes
@@ -2199,7 +2246,7 @@ export class InputController {
 				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
 				if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
 					try {
-						const input = await this.#runInputHandlers(text, images, imageLinks);
+						const input = await this.#runInputHandlers(text, { text: rawText, images, imageLinks }, admitHeld);
 						if (!input) return;
 						({ text, images, imageLinks } = input);
 					} catch (error) {
@@ -2354,7 +2401,10 @@ export class InputController {
 			...(yieldCompaction ? [{ text: yieldCompaction.text }] : []),
 			...compactionQueued.filter(e => e.mode === "followUp").map(e => ({ text: e.text, images: e.images })),
 		];
-		const restored = this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
+		const restored = this.#restoreEntriesToEditor(allQueued, {
+			currentText: options?.currentText,
+			expandedDraft: followUp.some(entry => "imageLinks" in entry),
+		});
 		if (options?.abort) {
 			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
 		}
@@ -2423,8 +2473,8 @@ export class InputController {
 	 * keeps the plain merge. Returns the number of entries restored.
 	 */
 	#restoreEntriesToEditor(
-		entries: RestoredQueuedMessage[],
-		options?: { currentText?: string; queued?: boolean },
+		entries: ComposerSnapshot[],
+		options?: { currentText?: string; queued?: boolean; expandedDraft?: boolean },
 	): number {
 		if (entries.length === 0) {
 			this.ctx.updatePendingMessagesDisplay();
@@ -2446,26 +2496,28 @@ export class InputController {
 			const parts: string[] = [];
 			let imageOffset = this.ctx.editor.pendingImages.length;
 			for (const entry of entries) {
-				parts.push(shiftImageMarkers(entry.text, imageOffset));
+				parts.push(shiftImageMarkers(entry.text, imageOffset, entry.images?.length ?? 0));
 				if (entry.images && entry.images.length > 0) imageOffset += entry.images.length;
 			}
 			queuedText = parts.join("\n\n");
 		} else {
 			queuedText = entries.map(e => e.text).join("\n\n");
 		}
-		const current = options?.currentText ?? this.ctx.editor.getText();
+		const current = options?.currentText ?? (options?.expandedDraft ? this.ctx.editor.getExpandedText() : this.ctx.editor.getText());
 		const queuedDraft = options?.queued ? (current.trim() ? parseQueueShorthand(current) : "") : undefined;
 		const combinedText =
 			queuedDraft === undefined
 				? [queuedText, current].filter(t => t.trim()).join("\n\n")
 				: formatQueueShorthand([queuedText, ...splitQueuedMessages(queuedDraft)]);
-		// Hand queued images back to the pending-image buffer first (links are
-		// re-materialized lazily), then set the text: setCollapsedText folds the
+		// Hand queued images and their original links back first, then set the text:
+		// setCollapsedText folds the
 		// renumbered `[Image #N, WxH]` references back into chip tokens, and the
 		// collapse only recognizes indices within the merged pendingImages range.
 		if (queuedImages.length > 0) {
 			this.ctx.editor.pendingImages.push(...queuedImages);
-			this.ctx.editor.pendingImageLinks.push(...queuedImages.map(() => undefined));
+			for (const { images, imageLinks } of entries) {
+				for (let i = 0; i < (images?.length ?? 0); i++) this.ctx.editor.pendingImageLinks.push(imageLinks?.[i]);
+			}
 			this.ctx.editor.imageLinks = this.ctx.editor.pendingImageLinks;
 		}
 		this.ctx.editor.setCollapsedText(combinedText);

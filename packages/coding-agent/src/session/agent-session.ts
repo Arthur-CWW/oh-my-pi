@@ -359,6 +359,7 @@ import type {
 	AsyncJobSnapshot,
 	AsyncJobTree,
 	CommandMetadataChangedListener,
+	ComposerSnapshot,
 	ContextUsageBreakdown,
 	DequeuedMessage,
 	DroppedPrompt,
@@ -366,12 +367,12 @@ import type {
 	EphemeralTurnResult,
 	FollowUpOptions,
 	FreshSessionResult,
+	HeldComposerAdmission,
 	ModelCycleResult,
 	Prewalk,
 	PromptOptions,
 	ResetSessionContextResult,
 	ResolvedRoleModel,
-	RestoredQueuedMessage,
 	RoleModelCycle,
 	RoleModelCycleResult,
 	SendUserMessageOptions,
@@ -947,6 +948,13 @@ type AgentContinueOutcome =
  */
 type PromptDispatchOutcome = { sessionClaimed: boolean };
 
+type HeldComposerFollowUp = {
+	snapshot: ComposerSnapshot;
+	restore: (drafts: ComposerSnapshot[]) => void;
+	removeAbortListener?: () => void;
+	ready: boolean;
+};
+
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
 	finish: (error?: unknown) => void | Promise<void>;
@@ -1170,6 +1178,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * command.
 	 */
 	readonly #queuedMessageRawText = new WeakMap<AgentMessage, string>();
+	readonly #heldComposerFollowUps = new Map<AgentMessage, HeldComposerFollowUp>();
+	readonly #isHeldComposerFollowUp = (message: AgentMessage): boolean => this.#heldComposerFollowUps.has(message);
+	#heldComposerDispatching = false;
+	#heldComposerEpoch = 0;
+	#extensionLoopEndNotification: Promise<void> | undefined;
 
 	// Event subscription state
 	#unsubscribeAgent?: () => void;
@@ -1820,7 +1833,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// non-streaming session, so without this guard it would wake/fold into the still-old context
 		// and race the transition's own reset — same rationale as #drainStrandedQueuedMessages.
 		if (this.#unsubscribeAgent === undefined) return;
-		if (this.#canAutoContinueForFollowUp() && this.agent.hasQueuedMessages()) return;
+		if (this.#canAutoContinueForFollowUp() && this.#hasDeliverableQueuedMessages()) return;
 		// Parked wake records resume alongside ordinary stranded asides; they were
 		// already decided wake-intended at deferral time.
 		const records = [...this.#irc.drainDeferredWakes(), ...this.#irc.drainPending()];
@@ -2208,7 +2221,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const remaining: AgentMessage[] = [];
 		let cursor = 0;
 		for (let i = 0; i < followUp.length; i++) {
-			if (!isUserAuthoredQueuedMessage(followUp[i])) continue;
+			if (!isUserAuthoredQueuedMessage(followUp[i]) || this.#heldComposerFollowUps.has(followUp[i])) continue;
 			const start = this.#queuedUserGroupStart(followUp, i);
 			remaining.push(...followUp.slice(cursor, start));
 			promoted.push(...followUp.slice(start, i + 1));
@@ -4233,7 +4246,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#assertTaskDetachAdmission();
 			return await this.#inLogContext(work);
 		} finally {
-			if (--this.#admittedSubmissionCount === 0) this.#scheduleRunCheck();
+			if (--this.#admittedSubmissionCount === 0) {
+				this.#scheduleRunCheck();
+				if (this.#heldComposerFollowUps.size > 0) this.#scheduleHeldComposerFollowUp();
+			}
 			if (this.#admittedSubmissionCount === 0 && this.#admittedSubmissionsSettled) {
 				const settled = this.#admittedSubmissionsSettled;
 				this.#admittedSubmissionsSettled = undefined;
@@ -5959,6 +5975,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#resolvePostPromptTasks();
 					// A skipped or failed continuation never starts its loop: the run may be over.
 					this.#scheduleRunCheck();
+					if (this.#heldComposerFollowUps.size > 0) this.#scheduleHeldComposerFollowUp();
 				}
 			});
 	}
@@ -6236,12 +6253,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		suppressContinuation: boolean;
 	}): boolean {
 		if (options.suppressContinuation) return false;
-		if (this.agent.hasQueuedMessages()) {
+		if (this.#hasDeliverableQueuedMessages()) {
 			this.#scheduleAgentContinue({
 				source: "compaction-queued-message",
 				delayMs: 100,
 				generation: options.generation,
-				shouldContinue: () => this.agent.hasQueuedMessages(),
+				shouldContinue: () => this.#hasDeliverableQueuedMessages(),
 			});
 			return true;
 		}
@@ -6280,11 +6297,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			async signal => {
 				await Promise.resolve();
 				if (signal.aborted) return;
-				if (this.agent.hasQueuedMessages()) {
+				if (this.#hasDeliverableQueuedMessages()) {
 					this.#scheduleAgentContinue({
 						source: "auto-continue-queued-message",
 						generation,
-						shouldContinue: () => this.agent.hasQueuedMessages(),
+						shouldContinue: () => this.#hasDeliverableQueuedMessages(),
 					});
 					return;
 				}
@@ -6535,8 +6552,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#notifyExtensionsLoopEnd(messages: AgentMessage[], pause?: { awaiting: boolean }): Promise<void> {
 		const notification = this.#dispatchExtensionsLoopEnd(messages, pause);
+		this.#extensionLoopEndNotification = notification;
 		this.#inFlightEventHandlers.add(notification);
-		void notification.finally(() => this.#inFlightEventHandlers.delete(notification)).catch(() => {});
+		void notification.finally(() => {
+			this.#inFlightEventHandlers.delete(notification);
+			if (this.#extensionLoopEndNotification === notification) this.#extensionLoopEndNotification = undefined;
+			if (this.#heldComposerFollowUps.size > 0) this.#scheduleHeldComposerFollowUp();
+		}).catch(() => {});
 		return notification;
 	}
 
@@ -6605,6 +6627,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const end = this.#loopEnd;
+		if (this.#heldComposerFollowUps.size > 0) {
+			const answer = end.event.messages.findLast(message => message.role === "assistant");
+			if (answer?.stopReason !== "stop" || answer.content.some(block => block.type === "toolCall")) {
+				this.restoreHeldComposerFollowUps();
+			}
+		}
 		this.#closeRun();
 		void this.#emitSessionEvent(end.event).catch(error =>
 			logger.warn("agent_end session event emission failed", { error: String(error) }),
@@ -7145,6 +7173,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		turn.released = true;
 		if (fromOutside) this.#queuedSessionTransitions--;
 		done.resolve();
+		if (this.#heldComposerFollowUps.size > 0) this.#scheduleHeldComposerFollowUp();
 	}
 
 	/** An operation-local incarnation fence, never shared between transitions. */
@@ -7396,6 +7425,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (commit) {
 			this.assertLifecycleAdmission(admission.options, reservation);
 			this.#isDisposed = true;
+			this.restoreHeldComposerFollowUps();
 			this.#ownedAsyncJobManager?.beginDispose();
 		}
 		admission.releaseJournal?.();
@@ -7769,6 +7799,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw Object.assign(new Error("Admitted control responses are still pending."), { code: "pending-response" });
 		}
 		this.#isDisposed = true;
+		this.restoreHeldComposerFollowUps();
 		this.#ownedAsyncJobManager?.beginDispose();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.#runActive) this.#closeRun();
@@ -8237,7 +8268,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		//   - cancel this agent's async bash/task jobs so their completions can't
 		//     re-deliver stale tool output into the cleared conversation
 		//     (mirrors newSession()).
-		this.#promptGeneration++;
+		this.#invalidatePromptGeneration();
 		await this.#cancelPostPromptTasks();
 		this.#cancelOwnAsyncJobs();
 
@@ -8400,11 +8431,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (signal?.aborted || this.#promptGeneration !== generation) return false;
 			this.#usagePreflightReadyForNextModelCall = allowed;
 			this.#usagePreflightReadyModel = allowed ? this.model : undefined;
-			this.#queuedMessageDrainBlocked = !allowed && this.agent.hasQueuedMessages();
+			if (!allowed) this.restoreHeldComposerFollowUps();
+			this.#queuedMessageDrainBlocked = !allowed && this.#hasDeliverableQueuedMessages();
 			return allowed;
 		} catch (error) {
 			if (!signal?.aborted && this.#promptGeneration === generation) {
-				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
+				this.restoreHeldComposerFollowUps();
+				this.#queuedMessageDrainBlocked = this.#hasDeliverableQueuedMessages();
 			}
 			throw error;
 		}
@@ -10010,7 +10043,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#toolChoiceQueue.removeByLabel("plan-mode-decision");
 	}
 
-	async #prompt(text: string, options?: PromptOptions): Promise<boolean> {
+	async #prompt(text: string, options?: PromptOptions, heldComposer?: AgentMessage): Promise<boolean> {
 		// Stamp the operator's submission instant before ANY async preprocessing —
 		// command execution, image normalization, vision-model description — so the
 		// prompt→yield delta includes the whole wait, whatever path the prompt takes.
@@ -10036,9 +10069,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Locally handled commands and failed dispatches release that claim.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, heldComposer);
 			try {
-				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, heldComposer);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -10067,8 +10100,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		submittedAt: number,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
+		heldComposer?: AgentMessage,
 	): Promise<boolean> {
 		this.#assertTaskDetachAdmission();
+		if (heldComposer && !this.#heldComposerFollowUps.has(heldComposer)) throw new PromptDroppedError();
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
@@ -10205,7 +10240,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// generation-race checks further down.
 		if (this.#promptGeneration !== preflightGeneration) {
 			outcome.sessionClaimed = false;
-			this.#reportDroppedPrompt(typedText, options, followUps);
+			if (!heldComposer) this.#reportDroppedPrompt(typedText, options, followUps);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
@@ -10288,6 +10323,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			dispatched = await this.#promptWithMessage(message, expandedText, {
 				...options,
 				followUpBatch: followUps,
+				heldComposer,
 				images: normalizedImages,
 				prependMessages:
 					preludeMessages.length > 0 ||
@@ -10304,8 +10340,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		} catch (error) {
 			turnError = error;
-			if (error instanceof AgentStartPolicyChangedError || error instanceof PromptPreflightError) {
-				this.#reportDroppedPrompt(typedText, options, followUps);
+			if (!heldComposer) {
+				if (error instanceof AgentStartPolicyChangedError || error instanceof PromptPreflightError) {
+					this.#reportDroppedPrompt(typedText, options, followUps);
+				}
+				if (this.#promptGeneration === preflightGeneration) this.restoreHeldComposerFollowUps();
 			}
 			throw error;
 		} finally {
@@ -10323,7 +10362,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// prompt never reached the agent or the session file. Hand it back to the
 			// host so the user can edit/resubmit instead of losing it (tree/branch
 			// can't offer a message that was never persisted).
-			this.#reportDroppedPrompt(typedText, options, followUps, refusal?.message);
+			if (!heldComposer) {
+				this.#reportDroppedPrompt(typedText, options, followUps, refusal?.message);
+				if (this.#promptGeneration === preflightGeneration) this.restoreHeldComposerFollowUps();
+			}
 		}
 		if (!dispatched && options?.throwOnDrop) throw new PromptDroppedError(refusal?.message);
 		return true;
@@ -10764,6 +10806,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
+			/** A queued composer entry remains editable until agent.prompt claims it. */
+			heldComposer?: AgentMessage;
 		},
 	): Promise<boolean> {
 		this.#assertTaskDetachAdmission();
@@ -10780,6 +10824,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSequence++;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		const heldComposer = options?.heldComposer;
+		const beforeClaim = heldComposer ? () => {
+			if (setupAbort.signal.aborted || this.#promptGeneration !== generation ||
+				this.isSessionTransitioning || !this.#heldComposerFollowUps.has(heldComposer)) {
+				throw new PromptDroppedError();
+			}
+		} : undefined;
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary();
@@ -10910,9 +10961,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 
+			beforeClaim?.();
 			const preparation = await logger.time("prompt:prepareAgentStart", () =>
 				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
 			);
+			beforeClaim?.();
 			const preparedMessages = preparation.commit();
 			if (!preparedMessages) return false;
 			messages.push(...preparedMessages);
@@ -11048,11 +11101,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// `agent.prompt` claims streaming synchronously before its
 					// first await: this callback fires exactly when THIS
 					// client-owned run goes live (never on a busy-retry that
-					// waits behind an autonomous run) — wake steers parked on
-					// the dispatch so they admit into the run they targeted.
+					// waits behind an autonomous run).
+					if (heldComposer && this.#forgetHeldComposerEntry(heldComposer)) {
+						this.agent.replaceQueue("followUp", this.agent.peekFollowUpQueue().filter(candidate => candidate !== heldComposer));
+					}
 					this.#wakeDispatchLiveWaiters();
 					options?.followUpBatch?.release();
-				});
+				}, beforeClaim);
 				await run;
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
@@ -11854,17 +11909,175 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		previous.abort();
 	}
 
+	/** Capture the journal, model and prompt generation before an asynchronous TUI input hook. */
+	captureHeldComposerFollowUp(): HeldComposerAdmission {
+		const sessionId = this.sessionManager.getSessionId();
+		const sessionFile = this.sessionManager.getSessionFile();
+		const generation = this.#promptGeneration;
+		const epoch = this.#heldComposerEpoch;
+		const model = this.model;
+		return (snapshot, completion, restore, signal) => {
+			if (
+				signal?.aborted || this.#isDisposed || this.#abortInProgress || this.#taskDetachStopped ||
+				this.isSessionTransitioning || this.#promptGeneration !== generation || this.#heldComposerEpoch !== epoch ||
+				this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getSessionFile() !== sessionFile ||
+				!routedModelsAreEqual(this.model, model)
+			) {
+				void Promise.resolve(completion).catch(() => {});
+				return false;
+			}
+			const message: AgentMessage = {
+				role: "user",
+				content: snapshot.images?.length ? [{ type: "text", text: snapshot.text }, ...snapshot.images] : snapshot.text,
+				attribution: "user",
+				timestamp: Date.now(),
+			};
+			const onAbort = signal ? () => {
+				this.restoreHeldComposerFollowUps();
+				this.#scheduleQueuedMessageDrain();
+			} : undefined;
+			if (onAbort) signal?.addEventListener("abort", onAbort, { once: true });
+			this.#heldComposerFollowUps.set(message, {
+				snapshot,
+				restore,
+				ready: false,
+				removeAbortListener: onAbort ? () => signal?.removeEventListener("abort", onAbort) : undefined,
+			});
+			this.#queuedMessageRawText.set(message, snapshot.text);
+			this.#observeHeldComposerCompletion(message, completion);
+			this.agent.isFollowUpDeliveryBlocked = this.#isHeldComposerFollowUp;
+			this.agent.followUp(message);
+			return true;
+		};
+	}
+
+	#invalidatePromptGeneration(): void {
+		this.#promptGeneration++;
+		this.restoreHeldComposerFollowUps();
+	}
+
+	#observeHeldComposerCompletion(message: AgentMessage, completion: PromiseLike<boolean>): void {
+		// A plugin may never settle a superseded promise. It must not retain the old composer or session.
+		const sessionRef = new WeakRef(this);
+		const messageRef = new WeakRef(message);
+		const settle = (success: boolean) => {
+			const session = sessionRef.deref();
+			const record = messageRef.deref();
+			if (!session || !record) return;
+			const held = session.#heldComposerFollowUps.get(record);
+			if (!held) return;
+			if (success === true) held.ready = true;
+			else session.restoreHeldComposerFollowUps();
+			session.#scheduleQueuedMessageDrain();
+		};
+		void Promise.resolve(completion).then(settle, () => settle(false));
+	}
+
+	/** Return unsent held input to its composer, ordered before any newer draft. */
+	restoreHeldComposerFollowUps(): void {
+		this.#heldComposerEpoch++;
+		if (this.#heldComposerFollowUps.size === 0) return;
+		const removed = new Set<AgentMessage>();
+		const byComposer = new Map<(drafts: ComposerSnapshot[]) => void, ComposerSnapshot[]>();
+		for (const [message, held] of this.#heldComposerFollowUps) {
+			removed.add(message);
+			this.#forgetHeldComposerEntry(message);
+			const drafts = byComposer.get(held.restore);
+			if (drafts) drafts.push(held.snapshot);
+			else byComposer.set(held.restore, [held.snapshot]);
+		}
+		this.agent.replaceQueue("followUp", this.agent.peekFollowUpQueue().filter(message => !removed.has(message)));
+		this.#reconcileQueuedMessageDrain();
+		for (const [restore, drafts] of byComposer) restore(drafts);
+	}
+
+	#removeHeldComposerBarrierIfEmpty(): void {
+		if (this.#heldComposerFollowUps.size === 0 && this.agent.isFollowUpDeliveryBlocked === this.#isHeldComposerFollowUp) {
+			this.agent.isFollowUpDeliveryBlocked = undefined;
+		}
+	}
+
+	#forgetHeldComposerEntry(message: AgentMessage): HeldComposerFollowUp | undefined {
+		const held = this.#heldComposerFollowUps.get(message);
+		if (!held) return undefined;
+		this.#heldComposerFollowUps.delete(message);
+		held.removeAbortListener?.();
+		if (this.#heldQueuedMessages.delete(message)) this.#withdrawnHeldMessages.add(message);
+		this.#removeHeldComposerBarrierIfEmpty();
+		return held;
+	}
+
+	#takeComposerQueueEntry(message: AgentMessage): ComposerSnapshot {
+		return this.#forgetHeldComposerEntry(message)?.snapshot ?? toRestoredQueuedMessage(message);
+	}
+
+	#readyHeldComposerFollowUp(): AgentMessage | undefined {
+		if (
+			this.#runActive ||
+			this.#extensionLoopEndNotification ||
+			this.#isDisposed ||
+			this.#abortInProgress ||
+			this.#taskDetachStopped ||
+			this.#preparedModelControlInProgress ||
+			this.#modeExitDrainSuppressionDepth > 0 ||
+			this.isSessionTransitioning ||
+			this.isStreaming ||
+			this.isCompacting ||
+			this.isRetrying ||
+			this.#admittedSubmissionCount > 0 ||
+			this.#postPromptTasks.size > 0 ||
+			this.agent.peekSteeringQueue().length > 0
+		) return undefined;
+		const message = this.agent.peekFollowUpQueue()[0];
+		return this.#heldComposerFollowUps.get(message)?.ready ? message : undefined;
+	}
+
+	#scheduleHeldComposerFollowUp(): void {
+		if (this.#heldComposerDispatching) return;
+		const message = this.#readyHeldComposerFollowUp();
+		if (!message) return;
+		this.#heldComposerDispatching = true;
+		queueMicrotask(async () => {
+			try {
+				if (this.#readyHeldComposerFollowUp() !== message) return;
+				const held = this.#heldComposerFollowUps.get(message)!;
+				await this.#admitSubmission(() =>
+					this.#prompt(
+						held.snapshot.text.trim(),
+						{ images: held.snapshot.images, runCommands: false, throwOnDrop: true },
+						message,
+					),
+				);
+			} catch (error) {
+				if (this.#heldComposerFollowUps.has(message)) {
+					this.restoreHeldComposerFollowUps();
+					if (!(error instanceof PromptDroppedError)) this.emitNotice("error", String(error));
+				}
+			} finally {
+				this.#heldComposerDispatching = false;
+				this.#scheduleQueuedMessageDrain();
+			}
+		});
+	}
+
+	#hasDeliverableQueuedMessages(): boolean {
+		if (this.#heldComposerFollowUps.size === 0) return this.agent.hasQueuedMessages();
+		const followUp = this.agent.peekFollowUpQueue();
+		return this.agent.peekSteeringQueue().length > 0 || (followUp.length > 0 && !this.#heldComposerFollowUps.has(followUp[0]));
+	}
+
 	#scheduleIdleQueueDrain(): void {
 		this.#scheduleQueuedMessageDrain();
 	}
 
 	#scheduleQueuedMessageDrain(): void {
+		if (this.#heldComposerFollowUps.size > 0) this.#scheduleHeldComposerFollowUp();
 		if (
 			this.#queuedMessageDrainScheduled ||
 			this.#modeExitDrainSuppressionDepth > 0 ||
 			this.#queuedMessageDrainBlocked ||
 			!this.#canAutoContinueForFollowUp() ||
-			!this.agent.hasQueuedMessages()
+			!this.#hasDeliverableQueuedMessages()
 		) {
 			return;
 		}
@@ -11881,7 +12094,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return (
 					this.#modeExitDrainSuppressionDepth === 0 &&
 					this.#canAutoContinueForFollowUp() &&
-					this.agent.hasQueuedMessages()
+					this.#hasDeliverableQueuedMessages()
 				);
 			},
 			onSkip: () => {
@@ -12580,14 +12793,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  into the aborted response, or taken for its next model call — and treats it as queued ahead of
 	 *  the rest (it was queued first). */
 	clearQueue(options?: { forInterrupt?: boolean }): {
-		steering: RestoredQueuedMessage[];
-		followUp: RestoredQueuedMessage[];
+		steering: ComposerSnapshot[];
+		followUp: ComposerSnapshot[];
 	} {
 		const withdrawn = options?.forInterrupt ? this.agent.withdrawUndeliveredQueuedMessages() : undefined;
 		const steeringAll = [...(withdrawn?.steering ?? []), ...this.agent.peekSteeringQueue()];
 		const followUpAll = [...(withdrawn?.followUp ?? []), ...this.agent.peekFollowUpQueue()];
 		const steering = steeringAll.filter(isUserAuthoredQueuedMessage).map(toRestoredQueuedMessage);
-		const followUp = followUpAll.filter(isUserAuthoredQueuedMessage).map(toRestoredQueuedMessage);
+		const followUp = followUpAll.filter(isUserAuthoredQueuedMessage).map(message => this.#takeComposerQueueEntry(message));
 		const recordable = (m: AgentMessage): boolean =>
 			m.role !== "developer" && isDisplayableQueuedMessage(m) && !isUserAuthoredQueuedMessage(m);
 		const recordedOnInterrupt = new Set<AgentMessage>();
@@ -12716,24 +12929,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	dropQueuedMessages(messages: Iterable<AgentMessage>): void {
 		const dropped = new Set(messages);
 		if (dropped.size === 0) return;
+		let removedHeld = false;
+		for (const message of dropped) {
+			if (this.#forgetHeldComposerEntry(message)) removedHeld = true;
+		}
 		const kept = (queue: readonly AgentMessage[]): AgentMessage[] => queue.filter(message => !dropped.has(message));
 		this.agent.replaceQueues(kept(this.agent.peekSteeringQueue()), kept(this.agent.peekFollowUpQueue()));
 		this.#reconcileQueuedMessageDrain();
+		if (removedHeld) this.#scheduleQueuedMessageDrain();
 	}
 
 	/**
 	 * {@link removeQueuedMessage}, returning the removed message as editor-restorable
 	 * content (its chip text and images); undefined when nothing matched.
 	 */
-	takeQueuedMessage(text: string, queue: "steering" | "followUp"): RestoredQueuedMessage | undefined {
+	takeQueuedMessage(text: string, queue: "steering" | "followUp"): ComposerSnapshot | undefined {
 		const selected = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
 		const index = this.#findQueuedUserMessage(selected, text);
 		if (index < 0) return undefined;
 
 		const removed = selected[index];
-		this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(selected, index));
+		const heldComposer = this.#heldComposerFollowUps.has(removed);
+		const remaining = this.#withoutQueuedUserMessage(selected, index);
+		const snapshot = this.#takeComposerQueueEntry(removed);
+		this.agent.replaceQueue(queue, remaining);
 		this.#reconcileQueuedMessageDrain();
-		return toRestoredQueuedMessage(removed);
+		if (heldComposer) this.#scheduleQueuedMessageDrain();
+		return snapshot;
 	}
 
 	/**
@@ -12745,7 +12967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	promoteQueuedMessage(text: string): boolean {
 		const followUp = this.agent.peekFollowUpQueue();
 		const index = this.#findQueuedUserMessage(followUp, text);
-		if (index < 0) return false;
+		if (index < 0 || this.#heldComposerFollowUps.has(followUp[index])) return false;
 
 		const promoted = followUp.slice(this.#queuedUserGroupStart(followUp, index), index + 1);
 		const message = promoted[promoted.length - 1];
@@ -12780,6 +13002,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Companions are inserted contiguously before their user; this is where that group starts. */
 	#queuedUserGroupStart(queue: readonly AgentMessage[], userIndex: number): number {
+		if (this.#heldComposerFollowUps.has(queue[userIndex])) return userIndex;
 		let start = userIndex;
 		while (start > 0 && isHiddenUserCompanion(queue[start - 1])) start--;
 		return start;
@@ -12817,9 +13040,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const fromFollowUp = lastUserIndex(followUp);
 		if (fromFollowUp >= 0) {
 			const removed = followUp[fromFollowUp];
-			this.agent.replaceQueues(steering.slice(), this.#withoutQueuedUserMessage(followUp, fromFollowUp));
+			const heldComposer = this.#heldComposerFollowUps.has(removed);
+			const remaining = this.#withoutQueuedUserMessage(followUp, fromFollowUp);
+			const snapshot = this.#takeComposerQueueEntry(removed);
+			this.agent.replaceQueue("followUp", remaining);
 			this.#reconcileQueuedMessageDrain();
-			return { ...toRestoredQueuedMessage(removed), queue: "followUp" };
+			if (heldComposer) {
+				this.#scheduleQueuedMessageDrain();
+				return { ...snapshot, queue: "followUp", heldComposer: true };
+			}
+			return { ...snapshot, queue: "followUp" };
 		}
 		return undefined;
 	}
@@ -12844,10 +13074,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			index = pending.indexOf(message);
 		}
 		if (index >= 0) {
-			this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(pending, index));
+			const remaining = this.#withoutQueuedUserMessage(pending, index);
+			const removedHeld = this.#forgetHeldComposerEntry(message);
+			this.agent.replaceQueue(queue, remaining);
 			this.#reconcileQueuedMessageDrain();
+			if (removedHeld) this.#scheduleQueuedMessageDrain();
 			return true;
 		}
+		if (this.#forgetHeldComposerEntry(message)) return true;
 		if (!this.#heldQueuedMessages.has(message)) return false;
 		const held = [...this.#heldQueuedMessages];
 		const heldIndex = held.indexOf(message);
@@ -13922,7 +14156,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const controller of this.#usagePreflightAbortControllers) controller.abort();
 			for (const controller of this.#imageDescriptionAbortControllers) controller.abort(options?.reason);
 			this.abortRetry();
-			this.#promptGeneration++;
+			this.#invalidatePromptGeneration();
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
 			this.#promptSetupAbortController?.abort(options?.reason);
@@ -14244,7 +14478,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				// No file means fork() is a no-op. Otherwise invalidate admitted
 				// prompt setup before the asynchronous identity rewrite begins.
-				if (previousSessionFile) this.#promptGeneration++;
+				if (previousSessionFile) this.#invalidatePromptGeneration();
 				forkResult = await this.sessionManager.fork();
 			} catch (error) {
 				this.#bash.finishSessionTransition(bashTransition, false);
@@ -14338,6 +14572,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("move the session");
 		await this.sessionManager.moveTo(newCwd, targetSessionDir);
+		this.restoreHeldComposerFollowUps();
 	}
 
 	// =========================================================================
@@ -14988,6 +15223,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// add an extension-delivery await inside every model switch — including
 		// retry-fallback on the error path.
 		if (isChanging) {
+			this.restoreHeldComposerFollowUps();
 			this.#emit({ type: "model_changed" });
 		}
 
@@ -16406,7 +16642,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#usagePreflightReadyForNextModelCall = false;
 				// A prompt admitted during the drain awaits above belongs to the history
 				// being replaced; the generation bump drops its pending setup.
-				this.#promptGeneration++;
+				this.#invalidatePromptGeneration();
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
@@ -16547,7 +16783,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				// A prompt may have been admitted during the flush/drain awaits
 				// after the idle check. It still belongs to the pre-branch context.
-				this.#promptGeneration++;
+				this.#invalidatePromptGeneration();
 				this.sessionManager.createBranchedSession(leafId);
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
@@ -16890,7 +17126,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		validate();
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
-		this.#promptGeneration++;
+		this.#invalidatePromptGeneration();
 
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;

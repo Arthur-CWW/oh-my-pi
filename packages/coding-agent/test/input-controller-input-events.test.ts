@@ -14,6 +14,7 @@ import { getEditorTheme } from "@oh-my-pi/pi-tui/theme/tui-adapters";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { HeldComposerAdmission } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { BlobPutOptions, BlobPutResult } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -51,8 +52,10 @@ async function createHarness(factory: ExtensionFactory) {
 	const runner = new ExtensionRunner([extension], runtime, process.cwd(), sessionManager, {} as ModelRegistry);
 	const editor = new CustomEditor(getEditorTheme());
 	const prompt = vi.fn(async (_text: string, _options?: PromptOptions) => true);
+	const hold = vi.fn<HeldComposerAdmission>(() => true);
 	const session = {
 		extensionRunner: runner,
+		captureHeldComposerFollowUp: () => hold,
 		isStreaming: true,
 		isCompacting: false,
 		queuedMessageCount: 0,
@@ -113,8 +116,8 @@ async function createHarness(factory: ExtensionFactory) {
 	controller.setupEditorSubmitHandler();
 	const onSubmit = editor.onSubmit;
 	let enterCompletion: Promise<void> | undefined;
-	editor.onSubmit = text => {
-		enterCompletion = Promise.resolve(onSubmit?.(text));
+	editor.onSubmit = (text, rawText) => {
+		enterCompletion = Promise.resolve(onSubmit?.(text, rawText));
 		return enterCompletion;
 	};
 	const followUp = vi.spyOn(controller, "handleFollowUp");
@@ -134,12 +137,34 @@ async function createHarness(factory: ExtensionFactory) {
 		editor.imageLinks = editor.pendingImageLinks;
 		editor.setText(text);
 	}
-	return { ctx, editor, session, prompt, runner, blobs, generatedMessages, pressSubmit, draftWithImage };
+	return { ctx, editor, session, prompt, hold, runner, blobs, generatedMessages, pressSubmit, draftWithImage };
 }
 
 afterEach(() => vi.restoreAllMocks());
 
 describe("interactive native input ingress", () => {
+	it.each([ENTER, FOLLOW_UP])("holds the exact composer snapshot and merges it with newer input (%s)", async key => {
+		const completion = Promise.withResolvers<boolean>();
+		const h = await createHarness(pi => {
+			pi.on("input", () => ({ text: "transformed", images: [transformedImage] }));
+			pi.on("input", () => ({ holdFollowUp: completion.promise }));
+		});
+		const text = "  original [Image #1]  ";
+		h.draftWithImage(text);
+		await h.pressSubmit(key);
+		expect(h.prompt).not.toHaveBeenCalled();
+		expect(h.hold).toHaveBeenCalledTimes(1);
+		const [snapshot, outcome, restore] = h.hold.mock.calls[0];
+		expect(snapshot).toEqual({ text, images: [originalImage], imageLinks: ["local://original.png"] });
+		expect(outcome).toBe(completion.promise);
+		expect(h.editor.pendingImages).toEqual([]);
+		h.draftWithImage("new [Image #1]", newerImage, "local://new.png");
+		restore([snapshot]);
+		expect(h.editor.getExpandedText()).toBe("  original [Image #2]  \n\nnew [Image #1]");
+		expect(h.editor.pendingImages).toEqual([newerImage, originalImage]);
+		expect(h.editor.pendingImageLinks).toEqual(["local://new.png", "local://original.png"]);
+	});
+
 	it("Ctrl+Enter chains partial text/image transforms and restores materialized images after rejection", async () => {
 		const seen: InputEvent[] = [];
 		const h = await createHarness(pi => {

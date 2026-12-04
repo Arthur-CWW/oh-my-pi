@@ -1976,6 +1976,13 @@ export type { ToolCallEventResult } from "../shared-events";
 
 /** Result from input event handler */
 export interface InputEventResult {
+	/** TUI only: park the original composer submission in the host follow-up queue.
+	 *  Return the current turn's completion without awaiting it: true releases the
+	 *  submission as a separate user turn; false or rejection returns it to the editor.
+	 *  This consumes the input, and no text/image transformations apply to the snapshot. */
+	holdFollowUp?: PromiseLike<boolean>;
+	/** Optional extension-owned invalidation (for example an account change), even after completion. */
+	holdFollowUpSignal?: AbortSignal;
 	/** If true, the input was handled and should not continue through normal flow */
 	handled?: boolean;
 	/** Replace the input text */

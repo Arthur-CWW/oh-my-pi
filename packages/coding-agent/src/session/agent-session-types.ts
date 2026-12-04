@@ -673,7 +673,21 @@ export interface ResetSessionContextResult {
 export type RestoredQueuedMessage = { text: string; images?: ImageContent[] };
 
 /** A queued message the dequeue key took back, tagged with the queue it left so the editor can restore its delivery. */
-export type DequeuedMessage = RestoredQueuedMessage & { queue: "steering" | "followUp" };
+export type DequeuedMessage = ComposerSnapshot & {
+	queue: "steering" | "followUp";
+	/** A held composer snapshot returns verbatim, not as queue shorthand. */
+	heldComposer?: true;
+};
+
+/** Text and pending attachments owned by a detached composer submission. */
+export type ComposerSnapshot = RestoredQueuedMessage & { imageLinks?: (string | undefined)[] };
+
+export type HeldComposerAdmission = (
+	snapshot: ComposerSnapshot,
+	completion: PromiseLike<boolean>,
+	restore: (drafts: ComposerSnapshot[]) => void,
+	signal?: AbortSignal,
+) => boolean;
 
 /** Options for the same ephemeral side turn used by /btw. */
 export interface EphemeralTurnOptions {

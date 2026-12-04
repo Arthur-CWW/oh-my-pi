@@ -2877,7 +2877,7 @@ export class ExtensionRunner {
 		return { skillPaths, promptPaths, themePaths };
 	}
 
-	/** Emit input event. Transforms chain, "handled" short-circuits. */
+	/** Emit input event. Transforms chain; consuming input short-circuits. */
 	async emitInput(
 		text: string,
 		images: ImageContent[] | undefined,
@@ -2894,6 +2894,14 @@ export class ExtensionRunner {
 				const result = (await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs)) as
 					| InputEventResult
 					| undefined;
+				if (result?.holdFollowUp !== undefined) {
+					if (source === "interactive") {
+						return { holdFollowUp: result.holdFollowUp, holdFollowUpSignal: result.holdFollowUpSignal };
+					}
+					// Non-composer callers cannot take ownership of a draft. Observe a
+					// rejected completion without consuming their input or its transforms.
+					void Promise.resolve(result.holdFollowUp).catch(() => {});
+				}
 				if (result?.handled) return result;
 				if (result?.text !== undefined) currentText = result.text;
 				if (result?.images !== undefined) currentImages = result.images;

@@ -144,12 +144,89 @@ describe("queued user delivery policy", () => {
 			events,
 			delivered,
 			manager,
+			registry,
 			extensions,
 			pausePreparation: (fn: () => Promise<void>) => {
 				beforePrepare = fn;
 			},
 		};
 	}
+
+	it("delivers released composer holds as distinct FIFO prompts, even in all mode", async () => {
+		const { agent, events, requests, pausePreparation } = setup();
+		agent.setFollowUpMode("all");
+		const entered = Promise.withResolvers<void>();
+		const finishPreparation = Promise.withResolvers<void>();
+		pausePreparation(async () => {
+			if (events.length === 1) {
+				entered.resolve();
+				await finishPreparation.promise;
+			}
+		});
+		const initial = session.prompt("initial");
+		await entered.promise;
+		const completion = Promise.withResolvers<boolean>();
+		const restore = vi.fn();
+		const admit = session.captureHeldComposerFollowUp();
+		expect(admit({ text: "first" }, completion.promise, restore)).toBe(true);
+		expect(admit({ text: "second" }, completion.promise, restore)).toBe(true);
+		expect(session.getQueuedMessages().followUp).toEqual(["first", "second"]);
+		completion.resolve(true);
+		await setImmediate();
+		expect(events.map(event => event.prompt)).toEqual(["initial"]);
+		const done = Promise.withResolvers<void>();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_end" && requests.length === 3) done.resolve();
+		});
+		finishPreparation.resolve();
+		await initial;
+		await done.promise;
+		unsubscribe();
+		expect(events.map(event => event.prompt)).toEqual(["initial", "first", "second"]);
+		expect(session.getQueuedMessages().followUp).toEqual([]);
+		expect(restore).not.toHaveBeenCalled();
+	});
+
+	it("returns held input if the active prompt fails before the extension driver starts", async () => {
+		const { events, registry, requests } = setup();
+		const entered = Promise.withResolvers<void>();
+		const credential = Promise.withResolvers<string>();
+		vi.spyOn(registry, "getApiKey").mockImplementationOnce(async () => {
+			entered.resolve();
+			return credential.promise;
+		});
+		const initial = session.prompt("initial").catch(error => error);
+		await entered.promise;
+		const completion = Promise.withResolvers<boolean>();
+		const restore = vi.fn();
+		const draft = { text: "held before driver admission" };
+		expect(session.captureHeldComposerFollowUp()(draft, completion.promise, restore)).toBe(true);
+		credential.reject(new Error("credential unavailable"));
+		expect(await initial).toEqual(new Error("credential unavailable"));
+		expect(restore.mock.calls).toEqual([[[draft]]]);
+		expect(events).toEqual([]);
+		expect(requests).toEqual([]);
+	});
+
+	it("dequeues the exact held draft and restores the remainder once on cancellation", async () => {
+		const { requests } = setup();
+		const completion = Promise.withResolvers<boolean>();
+		const account = new AbortController();
+		const restore = vi.fn();
+		const admit = session.captureHeldComposerFollowUp();
+		const image: ImageContent = { type: "image", mimeType: "image/png", data: "YQ==" };
+		const first = { text: "  first [Image #1]  ", images: [image], imageLinks: ["local://first.png"] };
+		const second = { text: "second [Image #1]", images: [image], imageLinks: ["local://second.png"] };
+		expect(admit(first, completion.promise, restore, account.signal)).toBe(true);
+		expect(admit(second, completion.promise, restore, account.signal)).toBe(true);
+		expect(session.popLastQueuedMessage()).toEqual({ ...second, queue: "followUp", heldComposer: true });
+		account.abort();
+		completion.resolve(true);
+		await setImmediate();
+		expect(restore.mock.calls).toEqual([[[first]]]);
+		expect(requests).toEqual([]);
+		expect(session.getQueuedMessages().followUp).toEqual([]);
+	});
 
 	async function setupMemory(
 		backendId: "mnemopi" | "hindsight",

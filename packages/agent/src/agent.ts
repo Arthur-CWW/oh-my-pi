@@ -543,6 +543,8 @@ export class Agent {
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
+	/** A FIFO barrier owned by the host; this entry and all later follow-ups wait for host dispatch. */
+	isFollowUpDeliveryBlocked?: (message: AgentMessage) => boolean;
 	/**
 	 * Consulted synchronously whenever queued messages are removed for delivery and
 	 * told about claimed messages that went back undelivered (see {@link QueuedMessageGate}).
@@ -1069,7 +1071,9 @@ export class Agent {
 	}
 
 	async #dequeueFollowUpMessagesAfterHooks(signal: AbortSignal): Promise<AgentMessage[]> {
-		if (signal.aborted || this.#followUpQueue.length === 0) return [];
+		if (signal.aborted || this.#followUpQueue.length === 0 || this.isFollowUpDeliveryBlocked?.(this.#followUpQueue[0])) {
+			return [];
+		}
 		await this.#runBeforeQueuedMessageDequeueHooks(signal);
 		return signal.aborted ? [] : this.#prepareQueuedMessageBatch("followUp", signal);
 	}
@@ -1636,11 +1640,20 @@ export class Agent {
 		this.#queuedMessageGrouping = predicate;
 	}
 
-	#dequeueMessages(queue: readonly AgentMessage[], mode: "all" | "one-at-a-time"): AgentMessage[] {
-		if (mode === "all") return queue.slice();
-		let count = Math.min(1, queue.length);
-		while (count < queue.length && this.#queuedMessageGrouping?.(queue[count - 1], queue[count])) count++;
-		return queue.slice(0, count);
+	#pendingDeliveryBatch(queue: QueuedMessageQueue): AgentMessage[] {
+		const pending = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
+		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
+		let count = mode === "all" ? pending.length : Math.min(1, pending.length);
+		if (mode === "one-at-a-time") {
+			while (count < pending.length && this.#queuedMessageGrouping?.(pending[count - 1], pending[count])) count++;
+		}
+		const blocked = queue === "followUp" ? this.isFollowUpDeliveryBlocked : undefined;
+		if (blocked) {
+			let i = 0;
+			while (i < count && !blocked(pending[i])) i++;
+			count = i;
+		}
+		return pending.slice(0, count);
 	}
 
 	/**
@@ -1650,8 +1663,7 @@ export class Agent {
 	 * longer holds are released again.
 	 */
 	#nextDeliveryBatch(queue: QueuedMessageQueue): AgentMessage[] {
-		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
-		let batch = this.#dequeueMessages(queue === "steering" ? this.#steeringQueue : this.#followUpQueue, mode);
+		let batch = this.#pendingDeliveryBatch(queue);
 		const gate = this.queuedMessageGate;
 		if (!gate || batch.length === 0) return batch;
 		let claimedEarlier: AgentMessage[] | undefined;
@@ -1667,7 +1679,7 @@ export class Agent {
 			if (queue === "steering") this.#steeringQueue = kept;
 			else this.#followUpQueue = kept;
 			dropped = true;
-			batch = this.#dequeueMessages(kept, mode);
+			batch = this.#pendingDeliveryBatch(queue);
 		}
 		if (claimedEarlier) {
 			const final = new Set(batch);

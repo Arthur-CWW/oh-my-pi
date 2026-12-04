@@ -952,7 +952,8 @@ export class Editor implements Component, Focusable {
 	 * the composer); false lets ↑ recall history or move the cursor as usual.
 	 */
 	onUpFromTop?: () => boolean;
-	onSubmit?: (text: string) => void | Promise<void>;
+	/** The second argument, when present, is the untrimmed expanded submission. */
+	onSubmit?: (text: string, rawText?: string) => void | Promise<void>;
 	onAltEnter?: (text: string) => void;
 	onChange?: (text: string) => void;
 	#textRevision = 0;
@@ -4078,7 +4079,8 @@ export class Editor implements Component, Focusable {
 		this.#endVimSession();
 		this.#resetKillSequence();
 
-		const result = this.#expandPasteMarkers(this.#state.lines.join("\n")).trim();
+		const raw = this.#expandPasteMarkers(this.#state.lines.join("\n"));
+		const result = raw.trim();
 
 		this.#state = { lines: [""], cursorLine: 0, cursorCol: 0 };
 		this.clearPasteState();
@@ -4092,7 +4094,8 @@ export class Editor implements Component, Focusable {
 			this.#startVimSession(mark, this.#vim.mode === "replace");
 		}
 		this.#notifyChange("");
-		if (this.onSubmit) this.onSubmit(result);
+		if (raw === result) this.onSubmit?.(result);
+		else this.onSubmit?.(result, raw);
 	}
 
 	/** Resolve the compiled, global copy of `atomicTokenPattern`, rebuilt only when the source changes. */
