@@ -83,7 +83,20 @@ import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { promptEnvironment, snapshotTools, type PromptSnapshot } from "./preserve-prompt";
-import { changedPromptLines, diffPromptPrefix, promptSourceHashes } from "./prompt-prefix-replay";
+import {
+	changedPromptLines,
+	changedPromptSources,
+	promptPrefixHash,
+	promptSourceHashes,
+	type PromptSnapshotSource,
+} from "./prompt-prefix-replay";
+import {
+	replayToolNotice,
+	ToolAvailabilityDebounce,
+	toolNoticeDelta,
+	toolNoticeState,
+	type ToolNoticeState,
+} from "./tool-availability-notice";
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-tui/chrome/local-date";
 
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
@@ -362,6 +375,11 @@ interface ToolRosterNoticeDetails {
 	changed?: string[];
 	/** Instruction files/rules/skills that appeared, disappeared or changed since the captured prefix. */
 	changedSources?: string[];
+	/** Reconciled execution fingerprints, not schemas or the provider wire roster. */
+	toolState?: ToolNoticeState;
+	sourceHashes?: PromptSnapshotSource[];
+	/** Prevent notices for an earlier, replaced prefix from overriding its new baseline. */
+	prefixBaseline?: string;
 	environment?: PromptSnapshot["environment"];
 	environmentPrompt?: string[];
 }
@@ -479,6 +497,7 @@ export class SessionTools {
 	#toolCommands: ToolCommandState | undefined;
 	#pendingToolRosterDelta: { added: Set<string>; removed: Set<string> } | undefined;
 	#pendingToolRosterDeltaAfterBase: { added: Set<string>; removed: Set<string> } | undefined;
+	#availabilityDebounce = new ToolAvailabilityDebounce();
 	#pendingToolCommandMountDelta: { added: Set<string>; removed: Set<string> } | undefined;
 	/**
 	 * Whether the current {@link #baseSystemPrompt} is a newer roster snapshot than
@@ -1722,6 +1741,16 @@ export class SessionTools {
 			return;
 		}
 
+		if (previousEnabledToolNames.size !== this.#enabledToolNames.size) {
+			this.#availabilityDebounce.reset();
+		} else {
+			for (const name of previousEnabledToolNames) {
+				if (!this.#enabledToolNames.has(name)) {
+					this.#availabilityDebounce.reset();
+					break;
+				}
+			}
+		}
 		this.#notifyToolCommandMountDelta(previousMounted);
 		const currentTools = this.#host.agent.state.tools;
 		if (currentTools.length !== tools.length || currentTools.some((tool, index) => tool !== tools[index])) {
@@ -1986,6 +2015,7 @@ export class SessionTools {
 		const addedNames = [...current].filter(name => !previousMounted.has(name));
 		const removedNames = [...previousMounted].filter(name => !current.has(name));
 		if (addedNames.length === 0 && removedNames.length === 0) return;
+		this.#availabilityDebounce.reset();
 		// Coalesce against the unannounced delta: an unmount cancels a pending
 		// mount the model never learned about, and a remount cancels a pending
 		// unmount.
@@ -2078,6 +2108,9 @@ export class SessionTools {
 		const snapshot = this.#host.prefixReplay?.()
 			? this.#host.sessionManager.getSessionInit()?.promptSnapshot
 			: undefined;
+		const prefixBaseline = snapshot
+			? promptPrefixHash([snapshot.systemPrompt, snapshot.toolSchemas, snapshot.executionToolSchemas])
+			: undefined;
 		const environment = snapshot
 			? promptEnvironment(this.#host.sessionManager.getCwd(), formatLocalCalendarDate())
 			: undefined;
@@ -2085,6 +2118,16 @@ export class SessionTools {
 		// every later notice's own report, newest last.
 		let knownEnvironment = snapshot?.environment;
 		let knownPrompt = snapshot?.environmentPrompt;
+		const currentTools = snapshot
+			? toolNoticeState(
+					snapshotTools(this.getEnabledToolNames().flatMap(name => this.getToolForEvalBridge(name) ?? [])),
+				)
+			: {};
+		// executionToolSchemas already includes eval-only implementations.
+		// activeToolNames is the wire roster, not a filter on availability.
+		let knownTools = toolNoticeState(snapshot?.executionToolSchemas ?? []);
+		let knownSources = snapshot?.sourceHashes;
+		const currentSources = snapshot ? promptSourceHashes(this.#systemPromptSources) : undefined;
 		for (const message of this.#host.agent.state.messages) {
 			if (
 				message.role !== "custom" ||
@@ -2093,6 +2136,30 @@ export class SessionTools {
 			)
 				continue;
 			const details = message.details;
+			if (typeof details.prefixBaseline === "string" && details.prefixBaseline !== prefixBaseline) continue;
+			if (snapshot) knownTools = replayToolNotice(knownTools, details, currentTools);
+			if (
+				Array.isArray(details.sourceHashes) &&
+				details.sourceHashes.every(
+					source =>
+						isRecord(source) &&
+						typeof source.id === "string" &&
+						(source.kind === "instruction-files" || source.kind === "skills") &&
+						typeof source.label === "string" &&
+						(source.path === undefined || typeof source.path === "string") &&
+						typeof source.hash === "string",
+				)
+			) {
+				knownSources = details.sourceHashes as PromptSnapshotSource[];
+			} else if (Array.isArray(details.changedSources) && details.changedSources.length > 0) {
+				// Legacy notices have labels but no fingerprints. Reconcile only
+				// those labels, not unrelated files changed since the last notice.
+				const labels = new Set(details.changedSources);
+				knownSources = [
+					...(knownSources ?? []).filter(source => !labels.has(source.label)),
+					...(currentSources ?? []).filter(source => labels.has(source.label)),
+				];
+			}
 			if (isPreservedPromptEnvironment(details.environment)) knownEnvironment = details.environment;
 			if (
 				Array.isArray(details.environmentPrompt) &&
@@ -2101,35 +2168,31 @@ export class SessionTools {
 				knownPrompt = details.environmentPrompt;
 			}
 		}
-		// The live surface as the next request would declare it, resolved exactly
-		// like the capture that produced the snapshot's execution schemas. A
-		// resumed session that replays the old prefix must still tell the model
-		// which implementations and instruction files changed under it.
-		const diff = snapshot
-			? diffPromptPrefix(snapshot, {
-					systemPrompt: this.#baseSystemPrompt,
-					tools: snapshotTools(this.getEnabledToolNames().flatMap(name => this.getToolForEvalBridge(name) ?? [])),
-					sources: promptSourceHashes(this.#systemPromptSources),
-				})
+		const reconciledTools = snapshot
+			? this.#availabilityDebounce.reconcile(knownTools, currentTools, performance.now())
 			: undefined;
+		const toolDelta = reconciledTools ? toolNoticeDelta(knownTools, reconciledTools) : undefined;
+		const sourceDelta = snapshot ? changedPromptSources(knownSources, currentSources) : undefined;
 		// Lines are compared with what this transcript already reconciled, not
 		// with the capture: a later notice supersedes the capture's text, and
 		// repeating an earlier delta would re-send tokens the model already has.
 		const lines = changedPromptLines(knownPrompt, this.#baseSystemPrompt);
 		const changedSources = [
-			...(diff?.sources.added ?? []),
-			...(diff?.sources.removed ?? []),
-			...(diff?.sources.changed ?? []),
+			...(sourceDelta?.added ?? []),
+			...(sourceDelta?.removed ?? []),
+			...(sourceDelta?.changed ?? []),
 		];
 		const environmentChanged =
 			environment !== undefined &&
 			(JSON.stringify(environment) !== JSON.stringify(knownEnvironment) ||
 				JSON.stringify(this.#baseSystemPrompt) !== JSON.stringify(knownPrompt));
-		const added = [...new Set([...(pending?.added ?? []), ...(diff?.tools.added ?? [])])];
-		const removed = [...new Set([...(pending?.removed ?? []), ...(diff?.tools.removed ?? [])])];
-		const changed = diff?.tools.changed ?? [];
-		const changedTools = changed.length + removed.length > 0 || added.length > 0;
-		if (!pending && !environmentChanged && !changedTools && changedSources.length === 0) return undefined;
+		// A replayed prefix's pending wire delta is not implementation truth.
+		// Compare only against the state actually reconciled in this transcript.
+		const added = snapshot ? (toolDelta?.added ?? []) : [...(pending?.added ?? [])];
+		const removed = snapshot ? (toolDelta?.removed ?? []) : [...(pending?.removed ?? [])];
+		const changed = toolDelta?.changed ?? [];
+		const changedTools = changed.length + removed.length + added.length > 0;
+		if (!environmentChanged && !changedTools && changedSources.length === 0) return undefined;
 		// Line-level diff: a whole-block diff re-sends every large prompt block
 		// when one line (cwd, date, an added rule) differs, which defeats the
 		// preserved cache prefix the notice exists to protect.
@@ -2141,6 +2204,7 @@ export class SessionTools {
 				removed: removed.length > 0 ? removed.join(", ") : undefined,
 				changed: changed.length > 0 ? changed.join(", ") : undefined,
 				changedSources: changedSources.length > 0 ? changedSources.join(", ") : undefined,
+				availabilityChanged: added.length + removed.length > 0,
 				preserved: snapshot !== undefined,
 				environment: environmentChanged ? environment : undefined,
 				removedLines: environmentChanged && lines.removedLines.length > 0 ? lines.removedLines.join("\n") : undefined,
@@ -2151,6 +2215,9 @@ export class SessionTools {
 				removed,
 				changed,
 				changedSources,
+				toolState: reconciledTools,
+				sourceHashes: currentSources,
+				prefixBaseline,
 				environment,
 				environmentPrompt: snapshot ? this.#baseSystemPrompt : undefined,
 			},

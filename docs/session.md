@@ -562,6 +562,20 @@ Persisted date/cwd injections are restored only against matching history anchors
 so compaction cannot attach old reminders to unrelated turns. Compaction may
 legitimately change the conversation prefix; preservation does not undo it.
 
+Availability notices compare the destination's enabled execution implementations
+(including eval-only tools) with the last state reconciled in the transcript,
+not with the provider's narrower wire roster or the original capture on every
+turn. Notices contain only added/removed names, never a full roster. Their hidden
+details retain fingerprints for schema/source reconciliation across resume;
+the original prompt snapshot and tool contracts are not changed.
+
+Membership changes must remain observed for five seconds before a later prompt
+delivery announces them. Roster/mount events reset this debounce, so transient
+destination health flicker does not produce removal/re-addition notices. This
+uses no timer or extra health probe; enforcement of actual tool availability is
+immediate even while a notice is withheld. Schema and instruction changes are
+reconciled immediately, once, independently of the availability debounce.
+
 This is deliberately opt-in: retaining old system instructions cannot truly
 retract them. Tail updates describe current truth and take precedence for current
 environment facts, but are not a security boundary against stale system authority.

@@ -635,8 +635,8 @@ describe("resumed session notice", () => {
 			});
 			const notice = notices[0]!;
 			const content = "content" in notice && typeof notice.content === "string" ? notice.content : "";
-			expect(content).toContain("Instruction sources changed since the preserved prefix was captured: AGENTS.md.");
-			expect(content).toContain("Tool schemas changed since the preserved prefix was captured: read.");
+			expect(content).toContain("Instruction sources changed since the last reconciliation: AGENTS.md.");
+			expect(content).toContain("Tool schemas changed since the last reconciliation: read.");
 			// Only the changed line travels; the unchanged AGENTS.md header does not
 			// repeat in the notice.
 			expect(content).toContain("Run bun test with OMP_FORCE_RUST_TASKS=1");
@@ -738,9 +738,9 @@ describe("resumed session request (sdk)", () => {
 });
 
 describe("real compacted journal (offline copy)", () => {
-	// Arthur's OUX journal: the session the cold-rewrite report came from. It
-	// compacted six times and its snapshots predate the compaction anchor, which
-	// is exactly the shape an anchor-only eligibility rule refused.
+	// Arthur's OUX journal continues to grow. Pin the original unanchored capture
+	// after six compactions rather than assuming the latest snapshot is legacy.
+	const LEGACY_CAPTURE_ID = "70c21bc7";
 	const JOURNAL = path.join(
 		os.homedir(),
 		".local/share/omp/sessions/-agents/2026-10-22T10-44-31-278Z_01a16336-63ae-70de-b69a-8e522299c048.jsonl",
@@ -754,13 +754,22 @@ describe("real compacted journal (offline copy)", () => {
 		return { manager: await SessionManager.open(copy), dir };
 	}
 
+	function legacyCapture(manager: SessionManager): PromptSnapshot {
+		manager.branch(LEGACY_CAPTURE_ID);
+		const entry = manager.getBranch().at(-1);
+		if (entry?.type !== "session_init" || !entry.promptSnapshot) {
+			throw new Error("Legacy journal capture is missing its prompt snapshot");
+		}
+		return entry.promptSnapshot;
+	}
+
 	it.skipIf(!journalExists)(
-		"accepts the compacted session's newest snapshot by position, despite six compactions and no anchor",
+		"accepts the historical unanchored snapshot after six compactions",
 		async () => {
 			const { manager, dir } = await openCopy();
 			try {
+				const snapshot = legacyCapture(manager);
 				const branch = manager.getBranch();
-				const snapshot = manager.getSessionInit()?.promptSnapshot;
 				expect(snapshot?.providerPrefix?.api).toBe("anthropic-messages");
 				// The shape the defect was about: no anchor, compactions already recorded.
 				expect(snapshot?.compactionThroughEntryId).toBeUndefined();
@@ -788,7 +797,8 @@ describe("real compacted journal (offline copy)", () => {
 		async () => {
 			const { manager, dir } = await openCopy();
 			try {
-				const before = promptPrefixReplayDecision(manager.getSessionInit()?.promptSnapshot, manager.getBranch());
+				const snapshot = legacyCapture(manager);
+				const before = promptPrefixReplayDecision(snapshot, manager.getBranch());
 				expect(before.accepted).toBe(true);
 				const compactionId = manager.appendCompaction(
 					"Compacted after the captured prefix.",
@@ -796,7 +806,7 @@ describe("real compacted journal (offline copy)", () => {
 					manager.getLeafId() ?? "",
 					1,
 				);
-				const after = promptPrefixReplayDecision(manager.getSessionInit()?.promptSnapshot, manager.getBranch());
+				const after = promptPrefixReplayDecision(snapshot, manager.getBranch());
 				expect(after).toEqual({ accepted: false, reason: "compaction-after-snapshot", entryId: compactionId });
 			} finally {
 				await manager.close();
