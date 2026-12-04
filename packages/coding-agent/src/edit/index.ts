@@ -67,6 +67,7 @@ import {
 	applyPatchSchema,
 	type HashlineParams,
 	hashlineEditParamsSchema,
+	hashlineSyntaxHint,
 	type MagicEditParams,
 	magicEditSchema,
 	type PatchParams,
@@ -623,8 +624,12 @@ export class EditTool implements AgentTool<TInput> {
 		}
 
 		if (outcome.isError) {
+			const text =
+				this.mode === "hashline" && outcome.errorKind === "parse"
+					? `${outcome.text}\n${hashlineSyntaxHint}`
+					: outcome.text;
 			return {
-				content: [{ type: "text", text: outcome.text }],
+				content: [{ type: "text", text }],
 				details: { diff: "", errorKind: outcome.errorKind },
 				isError: true,
 			};

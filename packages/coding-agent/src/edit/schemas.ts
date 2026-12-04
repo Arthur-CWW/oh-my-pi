@@ -36,8 +36,12 @@ export const applyPatchSchema = type({
 
 export type ApplyPatchParams = typeof applyPatchSchema.infer;
 
+export const hashlineSyntaxHint =
+	"Hashline patch; copy the exact [PATH#TAG] from the latest read. Use PUT N.=M: to replace, CUT N.=M to delete, or PUT >N: to insert after a line.\n" +
+	"Every replacement or insertion row starts with +. Use original line numbers; no diff headers or context rows.";
+
 export const hashlineEditParamsSchema = type({
-	input: "string",
+	input: type("string").describe(`${hashlineSyntaxHint}\nExample:\n[src/foo.ts#1A2B]\nPUT 3.=3:\n+replacement`),
 });
 
 export type HashlineParams = typeof hashlineEditParamsSchema.infer;

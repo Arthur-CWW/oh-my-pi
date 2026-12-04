@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { normalizeSchemaForMCP, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool, getEditStore, type PatchParams } from "@oh-my-pi/pi-coding-agent/edit";
 import { formatHashlineHeader } from "@oh-my-pi/pi-tui/tools/hashline-format";
@@ -60,6 +61,18 @@ async function writeFixture(name: string): Promise<string> {
 }
 
 describe("edit parse-regression blackbox", () => {
+	test("publishes the Hashline recipe in the MCP parameter description and repeats it on parse errors", async () => {
+		const tool = new EditTool(session, "hashline");
+		const schema = normalizeSchemaForMCP(toolWireSchema(tool)) as { properties: { input: { description: string } } };
+		expect(schema.properties.input.description).toContain("[src/foo.ts#1A2B]\nPUT 3.=3:\n+replacement");
+		const result = await tool.execute("syntax", { input: "file: sample.ts" });
+		expect(result.isError).toBe(true);
+		expect(result.details?.errorKind).toBe("parse");
+		const text = result.content.find(part => part.type === "text")?.text;
+		expect(text).toContain("PUT N.=M: to replace, CUT N.=M to delete");
+		expect(text).toContain("Every replacement or insertion row starts with +.");
+	});
+
 	test("is disabled by default", async () => {
 		const disabledSettings = await Settings.loadIsolated({
 			cwd: tempDir,
