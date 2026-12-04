@@ -4,6 +4,8 @@
  * stream call supplies its result. Authentication is staged into an isolated
  * agy credential directory; inference always runs through the official CLI.
  */
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import * as path from "node:path";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import * as AIError from "../error";
@@ -61,8 +63,28 @@ async function runStep(
 	const account = agyCredentialKey(options.apiKey);
 	const directory = path.join(agyGeminiDir(), account);
 	await stageAgyCredentials(options.apiKey, directory);
+	// The client publishes immutable, session-local skills before provider admission.
+	// Never reuse a recorded foreign-provider prefix when this protocol is active.
+	let providerContext = context;
+	let nativeCwd = options.cwd;
+	if (process.env.OMP_AGY_GUIDANCE !== "0" && options.sessionId && /^[a-f0-9-]{36}$/i.test(options.sessionId)) {
+		const root = path.join(homedir(), ".omp", "agy-guidance", options.sessionId, "native-skills");
+		let revision: string | undefined;
+		try { revision = readFileSync(path.join(root, "current"), "utf8").trim(); }
+		catch (error) {
+			if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+		}
+		if (revision !== undefined) {
+			if (!/^[a-f0-9]{64}$/.test(revision)) throw new Error("Invalid native skills revision");
+			nativeCwd = path.join(root, revision);
+			if (readFileSync(path.join(nativeCwd, ".native-skills"), "utf8") !== "1\n") throw new Error("Invalid native skills marker");
+			const brief = readFileSync(path.join(nativeCwd, "brief.txt"), "utf8");
+			if (!brief.trim() || Buffer.byteLength(brief) > 4096) throw new Error("Invalid native skills brief");
+			providerContext = { ...context, systemPrompt: [brief] };
+		}
+	}
 	const stepOptions = {
-		cwd: options.cwd,
+		cwd: nativeCwd,
 		reasoning: options.reasoning,
 		signal: options.signal,
 		credentialVersion: agyCredentialVersion(options.apiKey),
@@ -73,7 +95,7 @@ async function runStep(
 		const existing = sessions.get(key);
 		const host = existing instanceof AgyHost ? existing : new AgyHost(directory);
 		if (host !== existing) sessions.set(key, host);
-		await host.step(model, context, stepOptions, writer);
+		await host.step(model, providerContext, stepOptions, writer);
 		return;
 	}
 
@@ -100,7 +122,7 @@ async function runStep(
 	// start the next stream when toolUse resolves, before our finally runs.
 	implicitSessions.set(implicitKey, entry);
 	try {
-		await host.step(model, context, stepOptions, writer);
+		await host.step(model, providerContext, stepOptions, writer);
 	} finally {
 		if (host.hasPendingTurn || options.sessionId) {
 			retireWhenIdle(implicitKey, entry);

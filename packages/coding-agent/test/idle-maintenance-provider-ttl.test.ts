@@ -23,6 +23,7 @@ async function advance(ms: number): Promise<void> {
 function harness(options: {
 	touchedAt: number;
 	provider?: string;
+	recap?: boolean;
 	decide?: () => IdleCompactionDecisionEventResult | undefined;
 }) {
 	const base = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -31,13 +32,16 @@ function harness(options: {
 	const listeners = new Set<(event: AgentSessionEvent) => void>();
 	const runIdleCompaction = vi.fn(async () => {});
 	const emitIdleCompactionDecision = vi.fn(async () => options.decide?.());
+	const runEphemeralTurn = vi.fn(async () => ({ replyText: "" }));
+	const messages = options.recap ? [{ role: "assistant", content: [{ type: "text", text: "Done" }] }] : [];
 	const session = {
 		settings: Settings.isolated({
 			"compaction.idleEnabled": true,
 			"compaction.idleThresholdTokens": 1,
-			"recap.enabled": false,
+			"recap.enabled": options.recap ?? false,
+			"recap.idleSeconds": 1,
 		}),
-		sessionManager: {},
+		sessionManager: { getSessionName: () => undefined },
 		isCompacting: false,
 		isSessionTransitioning: false,
 		isRunActive: false,
@@ -45,7 +49,7 @@ function harness(options: {
 		hasAdmittedSubmission: false,
 		queuedMessageCount: 0,
 		model,
-		messages: [],
+		messages,
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
@@ -57,14 +61,14 @@ function harness(options: {
 		getTodoPhases: () => [],
 		runIdleCompaction,
 		promptCacheEntry: { touchedAt: options.touchedAt, tier: "short", ttlMs: TTL_MS },
-		runEphemeralTurn: async () => ({ replyText: "" }),
+		runEphemeralTurn,
 		extensionRunner: { emitIdleCompactionDecision },
 	} as unknown as IdleMaintenanceSession;
 	const maintenance = new IdleMaintenance(session, {});
 	const end = () => {
-		for (const listener of listeners) listener({ type: "agent_end", messages: [] } as unknown as AgentSessionEvent);
+		for (const listener of listeners) listener({ type: "agent_end", messages } as unknown as AgentSessionEvent);
 	};
-	return { maintenance, end, runIdleCompaction, emitIdleCompactionDecision };
+	return { maintenance, end, runIdleCompaction, emitIdleCompactionDecision, runEphemeralTurn };
 }
 
 const live: IdleMaintenance[] = [];
@@ -80,6 +84,18 @@ afterEach(() => {
 });
 
 describe("idle maintenance provider-TTL compaction", () => {
+	it("keeps normal recaps but does not start detached native Antigravity recaps", async () => {
+		const regular = harness({ touchedAt: now, recap: true });
+		const agy = harness({ touchedAt: now, recap: true, provider: "antigravity-cli" });
+		live.push(regular.maintenance, agy.maintenance);
+		regular.end();
+		agy.end();
+		await flush();
+		await advance(1000);
+		expect(regular.runEphemeralTurn).toHaveBeenCalledTimes(1);
+		expect(agy.runEphemeralTurn).not.toHaveBeenCalled();
+	});
+
 	it("compacts at the provider deadline, not before", async () => {
 		const h = harness({ touchedAt: now });
 		live.push(h.maintenance);

@@ -82,6 +82,7 @@ interface HarnessOptions {
 	focusedAgentId?: string;
 	/** What `ephemeralMaxTokensPreservesRequest()` reports for the session. */
 	capPreservesRequest?: boolean;
+	model?: Model;
 	deadlineMs?: number;
 	meterProvider?: MeterProvider;
 }
@@ -98,7 +99,7 @@ function harness(options: HarnessOptions = {}) {
 	const firstLeafId = sessionManager.appendMessage(userMessage("fix the bug", 1));
 	const messages: AgentMessage[] = [userMessage("fix the bug", 1)];
 	const session = {
-		model: MODEL,
+		model: options.model ?? MODEL,
 		// Provider-facing id, as after `/fresh` or with an SDK `providerSessionId`: not the journal's.
 		sessionId: "provider-session",
 		isStreaming: false,
@@ -211,6 +212,14 @@ describe("ComposerPredictionController", () => {
 		for (const { controller } of blocked) controller.request();
 
 		expect(blocked.map(h => h.turns.length)).toEqual([0, 0, 0, 0, 0]);
+	});
+
+	it("does not start detached prediction requests for native Antigravity sessions", () => {
+		const agy = harness({
+			model: { ...MODEL, provider: "antigravity-cli", id: "gemini-4-neon" },
+		});
+		agy.controller.request();
+		expect(agy.turns).toHaveLength(0);
 	});
 
 	it("sends the output cap only when it leaves the side request otherwise unchanged", () => {

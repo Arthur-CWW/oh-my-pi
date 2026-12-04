@@ -4,6 +4,7 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
+import { homedir } from "node:os";
 import * as path from "node:path";
 import { $which, isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import {
@@ -28,6 +29,7 @@ import type {
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
 import agentDefinition from "./agent.md" with { type: "text" };
+import skillsAgentDefinition from "./skills-agent.md" with { type: "text" };
 import { resolveAgyBinary } from "./binary";
 import {
 	conversationStorePath,
@@ -858,7 +860,11 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	const binary = await resolveAgyBinary();
 	options.signal.throwIfAborted();
 	if (!$which("nc")) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
-	await writeAgentDefinition(options.geminiDir);
+	const marker = Bun.file(path.join(options.cwd, ".native-skills"));
+	const skills = options.cwd.startsWith(`${path.join(homedir(), ".omp", "agy-guidance")}${path.sep}`) &&
+		await marker.exists() && await marker.text() === "1\n";
+	const agentName = skills ? "bridge-skills" : AGENT_NAME;
+	await writeAgentDefinition(options.geminiDir, agentName, skills ? skillsAgentDefinition : agentDefinition);
 	options.signal.throwIfAborted();
 	let closeProcess: (() => void) | undefined;
 	const bridge = new McpBridge(options.tools, options.onCall, () => closeProcess?.());
@@ -868,7 +874,7 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 				binary,
 				"acp",
 				"--agent",
-				AGENT_NAME,
+				agentName,
 				"--gemini-dir",
 				options.geminiDir,
 				"--ide-mcp-port",
@@ -919,10 +925,10 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	}
 }
 
-async function writeAgentDefinition(geminiDir: string): Promise<void> {
-	const file = Bun.file(path.join(geminiDir, "config", "agents", `${AGENT_NAME}.md`));
-	if ((await file.exists()) && (await file.text()) === agentDefinition) return;
-	await Bun.write(file, agentDefinition);
+async function writeAgentDefinition(geminiDir: string, name: string, definition: string): Promise<void> {
+	const file = Bun.file(path.join(geminiDir, "config", "agents", `${name}.md`));
+	if ((await file.exists()) && (await file.text()) === definition) return;
+	await Bun.write(file, definition);
 }
 
 function systemMeta(system: string): Record<string, unknown> {
