@@ -129,6 +129,21 @@ test("rejects nonrepositories before copying content or materializing any isolat
 	});
 });
 
+test("a failed source snapshot leaves no slot and preserves an unregistered nested repository", async () => {
+	await scenario(async (dir, root) => {
+		const repo = await gitRepo(dir);
+		const nested = await gitRepo(repo);
+		await edit(nested, true);
+		const worktrees = git(repo, "worktree", "list", "--porcelain");
+		await expect(createRepositoryIsolation(repo, "failed-source-snapshot", root))
+			.rejects.toThrow("Unregistered nested repository requires manual recovery");
+		expect(await fs.readdir(root)).toEqual([]);
+		expect(git(repo, "worktree", "list", "--porcelain")).toBe(worktrees);
+		await expectEdits(nested);
+		expect(command(["git", "show", ":tracked.txt"], nested)).toEqual(staged);
+	});
+}, INTEGRATION_TIMEOUT_MS);
+
 test("enclosing subdirectory creates a registered Git worktree and live-owner sweeps preserve edits", async () => {
 	await scenario(async (dir, root) => {
 		const repo = await gitRepo(dir);
@@ -269,7 +284,7 @@ test("colocated jj repositories remain isolatable and recover edits instead of f
 	});
 }, INTEGRATION_TIMEOUT_MS);
 
-test("sweep retains ownerless legacy slots and real dead-owner slots missing recovery metadata", async () => {
+test("sweep leaves legacy slots alone and retains dead repository slots missing recovery metadata", async () => {
 	await scenario(async (dir, root) => {
 		const repo = await gitRepo(dir);
 		const legacy = path.join(root, "tabc123");
@@ -279,8 +294,7 @@ test("sweep retains ownerless legacy slots and real dead-owner slots missing rec
 		await fs.unlink(path.join(path.dirname(isolated.mergedDir), REPOSITORY_ISOLATION_FILE));
 		const swept = await sweepRepositoryIsolations(root);
 		expect(swept.removed).toEqual([]);
-		expect(swept.retained).toContain(legacy);
-		expect(swept.retained).toContain(path.dirname(isolated.mergedDir));
+		expect(swept.retained).toEqual([path.dirname(isolated.mergedDir)]);
 		expect(await fs.readFile(path.join(legacy, "m", "legacy.bin"))).toEqual(binary);
 		await expectEdits(isolated.mergedDir);
 		expect(command(["git", "show", ":tracked.txt"], isolated.mergedDir)).toEqual(staged);
@@ -305,7 +319,7 @@ test("cleanup refuses an untracked nested Git repository so its independent edit
 }, INTEGRATION_TIMEOUT_MS);
 
 
-test("startup recovery visits each configured worktree root without removing live owners", async () => {
+test("the first task isolation in each worktree root recovers dead slots without removing live owners", async () => {
 	await scenario(async (dir, root) => {
 		const repo = await gitRepo(dir);
 		const live = await createRepositoryIsolation(repo, "first-root-owner", root);

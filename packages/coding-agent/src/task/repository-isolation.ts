@@ -172,9 +172,7 @@ function directLinks(modules: readonly Submodule[], prefix: string): string[] {
 	const start = prefix ? `${prefix}/` : "";
 	return modules.filter(module => module.relativePath.startsWith(start)).map(module => module.relativePath.slice(start.length));
 }
-async function materializeGit(source: string, target: string, temporaryDir: string, links: readonly string[]): Promise<void> {
-	const head = await command(["git", "rev-parse", "HEAD"], source);
-	const snapshot = await gitSnapshot(source, temporaryDir, links);
+async function materializeGit(source: string, target: string, head: string, snapshot: string): Promise<void> {
 	await command(["git", "worktree", "add", "--detach", target, head], source);
 	// Populate WIP from repository objects, not a filesystem copy. Keep the real
 	// source HEAD and staged tree so native task-only delta/merge logic is unchanged.
@@ -183,28 +181,43 @@ async function materializeGit(source: string, target: string, temporaryDir: stri
 }
 
 export async function createRepositoryIsolation(baseCwd: string, id: string, root: string): Promise<RepositoryIsolation> {
-	await ensureRepositoryIsolationSweep(root);
 	const repo = await repositoryTaskRoot(baseCwd);
+	await fs.mkdir(root, { recursive: true, mode: 0o700 });
+	const rootDir = await fs.realpath(root);
+	await ensureRepositoryIsolationSweep(rootDir);
 	const baseline = repo.kind === "git" ? await command(["git", "rev-parse", "HEAD"], repo.root) : await command(["jj", "log", "--no-graph", "-r", "@", "-T", "commit_id"], repo.root);
 	const submodules = await collectSubmodules(repo.root, "", [], repo.kind === "jj" ? { store: repo.store, commit: baseline } : undefined);
-	await fs.mkdir(root, { recursive: true, mode: 0o700 });
-	const base = await fs.realpath(await fs.mkdtemp(path.join(root, "t-repo-")));
+	const base = await fs.mkdtemp(path.join(rootDir, "t-repo-"));
 	const mergedDir = path.join(base, "m");
 	const workspaceName = `omp-${crypto.randomUUID()}`;
 	const record: IsolationRecord = { version: 2, mergedDir, kind: repo.kind, source: repo.root, store: repo.store, base: baseline, submodules, ...(repo.kind === "jj" ? { workspaceName } : {}) };
-	await writeIsolationOwner(base, id);
-	await durable(path.join(base, REPOSITORY_ISOLATION_FILE), JSON.stringify(record));
-	await syncDirectory(base);
-	await syncDirectory(await fs.realpath(root));
-	// Record every planned registration before creation. A failed command may
-	// already have registered a worktree; recovery, never rm/retry, owns failures.
-	if (repo.kind === "git") {
-		await materializeGit(repo.root, mergedDir, base, directLinks(submodules, ""));
-	} else await command(["jj", "workspace", "add", "--name", workspaceName, "--revision", "@", mergedDir], repo.root);
+	let snapshot: string | undefined;
+	try {
+		await writeIsolationOwner(base, id);
+		if (repo.kind === "git") snapshot = await gitSnapshot(repo.root, base, directLinks(submodules, ""));
+		await durable(path.join(base, REPOSITORY_ISOLATION_FILE), JSON.stringify(record));
+		await syncDirectory(base);
+		await syncDirectory(rootDir);
+	} catch (error) {
+		// No registration command ran. Discard only our sidecars, not anything
+		// unexpectedly present in the slot (including a checkout).
+		try {
+			await fs.rm(path.join(base, REPOSITORY_ISOLATION_FILE), { force: true });
+			await fs.rm(path.join(base, ISOLATION_OWNER_FILE), { force: true });
+			await fs.rmdir(base);
+		} catch (cleanupError) {
+			throw new AggregateError([error, cleanupError], `Task isolation preparation failed; could not clear ${base}: ${String(error)}; ${String(cleanupError)}`);
+		}
+		throw error;
+	}
+	// A failed registration command may already have created a workspace.
+	// Keep the durable ownership and recovery records on every failure from here.
+	if (snapshot !== undefined) await materializeGit(repo.root, mergedDir, baseline, snapshot);
+	else await command(["jj", "workspace", "add", "--name", workspaceName, "--revision", "@", mergedDir], repo.root);
 	for (const module of submodules) {
 		const target = childPath(mergedDir, module.relativePath);
 		await fs.mkdir(path.dirname(target), { recursive: true });
-		await materializeGit(module.source, target, base, directLinks(submodules, module.relativePath));
+		await materializeGit(module.source, target, module.base, await gitSnapshot(module.source, base, directLinks(submodules, module.relativePath)));
 	}
 	return { mergedDir, kind: repo.kind };
 }
@@ -336,13 +349,13 @@ export async function sweepRepositoryIsolations(root: string): Promise<{ removed
 		throw error;
 	}
 	for (const entry of entries) {
-		if (!entry.isDirectory() || entry.name === "recovery") continue;
+		if (!entry.isDirectory() || !entry.name.startsWith("t-repo-")) continue;
 		const base = path.join(root, entry.name);
-		if (!/^(t|task-)/.test(entry.name) && !(await exists(path.join(base, ISOLATION_OWNER_FILE)))) continue;
 		try {
-			const owner = JSON.parse(await fs.readFile(path.join(base, ISOLATION_OWNER_FILE), "utf8"));
-			if (!Number.isInteger(owner.pid) || owner.pid <= 0 || await hasLiveIsolationOwner(base)) { result.retained.push(base); continue; }
-			await cleanupRepositoryIsolation(path.join(await fs.realpath(base), "m"));
+			if (await hasLiveIsolationOwner(base)) { result.retained.push(base); continue; }
+			const checkout = path.join(await fs.realpath(base), "m");
+			if (!(await exists(checkout))) throw new Error(`Repository task checkout missing: ${checkout}`);
+			await cleanupRepositoryIsolation(checkout);
 			result.removed.push(base);
 		} catch (error) {
 			result.retained.push(base);
@@ -351,14 +364,14 @@ export async function sweepRepositoryIsolations(root: string): Promise<{ removed
 	}
 	return result;
 }
-const startupSweeps = new Map<string, Promise<void>>();
-export function ensureRepositoryIsolationSweep(root: string): Promise<void> {
-	let sweep = startupSweeps.get(root);
+const isolationSweeps = new Map<string, Promise<void>>();
+function ensureRepositoryIsolationSweep(root: string): Promise<void> {
+	let sweep = isolationSweeps.get(root);
 	if (!sweep) {
 		sweep = sweepRepositoryIsolations(root).then(() => {}, error => {
-			console.warn("Task isolation startup sweep failed; workspaces retained", { error: String(error) });
+			console.warn("Task isolation sweep failed; workspaces retained", { error: String(error) });
 		});
-		startupSweeps.set(root, sweep);
+		isolationSweeps.set(root, sweep);
 	}
 	return sweep;
 }
