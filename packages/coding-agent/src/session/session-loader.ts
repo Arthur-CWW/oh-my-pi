@@ -25,7 +25,7 @@ import { buildSessionContext } from "./session-context";
 import type { FileEntry, RawFileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
-import { FileSessionStorage, type SessionStorage } from "./session-storage";
+import { FileSessionStorage, hasNativeFileSessionReader, sessionStorageIdentity, type SessionStorage, type SessionStorageIdentity } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import { SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix } from "./session-header-id";
 import {
@@ -133,6 +133,8 @@ export interface SessionLoadResult {
 	malformedRecords: number;
 	/** Byte length of the snapshot actually parsed, or `null` when the path did not exist. */
 	sourceSize?: number | null;
+	/** Distinct trusted loaded baseline: same descriptor parsed, unchanged before/after read. */
+	sourceIdentity?: SessionStorageIdentity;
 	/** Whether non-empty session data was found without a valid leading session header. */
 	invalidHeader: boolean;
 }
@@ -214,6 +216,8 @@ export async function visitEntriesFromFileStream(
 	filePath: string,
 	visit: (entry: FileEntry) => void | boolean,
 	options: VisitEntriesFromFileStreamOptions = {},
+	/** Borrowed native-loader stream; its descriptor remains owned by the caller. */
+	source?: AsyncIterable<Uint8Array>,
 ): Promise<SessionTitleUpdate | undefined> {
 	let titleSlot: SessionTitleUpdate | undefined;
 	let sawFirstLine = false;
@@ -361,9 +365,9 @@ export async function visitEntriesFromFileStream(
 		// Capped by hand, not with `file.slice(0, maxBytes)`: on Bun 1.3.14 a slice's
 		// stream over a file that continues past the slice either stays pending after
 		// delivering its bytes (macOS) or ignores the bound and streams the whole
-		// file (Windows).
+		// file (Windows). A borrowed native-loader stream is capped the same way.
 		let unread = maxBytes;
-		for await (const streamed of Bun.file(filePath).stream()) {
+		for await (const streamed of source ?? Bun.file(filePath).stream()) {
 			if (stopped) break;
 			const chunk = streamed.byteLength > unread ? streamed.subarray(0, unread) : streamed;
 			unread -= chunk.byteLength;
@@ -434,6 +438,7 @@ export async function visitEntriesFromFileStream(
 export async function loadEntriesFromFileStream(
 	filePath: string,
 	options?: Pick<VisitEntriesFromFileStreamOptions, "throwIfMissing">,
+	source?: AsyncIterable<Uint8Array>,
 ): Promise<SessionLoadResult> {
 	const entries: FileEntry[] = [];
 	let malformedRecords = 0;
@@ -452,6 +457,7 @@ export async function loadEntriesFromFileStream(
 				bytesConsumed += bytes;
 			},
 		},
+		source,
 	);
 	return {
 		entries,
@@ -474,13 +480,15 @@ async function loadWithKnownSize(
 	storage: SessionStorage,
 	size: number,
 	options?: { throwIfMissing?: boolean },
+	fileHandle?: fs.FileHandle,
 ): Promise<{ loaded: SessionLoadResult; sourceSize: number }> {
 	if (shouldStreamEntries(storage, size)) {
-		const loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing });
+		const loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing },
+			fileHandle?.createReadStream({ autoClose: false, start: 0 }));
 		const sourceSize = loaded.sourceSize ?? 0;
 		return { loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded, sourceSize };
 	}
-	const content = await storage.readText(filePath);
+	const content = fileHandle ? await fileHandle.readFile("utf8") : await storage.readText(filePath);
 	const loaded = parseSessionContent(content);
 	return {
 		loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded,
@@ -515,6 +523,21 @@ export async function loadSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
 	try {
+		if (hasNativeFileSessionReader(storage)) {
+			const fileHandle = await fs.open(filePath, "r");
+			try {
+				const before = sessionStorageIdentity(await fileHandle.stat());
+				const { loaded, sourceSize } = await loadWithKnownSize(filePath, storage, before.size, options, fileHandle);
+				const after = sessionStorageIdentity(await fileHandle.stat());
+				return {
+					...loaded, sourceSize,
+					...(before.stamp === after.stamp && sourceSize === after.size &&
+						!loaded.invalidHeader && loaded.malformedRecords === 0 ? { sourceIdentity: after } : {}),
+				};
+			} finally {
+				await fileHandle.close();
+			}
+		}
 		const statSize = storage.statSync(filePath).size;
 		const { loaded, sourceSize } = await loadWithKnownSize(filePath, storage, statSize, options);
 		return { ...loaded, sourceSize };

@@ -153,6 +153,27 @@ If both `authStorage` and `modelRegistry` are supplied,
 `modelRegistry.authStorage` MUST be the same instance; session creation rejects
 divergent stores.
 
+The lower-level `StreamOptions.onPayload(payload, model?, signal?, metadata?)`
+hook accepts optional `ProviderRequestMetadata` as its fourth argument. Its
+`authIdentity?: RequestAuthIdentity` describes the actual Anthropic attempt's
+effective bearer/key with SHA-256 hex of the token value (excluding the
+`Bearer ` scheme), never the secret itself. The SDK forwards metadata through
+session, preserved-prefix, and native cache-warm hooks to
+`emitBeforeProviderRequest(payload, purpose, model?, signal?, metadata?)`;
+extensions receive it as `event.authIdentity`. Authentication resolution and
+retries remain provider-owned. Do not put local hook metadata in payloads,
+history, or logs. See [request hook semantics](./extensions.md).
+
+Worker authorization preparation runs on the main-owned auth store. Retained
+predicates synchronously consult that same authority through the thread bridge;
+credential and restriction changes revoke them, and a closed bridge fails closed.
+No bearer material is returned by these predicates.
+
+Hosts wiring `ExtensionContextActions` may omit `awaitJournalPersistence` when
+they have no native persistence authority. The extension context still exposes
+the method, but invoking it then throws explicitly; absence never fabricates a
+successful journal receipt.
+
 ### Explicit wiring
 
 ```ts

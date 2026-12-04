@@ -20,6 +20,8 @@
  *   `retry-after`, otherwise exponential backoff (0.5s * 2^n, capped at 8s,
  *   with up to 25% jitter).
  */
+import { createHash, randomUUID } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import { scheduler } from "node:timers/promises";
 import * as AIError from "../error";
 import { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeoutError } from "../error";
@@ -54,6 +56,10 @@ export interface AnthropicRequestOptions {
 	maxRetryDelayMs?: number;
 	/** Per-request headers merged after client defaults. */
 	headers?: Record<string, string>;
+	/** Local dispatch guard; deliberately outside the transport retry catch. */
+	onRequestSnapshot?: (body: string, headers: Readonly<Record<string, string>>, requestId: string, transport: Readonly<{ contentEncoding: "identity" | "gzip"; bodySha256: string; bodyBytes: number }>) => void | Promise<void>;
+	/** Called only for the accepted HTTP response, never for a rejected attempt. */
+	onAcceptedRequest?: (requestId: string) => void;
 }
 
 /**
@@ -93,7 +99,29 @@ export interface AnthropicClientOptions {
 	timeout?: number;
 	defaultHeaders?: Record<string, string>;
 	fetch?: FetchImpl;
+	/** Rebuild the same native middleware with an awaited observer below all content transforms. */
+	fetchWithRequestObserver?: (observe: (init: RequestInit | undefined) => Promise<void>) => FetchImpl;
 	fetchOptions?: AnthropicFetchOptions;
+}
+
+/** Decode and attest actual native transport bytes without parsing or reserializing JSON. */
+export function getAnthropicRequestBodySnapshot(init: RequestInit | undefined) {
+	const headers = new Headers(init?.headers);
+	const encoding = headers.get("content-encoding")?.trim().toLowerCase() ?? "identity";
+	if (encoding !== "identity" && encoding !== "gzip") throw new Error("Unsupported Anthropic snapshot encoding");
+	const raw = init?.body;
+	const bytes = typeof raw === "string" ? new TextEncoder().encode(raw) : raw;
+	if (!(bytes instanceof Uint8Array)) throw new Error("Unsupported Anthropic snapshot body");
+	const body = new TextDecoder("utf-8", { fatal: true }).decode(encoding === "gzip" ? gunzipSync(bytes) : bytes);
+	return {
+		body,
+		headers: Object.freeze(Object.fromEntries(headers.entries())),
+		transport: Object.freeze({
+			contentEncoding: encoding,
+			bodySha256: createHash("sha256").update(bytes).digest("hex"),
+			bodyBytes: bytes.byteLength,
+		}),
+	};
 }
 
 function createAbortError(): Error {
@@ -262,16 +290,36 @@ export class AnthropicHttpClient {
 		const maxRetries = Math.max(0, options?.maxRetries ?? opts.maxRetries ?? DEFAULT_MAX_RETRIES);
 		const maxRetryDelayMs = options?.maxRetryDelayMs ?? opts.maxRetryDelayMs ?? 60_000;
 		const url = `${this.baseURL}${path}`;
-		const headers = this.#buildHeaders(options?.headers);
+		const headers = Object.fromEntries(new Headers(this.#buildHeaders(options?.headers)).entries());
 		const body = params === undefined ? undefined : JSON.stringify(params);
 
 		for (let attempt = 0; ; attempt++) {
 			if (callerSignal?.aborted) throw createAbortError();
+			const requestId = randomUUID();
+			let snapshotFailed = false;
+			const observe = async (init: RequestInit | undefined): Promise<void> => {
+				try {
+					const snapshot = getAnthropicRequestBodySnapshot(init);
+					await options?.onRequestSnapshot?.(snapshot.body, snapshot.headers, requestId, snapshot.transport);
+					callerSignal?.throwIfAborted();
+					init?.signal?.throwIfAborted();
+				} catch (error) {
+					snapshotFailed = true;
+					throw error;
+				}
+			};
+			const observedFetch: FetchImpl = options?.onRequestSnapshot && body !== undefined
+				? opts.fetchWithRequestObserver?.(observe) ?? (async (input, init) => {
+						await observe(init);
+						return fetchFn(input, init);
+					})
+				: fetchFn;
 
 			let response: Response;
 			try {
-				response = await this.#fetchOnce(fetchFn, url, method, headers, body, timeoutMs, callerSignal);
+				response = await this.#fetchOnce(observedFetch, url, method, headers, body, timeoutMs, callerSignal);
 			} catch (error) {
+				if (snapshotFailed) throw error;
 				if (callerSignal?.aborted) throw createAbortError();
 				if (attempt < maxRetries) {
 					await this.#backoff(attempt, undefined, callerSignal);
@@ -281,7 +329,10 @@ export class AnthropicHttpClient {
 				throw new AIError.AnthropicConnectionError(error, url);
 			}
 
-			if (response.ok) return response;
+			if (response.ok) {
+				options?.onAcceptedRequest?.(requestId);
+				return response;
+			}
 
 			if (attempt < maxRetries && shouldRetryResponse(response)) {
 				// Bound the server-directed wait: an over-cap `retry-after` declines

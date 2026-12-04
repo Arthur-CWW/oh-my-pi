@@ -125,6 +125,30 @@ describe("auth thread service", () => {
 		expect(await probe.accountId(PROVIDER, "pinned")).toBe("acc-b");
 	});
 
+	it("revokes prepared worker authorization when main changes its runtime key", async () => {
+		storage.keys.setRuntime(PROVIDER, "thread-authorization-key");
+		const handle = await probe.prepareAuthorization(PROVIDER, "prepared");
+		if (handle === undefined) throw new Error("expected a prepared runtime-key authorization");
+		expect(await probe.authorized(handle)).toBe(true);
+
+		storage.keys.removeRuntime(PROVIDER);
+		expect(await probe.authorized(handle)).toBe(false);
+	});
+
+	it("revokes keyless worker authorization when main restricts the session", async () => {
+		const handle = await probe.prepareKeylessAuthorization(PROVIDER, "keyless");
+		if (handle === undefined) throw new Error("expected a prepared keyless authorization");
+		expect(await probe.authorized(handle)).toBe(true);
+
+		const restriction = storage.sessions.restrict(PROVIDER, "keyless", ["account:restricted"]);
+		try {
+			expect(await probe.authorized(handle)).toBe(false);
+			expect(await probe.prepareKeylessAuthorization(PROVIDER, "keyless")).toBeUndefined();
+		} finally {
+			storage.sessions.unrestrict(PROVIDER, "keyless", restriction);
+		}
+	});
+
 	it("restricts main lookups with a worker lease until the worker unrestricts", async () => {
 		const { a, b } = await storeAccounts();
 		const handle = await probe.restrict(PROVIDER, "child", ["account:acc-b"]);

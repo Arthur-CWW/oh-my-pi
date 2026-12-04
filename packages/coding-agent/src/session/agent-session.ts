@@ -1382,6 +1382,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#transformContext: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
 	#onPayload: SimpleStreamOptions["onPayload"] | undefined;
+	#onRequestSnapshot: SimpleStreamOptions["onRequestSnapshot"] | undefined;
+	#onRequestFinished: SimpleStreamOptions["onRequestFinished"] | undefined;
 	#onResponse: SimpleStreamOptions["onResponse"] | undefined;
 	/**
 	 * Providers/models (`${provider}/${id}`) whose runtime context window has
@@ -2587,6 +2589,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recovery.omitsDemotedReasoning(model) ? { ...options, omitDemotedReasoning: true } : options,
 			);
 		this.#onPayload = config.onPayload;
+		this.#onRequestSnapshot = config.onRequestSnapshot;
+		this.#onRequestFinished = config.onRequestFinished;
 		this.rawSseDebugBuffer = config.rawSseDebugBuffer ?? new RawSseDebugBuffer();
 		// Avoid wrapping in an `async` closure when no user callback is configured: the
 		// outer await on `#onResponse` (provider-response.ts) tolerates a sync void return,
@@ -2863,6 +2867,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			transformContext: (messages, signal) => this.#transformContext(messages, signal),
 			convertToLlm: messages => this.#convertToLlm(messages),
 			onPayload: this.#onPayload,
+			onRequestSnapshot: this.#onRequestSnapshot,
+			onRequestFinished: this.#onRequestFinished,
 			onResponse: this.#onResponse,
 			onSseEvent: this.#onSseEvent,
 			obfuscator: () => this.#obfuscator,
@@ -3008,6 +3014,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			onPayload: this.#onPayload,
+			onRequestSnapshot: this.#onRequestSnapshot,
+			onRequestFinished: this.#onRequestFinished,
 			onResponse: this.#onResponse,
 			onSseEvent: this.#onSseEvent,
 			isDisposed: () => this.#isDisposed,
@@ -4498,6 +4506,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (key !== undefined) this.#pendingMessageEndPersistence.set(key, pending);
 		this.#messageEndPersistenceTail = pending.catch(() => {});
 		return pending;
+	}
+
+	/** Acyclic read-only seam: message commits are queued before extension notification fan-out. */
+	async awaitJournalPersistence() {
+		const manager = this.sessionManager;
+		const sessionId = manager.getSessionId();
+		const sessionFile = manager.getSessionFile();
+		// The tail only appends native messages; it never waits for an extension handler.
+		await this.#messageEndPersistenceTail;
+		const receipt = await manager.awaitJournalPersistence();
+		if (manager !== this.sessionManager || sessionId !== manager.getSessionId() ||
+			sessionFile !== manager.getSessionFile()) return undefined;
+		return receipt;
 	}
 
 	async #waitForSessionMessagePersistence(message: AgentMessage): Promise<void> {
@@ -10415,6 +10436,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.reload();
 			},
 			getSystemPrompt: () => this.systemPrompt,
+			awaitJournalPersistence: () => this.awaitJournalPersistence(),
+			onJournalCommitted: listener => this.sessionManager.onJournalCommitted(listener),
 			scheduleTreeNavigation: (targetId, options) => this.scheduleTreeNavigation(targetId, options),
 			runEphemeralTurn: args => this.runEphemeralTurn(args),
 			// The SDK always builds a runner (which receives the annotations factory); this runner-less

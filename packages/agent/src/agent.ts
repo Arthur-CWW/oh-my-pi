@@ -200,6 +200,8 @@ export interface AgentOptions {
 	 * Inspect or replace provider payloads before they are sent.
 	 */
 	onPayload?: SimpleStreamOptions["onPayload"];
+	onRequestSnapshot?: SimpleStreamOptions["onRequestSnapshot"];
+	onRequestFinished?: SimpleStreamOptions["onRequestFinished"];
 	/**
 	 * Inspect provider response metadata after headers arrive and before streaming body consumption.
 	 */
@@ -516,6 +518,8 @@ export class Agent {
 	#softToolRequirementState: NonNullable<AgentLoopConfig["softToolRequirementState"]> = { escalations: 0 };
 	#deferredToolChoice?: ToolChoice;
 	#onPayload?: SimpleStreamOptions["onPayload"];
+	#onRequestSnapshot?: SimpleStreamOptions["onRequestSnapshot"];
+	#onRequestFinished?: SimpleStreamOptions["onRequestFinished"];
 	#onResponse?: SimpleStreamOptions["onResponse"];
 	#onSseEvent?: SimpleStreamOptions["onSseEvent"];
 	#onAssistantMessageEvent?: (message: AssistantMessage, event: AssistantMessageEvent) => void;
@@ -607,6 +611,8 @@ export class Agent {
 		this.#maxRetryDelayMs = opts.maxRetryDelayMs;
 		this.getApiKey = opts.getApiKey;
 		this.#onPayload = opts.onPayload;
+		this.#onRequestSnapshot = opts.onRequestSnapshot;
+		this.#onRequestFinished = opts.onRequestFinished;
 		this.#onResponse = opts.onResponse;
 		this.#onSseEvent = opts.onSseEvent;
 		this.#getToolContext = opts.getToolContext;
@@ -2061,6 +2067,9 @@ export class Agent {
 			sentToolDefinitions: this.#sentToolDefinitions,
 			transformContext: this.#transformContext,
 			onPayload: this.#onPayload,
+			onRequestSnapshot: this.#onRequestSnapshot,
+			onRequestFinished: this.#onRequestFinished,
+			requestPurpose: "agent",
 			onResponse: this.#onResponse,
 			onSseEvent: this.#onSseEvent,
 			getApiKey: this.getApiKey,

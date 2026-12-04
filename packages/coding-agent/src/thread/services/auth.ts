@@ -221,6 +221,14 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			storage.keys.prefetchUsage(provider, sessionId, options),
 		"keys.getWithCredential": (storage, provider, sessionId, options) =>
 			storage.keys.getWithCredential(provider, sessionId, options),
+		"keys.prepareAuthorization": async (storage, provider, sessionId, options, preparationDeadline) => {
+			const authorized = await storage.keys.prepareAuthorization(provider, sessionId, options, preparationDeadline);
+			return authorized ? rpcSync(authorized) : undefined;
+		},
+		"keys.prepareKeylessAuthorization": (storage, provider, sessionId, preparationDeadline) => {
+			const authorized = storage.keys.prepareKeylessAuthorization(provider, sessionId, preparationDeadline);
+			return authorized ? rpcSync(authorized) : undefined;
+		},
 		"keys.peek": (storage, provider, options) => storage.keys.peek(provider, options),
 		"keys.source": (storage, provider, options) => storage.keys.source(provider, options),
 		"keys.availability": (storage, providers) => authAvailability(storage, providers),

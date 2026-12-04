@@ -17,6 +17,9 @@ import type {
 	ImageContent,
 	Model,
 	ProviderResponseMetadata,
+	ProviderRequestMetadata,
+	ProviderRequestSnapshot,
+	ProviderRequestFinished,
 	TextContent,
 } from "@oh-my-pi/pi-ai";
 import {
@@ -64,6 +67,8 @@ import type {
 	BeforeAgentStartEventResult,
 	BeforeProviderRequestEvent,
 	BeforeProviderRequestEventResult,
+	ProviderRequestSnapshotEvent,
+	ProviderRequestFinishedEvent,
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
 	CompactOptions,
@@ -471,6 +476,8 @@ type RunnerEmitEvent = Exclude<
 	| ContextEvent
 	| CacheWarmingDecisionEvent
 	| BeforeProviderRequestEvent
+	| ProviderRequestSnapshotEvent
+	| ProviderRequestFinishedEvent
 	| AfterProviderResponseEvent
 	| BeforeAgentStartEvent
 	| ResourcesDiscoverEvent
@@ -636,6 +643,7 @@ export class ExtensionRunner {
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#scheduleTreeNavigationFn?: ExtensionContextActions["scheduleTreeNavigation"];
+	#awaitJournalPersistenceFn?: ExtensionContextActions["awaitJournalPersistence"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
 	#getAsyncJobSnapshotFn: () => AsyncJobSnapshot | null = () => null;
 	#newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
@@ -1053,6 +1061,7 @@ export class ExtensionRunner {
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
 		this.#startLiveFn = contextActions.startLive;
 		this.#scheduleTreeNavigationFn = contextActions.scheduleTreeNavigation;
+		this.#awaitJournalPersistenceFn = contextActions.awaitJournalPersistence;
 
 		// Command context actions (optional, only for interactive mode)
 		if (commandContextActions) {
@@ -2033,6 +2042,11 @@ export class ExtensionRunner {
 				return getSessionModes();
 			},
 			getSystemPrompt: () => this.#getSystemPromptFn(),
+			awaitJournalPersistence: () => {
+				if (!this.#awaitJournalPersistenceFn) throw new Error("Journal persistence is not available in this runtime");
+				return this.#awaitJournalPersistenceFn();
+			},
+			onJournalCommitted: listener => this.sessionManager.onJournalCommitted(listener),
 			runEphemeralTurn: runEphemeralTurn
 				? async options => {
 						if (this.#ephemeralTurnBlocker.getStore()) {
@@ -2794,6 +2808,7 @@ export class ExtensionRunner {
 		purpose: BeforeProviderRequestEvent["purpose"],
 		model?: Model,
 		signal?: AbortSignal,
+		metadata?: ProviderRequestMetadata,
 	): Promise<BeforeProviderRequestEventResult> {
 		if (!this.hasHandlers("before_provider_request")) return payload;
 		const ctx = this.createContext(model);
@@ -2808,6 +2823,10 @@ export class ExtensionRunner {
 					type: "before_provider_request",
 					purpose,
 					payload: currentPayload,
+					...(metadata?.preparationId ? { preparationId: metadata.preparationId } : {}),
+					...(metadata?.inputContext ? { inputContext: metadata.inputContext } : {}),
+					thinkingLevel: metadata?.thinkingLevel,
+					...(metadata?.authIdentity ? { authIdentity: { ...metadata.authIdentity } } : {}),
 				};
 				const handlerResult = await this.#runHandlerWithTimeout(
 					handler,
@@ -2825,6 +2844,43 @@ export class ExtensionRunner {
 		}
 
 		return currentPayload;
+	}
+
+	/** Final-wire observers run fail-closed, each with its own immutable event. */
+	async emitProviderRequestSnapshot(snapshot: ProviderRequestSnapshot, model?: Model, signal?: AbortSignal): Promise<void> {
+		if (!this.hasHandlers("provider_request_snapshot")) return;
+		const ctx = this.createContext(model);
+		for (const ext of this.extensions) {
+			for (const handler of ext.handlers.get("provider_request_snapshot") ?? []) {
+				signal?.throwIfAborted();
+				const event = Object.freeze({
+					...snapshot,
+					type: "provider_request_snapshot" as const,
+					...(snapshot.authIdentity ? { authIdentity: Object.freeze({ ...snapshot.authIdentity }) } : {}),
+				});
+				await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs,
+					(_kind, message) => { throw new Error(`provider_request_snapshot guard failed: ${message}`); }, signal);
+				signal?.throwIfAborted();
+			}
+		}
+	}
+
+	/** Cleanup runs even when the request's signal has already been aborted. */
+	async emitProviderRequestFinished(finished: ProviderRequestFinished, model?: Model): Promise<void> {
+		if (!this.hasHandlers("provider_request_finished")) return;
+		const ctx = this.createContext(model);
+		for (const ext of this.extensions) {
+			for (const handler of ext.handlers.get("provider_request_finished") ?? []) {
+				const event = Object.freeze({
+					...finished,
+					type: "provider_request_finished" as const,
+					...(finished.usage ? { usage: Object.freeze({
+						...finished.usage, cost: Object.freeze({ ...finished.usage.cost }),
+					}) } : {}),
+				});
+				await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs);
+			}
+		}
 	}
 
 	/** Runs response hooks with the model that produced that provider response. */

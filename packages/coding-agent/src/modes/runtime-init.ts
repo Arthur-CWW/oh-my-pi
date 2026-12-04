@@ -148,6 +148,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			shutdown,
 			getContextUsage: () => session.getContextUsage(),
 			getSystemPrompt: () => session.systemPrompt,
+			awaitJournalPersistence: () => session.awaitJournalPersistence(),
 			scheduleTreeNavigation: (targetId, options) => session.scheduleTreeNavigation(targetId, options),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),

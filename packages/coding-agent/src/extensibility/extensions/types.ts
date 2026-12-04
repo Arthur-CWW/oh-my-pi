@@ -57,6 +57,9 @@ import type {
 	Model,
 	ModelSpec,
 	ProviderResponseMetadata,
+	RequestAuthIdentity,
+	ProviderRequestSnapshot,
+	ProviderRequestFinished,
 	ServiceTier,
 	ServiceTierByFamily,
 	ServiceTierFamily,
@@ -100,7 +103,7 @@ import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/age
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessagePayload } from "../../session/messages";
-import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
+import type { JournalPersistenceReceipt, ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { GlobToolDetails } from "@oh-my-pi/pi-tui/tools/glob";
 import type { GrepToolDetails } from "@oh-my-pi/pi-tui/tools/grep";
@@ -826,6 +829,10 @@ export interface ExtensionContext {
 	cwd: string;
 	/** Session manager (read-only) */
 	sessionManager: ReadonlySessionManager;
+	/** Await already-queued native persistence only. Never flushes, rewrites, or rereads the journal. */
+	readonly awaitJournalPersistence: () => Promise<JournalPersistenceReceipt | undefined>;
+	/** Commit notifications run outside writer tails; unsubscribe when the extension shuts down. */
+	readonly onJournalCommitted: (listener: () => void | Promise<void>) => () => void;
 	/** Model registry for API key resolution */
 	modelRegistry: ModelRegistry;
 	/** Calling session's `local://` root mapping for external tool bridges. */
@@ -1224,6 +1231,23 @@ export interface BeforeProviderRequestEvent {
 	/** Explicit request origin; cache warming does not represent agent activity. */
 	purpose: "agent" | "cache-warm";
 	payload: unknown;
+	/** Effective authentication of this attempt, when the provider can prove it. */
+	authIdentity?: RequestAuthIdentity;
+	preparationId?: string;
+	/** Actual normalized provider context for this preparation; observers must snapshot it before returning. */
+	inputContext?: Context;
+	/** Actual request reasoning input; undefined means unspecified, never inferred from UI state. */
+	thinkingLevel?: string;
+}
+
+/** Final serialized native Anthropic request; observers may abort but cannot modify it. */
+export interface ProviderRequestSnapshotEvent extends ProviderRequestSnapshot {
+	readonly type: "provider_request_snapshot";
+}
+
+/** Logical provider stream termination, independent of transcript message_end. */
+export interface ProviderRequestFinishedEvent extends ProviderRequestFinished {
+	readonly type: "provider_request_finished";
 }
 
 /** Fired after a provider response is received, before its stream body is consumed. */
@@ -1724,6 +1748,8 @@ export type ExtensionEvent =
 	| ContextEvent
 	| CacheWarmingDecisionEvent
 	| BeforeProviderRequestEvent
+	| ProviderRequestSnapshotEvent
+	| ProviderRequestFinishedEvent
 	| AfterProviderResponseEvent
 	| BeforeAgentStartEvent
 	| BeforeSubagentSpawnEvent
@@ -1980,6 +2006,8 @@ export interface ExtensionAPI {
 		event: "before_provider_request",
 		handler: ExtensionHandler<BeforeProviderRequestEvent, BeforeProviderRequestEventResult>,
 	): void;
+	on(event: "provider_request_snapshot", handler: ExtensionHandler<ProviderRequestSnapshotEvent>): void;
+	on(event: "provider_request_finished", handler: ExtensionHandler<ProviderRequestFinishedEvent>): void;
 	on(event: "after_provider_response", handler: ExtensionHandler<AfterProviderResponseEvent>): void;
 	on(event: "before_agent_start", handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>): void;
 	on(
@@ -2568,6 +2596,8 @@ export interface ExtensionContextActions {
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
 	getSystemPrompt: () => string[];
+	/** Optional host authority; the exposed context method throws when this is unavailable. */
+	awaitJournalPersistence?: () => Promise<JournalPersistenceReceipt | undefined>;
 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
 }

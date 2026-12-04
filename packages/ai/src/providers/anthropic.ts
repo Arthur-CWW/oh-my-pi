@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import {
 	anthropicApiVersionAcceptsSamplingParams,
 	isAnthropicSigningProxyUrl,
@@ -53,6 +54,7 @@ import type {
 	ProviderPayload,
 	ProviderSessionState,
 	RawSseEvent,
+	RequestAuthIdentity,
 	RedactedThinkingContent,
 	ServiceTier,
 	SimpleStreamOptions,
@@ -631,6 +633,18 @@ function patchCch(body: Uint8Array): "patched" | "no-billing-header" | "unanchor
  * attestation into outgoing request bodies. Bodies without the placeholder
  * pass through untouched, so installing it on every OAuth flow is safe.
  */
+/**
+ * Pure counterpart of the OAuth fetch attestation transform, byte-for-byte.
+ * Only the existing anchored cch=00000 placeholder is rewritten; already
+ * attested bodies and user-content lookalikes retain native fetch semantics.
+ */
+export function finalizeAnthropicRequestBody(body: string): string {
+	if (!body.includes(CCH_PLACEHOLDER_STR)) return body;
+	const encoded = cchEncoder.encode(body);
+	patchCch(encoded);
+	return new TextDecoder("utf-8", { fatal: true }).decode(encoded);
+}
+
 export function wrapFetchForCch(base: FetchImpl): FetchImpl {
 	return (input, init) => {
 		if (init?.body && typeof init.body === "string" && init.body.includes(CCH_PLACEHOLDER_STR)) {
@@ -919,6 +933,7 @@ export type AnthropicClientOptionsResult = {
 	maxRetryDelayMs?: number;
 	defaultHeaders: Record<string, string>;
 	fetch?: FetchImpl;
+	fetchWithRequestObserver?: (observe: (init: RequestInit | undefined) => Promise<void>) => FetchImpl;
 	fetchOptions?: AnthropicFetchOptions;
 };
 
@@ -2142,6 +2157,7 @@ const streamAnthropicOnce = (
 			let sentClaudeCodeVersion = getClaudeCodeVersion();
 			let requestExtraBetas: readonly string[] = [];
 			let clientDefaultHeaders: Record<string, string> | undefined;
+			let requestAuthOptions: AnthropicClientOptionsResult | undefined;
 			// Rebuild headers when a retry changes the advertised beta set.
 			const resolveClient = (): { client: AnthropicMessagesClientLike; isOAuthToken: boolean } => {
 				if (options?.client && !transport) {
@@ -2313,6 +2329,7 @@ const streamAnthropicOnce = (
 				sentClaudeCodeVersion = getClaudeCodeVersion();
 				const created = createClient(model, clientArgs);
 				clientDefaultHeaders = created.defaultHeaders;
+				requestAuthOptions = created.authOptions;
 				return created;
 			};
 			let { client, isOAuthToken } = resolveClient();
@@ -2334,7 +2351,11 @@ const streamAnthropicOnce = (
 					: undefined;
 			let replayResponse: AnthropicResponseReplay | undefined;
 			const preparedContext = await prepareAnthropicImageContext(context, model);
+			// Preparation identity survives retries that reuse exactly these prepared params.
+			let preparationId = randomUUID();
 			const prepareParams = async (): Promise<MessageCreateParamsStreaming> => {
+				preparationId = randomUUID();
+				if (options?.requestPurpose !== "cache-warm") output.requestPreparationId = preparationId;
 				if (transport) rawRequestDump = undefined;
 				const built = buildParams(model, preparedContext, isOAuthToken, options, {
 					compactionSupported,
@@ -2395,7 +2416,14 @@ const streamAnthropicOnce = (
 				// conversation. `Array.isArray` (not `?.length ?? 0`) states the
 				// contract: a missing or non-array `messages` counts as empty.
 				const encodedMessageCount = Array.isArray(nextParams.messages) ? nextParams.messages.length : 0;
-				const replacementPayload = transport ? undefined : await options?.onPayload?.(nextParams, model);
+				const authIdentity = requestAuthOptions
+					? resolveRequestAuthIdentity(requestAuthOptions, options)
+					: undefined;
+				const replacementPayload = transport
+					? undefined
+					: await options?.onPayload?.(nextParams, model, options?.signal, {
+							authIdentity, preparationId, inputContext: preparedContext,
+						});
 				if (replacementPayload !== undefined) {
 					nextParams = replacementPayload as typeof nextParams;
 				}
@@ -2782,10 +2810,31 @@ const streamAnthropicOnce = (
 							),
 						}
 					: perRequestHeaders;
+				if (options?.onRequestSnapshot && (options.client || transport)) {
+					throw new Error("Final request snapshots require the native Anthropic HTTP transport");
+				}
+				let acceptedProviderRequestId: string | undefined;
+				let requestSnapshotAt: number | undefined;
 				const requestOptions = {
 					...createSdkStreamRequestOptions(requestSignal, requestTimeoutMs),
 					maxRetries: 0,
 					...(requestHeaders ? { headers: requestHeaders } : {}),
+					onRequestSnapshot: async (body: string, headers: Readonly<Record<string, string>>, requestId: string, transport: Readonly<{ contentEncoding: "identity" | "gzip"; bodySha256: string; bodyBytes: number }>) => {
+						const authIdentity = resolveRequestAuthIdentity(
+							{ defaultHeaders: { ...headers }, isOAuthToken: false, apiKey: null, maxRetries: 0 },
+							options,
+						);
+						const observedAt = Date.now();
+						requestSnapshotAt = observedAt;
+						const snapshot = Object.freeze({
+							body, transport, requestId, preparationId, observedAt,
+							purpose: options?.requestPurpose ?? "agent",
+							...(authIdentity ? { authIdentity: Object.freeze(authIdentity) } : {}),
+						});
+						await options?.onRequestSnapshot?.(snapshot, model, requestSignal);
+						requestSignal.throwIfAborted();
+					},
+					onAcceptedRequest: (requestId: string) => { acceptedProviderRequestId = requestId; },
 				};
 				if (options?.prewarm) {
 					// The body the real request would send, under the same client, auth and
@@ -3403,6 +3452,10 @@ const streamAnthropicOnce = (
 							kind: "output",
 						});
 					}
+					if (options?.requestPurpose !== "cache-warm" && acceptedProviderRequestId && requestSnapshotAt !== undefined) {
+						output.requestSnapshotId = acceptedProviderRequestId;
+						output.requestSnapshotAt = requestSnapshotAt;
+					}
 					break;
 				} catch (streamError) {
 					const localAbortReason = activeAbortTracker.getLocalAbortReason();
@@ -3512,7 +3565,9 @@ const streamAnthropicOnce = (
 							version: getClaudeCodeVersion(),
 						});
 						sentClaudeCodeVersion = getClaudeCodeVersion();
-						client = createClient(model, { ...clientArgs, disableStrictTools }).client;
+						const rebuilt = createClient(model, { ...clientArgs, disableStrictTools });
+						client = rebuilt.client;
+						requestAuthOptions = rebuilt.authOptions;
 						// The version only changes client headers; a redemption keeps its frozen body.
 						if (!usingFallbackCredit) params = await prepareParams();
 						providerRetryAttempt = 0;
@@ -3928,6 +3983,8 @@ const streamAnthropicOnce = (
 			});
 			stream.end();
 		} catch (error) {
+			delete output.requestSnapshotId;
+			delete output.requestSnapshotAt;
 			for (const block of output.content) {
 				if (block.type === "toolCall") clearStreamingPartialJson(block);
 			}
@@ -4184,10 +4241,24 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	// Compression sits beneath the cch rewriter, which must hash the uncompressed
 	// body. Catalog rules scope it to verified hosts (official API, Copilot), so
 	// proxies pass through.
-	const baseFetch = wrapFetchForRequestCompression(args.fetch ?? fetch, model);
-	// Only OAuth requests inject the CC billing header; no API-key request can ever
-	// contain it, so there is no need to install the rewriter for those.
-	const cchFetch = oauthToken ? wrapFetchForCch(baseFetch) : baseFetch;
+	const wrapNativeFetch = (physicalFetch: FetchImpl): FetchImpl => {
+		const compressed = wrapFetchForRequestCompression(physicalFetch, model);
+		const attested = oauthToken ? wrapFetchForCch(compressed) : compressed;
+		return model.provider === "github-copilot"
+			? wrapFetchForCopilotFallback(
+					attested, true, resolveCopilotRequestIdentity(headers),
+					copilotCacheKey ?? getCopilotIntegrationCacheKey(apiKey, baseUrl),
+					copilotCacheSnapshot,
+				)
+			: attested;
+	};
+	const physicalFetch = args.fetch ?? fetch;
+	const cchFetch = wrapNativeFetch(physicalFetch);
+	const fetchWithRequestObserver = (observe: (init: RequestInit | undefined) => Promise<void>): FetchImpl =>
+		wrapNativeFetch(async (input, init) => {
+			await observe(init);
+			return physicalFetch(input, init);
+		});
 	if (model.provider === "github-copilot") {
 		const copilotApiKey = parseGitHubCopilotApiKey(apiKey).accessToken;
 		// The GitHub Copilot Anthropic proxy doesn't accept Anthropic beta
@@ -4227,13 +4298,8 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 			maxRetries: 5,
 			maxRetryDelayMs,
 			defaultHeaders,
-			fetch: wrapFetchForCopilotFallback(
-				cchFetch,
-				true,
-				resolveCopilotRequestIdentity(headers),
-				copilotCacheKey ?? getCopilotIntegrationCacheKey(apiKey, baseUrl),
-				copilotCacheSnapshot,
-			),
+			fetch: cchFetch,
+			fetchWithRequestObserver,
 			fetchOptions,
 		};
 	}
@@ -4302,6 +4368,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 			maxRetryDelayMs,
 			defaultHeaders,
 			fetch: cchFetch,
+			fetchWithRequestObserver,
 			fetchOptions,
 		};
 	}
@@ -4321,6 +4388,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 			maxRetryDelayMs,
 			defaultHeaders,
 			fetch: cchFetch,
+			fetchWithRequestObserver,
 			fetchOptions,
 		};
 	}
@@ -4349,17 +4417,57 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		maxRetryDelayMs,
 		defaultHeaders,
 		fetch: cchFetch,
+		fetchWithRequestObserver,
 		fetchOptions,
 	};
 }
 
+/** Mirror AnthropicMessagesClient's auth precedence without exposing credential material. */
+function resolveRequestAuthIdentity(
+	clientOptions: AnthropicClientOptionsResult,
+	options: AnthropicOptions | undefined,
+): RequestAuthIdentity | undefined {
+	const headers = clientOptions.defaultHeaders ?? {};
+	const authorization = getHeaderCaseInsensitive(headers, "authorization");
+	const explicitKey = getHeaderCaseInsensitive(headers, "x-api-key");
+	const bearer = authorization !== undefined
+		? /^Bearer\s+(.+)$/i.exec(authorization)?.[1]
+		: clientOptions.authToken ?? undefined;
+	// Ambiguous dual authentication and opaque custom schemes cannot prove an identity.
+	const key = explicitKey ?? clientOptions.apiKey ?? undefined;
+	if ((authorization !== undefined && !bearer) || (bearer && key)) return undefined;
+	const effectiveKey = bearer ?? key;
+	if (!effectiveKey || effectiveKey === NO_AUTH_SENTINEL) return undefined;
+	const selected = effectiveKey === options?.apiKey;
+	const oauth = selected
+		? (options?.isOAuth ?? isAnthropicOAuthToken(effectiveKey))
+		: isAnthropicOAuthToken(effectiveKey);
+	return {
+		keyFingerprint: createHash("sha256").update(effectiveKey).digest("hex"),
+		kind: oauth ? "oauth" : "key",
+		...(selected && options?.credentialId !== undefined ? { credentialId: options.credentialId } : {}),
+		...(selected && oauth && options?.oauthIdentity
+			? {
+					accountId: options.oauthIdentity.accountId,
+					orgId: options.oauthIdentity.orgId,
+					projectId: options.oauthIdentity.projectId,
+				}
+			: {}),
+	};
+}
 function createClient(
 	model: Model<"anthropic-messages">,
 	args: AnthropicClientOptionsArgs,
-): { client: AnthropicMessagesClient; isOAuthToken: boolean; defaultHeaders?: Record<string, string> } {
-	const { isOAuthToken: oauthToken, ...clientOptions } = buildAnthropicClientOptions({ ...args, model });
+): {
+	client: AnthropicMessagesClient;
+	isOAuthToken: boolean;
+	defaultHeaders?: Record<string, string>;
+	authOptions: AnthropicClientOptionsResult;
+} {
+	const authOptions = buildAnthropicClientOptions({ ...args, model });
+	const { isOAuthToken: oauthToken, ...clientOptions } = authOptions;
 	const client = new AnthropicMessagesClient(clientOptions);
-	return { client, isOAuthToken: oauthToken, defaultHeaders: clientOptions.defaultHeaders };
+	return { client, isOAuthToken: oauthToken, defaultHeaders: clientOptions.defaultHeaders, authOptions };
 }
 
 /** The compaction request is a standalone summary call, not a generation turn. */

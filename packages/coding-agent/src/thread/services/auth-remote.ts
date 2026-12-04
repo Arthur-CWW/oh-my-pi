@@ -113,6 +113,19 @@ function remoteUnsubscribe(unsubscribe: () => void): () => void {
 	};
 }
 
+/** A main-owned authorization cannot outlive its worker link. No credential material crosses here. */
+function remoteAuthorization(authorized: (() => boolean) | undefined): (() => boolean) | undefined {
+	if (!authorized) return undefined;
+	return () => {
+		try {
+			return authorized();
+		} catch (error) {
+			if (error instanceof RpcClosedError) return false;
+			throw error;
+		}
+	};
+}
+
 /**
  * Main's auth state of every provider it reports (bundled ones, stored ones, and those asked
  * about here), fetched in one blocking call on first use and kept until it may have changed:
@@ -311,6 +324,25 @@ class RemoteKeys implements KeysApi {
 		options?: AuthApiKeyOptions,
 	): Promise<ResolvedApiKey | undefined> {
 		return this.#remote.call("keys.getWithCredential", provider, sessionId, options);
+	}
+	async prepareAuthorization(
+		provider: string,
+		sessionId?: string,
+		options?: AuthApiKeyOptions,
+		preparationDeadline?: number,
+	): Promise<(() => boolean) | undefined> {
+		return remoteAuthorization(
+			await this.#remote.call("keys.prepareAuthorization", provider, sessionId, options, preparationDeadline),
+		);
+	}
+	prepareKeylessAuthorization(
+		provider: string,
+		sessionId?: string,
+		preparationDeadline?: number,
+	): (() => boolean) | undefined {
+		return remoteAuthorization(
+			this.#remote.callSync("keys.prepareKeylessAuthorization", provider, sessionId, preparationDeadline),
+		);
 	}
 	peek(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
 		return this.#remote.call("keys.peek", provider, options);

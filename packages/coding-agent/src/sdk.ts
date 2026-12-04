@@ -1902,6 +1902,8 @@ export interface AutoLearnCaptureRunnerOptions {
 	/** The cache key the primary loop sends for `model`; falls back to the source agent's key, then its session id. */
 	primaryPromptCacheKey?: (model: Model) => string | undefined;
 	onPayload?: SimpleStreamOptions["onPayload"];
+	onRequestSnapshot?: SimpleStreamOptions["onRequestSnapshot"];
+	onRequestFinished?: SimpleStreamOptions["onRequestFinished"];
 	onResponse?: SimpleStreamOptions["onResponse"];
 	createSessionId?: () => string;
 }
@@ -1990,6 +1992,8 @@ export function createAutoLearnCaptureRunner(
 			providerSessionState: captureProviderSessionState,
 			getApiKey: requestModel => options.sourceAgent.getApiKey?.(requestModel),
 			onPayload: options.onPayload,
+			onRequestSnapshot: options.onRequestSnapshot,
+			onRequestFinished: options.onRequestFinished,
 			onResponse: options.onResponse,
 		});
 		captureAgent.setMetadataResolver(provider => options.sourceAgent.metadataForProvider(provider));
@@ -5066,12 +5070,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			reminderState = dateCwdReminder.snapshot(transformed.messages);
 			return reminded;
 		};
-		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
-			return await extensionRunner.emitBeforeProviderRequest(payload, "agent", model, signal);
+		const onPayload: SimpleStreamOptions["onPayload"] = async (payload, model, signal, metadata) => {
+			return await extensionRunner.emitBeforeProviderRequest(payload, "agent", model, signal, metadata);
 		};
-		const cacheWarmOnPayload: SimpleStreamOptions["onPayload"] = async (payload, model, signal) => {
-			return await extensionRunner.emitBeforeProviderRequest(payload, "cache-warm", model, signal);
+		const cacheWarmOnPayload: SimpleStreamOptions["onPayload"] = async (payload, model, signal, metadata) => {
+			return await extensionRunner.emitBeforeProviderRequest(payload, "cache-warm", model, signal, metadata);
 		};
+		// Deferred extensions join this runner after construction; resolve handlers at dispatch.
+		const onRequestSnapshot: SimpleStreamOptions["onRequestSnapshot"] = (snapshot, model, signal) =>
+			extensionRunner.emitProviderRequestSnapshot(snapshot, model, signal);
+		const onRequestFinished: SimpleStreamOptions["onRequestFinished"] = (finished, model) =>
+			extensionRunner.emitProviderRequestFinished(finished, model);
 		const onResponse: SimpleStreamOptions["onResponse"] = async (response, model, signal) => {
 			await extensionRunner.emitAfterProviderResponse(response, model, signal);
 		};
@@ -5228,6 +5237,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			cwdResolver: () => sessionManager.getCwd(),
 			convertToLlm: convertToLlmFinal,
 			onPayload,
+			onRequestSnapshot,
+			onRequestFinished,
 			onResponse,
 			sessionId: providerSessionId,
 			promptCacheKey: providerPromptCacheKey,
@@ -5328,8 +5339,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					promptCacheKey: streamOptions?.promptCacheKey ?? session?.getPromptCacheKeyForModel(streamModel),
 					forceReasoningOff: externalThinking || streamOptions?.forceReasoningOff,
 					omitDemotedReasoning: session?.omitsDemotedReasoning(streamModel) || streamOptions?.omitDemotedReasoning,
-					onPayload: async (payload, payloadModel, signal) => {
-						const replaced = await (streamOptions?.onPayload ?? onPayload)(payload, payloadModel, signal);
+					requestPurpose: streamOptions?.requestPurpose ?? "agent",
+					onRequestSnapshot: streamOptions?.onRequestSnapshot ?? onRequestSnapshot,
+					onRequestFinished: streamOptions?.onRequestFinished ?? onRequestFinished,
+					onPayload: async (payload, payloadModel, signal, metadata) => {
+						const replaced = await (streamOptions?.onPayload ?? onPayload)(payload, payloadModel, signal, metadata);
 						let effective = replaced === undefined ? payload : replaced;
 						if (wirePrefix && preservePrompt) {
 							effective = applyProviderPromptPrefix(effective, wirePrefix, streamModel.api);
@@ -5367,8 +5381,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// one-shot fallback-credit redemption.
 				session.startCacheWarming(streamModel, context, {
 					...merged,
-					cacheWarmOnPayload: async (payload, payloadModel, signal) => {
-						const replaced = await cacheWarmOnPayload(payload, payloadModel, signal);
+					cacheWarmOnPayload: async (payload, payloadModel, signal, metadata) => {
+						const replaced = await cacheWarmOnPayload(payload, payloadModel, signal, metadata);
 						const effective = replaced === undefined ? payload : replaced;
 						return wirePrefix ? applyProviderPromptPrefix(effective, wirePrefix, streamModel.api) : effective;
 					},
@@ -5743,6 +5757,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			transformProviderContext,
 			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
 			onPayload,
+			onRequestSnapshot,
+			onRequestFinished,
 			onResponse,
 			sideStreamFn: settingsAwareStreamFn,
 			advisorStreamFn: settingsAwareStreamFn,
@@ -6453,6 +6469,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					.map(name => session.getToolByName(name))
 					.filter((tool): tool is AgentTool => tool !== undefined),
 			onPayload,
+			onRequestSnapshot,
+			onRequestFinished,
 			onResponse,
 			createAgent: captureOptions => {
 				const captureModel = captureOptions.initialState?.model;

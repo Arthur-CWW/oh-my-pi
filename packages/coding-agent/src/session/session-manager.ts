@@ -135,6 +135,7 @@ import {
 	FileSessionStorage,
 	MemorySessionStorage,
 	type SessionStorage,
+	type SessionStorageIdentity,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
 } from "./session-storage";
@@ -855,6 +856,24 @@ export class SessionEntryIndex {
 	}
 }
 
+/** Native identity attested by an owned successful write or a distinct validated same-fd load. */
+export interface JournalPersistenceReceipt {
+	readonly stamp: string;
+}
+
+interface CommittedJournalState {
+	kind: "write" | "loaded";
+	receipt: JournalPersistenceReceipt;
+	sessionFile: string;
+	sessionId: string;
+	leafId: string | null;
+	entries: WeakRef<readonly SessionEntry[]>;
+	entryCount: number;
+	lastEntry?: WeakRef<SessionEntry>;
+	revision: number;
+	prefix: string;
+}
+
 export type ReadonlySessionManager = Pick<
 	SessionManager,
 	| "getCwd"
@@ -1100,6 +1119,9 @@ export class SessionManager {
 	#entriesReleased = false;
 	/** Serializes async disk work (flush/close/atomic rewrite). Appends are synchronous and bypass it. */
 	#diskTail: Promise<void> = Promise.resolve();
+	#journalCommitted: CommittedJournalState | undefined;
+	#journalCommitObservers = new Set<() => void | Promise<void>>();
+	#journalCommitNotificationQueued = false;
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
 	/** FIFO reservation for atomic batches and authoritative recovery. */
@@ -1632,12 +1654,18 @@ export class SessionManager {
 				? this.#moveOffSessionFile("open-elsewhere")
 				: sessionFile;
 		const body = this.#serializeBody();
-		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
+		let identity: SessionStorageIdentity | undefined;
+		const options = {
+			expectedSize: this.#expectedDiskSize, commitGuard,
+			onCommit: (committed: SessionStorageIdentity) => { identity = committed; },
+		};
 		try {
 			await (this.#storage.writeLinesAtomic
 				? this.#storage.writeLinesAtomic(target, body.lines, options)
 				: this.#storage.writeTextAtomic(target, body.lines.join(""), options));
 		} catch (error) {
+			// Matching recovery bytes repair size bookkeeping, not proof of our own publication.
+			identity = undefined;
 			const retryPath = await this.#recoverFromWriteConflict(error, recoveries);
 			if (retryPath) return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);
 			const recoveryErrors = [toError(error)];
@@ -1658,7 +1686,7 @@ export class SessionManager {
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
 		}
-		this.#recordFullRewrite(body.bytes);
+		this.#recordFullRewrite(body.bytes, body.stamp, target, identity);
 	}
 
 	#appendWriter(): SessionStorageWriter {
@@ -1676,12 +1704,106 @@ export class SessionManager {
 	#lineFor(entry: FileEntry): string {
 		return `${stringifyJson(prepareEntryForPersistence(entry, this.#blobs)) ?? "null"}\n`;
 	}
-	#recordDurableAppend(line: string): void {
-		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
+	/** The pending suffix may extend only the exact previously attested inherited journal. */
+	#journalAppendStamp(entry: SessionEntry): string | undefined {
+		const state = this.#journalCommitted;
+		if (!state || this.#diskFailure || this.#released || !this.#fileIsCurrent || this.#rewriteRequired ||
+			state.sessionFile !== this.#sessionFile || state.sessionId !== this.#sessionId ||
+			state.entries.deref() !== this.#entries || this.#entries.at(-1) !== entry ||
+			state.entryCount !== this.#entries.length - 1 || state.lastEntry?.deref() !== this.#entries.at(-2) ||
+			state.revision !== this.#bodyRevision ||
+			state.prefix !== this.#titleSlotLine() + this.#lineFor(this.#header)) return undefined;
+		return state.receipt.stamp;
 	}
 
-	#recordFullRewrite(bytes: number): void {
+	#recordDurableAppend(line: string, stamp: SessionBodyStamp, identity?: SessionStorageIdentity): void {
+		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
+		this.#recordJournalIdentity(stamp, identity);
+	}
+
+	#recordFullRewrite(bytes: number, stamp: SessionBodyStamp, target: string, identity?: SessionStorageIdentity): void {
 		this.#expectedDiskSize = bytes;
+		this.#recordJournalIdentity(stamp, identity, target);
+	}
+
+	#journalBodyStamp(): SessionBodyStamp {
+		return {
+			entries: this.#entries,
+			entryCount: this.#entries.length,
+			lastEntry: this.#entries.at(-1),
+			revision: this.#bodyRevision,
+			prefix: this.#titleSlotLine() + this.#lineFor(this.#header),
+		};
+	}
+
+	#journalBodyIsCurrent(stamp: SessionBodyStamp): boolean {
+		return stamp.entries === this.#entries &&
+			stamp.entryCount === this.#entries.length &&
+			stamp.lastEntry === this.#entries.at(-1) &&
+			stamp.revision === this.#bodyRevision &&
+			stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header);
+	}
+
+	#recordJournalIdentity(
+		body: SessionBodyStamp, identity?: SessionStorageIdentity, target = this.#sessionFile,
+		kind: CommittedJournalState["kind"] = "write",
+	): void {
+		this.#journalCommitted = undefined;
+		if (!(this.#storage instanceof FileSessionStorage) || !target || target !== this.#sessionFile) return;
+		// Identity belongs to an actual written fd or the unchanged fd parsed by the native loader.
+		// Never pair a later pathname stat or failed-publication readback with our current body.
+		if (identity && identity.size === this.#expectedDiskSize && this.#journalBodyIsCurrent(body)) {
+			this.#journalCommitted = {
+				kind,
+				receipt: Object.freeze({ stamp: identity.stamp }),
+				sessionFile: target, sessionId: this.#sessionId, leafId: this.#index.leafId(),
+				entries: new WeakRef(body.entries), entryCount: body.entryCount,
+				...(body.lastEntry ? { lastEntry: new WeakRef(body.lastEntry) } : {}),
+				revision: body.revision, prefix: body.prefix,
+			};
+		}
+		// A trusted loaded baseline is not our own successful commit and must not announce one.
+		if (kind === "loaded") return;
+		if (this.#journalCommitNotificationQueued) return;
+		this.#journalCommitNotificationQueued = true;
+		queueMicrotask(() => {
+			this.#journalCommitNotificationQueued = false;
+			// Delivery does not own or await any writer/disk tail.
+			for (const listener of this.#journalCommitObservers) {
+				try {
+					const pending = listener();
+					if (pending) void Promise.resolve(pending).catch(error => {
+						logger.warn("Journal commit observer failed", { error: String(error) });
+					});
+				} catch (error) {
+					logger.warn("Journal commit observer failed", { error: String(error) });
+				}
+			}
+		});
+	}
+
+	#currentJournalReceipt(): JournalPersistenceReceipt | undefined {
+		const state = this.#journalCommitted;
+		if (!state || !this.#persist || this.#released || this.#diskFailure ||
+			!this.#fileIsCurrent || this.#rewriteRequired || this.#atomicEntryBatch ||
+			state.sessionFile !== this.#sessionFile || state.sessionId !== this.#sessionId ||
+			state.leafId !== this.#index.leafId() || state.entries.deref() !== this.#entries ||
+			state.entryCount !== this.#entries.length || state.lastEntry?.deref() !== this.#entries.at(-1) ||
+			state.revision !== this.#bodyRevision ||
+			state.prefix !== this.#titleSlotLine() + this.#lineFor(this.#header)) return undefined;
+		return state.receipt;
+	}
+
+	/** Read-only barrier: wait existing native disk work, never flush or rewrite the journal. */
+	async awaitJournalPersistence(): Promise<JournalPersistenceReceipt | undefined> {
+		await this.#diskTail;
+		return this.#currentJournalReceipt();
+	}
+
+	/** Notifications are outside the writer tail; listeners may await the read-only barrier. */
+	onJournalCommitted(listener: () => void | Promise<void>): () => void {
+		this.#journalCommitObservers.add(listener);
+		return () => { this.#journalCommitObservers.delete(listener); };
 	}
 
 	/**
@@ -1799,12 +1921,17 @@ export class SessionManager {
 		try {
 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
 			let body = this.#serializeBody();
+			let identity: SessionStorageIdentity | undefined;
 			this.#diskEpoch++;
 			this.#diskTail = Promise.resolve();
 			this.#closeWriterEventually();
 			for (let recoveries = 0; ; recoveries++) {
 				try {
-					const options = { expectedSize: this.#expectedDiskSize };
+					identity = undefined;
+					const options = {
+						expectedSize: this.#expectedDiskSize,
+						onCommit: (committed: SessionStorageIdentity) => { identity = committed; },
+					};
 					if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 					else this.#storage.writeTextSync(targetPath, body.lines.join(""), options);
 					break;
@@ -1830,11 +1957,12 @@ export class SessionManager {
 				// becomes durable state.
 				const generation = ++this.#deferredPublishGen;
 				const { bytes, stamp } = body;
-				this.#confirmDeferredPublish(targetPath, () => {
+				const publishedTarget = targetPath;
+				this.#confirmDeferredPublish(publishedTarget, () => {
 					// A newer deferred publish owns the durability record now;
 					// this body is no longer on the backend, so record nothing.
 					if (generation !== this.#deferredPublishGen) return;
-					this.#recordFullRewrite(bytes);
+					this.#recordFullRewrite(bytes, stamp, publishedTarget, identity);
 					const entries = this.#entries;
 					const bodyIsCurrent =
 						stamp.entries === entries &&
@@ -1863,7 +1991,7 @@ export class SessionManager {
 				});
 				return;
 			}
-			this.#recordFullRewrite(body.bytes);
+			this.#recordFullRewrite(body.bytes, body.stamp, targetPath, identity);
 			// Only mark the manager current when writing the active session path.
 			// Mid-move writes update the live relocation path; `#sessionFile` is
 			// still the pre-repoint source until moveTo repoints it.
@@ -1934,9 +2062,11 @@ export class SessionManager {
 				if (!sessionFile) return false;
 				if (this.#diskEpoch !== epoch) return false;
 				const body = this.#serializeBody();
+				let identity: SessionStorageIdentity | undefined;
 				const options = {
 					expectedSize: this.#expectedDiskSize,
 					commitGuard: () => !this.#released && this.#diskEpoch === epoch,
+					onCommit: (committed: SessionStorageIdentity) => { identity = committed; },
 				};
 				try {
 					await (this.#storage.writeLinesAtomic
@@ -1951,7 +2081,7 @@ export class SessionManager {
 					}
 					try {
 						if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
-							this.#recordFullRewrite(body.bytes);
+							this.#recordFullRewrite(body.bytes, body.stamp, sessionFile);
 						}
 					} catch {
 						// Preserve the publish error when durable state cannot be read back.
@@ -1961,14 +2091,14 @@ export class SessionManager {
 				if (this.#diskEpoch !== epoch) {
 					try {
 						if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
-							this.#recordFullRewrite(body.bytes);
+							this.#recordFullRewrite(body.bytes, body.stamp, sessionFile);
 						}
 					} catch {
 						// A superseding rewrite owns the durability record when its body cannot be read back.
 					}
 					return false;
 				}
-				this.#recordFullRewrite(body.bytes);
+				this.#recordFullRewrite(body.bytes, body.stamp, sessionFile, identity);
 			} while (this.#atomicRewriteDirty);
 			return true;
 		} finally {
@@ -2065,19 +2195,23 @@ export class SessionManager {
 		try {
 			const writer = this.#appendWriter();
 			const line = this.#lineFor(entry);
+			const stamp = this.#journalBodyStamp();
+			const expectedStamp = this.#journalAppendStamp(entry);
+			let identity: SessionStorageIdentity | undefined;
+			const onCommit = (committed: SessionStorageIdentity) => { identity = committed; };
 			if (writer.appendSync && !this.#storage.defersSyncPublish) {
-				writer.appendSync(line);
-				this.#recordDurableAppend(line);
+				writer.appendSync(line, onCommit, expectedStamp);
+				this.#recordDurableAppend(line, stamp, identity);
 			} else {
 				// A backend that only queues the publish (indexed) has no synchronous
 				// durability, so the durable size may advance only once it confirms
 				// the line: a lost publish must not leave the record describing bytes
 				// the store never accepted, or the next recovery rewrite hands the
 				// backend CAS an impossible `expectedSize`.
-				if (writer.appendSync) writer.appendSync(line);
-				const confirmed = writer.appendSync ? writer.flush() : writer.append(line);
+				if (writer.appendSync) writer.appendSync(line, onCommit, expectedStamp);
+				const confirmed = writer.appendSync ? writer.flush() : writer.append(line, onCommit, expectedStamp);
 				void confirmed
-					.then(() => this.#recordDurableAppend(line))
+					.then(() => this.#recordDurableAppend(line, stamp, identity))
 					.catch(err => {
 						this.#fileIsCurrent = false;
 						this.#rewriteRequired = true;
@@ -2091,7 +2225,7 @@ export class SessionManager {
 		}
 	}
 
-	async #persistTitleChangeEntry(entry: TitleChangeEntry, update: SessionTitleUpdate): Promise<void> {
+	async #persistTitleChangeEntry(entry: TitleChangeEntry, update: SessionTitleUpdate, expectedStamp: string | undefined): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#diskFailure) {
 			this.#fileIsCurrent = false;
@@ -2128,15 +2262,22 @@ export class SessionManager {
 
 		const epoch = this.#diskEpoch;
 		const line = this.#lineFor(entry);
+		const stamp = this.#journalBodyStamp();
 		await this.#scheduleDiskWork(
 			async () => {
 				if (this.#released) return;
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return;
 				try {
-					await this.#appendWriter().append(line);
-					this.#recordDurableAppend(line);
-					await this.#storage.updateSessionTitle(sessionFile, update);
+					let identity: SessionStorageIdentity | undefined;
+					const onCommit = (committed: SessionStorageIdentity) => { identity = committed; };
+					await this.#appendWriter().append(line, onCommit, expectedStamp);
+					// The suffix is committed, but title metadata is not yet published.
+					this.#recordDurableAppend(line, stamp);
+					const appendedStamp = identity?.stamp;
+					identity = undefined;
+					await this.#storage.updateSessionTitle(sessionFile, update, onCommit, appendedStamp);
+					this.#recordJournalIdentity(stamp, identity, sessionFile);
 					if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
 				} catch {
 					if (!(await this.#runFencedAtomicRewrite(epoch))) return;
@@ -2226,7 +2367,7 @@ export class SessionManager {
 		return this.#sessionFile;
 	}
 
-	#applyEntries(header: SessionHeader, entries: SessionEntry[]): void {
+	#applyEntries(header: SessionHeader, entries: SessionEntry[]): number {
 		this.#header = header;
 		this.#entries = entries;
 		this.#sessionId = header.id;
@@ -2234,8 +2375,12 @@ export class SessionManager {
 		this.#titleSource = header.titleSource;
 		this.#titleUpdatedAt = header.timestamp;
 		const repairedUsage = normalizeLoadedUsage(entries);
-		if (repairedUsage > 0) logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
+		if (repairedUsage > 0) {
+			this.#bodyRevision++;
+			logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
+		}
 		this.#index.rebuild(entries);
+		return repairedUsage;
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
@@ -2576,19 +2721,25 @@ export class SessionManager {
 			this.#fallbackRuntimeOnly = false;
 		}
 
-		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
+		const repairedUsage = this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
 		this.#expectedDiskSize = sourceSize;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		this.#hasTitleSlot = titleSlot !== undefined;
 		this.#fileIsCurrent = true;
-		this.#rewriteRequired = migrated || loaded.malformedRecords > 0;
+		this.#rewriteRequired = migrated || loaded.malformedRecords > 0 || repairedUsage > 0;
 		this.#loadedMalformedRecords = loaded.malformedRecords;
 		this.#forceFileCreation = true;
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
 
 		if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
+		// Only the validated final load may attest a baseline. Migration/sanitize divergence
+		// requires a genuine subsequent native write; loading never emits a commit notification.
+		this.#journalCommitted = undefined;
+		if (!this.#rewriteRequired && loaded.sourceIdentity) {
+			this.#recordJournalIdentity(this.#journalBodyStamp(), loaded.sourceIdentity, resolvedSessionFile, "loaded");
+		}
 	}
 
 	/**
@@ -3559,6 +3710,7 @@ export class SessionManager {
 		const title = SessionManager.#cleanTitle(name);
 		if (!title) return false;
 
+		const expectedStamp = this.#currentJournalReceipt()?.stamp;
 		const previousTitle = this.#sessionName;
 		const timestamp = nowIso();
 		this.#sessionName = title;
@@ -3580,7 +3732,7 @@ export class SessionManager {
 		this.#entries.push(entry);
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
-		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp }, expectedStamp);
 		// Keep the recent-sessions title index current so welcome-screen lookups
 		// never have to content-scan this session's file. Another client's session
 		// stays out: the picker lists indexed titles without reading the header.

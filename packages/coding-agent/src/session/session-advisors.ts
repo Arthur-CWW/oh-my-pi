@@ -518,6 +518,8 @@ export interface SessionAdvisorsHost {
 	/** Per-model WebSocket preference from the live transport settings (Codex and standard Responses). */
 	preferWebsockets(model: Model): boolean | undefined;
 	onPayload: SimpleStreamOptions["onPayload"] | undefined;
+	onRequestSnapshot: SimpleStreamOptions["onRequestSnapshot"] | undefined;
+	onRequestFinished: SimpleStreamOptions["onRequestFinished"] | undefined;
 	onResponse: SimpleStreamOptions["onResponse"] | undefined;
 	onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	isDisposed(): boolean;
@@ -1530,6 +1532,8 @@ export class SessionAdvisors {
 				// default converter drops custom roles and would discard their replay.
 				convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
 				onPayload: this.#host.onPayload,
+				onRequestSnapshot: this.#host.onRequestSnapshot,
+				onRequestFinished: this.#host.onRequestFinished,
 				onResponse: this.#host.onResponse,
 				onSseEvent: this.#host.onSseEvent,
 				// Built per advisor: the transform keeps per-conversation state (the

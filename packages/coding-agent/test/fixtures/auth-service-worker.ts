@@ -13,6 +13,9 @@ export interface AuthProbe {
 	key(provider: string, sessionId: string): Promise<string | undefined>;
 	keyError(provider: string, sessionId: string): Promise<{ missingApiKey: boolean; message: string }>;
 	accountId(provider: string, sessionId: string): Promise<string | undefined>;
+	prepareAuthorization(provider: string, sessionId: string): Promise<number | undefined>;
+	prepareKeylessAuthorization(provider: string, sessionId: string): Promise<number | undefined>;
+	authorized(handle: number): Promise<boolean>;
 	restrict(provider: string, sessionId: string, identityKeys: string[]): Promise<number>;
 	unrestrict(provider: string, sessionId: string, handle: number): Promise<void>;
 	sameStorage(storage: AuthStorage): Promise<boolean>;
@@ -48,6 +51,7 @@ function isTestGlobals(value: unknown): value is AuthTestGlobals {
 
 function buildProbe(storage: AuthStorage): AuthProbe {
 	const leases: SessionRestrictionLease[] = [];
+	const authorizations: Array<() => boolean> = [];
 	const seen: number[] = [];
 	let unwatch: (() => void) | undefined;
 	let firstRegistry: ModelRegistry | undefined;
@@ -65,6 +69,19 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 			}
 		},
 		accountId: async (provider, sessionId) => storage.oauth.identity(provider, sessionId)?.accountId,
+		prepareAuthorization: async (provider, sessionId) => {
+			const authorized = await storage.keys.prepareAuthorization(provider, sessionId);
+			return authorized ? authorizations.push(authorized) - 1 : undefined;
+		},
+		prepareKeylessAuthorization: async (provider, sessionId) => {
+			const authorized = storage.keys.prepareKeylessAuthorization(provider, sessionId);
+			return authorized ? authorizations.push(authorized) - 1 : undefined;
+		},
+		authorized: async handle => {
+			const authorized = authorizations[handle];
+			if (!authorized) throw new Error(`no authorization ${handle}`);
+			return authorized();
+		},
 		restrict: async (provider, sessionId, identityKeys) =>
 			leases.push(storage.sessions.restrict(provider, sessionId, identityKeys)) - 1,
 		unrestrict: async (provider, sessionId, handle) => {

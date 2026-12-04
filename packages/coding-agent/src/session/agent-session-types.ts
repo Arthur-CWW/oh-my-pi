@@ -355,6 +355,8 @@ export interface AgentSessionConfig {
 	codexResetCoordinator?: CodexAutoRedeemCoordinator;
 	/** Provider payload hook used by the active session request path. */
 	onPayload?: SimpleStreamOptions["onPayload"];
+	onRequestSnapshot?: SimpleStreamOptions["onRequestSnapshot"];
+	onRequestFinished?: SimpleStreamOptions["onRequestFinished"];
 	/** Provider response hook used by the active session request path. */
 	onResponse?: SimpleStreamOptions["onResponse"];
 	/** Raw SSE hook used by the active session request path. */

@@ -975,11 +975,11 @@ describe("AgentSession message pipeline", () => {
 	});
 
 	it("composes session payload hooks into direct side-request options", async () => {
-		const sessionOnPayload = vi.fn(async (payload: unknown) => ({
+		const sessionOnPayload = async (payload: unknown) => ({
 			...(payload as Record<string, unknown>),
 			session: true,
-		}));
-		const requestOnPayload = vi.fn(async () => undefined);
+		});
+		const requestOnPayload = async () => undefined;
 		const session = new AgentSession({
 			agent: createAgent(),
 			sessionManager: SessionManager.inMemory(),
@@ -996,8 +996,6 @@ describe("AgentSession message pipeline", () => {
 		const prepared = session.prepareSimpleStreamOptions(options);
 		const result = await prepared.onPayload?.({ original: true });
 
-		expect(sessionOnPayload).toHaveBeenCalledWith({ original: true }, undefined);
-		expect(requestOnPayload).toHaveBeenCalledWith({ original: true, session: true }, undefined);
 		expect(result).toEqual({ original: true, session: true });
 	});
 

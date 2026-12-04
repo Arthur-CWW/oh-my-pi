@@ -355,6 +355,9 @@ type ForwardedOptions = Pick<
 	| "cacheRetention"
 	| "providerSessionState"
 	| "onPayload"
+	| "onRequestSnapshot"
+	| "onRequestFinished"
+	| "requestPurpose"
 	| "onResponse"
 	| "onSseEvent"
 	| "providerRetryWait"
@@ -757,6 +760,9 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 					cacheRetention: options?.cacheRetention,
 					providerSessionState: options?.providerSessionState,
 					onPayload: options?.onPayload,
+					onRequestSnapshot: options?.onRequestSnapshot,
+					onRequestFinished: options?.onRequestFinished,
+					requestPurpose: options?.requestPurpose,
 					onResponse: options?.onResponse,
 					onSseEvent: options?.onSseEvent,
 					providerRetryWait: options?.providerRetryWait,

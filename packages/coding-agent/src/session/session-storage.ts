@@ -63,6 +63,18 @@ export interface SessionStorageStat {
 	mtime: Date;
 }
 
+/** Identity of the descriptor actually read or successfully published by file storage. */
+export interface SessionStorageIdentity {
+	readonly stamp: string;
+	readonly size: number;
+}
+
+export function sessionStorageIdentity(stat: { dev: number; ino: number; size: number; mtimeMs: number }): SessionStorageIdentity {
+	return Object.freeze({ stamp: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`, size: stat.size });
+}
+
+export type SessionStorageCommitObserver = (identity: SessionStorageIdentity) => void;
+
 export interface SessionStorageWriter {
 	/**
 	 * Append one newline-terminated line.
@@ -75,7 +87,7 @@ export interface SessionStorageWriter {
 	 *
 	 * `line` MUST include the trailing newline.
 	 */
-	append(line: string): Promise<void>;
+	append(line: string, onCommit?: SessionStorageCommitObserver, expectedStamp?: string): Promise<void>;
 	/**
 	 * Synchronous append when the backend can apply the line before return.
 	 * File and memory implement this so {@link SessionManager} can latch the
@@ -83,7 +95,7 @@ export interface SessionStorageWriter {
 	 * flushSync/close/next append — the turn loop does not throw from append).
 	 * Indexed backends update the local index immediately and queue remote I/O.
 	 */
-	appendSync?(line: string): void;
+	appendSync?(line: string, onCommit?: SessionStorageCommitObserver, expectedStamp?: string): void;
 	/** Resolve once all queued appends complete. No fsync. */
 	flush(): Promise<void>;
 	/** Drain synchronously flushable queued work when the backend supports it. No fsync. */
@@ -98,6 +110,8 @@ export interface SessionStorageWriter {
 export interface SessionStorageWriteOptions {
 	/** Current UTF-8 byte length, or `null` when the target must not exist. */
 	expectedSize?: number | null;
+	/** Called inside the successful file-publication critical section, never on recovery readback. */
+	onCommit?: SessionStorageCommitObserver;
 }
 
 /**
@@ -193,7 +207,7 @@ export interface SessionStorage {
 	 * backends can store the semantic title fields and synthesize the slot when
 	 * reading.
 	 */
-	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
+	updateSessionTitle(path: string, update: SessionTitleUpdate, onCommit?: SessionStorageCommitObserver, expectedStamp?: string): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	listFilesSync(dir: string, pattern: string): string[];
 
@@ -463,7 +477,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		}
 	}
 
-	appendSync(line: string): void {
+	appendSync(line: string, onCommit?: SessionStorageCommitObserver, expectedStamp?: string): void {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		// Write in-body so software crash after the call still sees the entry.
@@ -473,21 +487,27 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		// The publish lock serializes the append against a concurrent rewrite's
 		// check-then-rename, which would otherwise erase the appended turn.
 		try {
-			if (this.#publishLock) {
-				this.#publishLock(
-					() => this.#writeNow(line, this.#reopenIfReplaced()),
-					() => this.#holdsLivePath(),
-				);
-			} else {
-				this.#writeNow(line, fs.fstatSync(this.#fd).size);
-			}
+			let identity: SessionStorageIdentity | undefined;
+			const append = () => {
+				identity = undefined;
+				const originalSize = this.#publishLock ? this.#reopenIfReplaced() : fs.fstatSync(this.#fd).size;
+				const inherited = onCommit && expectedStamp !== undefined
+					? sessionStorageIdentity(fs.fstatSync(this.#fd)).stamp === expectedStamp
+					: false;
+				this.#writeNow(line, originalSize);
+				if (inherited) identity = sessionStorageIdentity(fs.fstatSync(this.#fd));
+			};
+			if (this.#publishLock) this.#publishLock(append, () => this.#holdsLivePath());
+			else append();
+			// The final append attempt captured this identity under the lock; never restat its path here.
+			if (identity) onCommit?.(identity);
 		} catch (err) {
 			throw this.#recordError(err);
 		}
 	}
 
-	async append(line: string): Promise<void> {
-		this.appendSync(line);
+	async append(line: string, onCommit?: SessionStorageCommitObserver, expectedStamp?: string): Promise<void> {
+		this.appendSync(line, onCommit, expectedStamp);
 	}
 
 	async flush(): Promise<void> {
@@ -1053,11 +1073,18 @@ export class FileSessionStorage implements SessionStorage {
 		try {
 			this.#withPublishLock(target, () => {
 				this.#assertExpectedSize(target, options?.expectedSize);
+				const receiptFd = options?.onCommit ? fs.openSync(tempPath, "r") : undefined;
 				try {
-					this.renameSync(tempPath, target);
-				} catch (err) {
-					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
+					let published = true;
+					try {
+						this.renameSync(tempPath, target);
+					} catch (err) {
+						if (!hasFsCode(err, "EPERM")) throw toError(err);
+						published = this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
+					}
+					if (published && receiptFd !== undefined) options?.onCommit?.(sessionStorageIdentity(fs.fstatSync(receiptFd)));
+				} finally {
+					if (receiptFd !== undefined) fs.closeSync(receiptFd);
 				}
 			});
 		} catch (err) {
@@ -1066,23 +1093,28 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
-		const fd = fs.openSync(fpath, "r+");
-		try {
-			const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
-			let offset = 0;
-			while (offset < buf.length) {
-				const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
-				if (written === 0) {
-					throw new Error("Short write");
+	async updateSessionTitle(fpath: string, update: SessionTitleUpdate, onCommit?: SessionStorageCommitObserver, expectedStamp?: string): Promise<void> {
+		const target = sessionPublishTarget(fpath);
+		this.#withPublishLock(target, () => {
+			const fd = fs.openSync(target, "r+");
+			try {
+				const inherited = onCommit && expectedStamp !== undefined
+					? sessionStorageIdentity(fs.fstatSync(fd)).stamp === expectedStamp
+					: false;
+				const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
+				let offset = 0;
+				while (offset < buf.length) {
+					const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
+					if (written === 0) throw new Error("Short write");
+					offset += written;
 				}
-				offset += written;
+				if (inherited) onCommit?.(sessionStorageIdentity(fs.fstatSync(fd)));
+			} catch (err) {
+				throw toError(err);
+			} finally {
+				fs.closeSync(fd);
 			}
-		} catch (err) {
-			throw toError(err);
-		} finally {
-			fs.closeSync(fd);
-		}
+		});
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -1191,12 +1223,18 @@ export class FileSessionStorage implements SessionStorage {
 			// interleave, and appenders re-open a replaced path before writing.
 			this.#withPublishLock(target, () => {
 				this.#assertExpectedSize(target, options?.expectedSize);
+				const receiptFd = options?.onCommit ? fs.openSync(tempPath, "r") : undefined;
 				try {
-					this.renameSync(tempPath, target);
-					return;
-				} catch (err) {
-					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
+					let published = true;
+					try {
+						this.renameSync(tempPath, target);
+					} catch (err) {
+						if (!hasFsCode(err, "EPERM")) throw toError(err);
+						published = this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
+					}
+					if (published && receiptFd !== undefined) options?.onCommit?.(sessionStorageIdentity(fs.fstatSync(receiptFd)));
+				} finally {
+					if (receiptFd !== undefined) fs.closeSync(receiptFd);
 				}
 			});
 		} catch (err) {
@@ -1233,7 +1271,7 @@ export class FileSessionStorage implements SessionStorage {
 		targetPath: string,
 		renameError: unknown,
 		commitGuard?: () => boolean,
-	): void {
+	): boolean {
 		const dir = path.resolve(targetPath, "..");
 		const backupPath = path.join(dir, `${path.basename(targetPath)}.${Snowflake.next()}.bak`);
 		try {
@@ -1242,10 +1280,10 @@ export class FileSessionStorage implements SessionStorage {
 			if (isEnoent(moveAsideError)) {
 				if (commitGuard && !commitGuard()) {
 					this.#discardTemp(tempPath, targetPath);
-					return;
+					return false;
 				}
 				this.renameSync(tempPath, targetPath);
-				return;
+				return true;
 			}
 			throw toError(renameError);
 		}
@@ -1264,7 +1302,7 @@ export class FileSessionStorage implements SessionStorage {
 				});
 			}
 			this.#discardTemp(tempPath, targetPath);
-			return;
+			return false;
 		}
 		try {
 			this.renameSync(tempPath, targetPath);
@@ -1293,6 +1331,7 @@ export class FileSessionStorage implements SessionStorage {
 				});
 			}
 		}
+		return true;
 	}
 
 	async rename(path: string, nextPath: string): Promise<void> {
@@ -1470,6 +1509,14 @@ export class FileSessionStorage implements SessionStorage {
 			}
 		}
 	}
+}
+
+/** Capture before instance or prototype overrides can change the reader's semantics. */
+const nativeFileSessionStorageReadText = FileSessionStorage.prototype.readText;
+
+/** Only an unmodified native reader can attest bytes from the loader's held descriptor. */
+export function hasNativeFileSessionReader(storage: SessionStorage): storage is FileSessionStorage {
+	return storage instanceof FileSessionStorage && storage.readText === nativeFileSessionStorageReadText;
 }
 
 function matchesPattern(name: string, pattern: string): boolean {

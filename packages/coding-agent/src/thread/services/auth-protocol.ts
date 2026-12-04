@@ -179,6 +179,15 @@ export type AuthStorageProtocol = {
 		[provider: string, sessionId?: string, options?: AuthApiKeyOptions],
 		ResolvedApiKey | undefined
 	>;
+	/** Preparation runs against the main-owned pool; returned predicates use synchronous RPC. */
+	"keys.prepareAuthorization": RpcMethod<
+		[provider: string, sessionId?: string, options?: AuthApiKeyOptions, preparationDeadline?: number],
+		(() => boolean) | undefined
+	>;
+	"keys.prepareKeylessAuthorization": RpcMethod<
+		[provider: string, sessionId?: string, preparationDeadline?: number],
+		(() => boolean) | undefined
+	>;
 	"keys.peek": RpcMethod<[provider: string, options?: AuthPeekOptions], string | undefined>;
 	/** `keys.source` with another than the default `env` mode (the availability table holds the default). */
 	"keys.source": RpcMethod<[provider: string, options?: AuthSourceOptions], AuthSource | undefined>;

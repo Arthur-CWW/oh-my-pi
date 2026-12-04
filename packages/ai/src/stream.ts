@@ -868,11 +868,74 @@ function withResolvedModelHeaders<TApi extends Api>(
 	return outer;
 }
 
+/** Pair request activity with one logical terminal, outside credential/provider retries. */
+function withRequestFinished<O extends Pick<StreamOptions, "onPayload" | "onRequestSnapshot" | "onRequestFinished" | "requestPurpose" | "signal">>(
+	model: Model<Api>, options: O, run: (options: O) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	const notify = options.onRequestFinished;
+	if (!notify) return run(options);
+	const outer = new AssistantMessageEventStream();
+	let preparationId: string | undefined;
+	let requestId: string | undefined;
+	const onPayload: SimpleStreamOptions["onPayload"] = (payload, requestModel, signal, metadata) => {
+		preparationId = metadata?.preparationId;
+		return options.onPayload?.(payload, requestModel, signal, metadata);
+	};
+	const onRequestSnapshot: SimpleStreamOptions["onRequestSnapshot"] = (snapshot, requestModel, signal) => {
+		preparationId = snapshot.preparationId;
+		requestId = snapshot.requestId;
+		return options.onRequestSnapshot?.(snapshot, requestModel, signal);
+	};
+	const tracked: O = {
+		...options,
+		onRequestFinished: undefined,
+		onPayload,
+		onRequestSnapshot: options.onRequestSnapshot ? onRequestSnapshot : undefined,
+	};
+	void (async () => {
+		let message: AssistantMessage | undefined;
+		let failure: unknown;
+		try {
+			const inner = run(tracked);
+			for await (const event of inner) {
+				if (event.type === "done") message = event.message;
+				else if (event.type === "error") message = event.error;
+				else outer.push(event);
+			}
+			message ??= await inner.result();
+		} catch (error) {
+			failure = error;
+		}
+		try {
+			await notify(Object.freeze({
+				purpose: options.requestPurpose ?? "agent",
+				preparationId: message?.requestPreparationId ?? preparationId,
+				requestId: message?.requestSnapshotId ?? requestId,
+				stopReason: message?.stopReason ?? (options.signal?.aborted ? "aborted" : "error"),
+				...(message ? { usage: Object.freeze({ ...message.usage, cost: Object.freeze({ ...message.usage.cost }) }) } : {}),
+			}), model, options.signal);
+		} catch (error) {
+			failure ??= error;
+		}
+		if (failure !== undefined) outer.fail(failure);
+		else if (message) {
+			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				outer.push({ type: "error", reason: message.stopReason, error: message });
+			} else {
+				outer.push({ type: "done", reason: message.stopReason, message });
+			}
+			outer.end();
+		} else outer.fail(new Error("Provider stream ended without a terminal message"));
+	})();
+	return outer;
+}
+
 export function stream<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
+	if (options?.onRequestFinished) return withRequestFinished(model, options, tracked => stream(model, context, tracked));
 	if (model.resolveHeaders) {
 		return withResolvedModelHeaders(model, options?.signal, resolvedModel => stream(resolvedModel, context, options));
 	}
@@ -1240,7 +1303,17 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	const sessionOptions = withInferenceSessionId(options);
+	if (options?.onRequestFinished) return withRequestFinished(model, options, tracked => streamSimple(model, context, tracked));
+	let sessionOptions = withInferenceSessionId(options);
+	if (sessionOptions.onPayload) {
+		const onPayload = sessionOptions.onPayload;
+		const thinkingLevel = sessionOptions.reasoning;
+		sessionOptions = {
+			...sessionOptions,
+			onPayload: (payload, payloadModel, signal, metadata) =>
+				onPayload(payload, payloadModel, signal, { ...metadata, thinkingLevel }),
+		};
+	}
 	// Requests without an effort keep unknown thinking controls off the wire.
 	const effortRequested =
 		sessionOptions.reasoning !== undefined && !sessionOptions.disableReasoning && !sessionOptions.forceReasoningOff;
@@ -1901,6 +1974,9 @@ function mapOptionsForApi<TApi extends Api>(
 		maxInFlightRequests: options?.maxInFlightRequests,
 		beforeDispatch: options?.beforeDispatch,
 		onPayload: options?.onPayload,
+		onRequestSnapshot: options?.onRequestSnapshot,
+		requestPurpose: options?.requestPurpose,
+		onRequestFinished: options?.onRequestFinished,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,
 		execHandlers: options?.execHandlers,

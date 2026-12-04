@@ -4127,8 +4127,8 @@ export class SessionMaintenance {
 							this.#host.buildLiveProviderContext(summarized, retained, signal, model),
 						isUserAuthored: isUserAuthoredMessage,
 						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
-							? (payload, model, signal) =>
-									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
+							? (payload, model, signal, metadata) =>
+									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, "agent", model, signal, metadata)
 							: undefined,
 						telemetry,
 						// Honor the user's /model thinking selection (incl. `off`) on

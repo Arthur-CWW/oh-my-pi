@@ -490,6 +490,50 @@ export type OpenAIResponseInclude =
 	| "reasoning.encrypted_content"
 	| "message.output_text.logprobs";
 
+/** Non-secret effective authentication for one actual provider request attempt. */
+export interface RequestAuthIdentity {
+	/** Lowercase SHA-256 hex of the effective bearer/key, never the bearer itself. */
+	keyFingerprint: string;
+	kind: "oauth" | "key";
+	credentialId?: number;
+	accountId?: string;
+	orgId?: string;
+	projectId?: string;
+}
+
+/** Local-only request hook metadata; never part of the provider payload or history. */
+export interface ProviderRequestMetadata {
+	authIdentity?: RequestAuthIdentity;
+	/** Correlates preparation with dispatches, including retries of a frozen prepared body. */
+	preparationId?: string;
+	/** Actual in-memory provider context used to prepare this request; local-only, never a journal lookup. */
+	inputContext?: Context;
+	/** Actual per-request streamSimple reasoning input, not a later configured/UI getter. */
+	thinkingLevel?: string;
+}
+
+/** Immutable, local-only proof of the exact Anthropic dispatch. Never persisted as a payload. */
+export interface ProviderRequestSnapshot {
+	readonly body: string;
+	/** Exact physical body proof; body above is these bytes decoded as UTF-8 after optional gzip. */
+	readonly transport: Readonly<{ contentEncoding: "identity" | "gzip"; bodySha256: string; bodyBytes: number }>;
+	readonly preparationId: string;
+	readonly authIdentity?: Readonly<RequestAuthIdentity>;
+	readonly requestId: string;
+	/** Shared dispatch-observation epoch in Unix milliseconds; sampled exactly once per attempt. */
+	readonly observedAt: number;
+	readonly purpose: "agent" | "cache-warm";
+}
+
+/** Local logical-stream completion, after provider and credential retries. Not a transcript event. */
+export interface ProviderRequestFinished {
+	readonly purpose: ProviderRequestSnapshot["purpose"];
+	readonly preparationId?: string;
+	readonly requestId?: string;
+	readonly stopReason: StopReason;
+	readonly usage?: Readonly<AssistantMessage["usage"]>;
+}
+
 export interface StreamOptions {
 	temperature?: number;
 	topP?: number;
@@ -684,9 +728,25 @@ export interface StreamOptions {
 		payload: unknown,
 		model?: Model<Api>,
 		signal?: AbortSignal,
+		metadata?: ProviderRequestMetadata,
 	) => unknown | undefined | Promise<unknown | undefined>;
 	/** Payload hook used instead of onPayload for invisible prompt-cache refreshes. */
 	cacheWarmOnPayload?: StreamOptions["onPayload"];
+	/** Required at SDK boundaries; direct provider callers default to agent. Never sent on wire. */
+	requestPurpose?: ProviderRequestSnapshot["purpose"];
+	/** Awaited after serialization and effective header construction, immediately before fetch.
+	 * Throwing prevents dispatch. The immutable snapshot cannot replace body or headers. */
+	onRequestSnapshot?: (
+		snapshot: ProviderRequestSnapshot,
+		model?: Model<Api>,
+		signal?: AbortSignal,
+	) => void | Promise<void>;
+	/** Always runs at logical stream termination, including abort/error before HTTP dispatch. */
+	onRequestFinished?: (
+		finished: ProviderRequestFinished,
+		model?: Model<Api>,
+		signal?: AbortSignal,
+	) => void | Promise<void>;
 	/**
 	 * Optional callback for provider response metadata after headers are received.
 	 * Standard Responses WS reports each physical handshake once with
@@ -1373,6 +1433,12 @@ export interface ContextSnapshot {
 
 export interface AssistantMessage {
 	role: "assistant";
+	/** Local ID of the successful final-wire attempt; absent for invisible cache warming. */
+	requestSnapshotId?: string;
+	/** Exact observedAt of requestSnapshotId; only a successfully completed real request stamps it. */
+	requestSnapshotAt?: number;
+	/** Preparation owner for exact terminal cleanup, including failed/aborted real requests. */
+	requestPreparationId?: string;
 	content: (
 		| TextContent
 		| ThinkingContent

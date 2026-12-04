@@ -20,6 +20,7 @@ export * from "./provider-session-state";
 export type * from "./providers/anthropic";
 export type * from "./providers/anthropic-headers";
 export type * from "./providers/anthropic-http-options";
+export { finalizeAnthropicRequestBody } from "./providers/anthropic";
 export * from "./providers/anthropic-identity";
 export * from "./providers/anthropic-state";
 export type * from "./providers/anthropic-client";

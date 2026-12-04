@@ -51,6 +51,8 @@ export interface SessionProviderBoundaryHost {
 	transformContext(messages: AgentMessage[], signal?: AbortSignal): AgentMessage[] | Promise<AgentMessage[]>;
 	convertToLlm(messages: AgentMessage[]): Message[] | Promise<Message[]>;
 	onPayload: SimpleStreamOptions["onPayload"] | undefined;
+	onRequestSnapshot: SimpleStreamOptions["onRequestSnapshot"] | undefined;
+	onRequestFinished: SimpleStreamOptions["onRequestFinished"] | undefined;
 	onResponse: SimpleStreamOptions["onResponse"] | undefined;
 	onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	/** Current secret obfuscator; swapped when `secrets.enabled` turns on mid-session. */
@@ -258,19 +260,43 @@ export class SessionProviderBoundary {
 			preparedOptions.metadata = sessionMetadata;
 		}
 
+		const sessionOnRequestFinished = this.#host.onRequestFinished;
+		if (sessionOnRequestFinished) {
+			const requestOnRequestFinished = options.onRequestFinished;
+			preparedOptions.onRequestFinished = async (finished, model, signal) => {
+				try {
+					await sessionOnRequestFinished(finished, model, signal ?? options.signal);
+				} finally {
+					if (requestOnRequestFinished && requestOnRequestFinished !== sessionOnRequestFinished) {
+						await requestOnRequestFinished(finished, model, signal ?? options.signal);
+					}
+				}
+			};
+		}
+
+		preparedOptions.requestPurpose = options.requestPurpose ?? "agent";
+		const sessionOnRequestSnapshot = this.#host.onRequestSnapshot;
+		if (sessionOnRequestSnapshot) {
+			const requestOnRequestSnapshot = options.onRequestSnapshot;
+			preparedOptions.onRequestSnapshot = async (snapshot, model, signal) => {
+				await sessionOnRequestSnapshot(snapshot, model, signal ?? options.signal);
+				(signal ?? options.signal)?.throwIfAborted();
+				if (requestOnRequestSnapshot && requestOnRequestSnapshot !== sessionOnRequestSnapshot) {
+					await requestOnRequestSnapshot(snapshot, model, signal ?? options.signal);
+				}
+			};
+		}
+
 		if (sessionOnPayload) {
 			const requestOnPayload = options.onPayload;
-			preparedOptions.onPayload = async (payload, model) => {
-				const sessionPayload = options.signal
-					? await sessionOnPayload(payload, model, options.signal)
-					: await sessionOnPayload(payload, model);
-				options.signal?.throwIfAborted();
+			preparedOptions.onPayload = async (payload, model, signal, metadata) => {
+				const requestSignal = signal ?? options.signal;
+				const sessionPayload = await sessionOnPayload(payload, model, requestSignal, metadata);
+				requestSignal?.throwIfAborted();
 				const sessionResolvedPayload = sessionPayload ?? payload;
 				if (!requestOnPayload) return sessionResolvedPayload;
-				const requestPayload = options.signal
-					? await requestOnPayload(sessionResolvedPayload, model, options.signal)
-					: await requestOnPayload(sessionResolvedPayload, model);
-				options.signal?.throwIfAborted();
+				const requestPayload = await requestOnPayload(sessionResolvedPayload, model, requestSignal, metadata);
+				requestSignal?.throwIfAborted();
 				return requestPayload ?? sessionResolvedPayload;
 			};
 		}

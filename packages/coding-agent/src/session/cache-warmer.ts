@@ -1047,11 +1047,12 @@ export class CacheWarmer {
 		const onPayload = run.options.cacheWarmOnPayload ?? run.options.onPayload;
 		const replayOptions: SimpleStreamOptions = {
 			...run.options,
+			requestPurpose: "cache-warm",
 			maxTokens: 1,
 			signal: AbortSignal.any([run.controller.signal, cutoff.signal]),
-			onPayload: (payload, model, signal) => {
+			onPayload: (payload, model, signal, metadata) => {
 				run.refreshSentAt = Date.now();
-				return onPayload?.(payload, model, signal);
+				return onPayload?.(payload, model, signal, metadata);
 			},
 		};
 		if (run.model.api === "bedrock-converse-stream" && run.model.thinking?.mode === "anthropic-adaptive") {
