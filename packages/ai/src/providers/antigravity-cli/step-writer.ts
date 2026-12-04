@@ -91,14 +91,14 @@ export class StepWriter {
 		this.#stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: this.output });
 	}
 
-	/** Record unpriced estimates for context accounting when ACP has not reported usage. */
-	estimateUsage(contextTokens: number, outputTokens: number): void {
+	/**
+	 * Record context occupancy for a step that parks at a tool call. Its tokens stay
+	 * unbilled: the ACP prompt's final ledger ({@link usage}) covers every tool step,
+	 * so per-step input/output here would count them again in session totals.
+	 */
+	estimateContext(contextTokens: number): void {
 		if (this.done) return;
-		const usage = this.output.usage;
-		usage.contextTokens = contextTokens;
-		usage.input = Math.max(0, contextTokens - outputTokens);
-		usage.output = outputTokens;
-		usage.totalTokens = usage.input + outputTokens;
+		this.output.usage.contextTokens = contextTokens;
 	}
 
 	/** Record and price the completed ACP prompt ledger, which covers all tool steps. */

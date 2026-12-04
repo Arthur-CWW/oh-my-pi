@@ -13,7 +13,12 @@ import * as AIError from "../error";
 import type { AntigravityCliErrorPayload, Context, Model, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
-import { agyCredentialKey, agyCredentialVersion, stageAgyCredentials } from "./antigravity-cli/credentials";
+import {
+	agyCredentialKey,
+	agyCredentialVersion,
+	parseAgyApiKey,
+	stageAgyCredentials,
+} from "./antigravity-cli/credentials";
 import { AgyHost } from "./antigravity-cli/host";
 import { AgyCheckpointBudgetError } from "./antigravity-cli/reconcile";
 import { StepWriter } from "./antigravity-cli/step-writer";
@@ -118,6 +123,7 @@ async function runStep(
 		reasoning: options.reasoning,
 		signal: options.signal,
 		credentialVersion: agyCredentialVersion(options.apiKey),
+		credentialExpiresAt: parseAgyApiKey(options.apiKey).expires,
 	};
 	const sessions = options.providerSessionState;
 	const key = `antigravity-acp:${account}:${options.sessionId ?? "default"}`;

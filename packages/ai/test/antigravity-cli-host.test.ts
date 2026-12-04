@@ -99,6 +99,8 @@ class FakeAgy implements AgyTransport {
 	cancelMode: "ack" | "hold" | "reject" = "ack";
 	autoSteer = true;
 	failLoad = false;
+	/** Native context size reported while a conversation loads. */
+	loadUsage: number | undefined;
 	configureGate: Promise<void> | undefined;
 	currentId = "";
 	#pending = new Set<FakePrompt>();
@@ -140,6 +142,7 @@ class FakeAgy implements AgyTransport {
 				this.currentId = params.sessionId;
 				this.loads.push(params.sessionId);
 				this.text("replayed text must not leak");
+				if (this.loadUsage !== undefined) this.usage(this.loadUsage);
 				return { configOptions };
 			},
 			closeSession: async () => ({}),
@@ -178,6 +181,12 @@ class FakeAgy implements AgyTransport {
 		this.options.onUpdate({
 			sessionId: this.currentId,
 			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+		});
+	}
+	usage(used: number): void {
+		this.options.onUpdate({
+			sessionId: this.currentId,
+			update: { sessionUpdate: "usage_update", used, size: 1_000_000 },
 		});
 	}
 	thought(text: string): void {
@@ -265,10 +274,10 @@ function result(message: AssistantMessage, text = "actual file body"): ToolResul
 	};
 }
 
-async function parked(options: AgyHostOptions = {}) {
+async function parked(options: AgyHostOptions = {}, stepOptions: Omit<AgyStepOptions, "signal"> = {}) {
 	const state = await fixture(options);
 	const messages = [user("read a.txt")];
-	const first = step(state.host, messages);
+	const first = step(state.host, messages, {}, undefined, stepOptions);
 	const fake = await state.started.next();
 	const prompt = await fake.prompts.next();
 	fake.text("Reading now.");
@@ -724,6 +733,58 @@ describe("AgyHost stateful steps", () => {
 		await next.done;
 	});
 
+	it("defers a mid-turn OAuth refresh to the turn boundary while the parked grant is unexpired", async () => {
+		const hour = Date.now() + 3_600_000;
+		const grant = { credentialVersion: "v1", credentialExpiresAt: hour };
+		const refreshed = { ...grant, credentialVersion: "v2", credentialExpiresAt: hour + 3_300_000 };
+		const state = await parked({}, grant);
+		const continued = [...state.messages, result(state.first.writer.output)];
+		const resumed = step(state.host, continued, {}, undefined, refreshed);
+		// The parked tool call is released on the same process: no cancel, restart or replay.
+		expect(await state.output).toEqual({ content: [{ type: "text", text: "actual file body" }], isError: false });
+		expect(state.instances).toHaveLength(1);
+		expect(state.fake.closed).toBe(false);
+		expect(state.fake.promptHistory).toHaveLength(1);
+		state.fake.text("Done within the turn.");
+		state.prompt.response.resolve({ stopReason: "end_turn" });
+		await resumed.done;
+		expect(resumed.writer.output.content).toEqual([{ type: "text", text: "Done within the turn." }]);
+		const id = state.host.conversationId;
+		if (!id) throw new Error("Completed turn lost its conversation");
+
+		// The next turn restarts agy on the refreshed grant and reloads the conversation.
+		const next = step(state.host, [...continued, resumed.writer.output, user("next")], {}, undefined, refreshed);
+		const restarted = await state.started.next();
+		const prompt = await restarted.prompts.next();
+		expect(state.fake.closed).toBe(true);
+		expect(restarted.loads).toEqual([id]);
+		expect(prompt.request.prompt).toEqual([{ type: "text", text: "next" }]);
+		restarted.text("Next turn.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await next.done;
+	});
+
+	it.each([
+		["the parked grant is about to expire", { credentialExpiresAt: Date.now() + 30_000 }],
+		["the parked grant expiry is unknown", { credentialExpiresAt: undefined }],
+	])("restarts a parked turn immediately for a rotated credential when %s", async (_, held) => {
+		const grant = { credentialVersion: "v1", ...held };
+		const state = await parked({}, grant);
+		const resumed = step(state.host, [...state.messages, result(state.first.writer.output)], {}, undefined, {
+			...grant,
+			credentialVersion: "v2",
+			credentialExpiresAt: Date.now() + 3_600_000,
+		});
+		await state.fake.cancellations.next();
+		const restarted = await state.started.next();
+		const prompt = await restarted.prompts.next();
+		expect(state.fake.closed).toBe(true);
+		expect(textOf(prompt.request.prompt)).toContain("actual file body");
+		restarted.text("Replayed.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await resumed.done;
+	});
+
 	it("keeps 45 parked steps on ACP, then recovers a rotated credential without a false checkpoint", async () => {
 		const state = await fixture();
 		const task = "Implement receipts without replacing the legacy source";
@@ -1116,7 +1177,7 @@ describe("AgyHost stateful steps", () => {
 		const snapshot = JSON.stringify(writer.output);
 		writer.text("late");
 		writer.thinking("late");
-		writer.estimateUsage(999, 5);
+		writer.estimateContext(999);
 		writer.usage(999, { inputTokens: 102, outputTokens: 10, totalTokens: 112 });
 		writer.fail({ stopReason: "error", message: "late failure", status: 500, id: 500 });
 		expect(JSON.stringify(writer.output)).toBe(snapshot);
@@ -1229,13 +1290,12 @@ describe("AgyHost quota retry notices", () => {
 		expect(fake.closed).toBe(false);
 	});
 
-	it("reports growing non-zero usage across silent toolUse steps and preserves real response.usage", async () => {
+	it("grows context across silent toolUse steps and bills the turn once from its response.usage", async () => {
 		const state = await parked();
 		const firstUsage = state.first.writer.output.usage;
-		expect(firstUsage.input).toBeGreaterThan(0);
-		expect(firstUsage.output).toBeGreaterThan(0);
-		expect(firstUsage.totalTokens).toBe(firstUsage.input + firstUsage.output);
-		expect(firstUsage.contextTokens).toBe(firstUsage.totalTokens);
+		expect(firstUsage.contextTokens).toBeGreaterThan(0);
+		// The ACP prompt's final ledger covers every tool step: parked steps bill nothing.
+		expect([firstUsage.input, firstUsage.output, firstUsage.totalTokens]).toEqual([0, 0, 0]);
 
 		const bigResult = "file-chunk ".repeat(4_000);
 		const second = step(state.host, [...state.messages, result(state.first.writer.output, bigResult)]);
@@ -1244,10 +1304,8 @@ describe("AgyHost quota retry notices", () => {
 		const nextOutput = state.fake.call("read", { path: "b.txt" });
 		await second.done;
 		const secondUsage = second.writer.output.usage;
-		expect(secondUsage.input).toBeGreaterThan(firstUsage.input + 5_000);
-		expect(secondUsage.output).toBeGreaterThan(0);
-		expect(secondUsage.totalTokens).toBeGreaterThan(firstUsage.totalTokens + 5_000);
-		expect(secondUsage.contextTokens).toBe(secondUsage.totalTokens);
+		expect(secondUsage.contextTokens).toBeGreaterThan((firstUsage.contextTokens ?? 0) + 5_000);
+		expect([secondUsage.input, secondUsage.output, secondUsage.totalTokens]).toEqual([0, 0, 0]);
 
 		const third = step(state.host, [
 			...state.messages,
@@ -1267,6 +1325,69 @@ describe("AgyHost quota retry notices", () => {
 		expect(third.writer.output.usage.output).toBe(15);
 		expect(third.writer.output.usage.totalTokens).toBe(8_135);
 		expect(third.writer.output.usage.contextTokens).toBeGreaterThanOrEqual(secondUsage.contextTokens ?? 0);
+		// Session totals sum every assistant message: the turn counts exactly once.
+		const steps = [state.first, second, third].map(run => run.writer.output.usage);
+		expect(steps.reduce((sum, usage) => sum + usage.totalTokens, 0)).toBe(8_135);
+		expect(steps.reduce((sum, usage) => sum + usage.output, 0)).toBe(15);
+	});
+
+	it("keeps the native size reported while reloading the conversation on a restarted process", async () => {
+		const state = await fixture();
+		const first = step(state.host, [user("hello")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.usage(40_000);
+		fake.text("Hello.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		expect(first.writer.output.usage.contextTokens).toBe(40_000);
+		const id = state.host.conversationId;
+		if (!id) throw new Error("Completed turn lost its conversation");
+		const second = step(state.host, [user("hello"), first.writer.output, user("continue")], { tools: [] });
+		const restarted = await state.started.next();
+		restarted.loadUsage = 150_000;
+		const continuation = await restarted.prompts.next();
+		expect(restarted.loads).toEqual([id]);
+		restarted.text("Continued.");
+		continuation.response.resolve({ stopReason: "end_turn" });
+		await second.done;
+		expect(second.writer.output.usage.contextTokens).toBe(150_000);
+	});
+
+	it("keeps measuring the same native conversation across a reload that reports no size", async () => {
+		const state = await fixture();
+		const first = step(state.host, [user("hello")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.usage(90_000);
+		fake.text("Hello.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const second = step(state.host, [user("hello"), first.writer.output, user("continue")], { tools: [] });
+		const restarted = await state.started.next();
+		const continuation = await restarted.prompts.next();
+		restarted.text("Continued.");
+		continuation.response.resolve({ stopReason: "end_turn" });
+		await second.done;
+		// Not the small omp transcript estimate: agy's native conversation still holds ~90k.
+		expect(second.writer.output.usage.contextTokens).toBeGreaterThanOrEqual(90_000);
+	});
+
+	it("records a usage_update agy sends between turns", async () => {
+		const state = await fixture();
+		const first = step(state.host, [user("hello")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Hello.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		fake.usage(75_000);
+		const second = step(state.host, [user("hello"), first.writer.output, user("again")]);
+		const next = await fake.prompts.next();
+		fake.text("Again.");
+		next.response.resolve({ stopReason: "end_turn" });
+		await second.done;
+		expect(second.writer.output.usage.contextTokens).toBe(75_000);
 	});
 
 	it("advances Neon context estimates across silent tool steps but prices the final prompt ledger only once", async () => {
@@ -1284,7 +1405,7 @@ describe("AgyHost quota retry notices", () => {
 		const out1 = fake.call("read", { path: "a.txt" });
 		await first.done;
 		expect(first.writer.output.usage.contextTokens).toBe(50_000);
-		expect(first.writer.output.usage.totalTokens).toBe(50_000);
+		expect(first.writer.output.usage.totalTokens).toBe(0);
 		expect(first.writer.output.usage.cost.total).toBe(0);
 
 		const bigResult = "payload ".repeat(5_000);
@@ -1294,8 +1415,8 @@ describe("AgyHost quota retry notices", () => {
 		const out2 = fake.call("read", { path: "b.txt" });
 		await second.done;
 		expect(second.writer.output.usage.contextTokens).toBeGreaterThan(58_000);
-		expect(second.writer.output.usage.input).toBeGreaterThan(58_000);
-		expect(second.writer.output.usage.output).toBeGreaterThan(0);
+		expect(second.writer.output.usage.input).toBe(0);
+		expect(second.writer.output.usage.output).toBe(0);
 		expect(second.writer.output.usage.cost.total).toBe(0);
 
 		const third = neonStep([

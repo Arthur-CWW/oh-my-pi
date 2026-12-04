@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Keep a parked Antigravity CLI tool call alive across a proactive OAuth refresh. While the running agy process still holds the same account's grant with more than a minute left, the restart onto the refreshed grant waits for the next turn boundary instead of abandoning the turn.
+- Count Antigravity CLI tokens once per prompt in session totals. Steps that park at a tool call now record only context occupancy; the prompt's final usage ledger already covers every tool step.
+- Keep the Antigravity CLI context gauge on agy's reported conversation size when agy reports it while loading a conversation, between turns or while a turn cancels, and across a process restart that reloads the same conversation.
 - Keep the live Antigravity conversation, or fork its recorded turn end, when omp compacts the branch head or prunes earlier tool output, instead of a lossy 160 KB replay. Every retained message is proven against per-message digests (the full list in memory for live turns; at most the last 64, plus the message count, on persisted checkpoints); only in-place pruned tool results of retained calls and the rewritten head before a new summary may differ. Any other edit, insertion or removal still reseeds.
 - Shortened Antigravity checkpoint replays now tell the model to re-read skills and reference instructions whose earlier results were omitted.
 - Record Antigravity CLI turn-end checkpoints and fork rewinds on a worker thread; fingerprinting a long conversation's history no longer blocks the interactive UI for hundreds of milliseconds per turn.

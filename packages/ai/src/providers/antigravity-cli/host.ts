@@ -55,6 +55,8 @@ const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
 const HOLD_LIMIT_MS = 165_000;
 const CANCEL_TIMEOUT_MS = 5_000;
+/** A parked turn keeps its process for a refreshed grant only while the old grant has this long left. */
+const CREDENTIAL_DEFER_MARGIN_MS = 60_000;
 const MCP_TOOL_NAME = /\bmcp_ide-tools_(\S+)/;
 // agy streams its own retry attempts as a line of agent text; anchored so prose mentioning an API error stays text.
 const RETRY_NOTICE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
@@ -72,8 +74,13 @@ export interface AgyStepOptions {
 	sessionFile?: string;
 	reasoning?: string;
 	signal?: AbortSignal;
-	/** Non-secret credential revision; a changed revision restarts agy's native token cache. */
+	/**
+	 * Non-secret credential revision; a changed revision restarts agy's native token cache,
+	 * deferred to the turn boundary while a parked turn's process still holds an unexpired grant.
+	 */
 	credentialVersion?: string;
+	/** Expiry (epoch ms) of the grant behind `credentialVersion`. */
+	credentialExpiresAt?: number;
 }
 
 /** ACP operations required by the host; injectable without module or environment mutation. */
@@ -124,10 +131,17 @@ export interface AgyHostOptions {
 	schedule?: AgyScheduler;
 }
 
+/** Grant identity; a host serves one account, so a rotated version is the same account's refresh. */
+interface AgyProcessCredential {
+	readonly version?: string;
+	readonly expiresAt?: number;
+}
+
 interface AgyProcess extends AgyTransport {
 	token: object;
 	toolsKey: string;
-	credentialVersion?: string;
+	/** Grant the process was started with; see {@link AgyStepOptions.credentialVersion}. */
+	credential: AgyProcessCredential;
 	tools: ReadonlyMap<string, McpToolDefinition>;
 	cwd: string;
 	onClosed(): void;
@@ -187,7 +201,8 @@ export class AgyHost implements ProviderSessionState {
 	#step: ActiveStep | undefined;
 	#turn: Turn | undefined;
 	readonly #turns = new Set<Turn>();
-	#loading: object | undefined;
+	/** The conversation a `loadSession` is replaying; its replayed chunks are not turn output. */
+	#loading: { readonly id: string } | undefined;
 	#contextTokens = 0;
 	#contextTokensBase = 0;
 	#contextTokensFresh = false;
@@ -277,12 +292,27 @@ export class AgyHost implements ProviderSessionState {
 			const currentConversation = this.#conversation;
 			const toolsChanged = currentProcess?.toolsKey !== toolsKey;
 			const cwdChanged = currentProcess?.cwd !== cwd;
-			const credentialsChanged = currentProcess?.credentialVersion !== options.credentialVersion;
+			const parked = this.#pending !== undefined && this.#pending.state !== "detached";
+			const credential: AgyProcessCredential = {
+				version: options.credentialVersion,
+				expiresAt: options.credentialExpiresAt,
+			};
+			const held = currentProcess?.credential;
+			// A proactive OAuth refresh rotates the version mid-turn. Restarting would abandon the
+			// parked tool call, while agy still holds this account's unexpired grant: restart at the
+			// next turn boundary instead (the process keeps its old version until then).
+			const credentialsDeferred =
+				parked &&
+				held !== undefined &&
+				held.version !== credential.version &&
+				held.expiresAt !== undefined &&
+				held.expiresAt - Date.now() > CREDENTIAL_DEFER_MARGIN_MS;
+			const credentialsChanged = held?.version !== credential.version && !credentialsDeferred;
+			if (credentialsDeferred) logger.debug("Antigravity CLI deferring credential refresh to the turn boundary");
 			const systemChanged = currentConversation?.systemKey !== systemKey;
 			const modelChanged = currentConversation?.model !== model.id;
 			const parkedTurnMoves =
-				this.#pending !== undefined && this.#pending.state !== "detached" &&
-				(toolsChanged || cwdChanged || credentialsChanged || systemChanged || modelChanged);
+				parked && (toolsChanged || cwdChanged || credentialsChanged || systemChanged || modelChanged);
 			if (
 				plan.kind === "resume" &&
 				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending))
@@ -303,7 +333,7 @@ export class AgyHost implements ProviderSessionState {
 				await this.#setup(this.#abandonTurn());
 			}
 			if (!this.#process || toolsChanged || cwdChanged || credentialsChanged) {
-				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
+				await this.#startProcess(tools, toolsKey, cwd, step, credential);
 			}
 			let loadId: string | undefined;
 			if (plan.kind === "resume") {
@@ -329,7 +359,7 @@ export class AgyHost implements ProviderSessionState {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
-					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
+					await this.#startProcess(tools, toolsKey, cwd, step, credential);
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
@@ -450,7 +480,7 @@ export class AgyHost implements ProviderSessionState {
 		toolsKey: string,
 		cwd: string,
 		step: ActiveStep,
-		credentialVersion: string | undefined,
+		credential: AgyProcessCredential,
 	): Promise<void> {
 		const detached = this.#pending?.state === "detached" ? this.#pending : undefined;
 		const ledger = this.#ledger;
@@ -495,7 +525,7 @@ export class AgyHost implements ProviderSessionState {
 			close: () => transport.close(),
 			token,
 			toolsKey,
-			credentialVersion,
+			credential,
 			tools: new Map(tools.map(tool => [tool.name, tool])),
 			cwd,
 			onClosed: () => {
@@ -557,8 +587,11 @@ export class AgyHost implements ProviderSessionState {
 	async #loadConversation(id: string, system: string, systemKey: string, cwd: string): Promise<void> {
 		conversationStorePath(this.#geminiDir, id);
 		const agy = this.#requireProcess();
+		// Reloading the same native conversation (a restarted process) keeps its last measured
+		// size; a fork or another conversation starts unmeasured. A load-time usage_update wins.
+		if (this.#conversation?.id !== id) this.#resetContextTokens();
 		await this.#unloadConversation();
-		const loading = {};
+		const loading = { id };
 		this.#loading = loading;
 		try {
 			const step = this.#step;
@@ -577,7 +610,6 @@ export class AgyHost implements ProviderSessionState {
 				agyModels: modelValues(loaded.configOptions),
 				defaultEffort: thoughtLevel(loaded.configOptions),
 			};
-			this.#resetContextTokens();
 		} finally {
 			if (this.#loading === loading) this.#loading = undefined;
 		}
@@ -782,9 +814,18 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	#onUpdate(notification: SessionNotification): void {
+		const update = notification.update;
+		if (update.sessionUpdate === "usage_update") {
+			// The native conversation's size, not turn output: also measured while it loads,
+			// between turns and while a turn cancels.
+			if (notification.sessionId === (this.#loading?.id ?? this.#conversation?.id)) {
+				this.#contextTokens = update.used;
+				this.#contextTokensFresh = true;
+			}
+			return;
+		}
 		if (this.#loading || !this.#turn || notification.sessionId !== this.#conversation?.id || this.#turn.cancelling)
 			return;
-		const update = notification.update;
 		const writer = this.#step?.aborted ? undefined : this.#step?.writer;
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
@@ -797,10 +838,6 @@ export class AgyHost implements ProviderSessionState {
 				);
 				return;
 			}
-			case "usage_update":
-				this.#contextTokens = update.used;
-				this.#contextTokensFresh = true;
-				return;
 			case "tool_call": {
 				const name = MCP_TOOL_NAME.exec(update.title)?.[1];
 				if (!name) return;
@@ -935,7 +972,7 @@ export class AgyHost implements ProviderSessionState {
 		if (turn) {
 			step.writer.usage(contextTokens, turn);
 		} else {
-			step.writer.estimateUsage(contextTokens, outputTokens);
+			step.writer.estimateContext(contextTokens);
 		}
 	}
 
