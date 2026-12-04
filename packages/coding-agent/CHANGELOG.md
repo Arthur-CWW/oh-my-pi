@@ -435,6 +435,10 @@
 - MCP stdio server failures before a response now report the process exit code or terminating signal instead of only reporting closed stdout.
 - Fixed prewalk handoffs so model and reasoning-effort changes are preserved, and automatic handoffs return to the planning model when automatic prewalk is changed or disabled.
 
+### Fixed
+
+- Ordinary persisted task children retain their detach lease after cold revival and worker placement; isolated and temporary children remain unleased.
+
 ### Changed
 
 - Tool roster notices are one line (`<roster Δ +added −removed>`); the default system prompt explains the format and the preserved-schema caveat once, for new sessions only

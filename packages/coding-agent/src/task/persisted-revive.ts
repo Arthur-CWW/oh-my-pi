@@ -18,20 +18,20 @@ import type { Settings } from "../config/settings";
 import { MCPManager } from "../mcp/manager";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
-import type { PreparedExtension } from "../extensibility/extensions/types";
+import type { PreparedExtension, TaskDetachSource } from "../extensibility/extensions/types";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { createAgentSession } from "../sdk";
+import { createAgentSession, type CreateAgentSessionOptions } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionEntry } from "../session/session-entries";
 import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" with { type: "text" };
-import type { AgentSessionHandle } from "../session/agent-session-handle";
+import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { CostGateApi } from "../session/cost-gate";
 import { reconcilePersistedRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
-import { subagentWorkerPool } from "../thread/subagent-worker";
+import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
 import {
 	extractSessionInit,
 	hasConversationalHistory,
@@ -61,6 +61,7 @@ import {
 } from "./model-approval";
 import { cfgTaskAgentAccountPools, cfgTaskMaxEffort } from "./settings";
 import type { AgentDefinition } from "./types";
+import { bindTaskFactoryAuthority, createTaskFactoryAuthority } from "./source-authority";
 
 /**
  * A session moved between hosts (`omp-session move`, Mac `/Users/<u>` ↔ Linux
@@ -158,6 +159,9 @@ export interface PersistedReviveSpec {
 	readonly preservePrompt: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
+	/** Main's live parent reads; worker mirrors cannot authenticate source-shaped snapshots. */
+	readonly getParentTaskDetachSource?: () => TaskDetachSource | undefined;
+	readonly getParentTaskWorkspaceLifetime?: AgentSession["getTaskWorkspaceLifetime"];
 }
 
 /**
@@ -260,9 +264,19 @@ export function createPersistedSubagentReviverFactory(
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
 				preservePrompt: ctx.session.preservePrompt,
+				getParentTaskDetachSource: () => {
+					const parent = ref.parentId === (ctx.session.getAgentId?.() ?? MAIN_AGENT_ID)
+						? ctx.session : registry.get(ref.parentId ?? "")?.session;
+					return parent && isLocalAgentSession(parent) ? parent.getTaskDetachSource?.() : undefined;
+				},
+				getParentTaskWorkspaceLifetime: () => {
+					const parent = ref.parentId === (ctx.session.getAgentId?.() ?? MAIN_AGENT_ID)
+						? ctx.session : registry.get(ref.parentId ?? "")?.session;
+					return parent && isLocalAgentSession(parent) ? parent.getTaskWorkspaceLifetime?.() : undefined;
+				},
 			};
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
-			const pool = subagentWorkerPool(ctx.settings);
+			const pool = subagentWorkerPool(ctx.settings) ?? existingSubagentWorkerPool();
 			return pool
 				? revivePersistedPlaced(pool, spec, expectedRef, revivePersistedSubagent)
 				: revivePersistedSubagent(spec, expectedRef);
@@ -466,9 +480,9 @@ async function revivePersistedSubagentUntraced(spec: PersistedReviveSpec, expect
 
 	let session: AgentSession;
 	try {
-		({ session } = await createAgentSession({
-			// Cold revival cannot reconstruct the original artifact lease,
-			// keepalive policy, or ancestor workspace ownership. Stay unleased.
+		const sessionOptions: CreateAgentSessionOptions = {
+			// A live authenticated parent can regrant an ordinary persisted lease;
+			// exact journal metadata and canonical isolation ancestry still gate binding.
 			cwd: spec.root.sessionManager.getCwd(),
 			costGate: spec.costGate,
 			authStorage: spec.authStorage,
@@ -535,7 +549,21 @@ async function revivePersistedSubagentUntraced(spec: PersistedReviveSpec, expect
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
 						mcpToolScope: mcpFollower?.scope,
 					}),
-		}));
+		};
+		// A nested revival stays on its live parent's home, where its exact native
+		// read is available. A remote root is authenticated by main's capability.
+		const localParent = parentSession && isLocalAgentSession(parentSession) ? parentSession : undefined;
+		const getParentTaskDetachSource = localParent
+			? () => localParent.getTaskDetachSource?.() : spec.getParentTaskDetachSource;
+		const authority = createTaskFactoryAuthority({
+			persistArtifacts: true,
+			sessionFile: parentSession?.sessionManager.getSessionFile?.(),
+			getParentTaskDetachSource,
+			getParentTaskWorkspaceLifetime: localParent
+				? () => localParent.getTaskWorkspaceLifetime?.() : spec.getParentTaskWorkspaceLifetime,
+		}, sessionFile);
+		await bindTaskFactoryAuthority(sessionOptions, authority, reopened);
+		({ session } = await createAgentSession(sessionOptions));
 	} catch (error) {
 		mcpFollower?.dispose();
 		throw error;

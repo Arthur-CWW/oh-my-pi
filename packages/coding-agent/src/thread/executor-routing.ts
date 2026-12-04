@@ -30,6 +30,7 @@ import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { isMainThread, type ThreadId } from "./identity";
 import type { WorkerThreadLink } from "./protocol";
 import { RemoteAgentSession } from "./remote-agent-session";
+import { rpcSync } from "./rpc";
 import { bridgeIntegrationOptions } from "./services/integrations";
 import { existingSubagentWorkerPool, type SubagentWorker, type SubagentWorkerPool } from "./subagent-worker";
 
@@ -208,10 +209,20 @@ export async function revivePersistedPlaced(
 	expected: AgentRef,
 	reviveHere: (spec: PersistedReviveSpec, expected: AgentRef) => Promise<AgentSessionHandle>,
 ): Promise<AgentSessionHandle> {
-	const placement = await pool.acquire();
+	// Do not replace a live worker parent's native source with an unauthenticated
+	// mirror snapshot. Nested cold revivals share that parent's authority realm.
+	const parent = spec.parentId ? AgentRegistry.global().get(spec.parentId)?.session : undefined;
+	const parentWorker = parent instanceof RemoteAgentSession ? pool.forThread(parent.home) : undefined;
+	const placement = parentWorker?.alive
+		? { worker: parentWorker, release: parentWorker.beginRun() }
+		: await pool.acquire();
 	try {
 		if (!placement.worker) return await reviveHere(spec, expected);
-		return await placement.worker.link.call("revivePersisted", spec, expected);
+		return await placement.worker.link.call("revivePersisted", {
+			...spec,
+			getParentTaskDetachSource: spec.getParentTaskDetachSource && rpcSync(spec.getParentTaskDetachSource),
+			getParentTaskWorkspaceLifetime: spec.getParentTaskWorkspaceLifetime && rpcSync(spec.getParentTaskWorkspaceLifetime),
+		}, expected);
 	} finally {
 		// A worker-homed revived session's open mirror retains its worker from here on.
 		placement.release();

@@ -32,6 +32,7 @@ import type { ExtensionFactory, PreparedExtension } from "../../extensibility/ex
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import { MCPManager, type MCPManagerApi, type MCPManagerGlobal, type MCPToolScope } from "../../mcp/manager";
 import type { ExecutorOptions } from "../../task/executor";
+import { taskFactoryAuthorityCodec, taskSourceReadCodec } from "../../task/source-authority";
 import { isMainThread } from "../identity";
 import type { MainThreadLink, WorkerThreadLink } from "../protocol";
 import { type RpcCodec, type RpcServe, rpcSync } from "../rpc";
@@ -121,6 +122,8 @@ export function toWorkerCustomTool<TParams extends TSchema, TDetails>(
  * worker-hosted `runSubprocess`; returns a shallow copy (other fields are untouched).
  *
  * - `extensionRoots`: called synchronously by the child → `rpcSync`.
+ * - Parent task source/lifetime reads: synchronous, with native source reads
+ *   transported as main-authenticated minting capabilities, never scalar claims.
  * - `customTools`: {@link toWorkerCustomTool} views.
  * - `parentTelemetry`: `toWorkerTelemetryConfig` (captures the active span as the child's parent, so
  *   call this inside the parent's `execute_tool task` context).
@@ -133,6 +136,12 @@ export function bridgeIntegrationOptions(options: ExecutorOptions): ExecutorOpti
 	const bridged: ExecutorOptions = { ...options };
 	const extensionRoots = options.extensionRoots;
 	if (extensionRoots) bridged.extensionRoots = rpcSync(() => extensionRoots());
+	if (options.getParentTaskDetachSource) {
+		bridged.getParentTaskDetachSource = rpcSync(() => options.getParentTaskDetachSource!());
+	}
+	if (options.getParentTaskWorkspaceLifetime) {
+		bridged.getParentTaskWorkspaceLifetime = rpcSync(() => options.getParentTaskWorkspaceLifetime!());
+	}
 	if (options.customTools) bridged.customTools = options.customTools.map(tool => toWorkerCustomTool(tool));
 	if (options.parentTelemetry) bridged.parentTelemetry = toWorkerTelemetryConfig(options.parentTelemetry);
 	return bridged;
@@ -399,6 +408,8 @@ function registerCodecs(link: MainThreadLink | WorkerThreadLink): void {
 	link.codec(toolContextCodec);
 	link.codec(localProtocolOptionsCodec);
 	link.codec(preparedExtensionCodec);
+	link.codec(taskSourceReadCodec);
+	link.codec(taskFactoryAuthorityCodec);
 }
 
 /** MCP, tool-context, local-protocol and prepared-extension bridging for subagent workers. */

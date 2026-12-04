@@ -20,6 +20,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { writeIsolationOwner } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import { revivePersistedSubagent } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import {
 	authorizeCliTaskWorkspace,
 	bindTaskFactoryAuthority,
@@ -222,6 +223,40 @@ describe.skipIf(!hasTmpfs || process.platform !== "linux")("task source factory 
 		await authorizeCliTaskWorkspace(rootAttempt, child);
 		expect(getTaskWorkspaceLifetime(rootAttempt, child)).toBeUndefined();
 	});
+
+	it.each(["ordinary", "isolated", "owner-ancestry", "wrong-parent"] as const)(
+		"cold-revives %s child with only a live native parent's authority",
+		async mode => {
+			const parent = await retainedRoot();
+			const recordedParent = mode === "wrong-parent" ? await journal() : parent.manager;
+			const child = await childJournal(recordedParent, parent.manager.getCwd());
+			child.appendSessionInit({
+				task: "Retain the native journal.", agent: "task", systemPrompt: ["Persisted task"],
+				tools: [], restrictToolNames: true, resolvedModel: `${model.provider}/${model.id}`,
+				isolated: mode === "isolated" ? true : undefined,
+			});
+			await child.flush();
+			const sessionFile = file(child);
+			await child.close();
+			if (mode === "owner-ancestry") await writeIsolationOwner(parent.manager.getCwd(), "cold-isolated-owner");
+			const id = `cold-${crypto.randomUUID()}`;
+			const ref = AgentRegistry.global().register({
+				id, displayName: id, kind: "sub", parentId: parent.session.getAgentId(),
+				status: "parked", session: null, sessionFile,
+			});
+			const revived = await revivePersistedSubagent({
+				id, displayName: id, parentId: ref.parentId, sessionFile, taskDepth: 1,
+				root: parent.session, rootAgentId: parent.session.getAgentId()!,
+				costGate: parent.session.costGate, asyncJobManager: undefined,
+				artifactManager: undefined, preparedExtensions: undefined,
+				authStorage: auth, modelRegistry: registry, settings,
+				enableLsp: false, preservePrompt: false, eventBus: undefined, subagentEventBus: undefined,
+			}, ref);
+			sessions.push(revived);
+			expect(revived.getTaskDetachSource().kind).toBe(mode === "ordinary" ? "stable-persisted" : "unleased");
+		},
+		30_000,
+	);
 
 	it.each([
 		["old caller-retained scalar", { taskWorkspaceLifetime: "caller-retained" }],

@@ -1,6 +1,9 @@
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
+import type { TaskDetachSource } from "../extensibility/extensions/types";
+import { isMainThread } from "../thread/identity";
+import { type RpcCodec, rpcSync } from "../thread/rpc";
 import type { SessionHeader } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { ExecutorOptions } from "./executor";
@@ -23,7 +26,7 @@ interface ManagerBinding {
 interface FactoryFacts {
 	parentSessionFile: string;
 	childSessionFile: string;
-	parentSource: { root: SourceBinding } | { task: FactoryFacts };
+	parentSource: { root: SourceBinding } | { task: FactoryFacts } | { remote: () => boolean };
 	childIdentity?: { sessionId: string; cwd: string };
 	owner?: object;
 	currentBinding?: SourceBinding;
@@ -45,6 +48,10 @@ const factoryFacts = new WeakMap<object, FactoryFacts>();
 const sourceBindings = new WeakMap<object, SourceBinding>();
 const optionsBindings = new WeakMap<object, OptionsBinding>();
 const sourceReads = new WeakMap<object, { authority: TaskFactoryAuthority; isCurrent: () => boolean }>();
+type RemoteSourceMint = (
+	parentSessionFile: string, childSessionFile: string, lifetime: "caller-retained" | undefined,
+) => TaskFactoryAuthority | undefined;
+const remoteSourceReads = new WeakMap<object, RemoteSourceMint>();
 const ancestryChecks = new WeakMap<SessionManager, { binding: ManagerBinding; healthy: Promise<boolean> }>();
 
 function newAuthority(): TaskFactoryAuthority {
@@ -132,6 +139,7 @@ function validBinding(authority: unknown, manager: SessionManager): SourceBindin
 
 function hasLiveParent(facts: FactoryFacts): boolean {
 	try {
+		if ("remote" in facts.parentSource) return facts.parentSource.remote() === true;
 		const binding = "root" in facts.parentSource
 			? facts.parentSource.root
 			: facts.parentSource.task.currentBinding;
@@ -176,7 +184,7 @@ export function getTaskWorkspaceLifetimeFromAuthority(
 
 /** Capture the original lease fact and live authenticated parent, never SDK scalars. */
 export function createTaskFactoryAuthority(
-	options: ExecutorOptions,
+	options: Partial<ExecutorOptions>,
 	childSessionFile: string | null,
 ): TaskFactoryAuthority | undefined {
 	if (options.persistArtifacts !== true || !options.sessionFile || !childSessionFile ||
@@ -185,15 +193,32 @@ export function createTaskFactoryAuthority(
 	try {
 		const source = options.getParentTaskDetachSource();
 		if (!source || source.sessionFile !== options.sessionFile) return undefined;
+		const remote = remoteSourceReads.get(source);
+		if (remote) return remote(options.sessionFile, childSessionFile, options.getParentTaskWorkspaceLifetime?.());
+		return mintTaskFactoryAuthority(source, options.sessionFile, childSessionFile,
+			options.getParentTaskWorkspaceLifetime?.());
+	} catch {
+		return undefined;
+	}
+}
+
+/** Fresh spawn and cold revival share this exact native-read minting boundary. */
+function mintTaskFactoryAuthority(
+	source: TaskDetachSource,
+	parentSessionFile: string,
+	childSessionFile: string,
+	workspaceLifetime: "caller-retained" | undefined,
+): TaskFactoryAuthority | undefined {
+	try {
 		const read = sourceReads.get(source);
-		if (!read?.isCurrent()) return undefined;
+		if (!read?.isCurrent() || source.sessionFile !== parentSessionFile) return undefined;
 		const binding = sourceBindings.get(read.authority);
 		if (!binding || !binding.nativeCurrent?.() || !permitsBinding(binding)) return undefined;
 		if (binding.kind === "child"
 			? source.kind !== "stable-persisted" || !binding.facts
-			: options.getParentTaskWorkspaceLifetime?.() !== "caller-retained") return undefined;
+			: workspaceLifetime !== "caller-retained") return undefined;
 		const facts: FactoryFacts = {
-			parentSessionFile: options.sessionFile,
+			parentSessionFile,
 			childSessionFile,
 			parentSource: binding.kind === "root" ? { root: binding } : { task: binding.facts! },
 		};
@@ -205,6 +230,56 @@ export function createTaskFactoryAuthority(
 		return undefined;
 	}
 }
+
+/**
+ * Only native authenticated reads cross as minting capabilities. Plain serialized
+ * source shapes never match this codec; main rechecks the original read on mint.
+ */
+export const taskSourceReadCodec: RpcCodec<TaskDetachSource> = {
+	kind: "task-source-read",
+	is: (value): value is TaskDetachSource =>
+		isMainThread() && typeof value === "object" && value !== null && sourceReads.has(value),
+	encode: source => ({
+		source: { ...source },
+		mint: rpcSync((parentSessionFile: string, childSessionFile: string, lifetime: "caller-retained" | undefined) =>
+			mintTaskFactoryAuthority(source, parentSessionFile, childSessionFile, lifetime)),
+	}),
+	decode: data => {
+		if (isMainThread() || typeof data !== "object" || data === null) throw new Error("Invalid task source bridge");
+		const { source, mint } = data as { source: TaskDetachSource; mint: RemoteSourceMint };
+		if (!source || typeof mint !== "function") throw new Error("Invalid task source bridge");
+		remoteSourceReads.set(source, mint);
+		return source;
+	},
+};
+
+/** The worker checks local journal/ancestry; only main can keep its parent lease live. */
+export const taskFactoryAuthorityCodec: RpcCodec<TaskFactoryAuthority> = {
+	kind: "task-factory-authority",
+	is: (value): value is TaskFactoryAuthority =>
+		isMainThread() && typeof value === "object" && value !== null && factoryFacts.has(value),
+	encode: authority => {
+		const facts = factoryFacts.get(authority)!;
+		return {
+			parentSessionFile: facts.parentSessionFile,
+			childSessionFile: facts.childSessionFile,
+			isCurrent: rpcSync(() => hasLiveParent(facts)),
+		};
+	},
+	decode: data => {
+		if (isMainThread() || typeof data !== "object" || data === null) throw new Error("Invalid task authority bridge");
+		const wire = data as { parentSessionFile: string; childSessionFile: string; isCurrent: () => boolean };
+		if (typeof wire.parentSessionFile !== "string" || typeof wire.childSessionFile !== "string" ||
+			typeof wire.isCurrent !== "function") throw new Error("Invalid task authority bridge");
+		const authority = newAuthority();
+		factoryFacts.set(authority, {
+			parentSessionFile: wire.parentSessionFile,
+			childSessionFile: wire.childSessionFile,
+			parentSource: { remote: wire.isCurrent },
+		});
+		return authority;
+	},
+};
 
 /** Warm rebuilds reuse lease facts but receive a fresh exact-manager source token. */
 export async function bindTaskFactoryAuthority(
