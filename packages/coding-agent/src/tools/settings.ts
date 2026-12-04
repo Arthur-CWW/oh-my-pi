@@ -1135,7 +1135,7 @@ export const cfgToolsCommands = register({
 export const cfgToolsCommandDocs = register({
 	id: "tools.commandDocs",
 	type: "enum",
-	values: ["inline", "builtins", "catalog"] as const,
+	values: ["inline", "builtins", "catalog", "families"] as const,
 	default: "catalog",
 	ui: {
 		tab: "tools",
@@ -1151,6 +1151,7 @@ export const cfgToolsCommandDocs = register({
 				description: "Inline built-in help; MCP and extension help on demand.",
 			},
 			{ value: "catalog", label: "Catalog Only", description: "List every command; run `--help` on demand." },
+			{ value: "families", label: "Families Only", description: "Group command families; read help://commands for summaries." },
 		],
 	},
 });

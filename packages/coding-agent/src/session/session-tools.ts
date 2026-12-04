@@ -61,6 +61,7 @@ import {
 	type ToolCommandState,
 	toolCommandDocsFor,
 	toolCommandEntries,
+	toolCommandFamilyDirectory,
 	toolCommandHostAvailable,
 } from "../tools/tool-commands";
 import type { EditModeSetting } from "../edit/settings";
@@ -2472,7 +2473,11 @@ export class SessionTools {
 			notice: {
 				role: "custom",
 				customType: TOOL_COMMAND_MOUNT_NOTICE_MESSAGE_TYPE,
-				content: prompt.render(toolCommandMountNoticePrompt, { added, removed, docs }),
+				content: prompt.render(toolCommandMountNoticePrompt, {
+					added, removed, docs,
+					directory: cfgToolsCommandDocs.get(this.#host.settings) === "families" && addedNames.length > 0
+						? toolCommandFamilyDirectory(addedNames) : "",
+				}),
 				details: { added: addedNames, removed: removedNames },
 				attribution: "agent",
 				display: false,

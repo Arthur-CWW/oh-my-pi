@@ -31,6 +31,7 @@ import {
 	toolCommandCallName,
 	toolCommandDispatches,
 	toolCommandEntries,
+	toolCommandFamilyDirectory,
 	toolCommandHelp,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -80,6 +81,25 @@ function stateOf(
 function sectionName(section: string): string {
 	return section.split("\n", 1)[0]!.replace(/^## /u, "");
 }
+
+describe("family command catalog", () => {
+	it("groups MCP and ordinary families while preserving singleton names", () => {
+		expect(toolCommandFamilyDirectory([
+			"mcp__linear__list", "mcp__linear__get", "oracle_ask", "oracle_read", "browser",
+		])).toBe("mcp__linear_* (2) · oracle_* (2) · browser");
+	});
+
+	it("uses an on-demand family directory instead of individual prompt entries", () => {
+		const docs = planToolCommandPromptDocs(stateOf([
+			describedTool("oracle_ask", "ask"), describedTool("oracle_read", "read"),
+		]), "families");
+		const rendered = renderToolCommandPromptDocs(docs);
+		expect(docs.sections).toEqual([]);
+		expect(rendered).toContain("oracle_* (2)");
+		expect(rendered).toContain("help://commands/<family-prefix>");
+		expect(rendered).not.toContain("oracle_ask —");
+	});
+});
 
 describe("tool command mount rule", () => {
 	it("mounts a discoverable tool whose name is a plain command word", () => {
