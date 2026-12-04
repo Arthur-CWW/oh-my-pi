@@ -1072,6 +1072,7 @@ export function describeToolArguments(
 }
 
 function mapAgyError(error: unknown): Error {
+	if (error instanceof RequestError && error.data && typeof error.data === "object" && "agyUpstreamError" in error.data) return error;
 	if (error instanceof RequestError && /not logged in|unauthenticated|authentication required/i.test(error.message)) {
 		return new Error("Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.");
 	}

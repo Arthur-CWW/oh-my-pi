@@ -1332,13 +1332,21 @@ export interface AntigravityCliPayload {
 	checkpoint?: AntigravityCliCheckpoint;
 }
 
+/** Display-only failure metadata produced by the agy ACP relay, not a resume pointer. */
+export interface AntigravityCliErrorPayload {
+	type: "antigravityCliError";
+	/** Encoded AgyUpstreamError, decoded by the extension that owns the Effect schema. */
+	agyUpstreamError: { _tag: string; httpStatus: number } & Record<string, unknown>;
+}
+
 export type ProviderPayload =
 	| OpenAIResponsesHistoryPayload
 	| AnthropicMessagePayload
 	| AnthropicCompactionPayload
 	| CursorHistoryPayload
 	| GeminiNativeContentPayload
-	| AntigravityCliPayload;
+	| AntigravityCliPayload
+	| AntigravityCliErrorPayload;
 
 /** Provider-reported rewrite applied to request content before inference. */
 export interface ProviderInputTransformation {

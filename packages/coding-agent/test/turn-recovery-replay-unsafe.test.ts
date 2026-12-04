@@ -8,6 +8,8 @@ import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { activeModelFallback } from "@oh-my-pi/pi-coding-agent/session/model-fallback-observability";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type RecoveryCompactionResult,
 	kUsageLimitRequestProvider,
@@ -141,6 +143,23 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		tempDir.removeSync();
 	});
 
+	it("surfaces an upstream ACP 429 without reclassifying diagnostics or rerouting the turn", () => {
+		const agy = { ...model, provider: "antigravity-cli", api: "antigravity-acp", id: "gemini-4-neon" } as Model;
+		const message = makeMessage([], agy);
+		message.errorStatus = 429;
+		message.errorId = 429;
+		message.errorMessage = 'HTTP 429 RESOURCE_EXHAUSTED: Request denied. Raw body: {"message":"context length exceeded"}';
+		message.providerPayload = {
+			type: "antigravityCliError",
+			agyUpstreamError: { _tag: "UnknownUpstreamError", httpStatus: 429, grpcStatus: "RESOURCE_EXHAUSTED" },
+		};
+		const recovery = new TurnRecovery(createHost(agy, modelRegistry));
+		expect(AIError.classifyMessage(message)).toBe(429);
+		expect(AIError.isContextOverflow(message)).toBe(false);
+		expect(recovery.isRetryableError(message)).toBe(false);
+		expect(recovery.isHardErrorFallbackEligible(message)).toBe(false);
+	});
+
 	it("rolls back a usage fallback cancelled during model reconciliation", async () => {
 		const fallback = getBundledModel("openai", "gpt-4o-mini");
 		if (!fallback) throw new Error("Expected bundled fallback model");
@@ -247,13 +266,9 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		let activeModel = model;
 		const eventStarted = Promise.withResolvers<void>();
 		const releaseEvent = Promise.withResolvers<void>();
-		const modelChanges: string[] = [];
 		const host = createHost(model, modelRegistry);
 		host.model = () => activeModel;
-		host.sessionManager = {
-			appendModelChange: (selector: string) => modelChanges.push(selector),
-			getSessionId: () => "replay-unsafe-session",
-		} as never;
+		host.sessionManager = SessionManager.inMemory();
 		host.setModelWithProviderSessionReset = async nextModel => {
 			activeModel = nextModel;
 		};
@@ -284,7 +299,9 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(committed).toBe(true);
 		expect(activeModel.provider).toBe(fallback.provider);
 		expect(activeModel.id).toBe(fallback.id);
-		expect(modelChanges).toEqual([`${fallback.provider}/${fallback.id}`]);
+		expect(host.sessionManager.getBranchView().flatMap(entry => entry.type === "model_change" ? [entry.model] : []))
+			.toEqual([`${fallback.provider}/${fallback.id}`]);
+		expect(activeModelFallback(host.sessionManager)?.to).toBe(`${fallback.provider}/${fallback.id}`);
 	});
 
 	it("treats a failed turn with partial non-whitespace text as NOT retriable", () => {

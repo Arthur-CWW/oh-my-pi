@@ -1567,7 +1567,7 @@ export class TurnRecovery {
 	 */
 	#classifyRetryMessage(message: AssistantMessage): number {
 		const activeModel = this.#host.model();
-		if (!activeModel || message.api === activeModel.api) {
+		if (!activeModel || message.api === activeModel.api || message.providerPayload?.type === "antigravityCliError") {
 			return AIError.classifyMessage(message);
 		}
 
@@ -1672,6 +1672,7 @@ export class TurnRecovery {
 	 */
 	isRetryableError(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
+		if (message.providerPayload?.type === "antigravityCliError") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
 		const model = this.#host.model();
@@ -2622,6 +2623,7 @@ export class TurnRecovery {
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
+		if (message.providerPayload?.type === "antigravityCliError") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		const model = this.#host.model();
 		if (!model) return false;

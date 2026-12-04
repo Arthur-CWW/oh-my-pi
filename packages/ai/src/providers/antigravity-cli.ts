@@ -8,8 +8,9 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { RequestError } from "@oh-my-pi/pi-utils/acp";
 import * as AIError from "../error";
-import type { Context, Model, StreamFunction, StreamOptions } from "../types";
+import type { AntigravityCliErrorPayload, Context, Model, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
 import { agyCredentialKey, agyCredentialVersion, stageAgyCredentials } from "./antigravity-cli/credentials";
@@ -40,6 +41,17 @@ export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
 	const stream = new AssistantMessageEventStream();
 	const writer = new StepWriter(model, stream);
 	void runStep(model, context, options, writer).catch(async error => {
+		const upstream = error instanceof RequestError && readAgyUpstreamError(error.data);
+		if (upstream && !options.signal?.aborted) {
+			writer.output.providerPayload = { type: "antigravityCliError", agyUpstreamError: upstream };
+			writer.fail({
+				id: upstream._tag === "ContextTooLarge" ? AIError.create(AIError.Flag.ContextOverflow) : upstream.httpStatus,
+				status: upstream.httpStatus,
+				stopReason: "error",
+				message: (error as RequestError).message,
+			});
+			return;
+		}
 		writer.fail(
 			await AIError.finalize(error, {
 				api: model.api,
@@ -51,6 +63,16 @@ export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
 	});
 	return stream;
 };
+
+function readAgyUpstreamError(data: unknown): AntigravityCliErrorPayload["agyUpstreamError"] | undefined {
+	if (!data || typeof data !== "object" || !("agyUpstreamError" in data)) return undefined;
+	const value = data.agyUpstreamError;
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	if (!("_tag" in value) || typeof value._tag !== "string") return undefined;
+	if (!("httpStatus" in value) || typeof value.httpStatus !== "number") return undefined;
+	if (!Number.isInteger(value.httpStatus) || value.httpStatus < 300 || value.httpStatus > 599) return undefined;
+	return value as AntigravityCliErrorPayload["agyUpstreamError"];
+}
 
 async function runStep(
 	model: Model<"antigravity-acp">,

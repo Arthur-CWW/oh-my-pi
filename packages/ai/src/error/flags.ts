@@ -1082,7 +1082,12 @@ export function classifyMessage(message: {
 	errorMessage?: string;
 	errorClassificationMessage?: string;
 	errorStatus?: number;
+	providerPayload?: AssistantMessage["providerPayload"];
 }): number {
+	if (message.providerPayload?.type === "antigravityCliError") {
+		// Google diagnostics are authoritative; never infer a different cause from the raw display text.
+		return message.errorId ?? message.providerPayload.agyUpstreamError.httpStatus;
+	}
 	const existingId = message.errorId;
 	const currentStatus = message.errorStatus ?? statusFromId(existingId);
 	const existingOverflowOnly =
@@ -1127,7 +1132,7 @@ export function attach<E extends object>(error: E, id: number): E {
 /** Overflow-classification evidence, including errors received before token usage is available. */
 export interface ContextOverflowMessage extends Pick<
 	AssistantMessage,
-	"errorId" | "errorStatus" | "stopReason" | "errorMessage"
+	"errorId" | "errorStatus" | "stopReason" | "errorMessage" | "providerPayload"
 > {
 	readonly usage?: Pick<Usage, "input" | "cacheRead" | "cacheWrite" | "contextTokens">;
 }
@@ -1151,6 +1156,7 @@ export function isUsageBackedContextOverflow(message: ContextOverflowMessage, co
 export function isContextOverflow(message: ContextOverflowMessage, contextWindow?: number): boolean {
 	if (is(message.errorId, Flag.ContextOverflow)) return true;
 	if (isUsageBackedContextOverflow(message, contextWindow)) return true;
+	if (message.providerPayload?.type === "antigravityCliError") return false;
 	if (message.stopReason !== "error" || !message.errorMessage || !matchesOverflowText(message.errorMessage)) {
 		return false;
 	}
@@ -1165,6 +1171,7 @@ export function isContextOverflow(message: ContextOverflowMessage, contextWindow
  *  Callers with local headroom should skip compaction when this returns true. */
 export function isPayloadRejection(message: AssistantMessage): boolean {
 	if (is(message.errorId, Flag.PayloadRejected)) return true;
+	if (message.providerPayload?.type === "antigravityCliError") return false;
 	const { errorMessage } = message;
 	if (message.stopReason !== "error" || !errorMessage) return false;
 	return matchesPayloadRejectionText(errorMessage);
