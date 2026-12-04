@@ -3331,6 +3331,8 @@ export class SessionMaintenance {
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
 		if (await this.enforceContextWindow(messages, true, { phase: "pre_turn" })) return;
+		// Only the window guard above bounds a branch agy holds natively (see holdsConversationNatively).
+		if (holdsConversationNatively(model)) return;
 		const compactionSettings = this.#compactionSettings;
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
 		const pendingMidTurnDeadEnd = this.#midTurnDeadEndPendingPrePrompt;
@@ -3471,7 +3473,8 @@ export class SessionMaintenance {
 		if (
 			(!compactionSettings.enabled && !experimentalNewContextRequest) ||
 			(!this.#usesExperimentalContextManagement() && !hasConfiguredCompactionMethod(compactionSettings)) ||
-			(!experimentalNewContextRequest && compactionSettings.midTurnEnabled === false)
+			(!experimentalNewContextRequest &&
+				(compactionSettings.midTurnEnabled === false || (model !== undefined && holdsConversationNatively(model))))
 		) {
 			return;
 		}
@@ -4148,7 +4151,12 @@ export class SessionMaintenance {
 			storedContextTokens,
 		);
 		const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
-		const shouldThresholdCompact = shouldCompact(contextTokens, contextWindow, compactionSettings);
+		// Threshold compaction serves models that resend the branch. A model holding its
+		// conversation natively keeps only the window guard, which bounds the omp branch
+		// near the window for a later switch; summarizing earlier would only cost a turn.
+		const nativeConversation = holdsConversationNatively(this.#model ?? assistantMessage);
+		const shouldThresholdCompact =
+			!nativeConversation && shouldCompact(contextTokens, contextWindow, compactionSettings);
 		logger.debug("Auto-compaction threshold decision", {
 			phase: "post-agent-end",
 			goalModeEnabled: this.#goalModeState?.enabled === true,
@@ -4193,7 +4201,7 @@ export class SessionMaintenance {
 				contextWindow,
 				model: `${assistantMessage.provider}/${assistantMessage.model}`,
 			});
-		} else {
+		} else if (!nativeConversation) {
 			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
 		}
 		return COMPACTION_CHECK_NONE;

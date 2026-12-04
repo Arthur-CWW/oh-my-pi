@@ -26,6 +26,7 @@ describe("window guard", () => {
 	let session: AgentSession | undefined;
 	let claude: Model;
 	let neon: Model;
+	let codex: Model;
 
 	beforeAll(async () => {
 		tempDir = TempDir.createSync("@pi-window-guard-");
@@ -33,6 +34,7 @@ describe("window guard", () => {
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
 		authStorage.keys.setRuntime("antigravity-cli", "agy-test-key");
+		authStorage.keys.setRuntime("openai-codex", "codex-test-key");
 		const config = path.join(tempDir.path(), "models.json");
 		await Bun.write(
 			config,
@@ -40,15 +42,18 @@ describe("window guard", () => {
 				providers: {
 					anthropic: { modelOverrides: { "claude-opus-5-5": { contextWindow: 100_000 } } },
 					"antigravity-cli": { modelOverrides: { "gemini-4-neon": { contextWindow: 100_000 } } },
+					"openai-codex": { modelOverrides: { "gpt-6.1-sol": { contextWindow: 100_000 } } },
 				},
 			}),
 		);
 		modelRegistry = new ModelRegistry(authStorage, config);
 		const foundClaude = modelRegistry.find("anthropic", "claude-opus-5-5");
 		const foundNeon = modelRegistry.find("antigravity-cli", "gemini-4-neon");
-		if (!foundClaude || !foundNeon) throw new Error("Expected override models to resolve");
+		const foundCodex = modelRegistry.find("openai-codex", "gpt-6.1-sol");
+		if (!foundClaude || !foundNeon || !foundCodex) throw new Error("Expected override models to resolve");
 		claude = foundClaude;
 		neon = foundNeon;
+		codex = foundCodex;
 	});
 
 	afterEach(async () => {
@@ -240,6 +245,35 @@ describe("window guard", () => {
 		expect(session.messages.length).toBe(before + 4);
 		expect(session.messages.some(message => message.role === "compactionSummary")).toBe(false);
 	});
+
+	it.each([
+		["antigravity-cli", false, () => neon],
+		["anthropic", true, () => claude],
+		["openai-codex", true, () => codex],
+	] as const)(
+		"with Auto-Compact on, a %s turn over the threshold but under the window compacts: %p",
+		async (_, compacts, model) => {
+			const { session, requests } = start(model(), {
+				"compaction.enabled": true,
+				"compaction.methodOrder": ["soft"],
+				"compaction.thresholdTokens": 30_000,
+				"compaction.asyncEnabled": false,
+			});
+			// ~54k tokens: past the 30k threshold, under the 100k window's ~84k prompt budget.
+			appendAgyStretch(session, 6);
+			const compact = spyCompact();
+
+			await session.prompt("continue");
+			await session.waitForIdle();
+
+			expect(requests.length).toBeGreaterThanOrEqual(1);
+			expect(requests[0]!.model.id).toBe(model().id);
+			if (compacts) expect(compact).toHaveBeenCalled();
+			// agy holds its conversation natively: only the over-window guard bounds the omp branch.
+			else expect(compact).not.toHaveBeenCalled();
+			expect(session.messages.some(message => message.role === "compactionSummary")).toBe(compacts);
+		},
+	);
 
 	it("bounds an over-window agy branch with a non-agy summarizer and never blocks the agy request", async () => {
 		const { session, requests } = start(neon, { "compaction.enabled": false, "compaction.methodOrder": ["remote"] });
