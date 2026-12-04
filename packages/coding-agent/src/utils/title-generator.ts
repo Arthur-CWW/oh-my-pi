@@ -52,6 +52,10 @@ const TERMINAL_TITLE_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
  */
 const CONSOLE_TITLE_READ_CHARS = 1024;
 
+// Publication-only identity: never change the stored session name or native title ownership.
+const SESSION_AUTO_TAB_NAME =
+	process.env.TERM_PROGRAM === "tern" ? sanitizeTerminalTitlePart(process.env.OMP_SESSION_AUTO_TAB_NAME) : undefined;
+
 interface WindowsConsoleTitleApi {
 	set(title: string): boolean;
 	/** The live console title, or `undefined` when it cannot be read. */
@@ -663,6 +667,10 @@ function sanitizeTerminalTitlePart(value: string | undefined): string | undefine
 	return sanitized || undefined;
 }
 
+function prefixPublishedTerminalTitle(title: string): string {
+	return SESSION_AUTO_TAB_NAME ? `${SESSION_AUTO_TAB_NAME}: ${title}` : title;
+}
+
 function getFallbackTerminalTitle(cwd: string | undefined): string | undefined {
 	if (!cwd) return undefined;
 	const resolvedCwd = path.resolve(cwd);
@@ -705,7 +713,7 @@ export function setTerminalTitle(title: string): void {
 function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): void {
 	if (terminalTitleRuntime.disposed) return;
 	if (!process.stdout.isTTY || isTerminalHeadless()) return;
-	const next = sanitizeTerminalTitlePart(title) ?? DEFAULT_TERMINAL_TITLE;
+	const next = prefixPublishedTerminalTitle(sanitizeTerminalTitlePart(title) ?? DEFAULT_TERMINAL_TITLE);
 	if (next === lastTerminalTitle && !windowsConsoleTitleDrifted(next)) return;
 	if (!setWindowsConsoleTitle(next)) {
 		// Native path failed on a Windows console: every later frame would cross
@@ -719,7 +727,7 @@ function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): vo
 				stopTerminalTitleSpinner();
 			}
 			if (recomposeStaticOnFailure) {
-				const latched =
+				const unprefixedLatched =
 					terminalTitleRuntime.extensionOverride ??
 					buildTerminalTitleWithState(
 						terminalTitleRuntime.label,
@@ -731,6 +739,7 @@ function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): vo
 						$env as NodeJS.ProcessEnv,
 						true,
 					);
+				const latched = prefixPublishedTerminalTitle(unprefixedLatched);
 				if (latched === lastTerminalTitle) return;
 				writeTerminalSequence(`\x1b]0;${latched}\x07`);
 				lastTerminalTitle = latched;
