@@ -20,6 +20,7 @@ import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { parseAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import {
 	assertPerCallModelApproved,
+	getExtensionWorkerModel,
 	getPerCallModelAdvertisement,
 	parentModelGrantPattern,
 	PerCallModelError,
@@ -258,6 +259,25 @@ const rows: Row[] = [
 		approved: false,
 	},
 ];
+
+describe("extension worker roles", () => {
+	it("requires explicit opt-in and a literal operator model role", () => {
+		const role = "native-worker-test";
+		const settings = Settings.isolated({
+			"task.extensionWorkerRoles": [role],
+			modelRoles: { [role]: "mock/target" },
+		});
+		expect(getExtensionWorkerModel(settings, role)).toBe("mock/target");
+		expect(getExtensionWorkerModel(settings, "task")).toBeUndefined();
+		expect(getExtensionWorkerModel(Settings.isolated({ modelRoles: { [role]: "mock/target" } }), role)).toBeUndefined();
+		expect(getExtensionWorkerModel(Settings.isolated({
+			"task.extensionWorkerRoles": [role], modelRoles: { [role]: "mock/*" },
+		}), role)).toBeUndefined();
+		const grants = { settings, agentName: "task", extensionWorker: { role, model: "mock/target" } };
+		expect(approved(target, grants)).toBeTrue();
+		expect(approved(other, grants)).toBeFalse();
+	});
+});
 
 describe("per-call model advertisement", () => {
 	it("advertises no built-in role defaults", () => {

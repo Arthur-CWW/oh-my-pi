@@ -31,7 +31,18 @@ import {
 } from "../config/model-resolver";
 import { isKindRole } from "../config/model-roles";
 import type { Settings } from "../config/settings";
-import { cfgTaskDisabledAgents, cfgTaskPerCallModelAllow } from "./settings";
+import { cfgTaskDisabledAgents, cfgTaskExtensionWorkerRoles, cfgTaskPerCallModelAllow } from "./settings";
+
+/** Only an operator role naming one literal catalog identity can grant an extension worker. */
+export function getExtensionWorkerModel(settings: Settings, role: string): string | undefined {
+	const authority = settings.grantAuthority();
+	if (isKindRole(role) || !cfgTaskExtensionWorkerRoles.get(authority).includes(role) ||
+		!cfgTaskExtensionWorkerRoles.get(settings).includes(role)) return undefined;
+	const selector = authority.getModelRole(role);
+	return selector && /^[\w.-]+\/[\w./-]+$/.test(selector) && settings.getModelRole(role) === selector
+		? selector
+		: undefined;
+}
 
 /** A per-call model request could not be dispatched or restored. */
 export class PerCallModelError extends Error {
@@ -68,6 +79,8 @@ export interface PerCallModelGrants {
 	parentModelPattern?: string;
 	/** Spawn-time selector preferences; unrelated later model usage cannot change a grant. */
 	matchPreferences?: ModelMatchPreferences;
+	/** An extension capability grants only the selected role and pins its original exact identity. */
+	extensionWorker?: { role: string; model: string };
 }
 
 type ApprovalRegistry = Pick<ModelRegistry, "getAll" | "getAvailable">;
@@ -325,6 +338,10 @@ export function assertPerCallModelApproved(
 	registry: ApprovalRegistry,
 ): void {
 	const target = formatModelStringWithRouting(model);
+	const worker = grants.extensionWorker;
+	if (worker && (target !== worker.model || getExtensionWorkerModel(grants.settings, worker.role) !== target)) {
+		throw new PerCallModelError(`Extension worker role @${worker.role} does not authorize ${target}.`);
+	}
 	let cache = decisionCache.get(grants);
 	if (!cache || !isCurrent(cache, grants.settings, registry)) {
 		cache = {

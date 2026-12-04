@@ -212,6 +212,7 @@ export class ExtensionRuntime implements IExtensionRuntime {
 class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	readonly supportsToolCallExecutionReplacement = true as const;
 	readonly supportsToolCallShellEnvironment = true as const;
+	readonly supportsTurnWorkers = true as const;
 	readonly logger = logger;
 	readonly typebox = TypeBox;
 	readonly arktype = type;

@@ -1406,12 +1406,28 @@ export interface AfterProviderResponseEvent extends ProviderResponseMetadata {
  */
 export interface BeforeAgentStartEvent {
 	type: "before_agent_start";
+	/** Operator-authorized Task workers for this main turn, never populated on revival. */
+	workers?: TurnWorkers;
 	reason: "prompt" | "revive";
 	/** Already-transformed text; queued batches join user messages with two newlines, excluding agent companions. */
 	prompt: string;
 	/** Already-normalized user images in delivery order. */
 	images?: ImageContent[];
 	systemPrompt: string[];
+}
+
+export type TurnWorkerStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+
+/** A turn-scoped capability, not a general tool registry. IDs work only on the issuer. */
+export interface TurnWorkers {
+	readonly roles: readonly string[];
+	/** Aborted when the turn ends or is invalidated. */
+	readonly signal: AbortSignal;
+	delegate(role: string, task: string): Promise<string>;
+	status(id: string): TurnWorkerStatus;
+	result(id: string): Promise<{ status: TurnWorkerStatus; text: string }>;
+	message(id: string, text: string): Promise<void>;
+	cancel(id: string): void;
 }
 
 /** Identity shared by a child's spawn admission and completion events. */
@@ -2115,6 +2131,8 @@ export interface ExtensionAPI {
 	readonly supportsToolCallExecutionReplacement: true;
 	/** tool_call.shellEnv scopes execution-only overlays after direnv, without changing tool input. */
 	readonly supportsToolCallShellEnvironment: true;
+	/** This host supports turn-scoped task workers in before_agent_start. */
+	readonly supportsTurnWorkers: true;
 	// =========================================================================
 	// Module Access
 	// =========================================================================

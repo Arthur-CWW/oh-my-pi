@@ -959,6 +959,11 @@ export class ExtensionRunner {
 		return this.#nativeToolResolver?.(name) !== undefined;
 	}
 
+	/** @internal Resolve the native implementation for turn-capability admission. */
+	getNativeTool(name: string): AgentTool | undefined {
+		return this.#nativeToolResolver?.(name)?.tool;
+	}
+
 	/** Guidance a same-name replacement inherits from the native `name` tool it can delegate to. */
 	getNativeDelegationGuidance(name: string): string {
 		return this.#nativeToolResolver?.(name)?.tool.delegationGuidance ?? "";
@@ -3144,6 +3149,7 @@ export class ExtensionRunner {
 		images: ImageContent[] | undefined,
 		systemPrompt: string[],
 		reason: BeforeAgentStartEvent["reason"] = "prompt",
+		workers?: BeforeAgentStartEvent["workers"],
 	): Promise<BeforeAgentStartCombinedResult | undefined> {
 		if (!this.hasHandlers("before_agent_start")) return undefined;
 		const ctx = this.createContext();
@@ -3158,6 +3164,7 @@ export class ExtensionRunner {
 			for (const handler of handlers) {
 				const event: BeforeAgentStartEvent = {
 					type: "before_agent_start",
+					workers,
 					reason,
 					prompt,
 					images,

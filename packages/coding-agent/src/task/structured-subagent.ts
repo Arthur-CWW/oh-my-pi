@@ -88,6 +88,7 @@ import {
 } from "./settings";
 import {
 	assertPerCallModelApproved,
+	getExtensionWorkerModel,
 	parentModelGrantPattern,
 	PerCallModelError,
 	type PerCallModelGrants,
@@ -152,6 +153,8 @@ export interface StructuredSubagentRequest {
 	 * operator-approved models.
 	 */
 	perCallModel?: string;
+	/** Operator-authorized role for a turn-owned extension worker; never model input. */
+	extensionWorkerRole?: string;
 
 	/** Presence, rather than truthiness, makes this the highest-priority schema. */
 	outputSchema?: unknown;
@@ -423,7 +426,8 @@ function preflightPerCallModel(
 		throw new StructuredSubagentError("preflight", message);
 	};
 	if (request.model !== undefined) fail("A call cannot supply both a host model and a per-call model.");
-	const disabled = perCallModelDisabledReason(settings, request.invocationKind);
+	const workerRole = request.extensionWorkerRole;
+	const disabled = workerRole === undefined ? perCallModelDisabledReason(settings, request.invocationKind) : undefined;
 	if (disabled) fail(disabled);
 	if (hasModelOverride) {
 		fail(
@@ -435,10 +439,9 @@ function preflightPerCallModel(
 			`Per-call model conflicts with the user's \`^model:level\` tag for agent "${agent.name}". Omit model to use the tagged model and effort.`,
 		);
 	}
-	const selectorProblem = invalidModelSelectorReason(selector, "The call", {
-		settings,
-		invocationKind: request.invocationKind,
-	});
+	const selectorProblem = workerRole === undefined
+		? invalidModelSelectorReason(selector, "The call", { settings, invocationKind: request.invocationKind })
+		: undefined;
 	if (selectorProblem) fail(selectorProblem);
 	const perCallModel = selector as string;
 	const grants: PerCallModelGrants = {
@@ -448,6 +451,7 @@ function preflightPerCallModel(
 		agentSource: agent.source,
 		parentModelPattern,
 		matchPreferences: structuredClone(getModelMatchPreferences(settings.grantAuthority())),
+		...(workerRole !== undefined ? { extensionWorker: { role: workerRole, model: perCallModel } } : {}),
 	};
 	// A cold registry is checked again in the executor once models are loaded.
 	const available = modelRegistry?.getAvailable("all");
@@ -591,7 +595,12 @@ export async function resolveEffectiveSubagentPolicy(
 		: undefined;
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
 	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
-	const perCallSelector: unknown = request.perCallModel;
+	const workerRole = request.extensionWorkerRole;
+	const workerModel = workerRole === undefined ? undefined : getExtensionWorkerModel(request.session.settings, workerRole);
+	if (workerRole !== undefined && (!workerModel || request.perCallModel !== undefined)) {
+		throw new StructuredSubagentError("preflight", `Extension worker role @${workerRole} is not authorized.`);
+	}
+	const perCallSelector: unknown = workerModel ?? request.perCallModel;
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTaggedEffort =
 		sessionAgents.includes(agent) &&
@@ -605,7 +614,8 @@ export async function resolveEffectiveSubagentPolicy(
 					request,
 					perCallSelector,
 					agent,
-					Object.hasOwn(agentModelOverrides, agentName),
+					Object.hasOwn(agentModelOverrides, agentName) &&
+						(workerModel === undefined || agentModelOverrides[agentName] !== workerModel),
 					userTaggedEffort,
 					// A multi-upstream or otherwise richer parent route cannot grant a simpler selector.
 					parentActiveModel
@@ -626,7 +636,7 @@ export async function resolveEffectiveSubagentPolicy(
 	// child's inherited retry-fallback chain is keyed off the role. A per-call
 	// model is already one exact selector and stays literal, never a role alias.
 	const { patterns: modelOverride, role: modelRole, explicit: modelSelectionExplicit } = perCallModelGrants
-		? { patterns: [(perCallSelector as string).trim()], role: undefined, explicit: true }
+		? { patterns: [(perCallSelector as string).trim()], role: workerRole, explicit: true }
 		: resolveAgentModelSelection(modelResolution);
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
@@ -705,6 +715,10 @@ async function applySpawnHook(
 	if (spawnResult?.model === undefined) return policy;
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
 	if (replacement.length === 0) return policy;
+	const worker = policy.perCallModelGrants?.extensionWorker;
+	if (worker && (replacement.length !== 1 || replacement[0] !== worker.model)) {
+		throw new StructuredSubagentError("preflight", `A spawn hook cannot reroute extension worker @${worker.role}.`);
+	}
 	return {
 		...policy,
 		modelOverride: replacement,

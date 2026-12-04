@@ -371,6 +371,12 @@ export const cfgTaskEnableEffort = register({
 	},
 });
 
+export const cfgTaskExtensionWorkerRoles = register({
+	id: "task.extensionWorkerRoles",
+	type: "array",
+	default: [] as string[],
+});
+
 export const cfgTaskPerCallModel = register({
 	id: "task.perCallModel",
 	type: "enum",

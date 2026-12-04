@@ -40,7 +40,9 @@ import { TASK_EFFORTS, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
 import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
-import { isIrcEnabled } from "../irc/messaging";
+import { executeSend, isIrcEnabled } from "../irc/messaging";
+import type { TurnWorkerStatus, TurnWorkers } from "../extensibility/extensions/types";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
 import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
@@ -51,7 +53,7 @@ import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { type DiscoveryResult, discoverAgents } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
-import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
+import { getExtensionWorkerModel, getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
@@ -79,6 +81,7 @@ import {
 	cfgTaskBatch,
 	cfgTaskDisabledAgents,
 	cfgTaskEnableEffort,
+	cfgTaskExtensionWorkerRoles,
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskMaxConcurrency,
@@ -932,6 +935,91 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return manager;
 	}
 
+	/** Issue scoped handles, but launch through the same Task permit and run path. */
+	openTurnWorkers(signal: AbortSignal, isCurrent: () => boolean): TurnWorkers | undefined {
+		const settings = this.session.settings;
+		const roles = cfgTaskExtensionWorkerRoles.get(settings).filter(role => getExtensionWorkerModel(settings, role));
+		if (!roles.length || this.session.getPlanModeState?.()?.enabled) return undefined;
+		const owner = this.session.getAgentId?.() ?? MAIN_AGENT_ID;
+		const registry = this.session.agentRegistry ?? AgentRegistry.global();
+		type State = { status: TurnWorkerStatus; text: string };
+		type Worker = { run: SpawnRun; child: string; state: State; result: Promise<State>; generation?: number };
+		const issued = new Map<string, Worker>();
+		let pending = 0;
+		const check = () => {
+			signal.throwIfAborted();
+			if (!isCurrent() || this.session.getPlanModeState?.()?.enabled) throw new Error("Task worker turn is no longer active.");
+		};
+		const get = (id: string): Worker => {
+			check();
+			const worker = issued.get(id);
+			if (!worker) throw new Error("Unknown task worker handle for this turn.");
+			return worker;
+		};
+		const boundedText = (text: string) => {
+			if (typeof text !== "string" || !text.trim() || text.length > 8192) {
+				throw new Error("Worker input must be 1–8192 characters.");
+			}
+			return text.trim();
+		};
+		return {
+			roles: Object.freeze(roles),
+			signal,
+			delegate: async (role, text) => {
+				check();
+				const task = boundedText(text);
+				if (!roles.includes(role) || !getExtensionWorkerModel(settings, role)) throw new Error("Worker role is not authorized.");
+				if (pending + issued.size >= 16) throw new Error("This turn has reached its task worker limit.");
+				pending++;
+				try {
+					const params = { agent: this.#defaultAgent(), task };
+					await this.#resolveSpawnPreflight(params, role);
+					const child = await this.#outputManager().allocate(generateTaskName());
+					check();
+					const id = Bun.randomUUIDv7();
+					const run = this.#launch({ toolCallId: id, params, agentId: child, index: 0, detached: false, extensionWorkerRole: role });
+					run.attach({ signal });
+					const state: State = { status: "queued", text: "" };
+					void run.started.then(() => { if (state.status === "queued") state.status = "running"; }, () => {});
+					const result = run.result.then(payload => {
+						const row = payload.details?.results[0];
+						state.status = state.status === "cancelled" || row?.aborted ? "cancelled"
+							: !row || payload.isError || row.exitCode !== 0 || row.error ? "failed" : "completed";
+						state.text = row?.output || payload.content.find(part => part.type === "text")?.text || "";
+						return state;
+					}, () => { state.status = "cancelled"; return state; });
+					issued.set(id, { run, child, state, result });
+					return id;
+				} finally {
+					pending--;
+				}
+			},
+			status: id => get(id).state.status,
+			result: async id => {
+				const state = await get(id).result;
+				check();
+				return { ...state };
+			},
+			message: async (id, text) => {
+				const worker = get(id);
+				const ref = registry.get(worker.child);
+				if (worker.state.status !== "running" || ref?.kind !== "sub" || ref.parentId !== owner || ref.status !== "running" ||
+					(worker.generation !== undefined && ref.generation !== worker.generation)) {
+					throw new Error("Task worker is not running in this turn.");
+				}
+				worker.generation = ref.generation;
+				const sent = await executeSend({ registry, senderId: owner }, { to: worker.child, message: boundedText(text) });
+				if (sent.isError) throw new Error("The task worker did not receive the message.");
+			},
+			cancel: id => {
+				const { run, state } = get(id);
+				if (state.status !== "queued" && state.status !== "running") return;
+				state.status = "cancelled";
+				run.discard("Cancelled through its owning task turn");
+			},
+		};
+	}
+
 	/** Start one spawn's subagent run behind the session semaphore. */
 	#launch(spawn: {
 		toolCallId: string;
@@ -939,6 +1027,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number;
 		agentId?: string;
 		detached: boolean;
+		extensionWorkerRole?: string;
 	}): SpawnRun {
 		return new SpawnRun(
 			this.#permit,
@@ -954,6 +1043,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					run.timing,
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
+					spawn.extensionWorkerRole,
 				),
 			{ agentId: spawn.agentId, detached: spawn.detached },
 		);
@@ -1004,10 +1094,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * normalized task params rather than smuggling internal policy over the
 	 * task wire contract.
 	 */
-	#resolveSpawnPreflight(params: TaskParams) {
+	#resolveSpawnPreflight(params: TaskParams, extensionWorkerRole?: string) {
 		return resolveEffectiveSubagentPolicy({
 			session: this.session,
 			invocationKind: "task",
+			extensionWorkerRole,
 			assignment: spawnAssignment(params),
 			context: this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined,
 			agent: params.agent,
@@ -1869,6 +1960,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		launchTiming?: { invokedAt: number; acquiredAt: number },
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
+		extensionWorkerRole?: string,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
@@ -1878,6 +1970,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const execution = await runStructuredSubagent({
 				session: this.session,
 				invocationKind: "task",
+				extensionWorkerRole,
 				assignment,
 				context,
 				steps: params.steps,

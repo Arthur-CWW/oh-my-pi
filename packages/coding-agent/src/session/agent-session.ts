@@ -166,6 +166,7 @@ import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { PythonResult } from "../eval/py/executor";
 import { EVAL_STATE_CONTEXT_TYPE, formatEvalStateContext, isEvalStateContext } from "../eval/state";
 import { WorkPoolRegistry } from "../task/workpool";
+import { TaskTool } from "../task";
 import { type BashResult, drainAbortedShells, releaseShellSessions } from "../exec/bash-executor";
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
@@ -1534,6 +1535,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#admittedSubmissionCount = 0;
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
 	#promptGeneration = 0;
+	#turnWorkersController?: AbortController;
 	// abort() can finish in a message_end listener before queued settle work runs.
 	#activeAgentPromptGeneration = this.#promptGeneration;
 	/** Bumped by newSession()/switchSession() at the same point they clear the pending IRC/aside
@@ -4615,6 +4617,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * event/persistence pipeline during teardown.
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
+		if (event.type === "turn_end" || event.type === "agent_end") this.#revokeTurnWorkers();
 		const processing = this.#dispatchAgentEvent(event);
 		this.#inFlightEventHandlers.add(processing);
 		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => {});
@@ -7800,6 +7803,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#isDisposed = true;
 		this.restoreHeldComposerFollowUps();
+		this.#revokeTurnWorkers();
 		this.#ownedAsyncJobManager?.beginDispose();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.#runActive) this.#closeRun();
@@ -10676,6 +10680,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return message.role === "custom" && isUserInvokedSkillPrompt(message);
 	}
 
+	#revokeTurnWorkers(): void {
+		const controller = this.#turnWorkersController;
+		this.#turnWorkersController = undefined;
+		controller?.abort();
+	}
+
 	/**
 	 * Stage extension results; committing them must remain synchronous with delivery validation.
 	 *
@@ -10719,7 +10729,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const sourceBase = this.#tools.baseSystemPrompt;
 			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(prompt, isCurrent, signal);
 			if (!isCurrent()) return cancelled;
-			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt);
+			const task = this.#agentKind === "main" && this.#extensionRunner?.hasHandlers("before_agent_start") &&
+				this.#tools.getEnabledToolNames().includes("task") ? this.#extensionRunner.getNativeTool("task") : undefined;
+			const controller = task instanceof TaskTool ? new AbortController() : undefined;
+			const model = this.model;
+			const workers = task instanceof TaskTool && controller
+				? task.openTurnWorkers(controller.signal, () => this.#turnWorkersController === controller &&
+					isCurrent() && this.model === model && this.agent.state.isStreaming && !this.isSessionTransitioning)
+				: undefined;
+			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt, "prompt", workers);
 			if (!isCurrent()) return cancelled;
 			// Overrides are opaque replacements, not string patches. Re-run only policy preparation
 			// against the winning base; discard this attempt's returned context and staged memory.
@@ -10776,6 +10794,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
 					if (basePreparation.commit?.() === false) return undefined;
+					this.#revokeTurnWorkers();
+					if (workers) this.#turnWorkersController = controller;
 					if (result?.systemPrompt !== undefined) {
 						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
 					} else {
@@ -14145,6 +14165,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// leave any queued steer/follow-up visible for the user rather than
 		// auto-starting a fresh turn during cleanup.
 		this.#abortInProgress = true;
+		this.#revokeTurnWorkers();
 		const forceQueuedDelivery = userInterrupt && options?.deliverQueuedMessages === true;
 		if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount++;
 		const unwind = Promise.withResolvers<void>();
