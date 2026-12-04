@@ -686,7 +686,7 @@ export class ExtensionUiController {
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
-		extra?: { slider?: HookSelectorSlider; kind?: BlockedKind },
+		extra?: { slider?: HookSelectorSlider; kind?: BlockedKind; scrollDetails?: boolean },
 	): Promise<string | undefined> {
 		const request: CollabUiRequestDraft = {
 			kind: "select",
@@ -1460,7 +1460,7 @@ export class ExtensionUiController {
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
-		extra?: { slider?: HookSelectorSlider; kind?: BlockedKind },
+		extra?: { slider?: HookSelectorSlider; kind?: BlockedKind; scrollDetails?: boolean },
 	): Promise<string | undefined> {
 		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
 			const maxVisible = Math.max(4, Math.min(15, this.ctx.ui.terminal.rows - 12));
@@ -1498,6 +1498,7 @@ export class ExtensionUiController {
 					maxVisible,
 					inline: dialogOptions?.inline,
 					slider: extra?.slider,
+					scrollDetails: extra?.scrollDetails,
 				},
 			);
 			this.ctx.closeLinkBrowser();

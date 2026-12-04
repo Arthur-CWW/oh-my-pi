@@ -226,7 +226,7 @@ import {
 	TRUNCATE_LENGTHS,
 	truncateToWidth,
 } from "@oh-my-pi/pi-tui/render/render-utils";
-import { setAutoQaConsentHandler } from "../tools/report-tool-issue";
+import { type AutoQaReportPreview, setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
 import {
 	createTodoHudStateData,
@@ -2746,7 +2746,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// `Settings.instance` is the disk-backed singleton; passing it explicitly
 		// guarantees the decision persists even when the prompt is triggered
 		// from a subagent whose own `Settings` is an in-memory snapshot.
-		setAutoQaConsentHandler(() => this.session.waitForUser(() => this.#promptAutoQaConsent()), Settings.instance);
+		setAutoQaConsentHandler(report => this.session.waitForUser(() => this.#promptAutoQaConsent(report)), Settings.instance);
 		// Same wiring for cfg:// writes: every settings change the agent makes is
 		// confirmed here, and `/save` persists to disk. Subagents and headless
 		// sessions are refused by the handler before reaching this host. Changes
@@ -8378,14 +8378,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Invoked by the process-global consent handler the tool dispatches to;
 	 * subagent invocations bubble up here through the shared module state.
 	 */
-	async #promptAutoQaConsent(): Promise<boolean | null> {
+	async #promptAutoQaConsent(report: AutoQaReportPreview): Promise<boolean | null> {
 		const pool = InteractiveMode.#AUTOQA_CONSENT_PROMPTS;
-		const [headline, body] = pool[Math.floor(Math.random() * pool.length)];
+		const [headline] = pool[Math.floor(Math.random() * pool.length)];
+		const body = `Tool: ${report.tool}\nOrigin: ${report.origin}\nDestination: ${report.endpoint}\n\nReport (exact text):\n${report.report}`;
 		const choice = await this.#extensionUiController.showCollabAwareSelector(
 			`${headline}\n${body}`,
 			["Yes", "No"],
-			undefined,
-			{ kind: "permission" },
+			{ helpText: "↑/↓ choose · PgUp/PgDn scroll report · Enter select · Esc cancel" },
+			{ kind: "permission", scrollDetails: true },
 		);
 		return choice === "Yes";
 	}

@@ -188,7 +188,7 @@ describe("cfg:// approval prompt wiring", () => {
 
 		await driveWrite();
 		expect(waits).toHaveBeenCalledTimes(1);
-		await resolveAutoQaConsent(undefined);
+		await resolveAutoQaConsent(undefined, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" });
 		expect(waits).toHaveBeenCalledTimes(2);
 		await authHandler!("server", { wwwAuthenticate: [] });
 		expect(waits).toHaveBeenCalledTimes(3);

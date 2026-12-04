@@ -31,6 +31,7 @@ import { formatKeyHint } from "../app-keybindings";
 import { OverlayPanel } from "../chrome/overlay-box";
 import { renderSegmentTrack } from "../chrome/segment-track";
 import { Input } from "../components/input";
+import { ScrollView } from "../components/scroll-view";
 import { MenuSelection, getMenuWindow } from "../components/menu-selection";
 import type { KeyName } from "../key-hint-format";
 import { node, span } from "../native/describe";
@@ -80,6 +81,8 @@ export interface HookSelectorOptions {
 	onExternalEditor?: () => void;
 	helpText?: string;
 	slider?: HookSelectorSlider;
+	/** Keep long literal detail text accessible without displacing the choices. */
+	scrollDetails?: boolean;
 	/** Indices into the original options that cannot be selected: they render
 	 *  dimmed, are skipped during navigation, and reject enter/timeout. */
 	disabledIndices?: readonly number[];
@@ -191,6 +194,8 @@ interface HookSelectorNativeMemo {
 
 export class HookSelectorComponent extends OverlayPanel {
 	#options: HookSelectorOption[];
+	#detailView: ScrollView | undefined;
+	#detailTui: TUI | undefined;
 	#menu: MenuSelection<FilteredOption>;
 	/** The type-to-search field; its value drives `#menu`'s query. */
 	#search = Object.assign(new Input(), { prompt: "" });
@@ -280,8 +285,17 @@ export class HookSelectorComponent extends OverlayPanel {
 		}
 
 		this.addChild(new Spacer(1));
-		for (const line of title.split(/\r?\n/).slice(1)) {
-			this.addChild(new Text(theme.fg("accent", line), 0, 0));
+		if (opts?.scrollDetails) {
+			this.#detailTui = opts.tui;
+			this.#detailView = new ScrollView(new Text(this.#detailLines.join("\n"), 0, 0), {
+				height: Math.max(1, (opts.tui?.terminal.rows ?? 24) - 14),
+				scrollbar: "auto",
+			});
+			this.addChild(this.#detailView);
+		} else {
+			for (const line of title.split(/\r?\n/).slice(1)) {
+				this.addChild(new Text(theme.fg("accent", line), 0, 0));
+			}
 		}
 		this.addChild(new Spacer(1));
 
@@ -638,6 +652,11 @@ export class HookSelectorComponent extends OverlayPanel {
 			this.#onTimeoutResetCallback?.();
 		}
 
+		if (this.#detailView && (matchesKey(keyData, "pageUp") || matchesKey(keyData, "pageDown") ||
+			matchesKey(keyData, "home") || matchesKey(keyData, "end"))) {
+			this.#detailView.handleScrollKey(keyData);
+			return;
+		}
 		if (matchesSelectCancel(keyData)) {
 			this.#onCancelCallback();
 			return;
@@ -674,6 +693,7 @@ export class HookSelectorComponent extends OverlayPanel {
 	}
 
 	override render(width: number): readonly string[] {
+		this.#detailView?.setHeight(Math.max(1, (this.#detailTui?.terminal.rows ?? 24) - 14));
 		const renderWidth = Math.max(1, width - 4);
 		if (this.#lastRenderWidth !== renderWidth) {
 			this.#lastRenderWidth = renderWidth;

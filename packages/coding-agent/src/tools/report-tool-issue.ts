@@ -200,7 +200,14 @@ export function isAutoQaEnabled(settings?: Settings): boolean {
  * tests, non-interactive runs) consent defaults to `false` — the explicit
  * "don't collect by default" stance.
  */
-export type AutoQaConsentHandler = () => Promise<boolean | null>;
+export interface AutoQaReportPreview {
+	tool: string;
+	report: string;
+	origin: string;
+	endpoint: string;
+}
+
+export type AutoQaConsentHandler = (report: AutoQaReportPreview) => Promise<boolean | null>;
 
 let consentHandler: AutoQaConsentHandler | null = null;
 /**
@@ -273,7 +280,10 @@ function persistConsent(localSettings: Settings | undefined, granted: boolean): 
  * 3. registered UI handler (single-flight)
  * 4. default `false` (no handler / non-interactive)
  */
-export async function resolveAutoQaConsent(settings: Settings | undefined): Promise<boolean> {
+export async function resolveAutoQaConsent(
+	settings: Settings | undefined,
+	report: AutoQaReportPreview,
+): Promise<boolean> {
 	const globalPersisted = readPersistedConsent(persistentConsentSettings ?? undefined);
 	if (globalPersisted !== null) return globalPersisted;
 	const localPersisted = readPersistedConsent(settings);
@@ -282,7 +292,7 @@ export async function resolveAutoQaConsent(settings: Settings | undefined): Prom
 	if (consentInFlight) return consentInFlight;
 	consentInFlight = (async () => {
 		try {
-			const result = await consentHandler!();
+			const result = await consentHandler!(report);
 			if (result === null) return false;
 			persistConsent(settings, result);
 			return result;
@@ -447,13 +457,18 @@ function resolvePushConfig(settings: Settings | undefined, bypassConsent: boolea
 		if (!consented && !$flag("PI_AUTO_QA_PUSH")) return null;
 	}
 
-	const endpoint =
-		envOverrideString("PI_AUTO_QA_PUSH_URL") ?? (settings ? cfgDevAutoqaPushEndpoint.get(settings) : undefined);
-	if (!endpoint || endpoint.trim().length === 0) return null;
+	const endpoint = resolvePushEndpoint(settings);
+	if (!endpoint) return null;
 
 	const token =
 		envOverrideString("PI_AUTO_QA_PUSH_TOKEN") ?? (settings ? cfgDevAutoqaPushToken.get(settings) : undefined);
 	return { endpoint: endpoint.trim(), token: token && token.length > 0 ? token : undefined };
+}
+
+function resolvePushEndpoint(settings: Settings | undefined): string | undefined {
+	return (
+		envOverrideString("PI_AUTO_QA_PUSH_URL") ?? (settings ? cfgDevAutoqaPushEndpoint.get(settings) : undefined)
+	)?.trim() || undefined;
 }
 
 interface GrievanceRow {
@@ -667,7 +682,12 @@ function recordToolIssue(session: ToolSession, tool: string, report: string): vo
 	const source = resolveToolSource(session, canonicalTool);
 	lastRecordPipeline = (async () => {
 		try {
-			if (!$flag("PI_AUTO_QA_PUSH") && !(await resolveAutoQaConsent(session.settings))) return;
+			if (!$flag("PI_AUTO_QA_PUSH") && !(await resolveAutoQaConsent(session.settings, {
+				tool: canonicalTool,
+				report,
+				origin: session.getAgentId?.() ?? session.getSessionId?.() ?? session.getSessionFile() ?? "unknown",
+				endpoint: resolvePushEndpoint(session.settings) ?? "(push disabled; local database only)",
+			}))) return;
 			const db = openAutoQaDb();
 			if (!db) return;
 			db.prepare(
