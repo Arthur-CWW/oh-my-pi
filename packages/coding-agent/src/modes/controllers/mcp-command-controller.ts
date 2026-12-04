@@ -370,6 +370,9 @@ export class MCPCommandController {
 			case "reconnect":
 				await this.#handleReconnect(serverName);
 				break;
+			case "refresh":
+				await this.#handleRefresh(serverName);
+				break;
 			case "reload":
 				await this.#handleReload();
 				break;
@@ -396,6 +399,7 @@ export class MCPCommandController {
 			"  /mcp enable <name>    Enable an MCP server",
 			"  /mcp disable <name>   Disable an MCP server",
 			"  /mcp reconnect <name> Reconnect to a specific MCP server",
+			"  /mcp refresh <name>   Refresh one connected server's tools without reconnecting",
 			"  /mcp reload           Force reload and rediscover MCP runtime tools",
 			"  /mcp resources        List available resources from connected servers",
 			"  /mcp prompts          List available prompts from connected servers",
@@ -1664,6 +1668,25 @@ export class MCPCommandController {
 					`Failed to reauthorize server: ${error instanceof Error ? error.message : String(error)}`,
 				);
 			}
+		}
+	}
+
+	async #handleRefresh(name: string | undefined): Promise<void> {
+		if (!name) {
+			this.ctx.showError("Server name required. Usage: /mcp refresh <name>");
+			return;
+		}
+		const manager = this.ctx.mcpManager;
+		if (!manager?.getConnectedServers().includes(name)) {
+			this.ctx.showError(`Server "${name}" is not connected. Use /mcp reconnect <name> first.`);
+			return;
+		}
+		try {
+			await manager.refreshServerTools(name);
+			await this.ctx.session.refreshMCPTools(manager.getTools());
+			this.ctx.showStatus(`Refreshed MCP tools for "${name}" without reconnecting.`);
+		} catch (error) {
+			this.ctx.showError(`Failed to refresh "${name}": ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 

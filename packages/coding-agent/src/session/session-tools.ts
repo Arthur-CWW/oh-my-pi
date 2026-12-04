@@ -3036,7 +3036,8 @@ export class SessionTools {
 			}
 		}
 		try {
-			await this.#applyActiveToolsByName(nextActive);
+			// A same-named tool may carry a replacement schema or execution binding.
+			await this.#applyActiveToolsByName(nextActive, true);
 			if (this.#host.isDisposed()) {
 				restorePreviousMcpTools();
 			} else {

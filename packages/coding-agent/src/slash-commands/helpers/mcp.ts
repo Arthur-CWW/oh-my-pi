@@ -471,6 +471,7 @@ const MCP_HELP_TEXT = [
 	"  /mcp enable <name>                                      Enable a server",
 	"  /mcp disable <name>                                     Disable a server",
 	"  /mcp remove <name> [--scope project|user]               Remove a server",
+	"  /mcp refresh <name>                                    Refresh one connected server's tools",
 	"  /mcp reload                                             Reload MCP runtime",
 	"  /mcp resources                                          List resources from all servers",
 	"  /mcp prompts                                            List prompts from all servers",
@@ -513,6 +514,22 @@ export async function handleMcpAcp(
 			return await handleReauthCommand(rest, runtime);
 		case "add":
 			return await handleAddCommand(rest, runtime);
+		case "refresh": {
+			const name = parseCommandArgs(rest).join(" ");
+			if (!name) return usage("Usage: /mcp refresh <name>", runtime);
+			const manager = runtime.mcpManager;
+			if (!manager?.getConnectedServers().includes(name)) {
+				return usage(`Server "${name}" is not connected.`, runtime);
+			}
+			try {
+				await manager.refreshServerTools(name);
+				await runtime.session.refreshMCPTools(manager.getTools());
+				await runtime.output(`Refreshed MCP tools for "${name}" without reconnecting.`);
+				return commandConsumed();
+			} catch (error) {
+				return usage(`Failed to refresh "${name}": ${errorMessage(error)}`, runtime);
+			}
+		}
 		case "reload":
 			await runtime.refreshCommands();
 			await runtime.output("MCP runtime reload requested.");

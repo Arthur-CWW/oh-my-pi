@@ -6813,6 +6813,29 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			cfgMcpNotifications.listen(session, enabled => ownedManager.setNotificationsEnabled(enabled));
 		}
 
+		if (mcpManager && options.mcpManager) {
+			// Shared managers already have an owner callback. Subscribe without
+			// replacing it, including catalog changes not caused by notifications
+			// (disconnect, reconnect, project reconciliation and /mcp reload).
+			const sharedManager = mcpManager;
+			const unsubscribe = sharedManager.addToolsChangedListener(() => {
+				if (session.isDisposed) return;
+				void session.refreshMCPTools(sharedManager.getTools()).catch(error => {
+					logger.warn("Inherited MCP tool refresh failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				});
+			});
+			const unregister = postmortem.register("mcp-tools-listener-cleanup", unsubscribe);
+			disposeCallbacks.add(() => {
+				unsubscribe();
+				unregister();
+			});
+			// Discovery may have advanced since this child's initial snapshot.
+			// Subscribe first so a later generation is never missed.
+			await session.refreshMCPTools(sharedManager.getTools());
+		}
+
 		if (mcpManager) {
 			// Bridge server-initiated notifications to this session's extension
 			// handlers. Multi-listener registration: fresh-manager and reused-manager
