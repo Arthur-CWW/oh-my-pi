@@ -274,6 +274,7 @@ export class UsageService implements UsageApi {
 		};
 
 		if (
+			request.provider !== "anthropic" &&
 			request.credential.type === "oauth" &&
 			request.credential.expiresAt !== undefined &&
 			Date.now() + OAUTH_REFRESH_SKEW_MS >= request.credential.expiresAt
@@ -383,6 +384,13 @@ export class UsageService implements UsageApi {
 		options: { timeoutMs?: number } = {},
 	): Promise<UsageReport | null> {
 		const timeoutMs = options.timeoutMs;
+		if (request.provider === "anthropic") {
+			// The daemon owns refresh/freshness. Do not renew its observation in
+			// the session cache, serve last-good quota, or refresh OAuth on read.
+			const report = await this.#fetchUsageUncached(request, timeoutMs);
+			if (report?.metadata?.availability === "available") this.#deps.blocks.reconcileRequest(request, report);
+			return report;
+		}
 		const cacheKey = this.#deps.cache.reportKey(request);
 		const failureKey = this.#deps.cache.failureKey(cacheKey);
 		const now = Date.now();

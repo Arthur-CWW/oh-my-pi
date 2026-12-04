@@ -1,7 +1,10 @@
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { type } from "@oh-my-pi/omptype";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { isAnthropicOAuthToken, toNumber } from "@oh-my-pi/pi-catalog/utils";
 import { slugify } from "@oh-my-pi/pi-utils";
-import * as AIError from "../error";
 import {
 	type CredentialRankingContext,
 	type CredentialRankingStrategy,
@@ -14,18 +17,12 @@ import {
 	type UsageProvider,
 	type UsageReport,
 	type UsageWindow,
-	usageSubscriptionPlan,
+	usageReportSchema,
 } from "../usage";
 import { isRecord } from "../utils";
-import { waitForRetry } from "../utils/retry-wait";
-import { buildClaudeOAuthHeaders, claudeOAuthBaseUrls } from "./claude-api";
-import { listClaudeResetCredits, parseClaudeResetCreditsFromUsagePayload } from "./claude-reset";
 import { HOUR_MS, parseIsoTimestamp, usageStatus, WEEK_MS } from "./shared";
 
-const MAX_ATTEMPTS = 3;
-const BASE_RETRY_DELAY_MS = 500;
-/** `/usage` stays rate-limited for minutes after a 429, so a failed refresh waits instead of re-polling. */
-const FAILURE_BACKOFF_MS = 60_000;
+const SNAPSHOT_TTL_MS = 300_000;
 /**
  * Shared windows that gate every Claude request, whatever the model, with the
  * legacy bucket field and the `limits[]` kind that report each one.
@@ -75,8 +72,6 @@ export function claudeReportCoversSharedGates(report: UsageReport): boolean {
 	);
 }
 
-const CLAUDE_USAGE_BETAS =
-	"claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05,advanced-tool-use-2025-11-20,effort-2025-11-24,extended-cache-ttl-2025-04-11";
 
 interface ClaudeUsageBucket {
 	utilization?: number;
@@ -243,181 +238,6 @@ function extractUsageIdentity(payload: ClaudeUsageResponse): { accountId?: strin
 	return { accountId, email };
 }
 
-function hasUsageData(payload: ClaudeUsageResponse): boolean {
-	return (
-		parseBucket(payload.five_hour)?.utilization !== undefined ||
-		parseBucket(payload.seven_day)?.utilization !== undefined ||
-		parseBucket(payload.seven_day_opus)?.utilization !== undefined ||
-		parseBucket(payload.seven_day_sonnet)?.utilization !== undefined ||
-		parseApiLimitEntries(payload.limits).some(entry => entry.bucket.utilization !== undefined) ||
-		buildClaudeExtraUsageLimit(payload) !== null ||
-		parseClaudeResetCreditsFromUsagePayload(payload) !== null
-	);
-}
-
-function isRetryableStatus(status: number): boolean {
-	// Exclude 429: the usage endpoint is informational and rate-limited per
-	// source IP, so retrying a rate_limit_error inside a single fetch can't
-	// succeed and only deepens the throttle (3 attempts per poll). Fall through
-	// to the caller's failure cool-down and retry on the next poll instead.
-	return AIError.isTransientStatus(status) && status !== 429;
-}
-
-function isAbortError(error: unknown, signal?: AbortSignal): boolean {
-	if (signal?.aborted) return true;
-	if (!isRecord(error)) return false;
-	return error.name === "AbortError" || error.name === "TimeoutError";
-}
-
-function retryDelayMs(attempt: number, retryAfter: string | null): number {
-	const baseline = BASE_RETRY_DELAY_MS * 2 ** attempt;
-	if (!retryAfter?.trim()) return baseline;
-	const seconds = Number.parseFloat(retryAfter);
-	if (Number.isFinite(seconds)) return Math.max(baseline, Math.max(0, seconds * 1000));
-	const dateDelay = Date.parse(retryAfter) - Date.now();
-	return Number.isFinite(dateDelay) ? Math.max(baseline, Math.max(0, dateDelay)) : baseline;
-}
-
-async function waitBeforeRetry(
-	attempt: number,
-	retryAfter: string | null,
-	signal?: AbortSignal,
-	retryWait?: UsageFetchContext["retryWait"],
-): Promise<boolean> {
-	if (signal?.aborted) return false;
-	if (attempt >= MAX_ATTEMPTS - 1) return false;
-	try {
-		const delayMs = retryDelayMs(attempt, retryAfter);
-		await waitForRetry(retryWait, delayMs, signal);
-		return !signal?.aborted;
-	} catch (error) {
-		if (isAbortError(error, signal)) return false;
-		throw error;
-	}
-}
-
-/** Statuses that answer "this host does not implement the endpoint". */
-const ENDPOINT_ABSENT_STATUSES = new Set([404, 405, 410, 501]);
-
-interface ClaudeUsagePayloadResult {
-	/** Best payload seen; may lack usage data when the retries gave up. */
-	payload: ClaudeUsageResponse | null;
-	/** The host answered, but does not serve subscription usage at this path. */
-	endpointAbsent: boolean;
-}
-
-/**
- * A body with none of the usage keys is a host answering something else at this
- * path (an error document, an index page), not an account whose windows are all
- * empty — the latter still carries the keys.
- */
-function looksLikeUsagePayload(payload: ClaudeUsageResponse): boolean {
-	return (
-		"five_hour" in payload ||
-		"seven_day" in payload ||
-		"limits" in payload ||
-		"extra_usage" in payload ||
-		"spend" in payload ||
-		"cedar_ember" in payload ||
-		"juniper_tide" in payload
-	);
-}
-
-async function fetchUsagePayload(
-	url: string,
-	headers: Record<string, string>,
-	ctx: UsageFetchContext,
-	signal?: AbortSignal,
-): Promise<ClaudeUsagePayloadResult> {
-	if (signal?.aborted) return { payload: null, endpointAbsent: false };
-
-	let lastPayload: ClaudeUsageResponse | null = null;
-	let endpointAbsent = false;
-	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-		try {
-			const response = await ctx.fetch(url, { headers, signal });
-
-			if (!response.ok) {
-				// Absence outranks the generic transient classification: 501 is a 5xx,
-				// but "not implemented" does not become implemented on replay.
-				const absent = ENDPOINT_ABSENT_STATUSES.has(response.status);
-				const retryable = !absent && isRetryableStatus(response.status);
-				ctx.logger?.warn("Claude usage fetch failed", {
-					status: response.status,
-					statusText: response.statusText,
-					attempt,
-					willRetry: retryable && attempt < MAX_ATTEMPTS - 1,
-				});
-				if (!retryable) return { payload: null, endpointAbsent: absent };
-				const retryAfter = response.headers.get("retry-after");
-				if (!(await waitBeforeRetry(attempt, retryAfter, signal, ctx.retryWait))) break;
-				continue;
-			}
-
-			const body = await response.text();
-			if (body.trim().length === 0) {
-				// An empty 2xx serves nothing here; a gateway answering unknown paths
-				// this way has no usage endpoint to poll.
-				return { payload: lastPayload, endpointAbsent: true };
-			}
-			let parsed: unknown;
-			try {
-				parsed = JSON.parse(body) as unknown;
-			} catch {
-				// A non-JSON 2xx is this host answering something else at this path
-				// (an index page, a plain-text notice). A body that claims JSON and
-				// fails to parse is truncated or garbled instead, so keep retrying it
-				// against this host rather than moving the request.
-				const claimsJson = /json/i.test(response.headers.get("content-type") ?? "");
-				ctx.logger?.warn("Claude usage response was not JSON", {
-					contentType: response.headers.get("content-type") ?? undefined,
-					attempt,
-					willRetry: claimsJson && attempt < MAX_ATTEMPTS - 1,
-				});
-				if (!claimsJson) return { payload: lastPayload, endpointAbsent: true };
-				if (!(await waitBeforeRetry(attempt, null, signal, ctx.retryWait))) break;
-				continue;
-			}
-			if (isRecord(parsed)) {
-				const payload = parsed as ClaudeUsageResponse;
-				lastPayload = payload;
-				if (hasUsageData(payload)) return { payload, endpointAbsent: false };
-				endpointAbsent = !looksLikeUsagePayload(payload);
-			} else {
-				endpointAbsent = true;
-			}
-
-			ctx.logger?.warn("Claude usage response missing usage data", {
-				attempt,
-				willRetry: attempt < MAX_ATTEMPTS - 1,
-			});
-			if (!(await waitBeforeRetry(attempt, null, signal, ctx.retryWait))) break;
-		} catch (error) {
-			if (isAbortError(error, signal)) return { payload: null, endpointAbsent: false };
-			ctx.logger?.warn("Claude usage fetch error", {
-				error: String(error),
-				attempt,
-				willRetry: attempt < MAX_ATTEMPTS - 1,
-			});
-			if (!(await waitBeforeRetry(attempt, null, signal, ctx.retryWait))) break;
-		}
-	}
-
-	return { payload: lastPayload, endpointAbsent };
-}
-
-interface ClaudeProfile {
-	uuid?: string;
-	email?: string;
-	account?: {
-		uuid?: string;
-		email?: string;
-	};
-	organization?: {
-		organization_type?: string;
-		rate_limit_tier?: string;
-	};
-}
 
 const CLAUDE_ORGANIZATION_PLANS: Readonly<Record<string, string>> = {
 	claude_max: "Max",
@@ -440,38 +260,6 @@ export function claudeProfilePlan(profile: unknown): string | undefined {
 	return typeof type === "string" ? CLAUDE_ORGANIZATION_PLANS[type.toLowerCase()] : undefined;
 }
 
-function extractProfileIdentity(profile: ClaudeProfile | null): { accountId?: string; email?: string } {
-	if (!profile || !isRecord(profile)) return {};
-	const account = isRecord(profile.account) ? profile.account : undefined;
-	return {
-		accountId:
-			(typeof profile.uuid === "string" && profile.uuid.trim() ? profile.uuid.trim() : undefined) ??
-			(typeof account?.uuid === "string" && account.uuid.trim() ? account.uuid.trim() : undefined),
-		email:
-			(typeof profile.email === "string" && profile.email.trim() ? profile.email.trim() : undefined) ??
-			(typeof account?.email === "string" && account.email.trim() ? account.email.trim() : undefined),
-	};
-}
-
-async function fetchProfile(
-	baseUrl: string,
-	headers: Record<string, string>,
-	ctx: UsageFetchContext,
-	signal?: AbortSignal,
-): Promise<ClaudeProfile | null> {
-	if (signal?.aborted) return null;
-	const url = `${baseUrl}/profile`;
-	try {
-		const response = await ctx.fetch(url, { headers, signal });
-		if (!response.ok) return null;
-		const payload = (await response.json()) as unknown;
-		return isRecord(payload) ? (payload as ClaudeProfile) : null;
-	} catch (error) {
-		if (isAbortError(error, signal)) return null;
-		ctx.logger?.debug("Claude profile fetch error", { error: String(error) });
-		return null;
-	}
-}
 
 function buildUsageAmount(utilization: number | undefined): UsageAmount | undefined {
 	if (utilization === undefined) return undefined;
@@ -701,92 +489,66 @@ function claudeUsageToken(credential: UsageCredential): string | undefined {
 	return apiKey && isAnthropicOAuthToken(apiKey) ? apiKey : undefined;
 }
 
-async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null> {
-	if (params.provider !== "anthropic") return null;
-	const credential = params.credential;
-	const accessToken = claudeUsageToken(params.credential);
-	if (!accessToken) return null;
+const daemonStateSchema = type({
+	accounts: type({
+		key: "string",
+		email: "string",
+		credentialHealth: "string",
+		error: "string",
+		"usageReport?": usageReportSchema,
+		"fetchedAt?": "number",
+		"nextAllowedAt?": "number",
+		"lastFailure?": "unknown",
+	}).array(),
+});
 
-	const headers = buildClaudeOAuthHeaders(accessToken, { beta: CLAUDE_USAGE_BETAS });
-
-	let baseUrl: string | undefined;
-	let payload: ClaudeUsageResponse | null = null;
-	for (const candidate of claudeOAuthBaseUrls(params.baseUrl)) {
-		const result = await fetchUsagePayload(`${candidate}/usage`, headers, ctx, params.signal);
-		if (result.payload && hasUsageData(result.payload)) {
-			baseUrl = candidate;
-			payload = result.payload;
-			break;
-		}
-		// Usage-shaped body without numbers: retries already gave up on fresher
-		// numbers here, so hold it while the remaining candidate is probed.
-		if (result.payload && !payload) {
-			baseUrl = candidate;
-			payload = result.payload;
-		}
-		if (params.signal?.aborted) break;
-		// Only a host that answered "no usage endpoint here" justifies moving the
-		// request off the configured one. A refused credential (401/403) or a
-		// transient failure is that host's answer about this account, so it stands
-		// and the next poll retries it.
-		if (!result.endpointAbsent) break;
+async function fetchClaudeUsage(params: UsageFetchParams, _ctx: UsageFetchContext): Promise<UsageReport | null> {
+	if (params.provider !== "anthropic" || !claudeUsageToken(params.credential)) return null;
+	const now = Date.now();
+	let fetchedAt = 0;
+	let nextAllowedAt: number | undefined;
+	let lastFailure: unknown;
+	const unavailable = (reason: string): UsageReport => ({
+		provider: "anthropic", fetchedAt, limits: [],
+		notes: [`Anthropic usage unavailable (${reason}); owner snapshot ${fetchedAt ? `${Math.max(0, now - fetchedAt)}ms old` : "missing"}.`],
+		metadata: {
+			source: "daemon-snapshot", availability: "unavailable", reason,
+			snapshotFetchedAt: fetchedAt || null, snapshotAgeMs: fetchedAt ? Math.max(0, now - fetchedAt) : null,
+			snapshotTtlMs: SNAPSHOT_TTL_MS, nextAllowedAt, lastFailure,
+		},
+	});
+	try {
+		params.signal?.throwIfAborted();
+		// Reading this file never refreshes the daemon or contacts Anthropic.
+		const path = process.env.OMP_ANTHROPIC_USAGE_SNAPSHOT ??
+			join(homedir(), "state/codex-reset-daemon/claude-state.json");
+		const state = daemonStateSchema.assert(JSON.parse(await readFile(path, "utf8")));
+		const { accountId, email, orgId } = params.credential;
+		const matches = state.accounts.filter(account => accountId ?
+			account.key === accountId || account.usageReport?.metadata?.accountId === accountId :
+			email !== undefined && account.email.toLowerCase() === email.toLowerCase());
+		if (matches.length !== 1) return unavailable("identity_not_reported");
+		const account = matches[0]!;
+		const report = account.usageReport;
+		fetchedAt = account.fetchedAt ?? report?.fetchedAt ?? 0;
+		nextAllowedAt = account.nextAllowedAt;
+		lastFailure = account.lastFailure;
+		if (account.credentialHealth !== "healthy" || account.error || lastFailure) return unavailable("source_failed");
+		if (!report || report.provider !== "anthropic" || report.fetchedAt !== fetchedAt) return unavailable("missing_report");
+		if (orgId !== undefined && report.metadata?.orgId !== orgId) return unavailable("organization_not_reported");
+		if (!Number.isFinite(fetchedAt) || fetchedAt <= 0 || fetchedAt > now || now - fetchedAt > SNAPSHOT_TTL_MS)
+			return unavailable("stale");
+		return {
+			...report,
+			metadata: {
+				...report.metadata, source: "daemon-snapshot", availability: "available",
+				snapshotFetchedAt: fetchedAt, snapshotAgeMs: now - fetchedAt, snapshotTtlMs: SNAPSHOT_TTL_MS,
+				nextAllowedAt,
+			},
+		};
+	} catch {
+		return unavailable("snapshot_unreadable");
 	}
-	if (!payload || baseUrl === undefined) return null;
-	const report = parseClaudeUsagePayload(payload, credential, `${baseUrl}/usage`);
-	const resetCreditList =
-		parseClaudeResetCreditsFromUsagePayload(payload, credential.orgId, baseUrl) ??
-		(await listClaudeResetCredits({
-			accessToken,
-			accountId: credential.accountId,
-			email: credential.email,
-			orgId: credential.orgId,
-			baseUrl: params.baseUrl,
-			fetch: ctx.fetch,
-			signal: params.signal,
-		}));
-	const hasResetInventory =
-		resetCreditList !== null &&
-		(resetCreditList.availableCount > 0 ||
-			resetCreditList.nextCreditId !== undefined ||
-			resetCreditList.credits.length > 0);
-	if (!report && !hasResetInventory) return null;
-	const result: UsageReport = report ?? {
-		provider: "anthropic",
-		fetchedAt: Date.now(),
-		limits: [],
-		metadata: { endpoint: `${baseUrl}/usage`, ...extractUsageIdentity(payload) },
-		raw: payload,
-	};
-	let accountId = result.metadata?.accountId ?? credential.accountId;
-	let email = result.metadata?.email ?? credential.email;
-	// Fetched every time: the plan can change under a long-lived credential
-	// (upgrade, downgrade), and `/usage` never reports it. A failed probe keeps
-	// the plan the previous report carried.
-	const profile = await fetchProfile(baseUrl, headers, ctx, params.signal);
-	const plan = claudeProfilePlan(profile) ?? usageSubscriptionPlan(ctx.previousReport);
-	if (!accountId || !email) {
-		const profileIdentity = extractProfileIdentity(profile);
-		accountId ??= profileIdentity.accountId;
-		email ??= profileIdentity.email;
-	}
-	if (resetCreditList) {
-		const { orgId, baseUrl: _baseUrl, report: _report, ...resetCredits } = resetCreditList;
-		result.resetCredits = resetCredits;
-		if (orgId) result.metadata = { ...result.metadata, orgId };
-	} else if (ctx.previousReport?.resetCredits) {
-		// `null` means the reset probe failed (timeout, 429, malformed body), not
-		// that the account has no saved resets. Keep the block this credential
-		// last reported instead of dropping banked resets from the report.
-		result.resetCredits = ctx.previousReport.resetCredits;
-	}
-	result.metadata = {
-		...result.metadata,
-		...(accountId ? { accountId } : {}),
-		...(email ? { email } : {}),
-		...(credential.orgId ? { orgId: credential.orgId } : {}),
-		...(plan ? { subscriptionPlan: plan } : {}),
-	};
-	return result;
 }
 
 /** Parse the quota evidence in one live usage response, without any additional requests. */
@@ -873,12 +635,10 @@ export function parseClaudeUsagePayload(
 
 export const claudeUsageProvider: UsageProvider = {
 	id: "anthropic",
-	// v2: cache identity gained an `org:` component so two subscriptions on one
-	// account email stop sharing a slot. v3 retires parsed reports created before
-	// Anthropic extra-usage rows existed; header ingestion can otherwise keep
-	// renewing those incomplete reports throughout the 24h last-good retention.
-	cacheVersion: 3,
-	failureBackoffMs: FAILURE_BACKOFF_MS,
+	// v4 retires reports fetched independently before the daemon-only cutover.
+	cacheVersion: 4,
+	validatesCredentials: false,
+	retainLastGoodOnFailure: false,
 	fetchUsage: fetchClaudeUsage,
 	parseRateLimitHeaders: parseClaudeRateLimitHeaders,
 	supports: params => params.provider === "anthropic" && !!claudeUsageToken(params.credential),
