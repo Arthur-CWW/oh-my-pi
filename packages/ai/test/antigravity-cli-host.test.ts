@@ -483,13 +483,18 @@ describe("AgyHost stateful steps", () => {
 		void state.output.then(() => {
 			released = true;
 		});
-		const next = step(state.host, [...state.messages, result(state.first.writer.output), user("also check b.txt")]);
+		const next = step(state.host, [
+			...state.messages, user("peer interjection"), result(state.first.writer.output), user("also check b.txt"),
+		]);
 		const steer = await state.fake.prompts.next();
 		expect(released).toBe(false);
 		expect(next.writer.done).toBe(false);
 		state.prompt.response.resolve({ stopReason: "end_turn" });
 		await state.output;
-		expect(textOf(steer.request.prompt)).toBe("also check b.txt");
+		expect(steer.request.prompt).toEqual([
+			{ type: "text", text: "peer interjection" },
+			{ type: "text", text: "also check b.txt" },
+		]);
 		state.fake.text("Steered response.");
 		steer.response.resolve({ stopReason: "end_turn" });
 		await next.done;

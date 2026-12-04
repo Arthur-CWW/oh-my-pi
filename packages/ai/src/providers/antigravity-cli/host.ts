@@ -313,15 +313,18 @@ export class AgyHost implements ProviderSessionState {
 			const modelChanged = currentConversation?.model !== model.id;
 			const parkedTurnMoves =
 				parked && (toolsChanged || cwdChanged || credentialsChanged || systemChanged || modelChanged);
-			if (
-				plan.kind === "resume" &&
-				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending))
-			) {
-				plan = planTurn(context.messages, undefined);
+			let resumeBlocked: string | undefined;
+			if (plan.kind === "resume") {
+				if (!currentConversation) resumeBlocked = "conversation-missing";
+				else if (parkedTurnMoves) resumeBlocked = "parked-transport-changed";
+				else if (plan.toolResult && !this.#pending) resumeBlocked = "parked-tool-missing";
+				if (resumeBlocked) plan = planTurn(context.messages, undefined);
 			}
 			if (plan.kind !== "resume") {
 				if (this.#pending) {
 					logger.debug("Antigravity CLI abandoning parked tool continuation", {
+						planKind: plan.kind,
+						reason: resumeBlocked ?? plan.reason,
 						parkedTurnMoves,
 						toolsChanged,
 						cwdChanged,
@@ -350,7 +353,7 @@ export class AgyHost implements ProviderSessionState {
 				if (forkId) {
 					this.#ownedConversations.add(forkId);
 					loadId = forkId;
-				} else plan = { kind: "fresh", replay: [...context.messages] };
+				} else plan = { kind: "fresh", replay: [...context.messages], reason: "checkpoint-unavailable" };
 			}
 			if (loadId) {
 				try {
@@ -360,7 +363,7 @@ export class AgyHost implements ProviderSessionState {
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
 					await this.#startProcess(tools, toolsKey, cwd, step, credential);
-					plan = { kind: "fresh", replay: [...context.messages] };
+					plan = { kind: "fresh", replay: [...context.messages], reason: "checkpoint-unavailable" };
 				}
 			}
 			if (plan.kind === "fresh") {

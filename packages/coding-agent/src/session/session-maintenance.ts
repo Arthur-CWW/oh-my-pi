@@ -3667,18 +3667,23 @@ export class SessionMaintenance {
 		const compactionEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		const errorIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp < new Date(compactionEntry.timestamp).getTime();
-		const payloadRejection =
-			sameModel && !errorIsFromBeforeCompaction && AIError.isPayloadRejection(assistantMessage);
+		const checkpointBudgetRejection =
+			sameModel && !errorIsFromBeforeCompaction && assistantMessage.provider === "antigravity-cli" &&
+			assistantMessage.stopReason === "error" &&
+			assistantMessage.errorMessage?.startsWith("Antigravity CLI checkpoint exceeds the safe ACP prompt limit (160 KB)") === true;
+		const payloadRejection = checkpointBudgetRejection ||
+			(sameModel && !errorIsFromBeforeCompaction && AIError.isPayloadRejection(assistantMessage));
 		const ambiguousPayloadRejection =
 			payloadRejection && AIError.is(assistantMessage.errorId, AIError.Flag.ContextOverflow);
 		const storedTokens = payloadRejection && contextWindow > 0 ? this.#estimateStoredContextTokens() : 0;
 		const reportedInputTokens =
 			assistantMessage.usage.input + assistantMessage.usage.cacheRead + assistantMessage.usage.cacheWrite;
 		const trustedPayloadRejection =
-			payloadRejection &&
-			contextWindow > 0 &&
-			reportedInputTokens <= contextWindow &&
-			storedTokens < contextWindow * PAYLOAD_REJECTION_OCCUPANCY_CEILING;
+			checkpointBudgetRejection ||
+			(payloadRejection &&
+				contextWindow > 0 &&
+				reportedInputTokens <= contextWindow &&
+				storedTokens < contextWindow * PAYLOAD_REJECTION_OCCUPANCY_CEILING);
 		// Provider-reported usage above a known window is authoritative proof of a
 		// genuine token overflow (not a byte/media-only rejection), computed once
 		// up front so both the media-exclusion decision below and the terminal
@@ -3716,15 +3721,18 @@ export class SessionMaintenance {
 		// this function's later, unrelated threshold check.)
 		const payloadCompactionSettings = this.#compactionSettings;
 		const payloadModel = this.#model;
+		// The ACP checkpoint budget is independent of model tokens. Its recovery
+		// can use the same folded fallback that overflow dispatch adds to methodOrder.
 		const compactionAvailable =
-			payloadCompactionSettings.enabled &&
-			(this.#usesExperimentalContextManagement() ||
-				hasUsableCompactionMethod(
-					"overflow",
-					payloadModel,
-					payloadCompactionSettings,
-					excludeMediaForPayloadRejection,
-				));
+			checkpointBudgetRejection ||
+			(payloadCompactionSettings.enabled &&
+				(this.#usesExperimentalContextManagement() ||
+					hasUsableCompactionMethod(
+						"overflow",
+						payloadModel,
+						payloadCompactionSettings,
+						excludeMediaForPayloadRejection,
+					)));
 		// A cut point inside the failing turn is not older reclaimable history.
 		// Require a delivered assistant turn in the part being summarized;
 		// shake selects its own victims and has a no-progress guard.
@@ -3739,7 +3747,10 @@ export class SessionMaintenance {
 					entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "error",
 			) === true &&
 			(this.#usesExperimentalContextManagement() ||
-				resolveCompactionMethodOrder(payloadCompactionSettings.methodOrder).some(candidate => {
+				(checkpointBudgetRejection
+					? windowGuardMethodOrder(resolveCompactionMethodOrder(payloadCompactionSettings.methodOrder), false)
+					: resolveCompactionMethodOrder(payloadCompactionSettings.methodOrder)
+				).some(candidate => {
 					if (!isCompactionMethodUsable(candidate, "overflow", payloadModel, payloadCompactionSettings, true))
 						return false;
 					if (candidate === "shake") return true;

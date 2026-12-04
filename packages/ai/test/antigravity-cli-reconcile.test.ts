@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import {
-	AgyCheckpointBudgetError,
 	type Ledger,
 	inputBlocks,
 	lateToolResultPrompt,
@@ -83,9 +82,19 @@ describe("planTurn", () => {
 		const result = toolResult("call-1", "file body");
 		const steer = user("also check b.txt");
 
-		const plan = planTurn([...seen, result, steer], ledgerFor(seen, "call-1"));
+		const before = user("<irc>also check the deployment</irc>");
+		const ledger = ledgerFor(seen, "call-1");
 
-		expect(plan).toEqual({ kind: "resume", toolResult: result, input: [steer] });
+		expect(planTurn([...seen, result, steer], ledger)).toEqual({ kind: "resume", toolResult: result, input: [steer] });
+		expect(planTurn([...seen, before, result, steer], ledger)).toEqual({
+			kind: "resume", toolResult: result, input: [before, steer],
+		});
+		expect(planTurn([...seen, before, toolResult("other", "wrong result"), result], ledger)).toMatchObject({
+			kind: "fresh", reason: "unexpected-tool-result",
+		});
+		expect(planTurn([...seen, result, { ...steer, historyRewriteAt: 1 }], ledger)).toMatchObject({
+			kind: "fresh", reason: "rewrite-after-live-anchor",
+		});
 	});
 
 	it("reseeds when assistant or tool-result text was edited", () => {
@@ -110,6 +119,7 @@ describe("planTurn", () => {
 			conversationId: "conv-a",
 			digest: transcriptDigest(first),
 			checkpoint: { steps: 2, generations: 1, executions: 1 },
+			reason: "live-anchor-not-found",
 			replay: [user("two, edited")],
 		});
 	});
@@ -119,7 +129,7 @@ describe("planTurn", () => {
 
 		const plan = planTurn([...seen, user("never mind")], ledgerFor(seen, "call-1"));
 
-		expect(plan).toEqual({ kind: "fresh", replay: [...seen, user("never mind")] });
+		expect(plan).toEqual({ kind: "fresh", reason: "missing-pending-tool-result", replay: [...seen, user("never mind")] });
 	});
 
 	it("starts fresh from another provider's history with nothing recorded", () => {
@@ -129,7 +139,7 @@ describe("planTurn", () => {
 			user("go"),
 		];
 
-		expect(planTurn(foreign, undefined)).toEqual({ kind: "fresh", replay: foreign });
+		expect(planTurn(foreign, undefined)).toEqual({ kind: "fresh", reason: "no-live-ledger", replay: foreign });
 	});
 });
 
@@ -165,6 +175,7 @@ describe("planTurn across omp view rewrites", () => {
 		conversationId: "conv-a",
 		digest: transcriptDigest(seen),
 		checkpoint: { steps: 4, generations: 2, executions: 1 },
+		reason: "no-live-ledger",
 		replay: [next],
 	});
 
@@ -563,17 +574,28 @@ describe("replayPrompt", () => {
 		expect(text).not.toContain("<user>\nOLD\n</user>");
 	});
 
-	it("rejects oversized live user/IRC inputs explicitly instead of sending them for agy to truncate", () => {
-		const live = `LIVE ${'🧭"\\\u0000'.repeat(30_000)}`;
-		const messages = [user("OLD"), assistant("old reply"), user(live), user("NEWEST IRC")];
-		expect(() => replayPrompt(messages, "/sessions/full.jsonl")).toThrow(
-			"Compact the session before retrying. Full history remains in the session JSONL on disk: \"/sessions/full.jsonl\".",
-		);
-		expect(() => replayPrompt([user(live)])).toThrow("safe ACP prompt limit");
-		expect(messages.at(-2)?.content).toBe(live);
+	it("spills oversized live input with or without earlier checkpoint history", () => {
+		const live = `LIVE-HEAD ${'🧭"\\\u0000'.repeat(55_000)} LIVE-TAIL`;
+		const recent = [user(live), user("NEWEST IRC")];
+		for (const messages of [recent, [user("OLD"), assistant("old reply"), ...recent]]) {
+			let notices = 0;
+			const blocks = replayPrompt(messages, "/sessions/full.jsonl", () => notices++);
+			const payload = JSON.stringify(blocks);
+			expect(notices).toBe(1);
+			expect(Buffer.byteLength(payload)).toBeLessThanOrEqual(158_976);
+			expect(payload).toContain("Live input shortened");
+			expect(payload).toContain("LIVE-HEAD");
+			expect(payload).toContain("LIVE-TAIL");
+			expect(blocks.at(-1)).toEqual({ type: "text", text: "NEWEST IRC" });
+			expect(blocks.every(block => block.type !== "text" || block.text.isWellFormed())).toBe(true);
+		}
+		const memoryOnly = JSON.stringify(replayPrompt([user(live)]));
+		expect(Buffer.byteLength(memoryOnly)).toBeLessThanOrEqual(158_976);
+		expect(memoryOnly).toContain("omp-session read");
+		expect(recent[0]?.content).toBe(live);
 	});
 
-	it("rejects an oversized active tool turn without truncating its pending result", () => {
+	it("bounds an oversized active tool turn even without a session file", () => {
 		const result = "LIVE-TOOL-RESULT " + "🧭".repeat(50_000);
 		const messages = [
 			user("OLD"),
@@ -582,7 +604,9 @@ describe("replayPrompt", () => {
 			assistant("LIVE-CALL", ["live-call"]),
 			toolResult("live-call", result),
 		];
-		expect(() => replayPrompt(messages)).toThrow(AgyCheckpointBudgetError);
+		const withoutPath = JSON.stringify(replayPrompt(messages));
+		expect(Buffer.byteLength(withoutPath)).toBeLessThanOrEqual(158_976);
+		expect(withoutPath).toContain("omp-session read");
 		expect(messages.at(-1)?.content).toEqual([{ type: "text", text: result }]);
 	});
 
@@ -617,17 +641,49 @@ describe("replayPrompt", () => {
 		expect(result.content).toEqual([{ type: "text", text: full }]);
 	});
 
-	it("rejects an oversized newest summary rather than silently discarding session state", () => {
+	it.each(["fresh", "restore"] as const)("spills a large summary in %s replay and keeps both ends", scope => {
+		const summary = `SUMMARY-HEAD ${"🧭".repeat(56_000)} SUMMARY-TAIL`;
+		const messages = [{ ...user(summary), historyRewriteAt: 1 }, user("LIVE")];
+		const blocks = replayPrompt(messages, "/sessions/full.jsonl", undefined, scope);
+		const payload = JSON.stringify(blocks);
+		expect(Buffer.byteLength(payload)).toBeLessThanOrEqual(158_976);
+		expect(payload).toContain("Newest rewrite summary shortened");
+		expect(payload).toContain("SUMMARY-HEAD");
+		expect(payload).toContain("SUMMARY-TAIL");
+		expect(blocks.every(block => block.type !== "text" || block.text.isWellFormed())).toBe(true);
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "LIVE" });
+		const withoutPath = JSON.stringify(replayPrompt(messages));
+		expect(Buffer.byteLength(withoutPath)).toBeLessThanOrEqual(158_976);
+		expect(withoutPath).toContain("omp-session read");
+	});
+
+	it("spills the oldest active IRC inputs before the summary or live user input", () => {
 		const messages = [
-			{ ...user("<summary>" + "🧭".repeat(50_000) + "</summary>"), historyRewriteAt: 1 },
-			user("LIVE"),
+			{ ...user("SUMMARY INTACT"), historyRewriteAt: 1 },
+			user("ACTIVE HEAD"), assistant("waiting", ["call"]),
+			...Array.from({ length: 60 }, (_, index) => user(`\x3circ>IRC-${index}: ${"🧭".repeat(1_000)}\x3c/irc>`)),
+			toolResult("call", "result"),
 		];
-		expect(() => replayPrompt(messages, "/sessions/full.jsonl")).toThrow(
-			"the newest summary, active turn and live input cannot be replayed intact",
-		);
-		expect(() => replayPrompt(messages, "/sessions/full.jsonl")).toThrow(
-			"Compact the session before retrying. Full history remains in the session JSONL on disk: \"/sessions/full.jsonl\".",
-		);
+		const payload = JSON.stringify(replayPrompt(messages, "/sessions/full.jsonl"));
+		expect(Buffer.byteLength(payload)).toBeLessThanOrEqual(158_976);
+		expect(payload).toContain("Older active inputs");
+		expect(payload).toContain("omp-session read");
+		expect(payload).not.toContain("IRC-0:");
+		expect(payload).toContain("IRC-59:");
+		expect(payload).toContain("SUMMARY INTACT");
+	});
+
+	it("keeps both summary and live excerpts when neither fits intact", () => {
+		const huge = "🧭\u0000".repeat(60_000);
+		const messages = [
+			{ ...user(`FIRST SUMMARY ${huge} LAST SUMMARY`), historyRewriteAt: 1 },
+			user(`FIRST LIVE ${huge} LAST LIVE`),
+		];
+		const payload = JSON.stringify(replayPrompt(messages, "/sessions/full.jsonl"));
+		expect(Buffer.byteLength(payload)).toBeLessThanOrEqual(158_976);
+		for (const fragment of ["FIRST SUMMARY", "LAST SUMMARY", "FIRST LIVE", "LAST LIVE"]) {
+			expect(payload).toContain(fragment);
+		}
 	});
 
 	it("can omit older summaries while preserving the newest summary within the ACP budget", () => {
@@ -648,13 +704,16 @@ describe("replayPrompt", () => {
 		expect(payload).not.toContain("OLD-SUMMARY");
 	});
 
-	it("rejects when the newest summary and live input exceed the budget together", () => {
-		expect(() =>
-			replayPrompt([
-				{ ...user("<summary>" + "s".repeat(85_000) + "</summary>"), historyRewriteAt: 1 },
-				user("u".repeat(85_000)),
-			]),
-		).toThrow("Compact the session before retrying");
+	it("clips the summary before touching live input when they exceed the budget together", () => {
+		const live = "u".repeat(85_000);
+		const blocks = replayPrompt([
+			{ ...user("<summary>" + "s".repeat(85_000) + "</summary>"), historyRewriteAt: 1 },
+			user(live),
+		]);
+		const payload = JSON.stringify(blocks);
+		expect(Buffer.byteLength(payload)).toBeLessThanOrEqual(158_976);
+		expect(payload).toContain("Newest rewrite summary shortened");
+		expect(blocks.at(-1)).toEqual({ type: "text", text: live });
 	});
 
 	it("does not let an interrupted call without a result pin unrelated older turns", () => {

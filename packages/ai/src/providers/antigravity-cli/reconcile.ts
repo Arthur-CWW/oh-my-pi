@@ -42,8 +42,9 @@ export type TurnPlan =
 			digest: string;
 			checkpoint: AntigravityCliCheckpoint;
 			replay: Message[];
+			reason: string;
 	  }
-	| { kind: "fresh"; replay: Message[] };
+	| { kind: "fresh"; replay: Message[]; reason: string };
 
 /**
  * Continue the live conversation, else fork a recorded turn end, else reseed.
@@ -61,19 +62,35 @@ export type TurnPlan =
  */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
 	const digests = new DigestIndex(messages);
-	const anchor = ledger ? liveAnchor(messages, ledger, digests) : -1;
-	if (ledger && anchor !== -1) {
-		const tail = messages.slice(anchor + 1);
-		const first = tail[0];
-		const toolResult =
-			ledger.pendingToolCallId !== undefined &&
-			first?.role === "toolResult" &&
-			first.toolCallId === ledger.pendingToolCallId
-				? first
-				: undefined;
-		const input = toolResult ? tail.slice(1) : tail;
-		if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
-			return { kind: "resume", toolResult, input };
+	const anchor = ledger ? liveAnchor(messages, ledger, digests) : "no-live-ledger";
+	let reason: string;
+	if (typeof anchor !== "number") reason = anchor;
+	else {
+		const input: InputMessage[] = [];
+		let toolResult: ToolResultMessage | undefined;
+		reason = "";
+		for (let index = anchor + 1; index < messages.length; index++) {
+			const message = messages[index]!;
+			if (isInputMessage(message)) {
+				if (message.role === "user" && message.historyRewriteAt !== undefined) {
+					reason = "rewrite-after-live-anchor";
+					break;
+				}
+				input.push(message);
+			} else if (message.role === "toolResult") {
+				if (toolResult || message.toolCallId !== ledger?.pendingToolCallId) {
+					reason = toolResult ? "additional-tool-result" : "unexpected-tool-result";
+					break;
+				}
+				toolResult = message;
+			} else {
+				reason = `unexpected-${message.role}-after-live-anchor`;
+				break;
+			}
+		}
+		if (!reason) {
+			if (ledger?.pendingToolCallId === undefined || toolResult) return { kind: "resume", toolResult, input };
+			reason = "missing-pending-tool-result";
 		}
 	}
 	const checkpointIndices = new Set<number>();
@@ -103,9 +120,10 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 			digest: payload.digest,
 			checkpoint: payload.checkpoint,
 			replay: messages.slice(index + 1),
+			reason,
 		};
 	}
-	return { kind: "fresh", replay: [...messages] };
+	return { kind: "fresh", replay: [...messages], reason };
 }
 
 /** Lazily caches rolling prefix digests and per-message digests so planTurn stays O(N) even across many invalidated checkpoints. */
@@ -156,12 +174,12 @@ class DigestIndex {
 }
 
 /** Index of the assistant step the live conversation ended on, when something new follows it. */
-function liveAnchor(messages: readonly Message[], ledger: Ledger, digests: DigestIndex): number {
-	if (messages.length > ledger.count && digests.prefixDigest(ledger.count - 1) === ledger.digest) {
-		return ledger.count - 1;
+function liveAnchor(messages: readonly Message[], ledger: Ledger, digests: DigestIndex): number | string {
+	if (messages.length >= ledger.count && digests.prefixDigest(ledger.count - 1) === ledger.digest) {
+		return messages.length > ledger.count ? ledger.count - 1 : "nothing-after-live-anchor";
 	}
 	// The ledger's digest is the receipt its own step recorded on the assistant message.
-	for (let index = messages.length - 2; index >= 0; index--) {
+	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index]!;
 		if (message.role !== "assistant") continue;
 		const payload = message.providerPayload;
@@ -176,9 +194,10 @@ function liveAnchor(messages: readonly Message[], ledger: Ledger, digests: Diges
 			},
 			digests,
 		);
-		return proven ? index : -1;
+		if (!proven) return "live-receipt-mismatch";
+		return index === messages.length - 1 ? "nothing-after-live-anchor" : index;
 	}
-	return -1;
+	return "live-anchor-not-found";
 }
 
 /**
@@ -275,18 +294,21 @@ export function replayPrompt(
 		if (!isInputMessage(message) || (message.role === "user" && message.historyRewriteAt !== undefined)) break;
 		split--;
 	}
+	let live = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
+	const liveBytes = blocksBytes(live) + 2;
+	if (split === 0) {
+		if (liveBytes <= REPLAY_PROMPT_BYTES) return live;
+		onShortened?.();
+		return spillReplayBlocks(live, REPLAY_PROMPT_BYTES - 2, "Live input");
+	}
 	const turns = replayTurns(replay);
 	const active = turns.at(-1);
-	const live = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
-	const liveBytes = blocksBytes(live) + 2;
-	assertReplayBudget(liveBytes, sessionFile);
 	const chunks = turns
 		.filter(turn => turn.start < split)
 		.map(turn => ({
 			...turn,
 			blocks: replayBlocks(replay.slice(turn.start, Math.min(turn.end, split))),
 		}));
-	if (chunks.length === 0) return live;
 	const opening: ContentBlock = { type: "text", text: prompt.render(transcriptTemplate, {}) };
 	const closing: ContentBlock = { type: "text", text: "</conversation-checkpoint>" };
 	const fixedBytes = blocksBytes([opening, closing]) + liveBytes;
@@ -300,7 +322,9 @@ export function replayPrompt(
 		text:
 			"[Checkpoint replay shortened to fit the ACP prompt budget. Earlier middle turns or tool details were omitted. " +
 			"Full history remains in the session JSONL on disk" +
-			(sessionFile ? `: ${JSON.stringify(sessionFile)}.` : "; locate it with the session/history tools.") +
+			(sessionFile && Buffer.byteLength(JSON.stringify(sessionFile)) <= 1_024
+				? `: ${JSON.stringify(sessionFile)}.`
+				: "; locate it with omp-session read or the session/history tools.") +
 			" Read it if needed; do not repeat completed work. Re-read any skill or reference instructions loaded earlier" +
 			" (for example operating rules) instead of relying on results this replay omitted.]",
 	};
@@ -318,7 +342,7 @@ export function replayPrompt(
 		retained.add(summaryIndex);
 		remaining -= sizes[summaryIndex]!;
 	}
-	if (remaining < 0 && activeIndex !== -1 && sessionFile) {
+	if (remaining < 0 && activeIndex !== -1) {
 		const chunk = chunks[activeIndex]!;
 		const messages = replay.slice(chunk.start, Math.min(chunk.end, split));
 		const newestCall = messages.findLastIndex(message =>
@@ -339,11 +363,37 @@ export function replayPrompt(
 			if (remaining < 0) replaceActive(replayBlocks(messages, () => true, true));
 			if (remaining < 0) replaceActive(replayBlocks(messages, () => true, true, false));
 			if (remaining < 0) {
-				const pointer: ContentBlock = { type: "text", text: "[Active tool transcript is in the session JSONL; recover it before repeating completed work.]" };
-				const inputs = replayBlocks(messages.filter(isInputMessage));
-				const bytes = blocksBytes(inputs);
-				replaceActive(bytes + blocksBytes([pointer]) <= remaining + sizes[activeIndex]! ? [...inputs, pointer] : inputs);
+				const pointer = replaySpillMarker("Older active inputs and the active tool transcript");
+				let budget = remaining + sizes[activeIndex]! - blocksBytes([pointer]);
+				const newestInputs: ContentBlock[][] = [];
+				for (let index = messages.length - 1; index >= 0 && budget > 0; index--) {
+					const message = messages[index]!;
+					if (!isInputMessage(message)) continue;
+					const blocks = replayBlocks([message]);
+					const size = blocksBytes(blocks);
+					if (size > budget) break;
+					newestInputs.push(blocks);
+					budget -= size;
+				}
+				replaceActive(budget < 0 ? [] : [pointer, ...newestInputs.reverse().flat()]);
 			}
+		}
+	}
+	if (remaining < 0) {
+		if (summaryIndex !== -1) {
+			const summary = chunks[summaryIndex]!;
+			const summaryBytes = sizes[summaryIndex]!;
+			// If live input alone crowds out the summary, reserve a useful excerpt
+			// rather than spending the whole budget on either section.
+			const budget = Math.max(8_192, remaining + summaryBytes);
+			if (summaryBytes > budget) {
+				summary.blocks = spillReplayBlocks(summary.blocks, budget, "Newest rewrite summary");
+				remaining += summaryBytes - blocksBytes(summary.blocks);
+			}
+		}
+		if (remaining < 0) {
+			live = spillReplayBlocks(live, liveBytes + remaining - 2, "Live input");
+			remaining += liveBytes - (blocksBytes(live) + 2);
 		}
 	}
 	assertReplayBudget(REPLAY_PROMPT_BYTES - remaining, sessionFile);
@@ -438,6 +488,67 @@ function blocksBytes(blocks: readonly ContentBlock[]): number {
 	return blocks.reduce((size, block) => size + Buffer.byteLength(JSON.stringify(block), "utf8") + 1, 0);
 }
 
+function replaySpillMarker(section: string): ContentBlock {
+	return {
+		type: "text",
+		text: `[${section} shortened for checkpoint replay. If needed, look up omitted content with omp-session read or the session/history tools; do not repeat completed work.]`,
+	};
+}
+
+/** Keep two excerpts, clipping at code-point boundaries and never splitting an image. */
+function spillReplayBlocks(blocks: readonly ContentBlock[], budget: number, section: string): ContentBlock[] {
+	const marker = replaySpillMarker(section);
+	const available = budget - blocksBytes([marker]);
+	const head: ContentBlock[] = [];
+	const tail: ContentBlock[] = [];
+	let left = Math.floor(available / 2);
+	let index = 0;
+	let headText = 0;
+	for (; index < blocks.length; index++) {
+		const block = blocks[index]!;
+		const size = blocksBytes([block]);
+		if (size > left) {
+			if (block.type === "text") {
+				const excerpt = clipReplayText(block.text, left, false);
+				headText = excerpt.length;
+				if (excerpt) head.push({ type: "text", text: excerpt });
+			}
+			break;
+		}
+		head.push(block);
+		left -= size;
+	}
+	let right = available - blocksBytes(head);
+	for (let end = blocks.length - 1; end >= index; end--) {
+		const block = blocks[end]!;
+		const size = blocksBytes([block]);
+		if (size > right || (end === index && headText > 0)) {
+			if (block.type === "text") {
+				const excerpt = clipReplayText(end === index ? block.text.slice(headText) : block.text, right, true);
+				if (excerpt) tail.push({ type: "text", text: excerpt });
+			}
+			break;
+		}
+		tail.push(block);
+		right -= size;
+	}
+	return [...head, marker, ...tail.reverse()];
+}
+
+function clipReplayText(text: string, budget: number, fromEnd: boolean): string {
+	const excerpt = (length: number) => fromEnd ? text.slice(text.length - length) : text.slice(0, length);
+	let lo = 0;
+	let hi = Math.max(0, Math.min(text.length, budget));
+	while (lo < hi) {
+		const mid = Math.ceil((lo + hi) / 2);
+		if (blocksBytes([{ type: "text", text: excerpt(mid) }]) <= budget) lo = mid;
+		else hi = mid - 1;
+	}
+	const edge = fromEnd ? text.charCodeAt(text.length - lo) : text.charCodeAt(lo - 1);
+	if (lo > 0 && (fromEnd ? edge >= 0xdc00 && edge <= 0xdfff : edge >= 0xd800 && edge <= 0xdbff)) lo--;
+	return excerpt(lo);
+}
+
 /** Preserve the start of a large assignment without spending the recent-history budget on it. */
 function replayTask(task: UserMessage, budget: number): ContentBlock[] {
 	const start: ContentBlock = { type: "text", text: "<user>" };
@@ -460,16 +571,8 @@ function replayTask(task: UserMessage, budget: number): ContentBlock[] {
 			continue;
 		}
 		if (block.type !== "text") continue;
-		let lo = 0;
-		let hi = Math.min(block.text.length, remaining);
-		while (lo < hi) {
-			const mid = Math.ceil((lo + hi) / 2);
-			if (blocksBytes([{ type: "text", text: block.text.slice(0, mid) }]) <= remaining) lo = mid;
-			else hi = mid - 1;
-		}
-		// Do not split a UTF-16 surrogate pair.
-		if (/[\uD800-\uDBFF]/.test(block.text.charAt(lo - 1))) lo--;
-		if (lo > 0) head.push({ type: "text", text: block.text.slice(0, lo) });
+		const excerpt = clipReplayText(block.text, remaining, false);
+		if (excerpt) head.push({ type: "text", text: excerpt });
 		break;
 	}
 	if (head.length === 1) return [];
