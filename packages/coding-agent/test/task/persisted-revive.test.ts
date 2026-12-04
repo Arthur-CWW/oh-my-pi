@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -52,6 +52,7 @@ import { createSessionDefaults } from "../helpers/session-defaults";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 
 const tempDirs: TempDir[] = [];
+let defaultAuthStorage: AuthStorage;
 
 function makeTempDir(prefix: string): string {
 	const dir = TempDir.createSync(prefix);
@@ -226,6 +227,10 @@ interface ReviveOwnerOptions {
 }
 
 function createFactory(cwd: string, eventBus?: EventBus, owner: ReviveOwnerOptions = {}) {
+	const authStorage = owner.authStorage ?? owner.modelRegistry?.authStorage ?? defaultAuthStorage;
+	const settings = owner.settings ?? Settings.isolated();
+	const modelRegistry =
+		owner.modelRegistry ?? new ModelRegistry(authStorage, path.join(cwd, "models.yml"), { settings });
 	const parentSession = {
 		sessionManager: {
 			getCwd: () => cwd,
@@ -251,17 +256,24 @@ function createFactory(cwd: string, eventBus?: EventBus, owner: ReviveOwnerOptio
 	} as unknown as AgentSession;
 	return createPersistedSubagentReviverFactory({
 		session: parentSession,
-		authStorage: owner.authStorage ?? ({} as never),
-		modelRegistry: owner.modelRegistry ?? ({ authStorage: {} } as ModelRegistry),
-		settings: owner.settings ?? Settings.isolated(),
+		authStorage,
+		modelRegistry,
+		settings,
 		enableLsp: true,
 		eventBus,
 	});
 }
 
+beforeEach(async () => {
+	const cwd = makeTempDir("@pi-revive-auth-");
+	defaultAuthStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+	defaultAuthStorage.keys.setRuntime("anthropic", "test-key");
+});
+
 afterEach(async () => {
 	vi.restoreAllMocks();
 	MCPManager.resetForTests();
+	defaultAuthStorage?.close();
 	await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
 });
 
@@ -625,7 +637,7 @@ describe("persisted subagent revival", () => {
 	/** A warm registry stub holding exactly `models`. */
 	const stubRegistry = (models: Model[]) =>
 		({
-			authStorage: {},
+			authStorage: defaultAuthStorage,
 			awaitBackgroundRefresh: async () => {},
 			getAvailable: () => models,
 			getAll: () => models,
@@ -872,7 +884,7 @@ describe("persisted subagent revival", () => {
 		const reviver = await createFactory(cwd, undefined, {
 			settings: Settings.isolated({ modelRoles: { review: "mock/discovered-model" } }),
 			modelRegistry: {
-				authStorage: {},
+				authStorage: defaultAuthStorage,
 				awaitBackgroundRefresh,
 				getDiscoverableProviders: () => [],
 				getAvailable: () => (warm ? [model] : []),
@@ -1196,7 +1208,7 @@ describe("persisted subagent revival", () => {
 					getSessionAgents: () => [],
 					model: rootModel,
 				} as unknown as AgentSession,
-				authStorage: {} as never,
+				authStorage: defaultAuthStorage,
 				modelRegistry: stubRegistry([parentModel, rootModel]),
 				settings: Settings.isolated(),
 				enableLsp: true,
@@ -1751,6 +1763,7 @@ describe("persisted subagent revival", () => {
 				kind: "main",
 				status: "idle",
 				session: {
+					sessionManager: SessionManager.inMemory(cwd),
 					deliverIrcMessage: async (msg: IrcMessage) => {
 						delivered.push(msg);
 						return "injected" as const;
@@ -2329,6 +2342,16 @@ describe("buildWakeRelayBody", () => {
 	});
 
 	describe("fail-closed revival", () => {
+		beforeEach(() => {
+			AgentLifecycleManager.resetGlobalForTests();
+			AgentRegistry.resetGlobalForTests();
+		});
+
+		afterEach(() => {
+			AgentLifecycleManager.resetGlobalForTests();
+			AgentRegistry.resetGlobalForTests();
+		});
+
 		function entryType(line: string): string | undefined {
 			const parsed: { type?: string } = JSON.parse(line);
 			return parsed.type;
@@ -2346,7 +2369,7 @@ describe("buildWakeRelayBody", () => {
 		it("refuses a transcript that vanished between the peek and the locked open", async () => {
 			const cwd = makeTempDir("@pi-revive-vanished-");
 			const sessionFile = await createPersistedSession(cwd);
-			const ref = createRef(sessionFile);
+			const ref = AgentRegistry.global().register(createRef(sessionFile));
 			// The factory's lock-free peek succeeds here; the file disappears
 			// before the reviver takes the single-writer lock.
 			const reviver = await createFactory(cwd)(ref);
@@ -2361,30 +2384,26 @@ describe("buildWakeRelayBody", () => {
 		it("refuses a transcript deleted between open's snapshot read and its adoption", async () => {
 			const cwd = makeTempDir("@pi-revive-stale-read-");
 			const sessionFile = await createPersistedSession(cwd);
-			const ref = createRef(sessionFile);
-			const reviver = await createFactory(cwd)(ref);
-			if (!reviver) throw new Error("Expected a persisted reviver");
-			// Delete the transcript from inside its own snapshot read: open()
-			// has resolved loadSessionFile but has not adopted the snapshot
-			// yet, so the reviver must fail closed on the fresh state instead
-			// of reviving stale history. Single-shot: only the snapshot read
-			// mutates, so the publish-time re-read observes the deletion.
-			const originalReadText = FileSessionStorage.prototype.readText;
-			const readTextSpy = vi.spyOn(FileSessionStorage.prototype, "readText").mockImplementationOnce(async function (
-				this: FileSessionStorage,
-				p: string,
-			) {
-				const text = await originalReadText.call(this, p);
-				await fs.promises.rm(p);
-				return text;
-			});
-			try {
-				await expect(reviver(ref)).rejects.toThrow(/ENOENT/);
-				// Fail closed without minting: the missing path stays missing.
-				expect(await Bun.file(sessionFile).exists()).toBe(false);
-			} finally {
-				readTextSpy.mockRestore();
+			// Exercise the real storage authority at the fresh-adoption boundary
+			// used by revival, without replacing the canonical file reader globally.
+			class DeleteAfterSnapshotStorage extends FileSessionStorage {
+				#removed = false;
+
+				override async readText(p: string): Promise<string> {
+					const text = await super.readText(p);
+					if (!this.#removed) {
+						this.#removed = true;
+						await fs.promises.rm(p);
+					}
+					return text;
+				}
 			}
+			await expect(SessionManager.open(sessionFile, undefined, new DeleteAfterSnapshotStorage(), {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			})).rejects.toThrow(/ENOENT/);
+			// Fail closed without minting: the missing path stays missing.
+			expect(await Bun.file(sessionFile).exists()).toBe(false);
 		});
 
 		it("refuses a transcript truncated to header+session_init without rewriting it", async () => {
@@ -2392,7 +2411,7 @@ describe("buildWakeRelayBody", () => {
 			const sessionFile = await createPersistedSession(cwd);
 			const truncated = `${(await entriesOfType(sessionFile, type => type === "session" || type === "session_init")).join("\n")}\n`;
 			await Bun.write(sessionFile, truncated);
-			const ref = createRef(sessionFile);
+			const ref = AgentRegistry.global().register(createRef(sessionFile));
 			const reviver = await createFactory(cwd)(ref);
 			if (!reviver) throw new Error("Expected a persisted reviver");
 
@@ -2404,7 +2423,7 @@ describe("buildWakeRelayBody", () => {
 		it("rebuilds the contract from the reopened file, not the stale peek capture", async () => {
 			const cwd = makeTempDir("@pi-revive-contract-");
 			const sessionFile = await createPersistedSession(cwd);
-			const ref = createRef(sessionFile);
+			const ref = AgentRegistry.global().register(createRef(sessionFile));
 			const reviver = await createFactory(cwd)(ref);
 			if (!reviver) throw new Error("Expected a persisted reviver");
 			// The file is replaced after the peek: same messages, no session_init.

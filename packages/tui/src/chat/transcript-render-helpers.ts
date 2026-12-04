@@ -19,6 +19,7 @@ import {
 	shouldRenderAbortReason,
 } from "./messages";
 import { createIrcMessageCard } from "../tools/wait";
+import { readIrcSenderLinks } from "../tools/irc";
 import {
 	formatArtifactErrorNotice,
 	formatMinimizedMeta,
@@ -248,6 +249,7 @@ export function buildIrcMessageCard(message: CustomOrHookMessage, getExpanded: (
 	const details = (
 		message as CustomMessage<{
 			from?: string;
+			senderLinks?: unknown;
 			to?: string;
 			message?: string;
 			body?: string;
@@ -269,6 +271,7 @@ export function buildIrcMessageCard(message: CustomOrHookMessage, getExpanded: (
 			{
 				kind,
 				from: details?.from,
+				senderLinks: readIrcSenderLinks(details?.senderLinks),
 				to: details?.to,
 				body: kind === "incoming" ? details?.message : details?.body,
 				replyTo: details?.replyTo,

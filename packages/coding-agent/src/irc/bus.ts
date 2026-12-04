@@ -9,13 +9,14 @@
  * boundary (see AgentSession.deliverIrcMessage).
  */
 
-import { type IrcDeliveryReceipt, type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import { readIrcSenderLinks, type IrcDeliveryReceipt, type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { CustomMessage } from "../session/messages";
 import { agentMesh } from "./mesh";
 import { parsePeerAddress } from "./mesh-protocol";
+import { localIrcSenderLinks } from "./sender-links";
 
 interface IrcWaiter {
 	filter: IrcWaitFilter;
@@ -184,7 +185,11 @@ export class IrcBus implements IrcBusApi {
 	 * is buffered for the recipient to drain later.
 	 */
 	async send({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
-		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
+		const senderLinks = readIrcSenderLinks(msg.senderLinks) ?? localIrcSenderLinks(msg.from, this.#registry);
+		const message: IrcMessage = {
+			...msg, id: Snowflake.next(), ts: Date.now(),
+			...(senderLinks ? { senderLinks } : {}),
+		};
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
@@ -525,7 +530,10 @@ export class IrcBus implements IrcBusApi {
 			customType: "irc:relay",
 			content: `[IRC \`${message.from}\` → \`${message.to}\`]\n\n${message.body}`,
 			display: true,
-			details: { from: message.from, to: message.to, body: message.body },
+			details: {
+				from: message.from, to: message.to, body: message.body,
+				...(message.senderLinks ? { senderLinks: message.senderLinks } : {}),
+			},
 			attribution: "agent",
 			timestamp: message.ts,
 		};

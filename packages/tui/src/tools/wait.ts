@@ -29,7 +29,7 @@ import {
 import type { StructuredSubagentOutput } from "./task";
 import { describeJobTiles, type JobTile, type JobWidgetView, renderJobTileLines } from "./job-widget";
 import type { RenderResultOptions, ToolRenderer, ToolActivitySummary } from "./renderer";
-import type { IrcDeliveryReceipt } from "./irc";
+import { readIrcSenderLinks, type IrcDeliveryReceipt, type IrcSenderLink } from "./irc";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { card as cardNode, compact, elapsed, keyed, md, node, row, span, text } from "../native/describe";
 import type { NativeNode } from "../native/node";
@@ -37,6 +37,29 @@ import { OwnerMemo } from "../native/memo";
 import { plainText } from "../native/spans";
 import { errorView, resultText, toolHead } from "./native-view";
 import type { NativeToolView, ToolRenderResult } from "./renderer";
+import { isHyperlinkEnabled, isNativeLinkEnabled, uriHyperlink } from "../render/hyperlink";
+
+/** Structured legacy senders are references, not prose; bare Main has no stable identity. */
+function senderLinksFor(from: string, metadata?: IrcSenderLink[]): IrcSenderLink[] | undefined {
+	const links = readIrcSenderLinks(metadata);
+	if (links) return links;
+	if (!from || from === "?" || from === "Main" || /[\s,\x00-\x1f\x7f]/.test(from)) return undefined;
+	return [{ label: from, href: `arthur://tern/session/${encodeURIComponent(from)}` }];
+}
+
+function senderTitle(from: string, metadata?: IrcSenderLink[]): string {
+	const links = senderLinksFor(from, metadata);
+	return links ? links.map(link => uriHyperlink(link.href, link.label)).join(", ") : from;
+}
+
+function senderSpans(from: string, metadata?: IrcSenderLink[]): TspSpan[] {
+	const links = senderLinksFor(from, metadata);
+	if (!links) return [span(plainText(from), "toolTitle strong")];
+	return links.flatMap((link, index) => [
+		...(index ? [span(", ", "toolTitle strong")] : []),
+		span(link.label, "toolTitle strong", isNativeLinkEnabled() ? { href: link.href } : undefined),
+	]);
+}
 
 /** Whether a wait snapshot contains only running jobs and no cancellations. */
 export function isWaitingPollDetails(details: unknown): boolean {
@@ -735,6 +758,7 @@ export function createIrcMessageCard(
 	card: {
 		kind: "incoming" | "autoreply" | "relay" | "workpool";
 		from?: string;
+		senderLinks?: IrcSenderLink[];
 		to?: string;
 		body?: string;
 		replyTo?: string;
@@ -746,14 +770,14 @@ export function createIrcMessageCard(
 	uiTheme: Theme,
 ): Component {
 	const from = card.from?.trim() || "?";
-	const title =
+	const title = () =>
 		card.kind === "incoming"
-			? `IRC ${uiTheme.nav.back} ${from}`
+			? `IRC ${uiTheme.nav.back} ${senderTitle(from, card.senderLinks)}`
 			: card.kind === "autoreply"
 				? `IRC ${uiTheme.nav.selected} ${card.to?.trim() || "?"}`
 				: card.kind === "workpool"
 					? `Pool ${card.pool?.trim() || "?"} ${uiTheme.nav.selected} ${card.to?.trim() || "?"}`
-					: `IRC ${from} ${uiTheme.nav.selected} ${card.to?.trim() || "?"}`;
+					: `IRC ${senderTitle(from, card.senderLinks)} ${uiTheme.nav.selected} ${card.to?.trim() || "?"}`;
 	const body = card.body ?? "";
 	const meta: string[] = [];
 	if (card.kind === "autoreply") meta.push("auto");
@@ -762,7 +786,7 @@ export function createIrcMessageCard(
 	const age = messageAge(card.timestamp);
 	if (age) meta.push(age);
 	const component = createCachedComponent(getExpanded, (width, expanded) => {
-		const lines = [renderStatusLine({ iconOverride: ircGlyph(uiTheme), title, meta }, uiTheme)];
+		const lines = [renderStatusLine({ iconOverride: ircGlyph(uiTheme), title: title(), meta }, uiTheme)];
 		if (body.trim()) {
 			lines.push(
 				...bodyLines(body, expanded, uiTheme, width, {
@@ -773,13 +797,21 @@ export function createIrcMessageCard(
 		}
 		return lines.map(line => truncateToWidth(line, width, Ellipsis.Unicode));
 	});
-	// Terminal-local collapse replaces `getExpanded`; the node never changes after creation.
-	const described = cardNode(
+	// Terminal-local collapse owns expansion; only hyperlink policy changes this node.
+	const describeCard = () => cardNode(
 		{
 			role: `omp.irc.${card.kind}`,
 			tone: "info",
 			head: [
-				span(plainText(title), "toolTitle strong"),
+				...(card.kind === "incoming"
+					? [span(`IRC ${uiTheme.nav.back} `, "toolTitle strong"), ...senderSpans(from, card.senderLinks)]
+					: card.kind === "relay"
+						? [
+								span("IRC ", "toolTitle strong"),
+								...senderSpans(from, card.senderLinks),
+								span(` ${uiTheme.nav.selected} ${plainText(card.to?.trim() || "?")}`, "toolTitle strong"),
+							]
+						: [span(plainText(title()), "toolTitle strong")]),
 				...meta.filter(part => part !== age).map(part => span(` ${part}`, "muted")),
 			],
 			collapsible: body.trim().length > 0,
@@ -792,7 +824,28 @@ export function createIrcMessageCard(
 			body.trim() ? md(body) : undefined,
 		]),
 	);
-	return Object.assign(component, { describe: () => described });
+	let described = describeCard();
+	let nativeLinksEnabled = isNativeLinkEnabled();
+	let vtLinksEnabled = isHyperlinkEnabled();
+	const render = component.render.bind(component);
+	return Object.assign(component, {
+		render(width: number) {
+			const enabled = isHyperlinkEnabled();
+			if (enabled !== vtLinksEnabled) {
+				component.invalidate?.();
+				vtLinksEnabled = enabled;
+			}
+			return render(width);
+		},
+		describe() {
+			const enabled = isNativeLinkEnabled();
+			if (enabled !== nativeLinksEnabled) {
+				described = describeCard();
+				nativeLinksEnabled = enabled;
+			}
+			return described;
+		},
+	});
 }
 
 function describeJobsResult(
@@ -890,7 +943,7 @@ export const waitToolRenderer = {
 		options: RenderResultOptions,
 	): NativeToolView | undefined {
 		const tray = options.tray === true;
-		return waitResultMemo.get(result, [options.isPartial, tray, widgetStamp(result.details?.jobs)], () => {
+		return waitResultMemo.get(result, [options.isPartial, tray, widgetStamp(result.details?.jobs), isNativeLinkEnabled()], () => {
 			if (result.isError) return errorView("Wait", resultText(result));
 			const details = result.details;
 			if (details?.interrupted) {

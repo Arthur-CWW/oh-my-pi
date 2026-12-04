@@ -1,8 +1,9 @@
 import { Spacer } from "../components/spacer";
 import { Text } from "../components/text";
-import { EMPTY_NODE, node } from "../native/describe";
+import { EMPTY_NODE, node, text } from "../native/describe";
 import type { NativeNode, NativeUiEvent } from "../native/node";
 import { styledSpans } from "../native/spans";
+import { isNativeLinkEnabled } from "../render/hyperlink";
 import { Container } from "../tui";
 
 /** How long a native status toast stays up (ms). */
@@ -38,8 +39,9 @@ export interface StatusNoticeOptions {
 /**
  * A transient status notice (`showStatus`: "Thinking blocks: hidden", "Copied
  * to clipboard"). The ANSI render appends a blank row and the dim line to the
- * transcript; a native terminal shows it as a toast instead, so notices never
- * pile up in the history. Updating the text re-shows the toast; a notice
+ * transcript; a native terminal shows ordinary notices as toasts instead, so
+ * they never pile up in the history. OSC 8 links remain native text unless an
+ * action needs the toast's button. Updating the text re-shows a toast; a notice
  * with `toast: false` describes nothing natively. An `action` puts a button
  * on the toast (Undo) whose click runs it.
  */
@@ -49,6 +51,7 @@ export class StatusNotice extends Container {
 	#toast: boolean;
 	#action: StatusNoticeAction | undefined;
 	#native: NativeNode | undefined;
+	#nativeLinksEnabled: boolean | undefined;
 
 	constructor(message: string, options: StatusNoticeOptions = {}) {
 		super();
@@ -76,20 +79,37 @@ export class StatusNotice extends Container {
 		this.#action = options.action;
 	}
 
+	override render(width: number): readonly string[] {
+		const lines = super.render(width);
+		if (isNativeLinkEnabled()) return lines;
+		// Extensions can supply OSC 8 independently of the hyperlink policy.
+		// Strip only hyperlink controls, leaving their labels and ANSI styling.
+		return lines.map(line => line.replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, ""));
+	}
+
 	override describe(): NativeNode {
 		if (!this.#toast) return EMPTY_NODE;
-		if (this.#native) return this.#native;
-		// Callers may pass pre-styled text; a toast takes plain text.
-		const plain = styledSpans(this.#message)
-			.map(run => run.t)
-			.join("");
+		const linksEnabled = isNativeLinkEnabled();
+		if (this.#native && this.#nativeLinksEnabled === linksEnabled) return this.#native;
+		const spans = styledSpans(this.#message);
 		const action = this.#action;
-		this.#native = node(
-			"toast",
-			action
-				? { text: plain, action: action.act, label: action.label, role: "omp.toast.status" }
-				: { text: plain, ttl: TOAST_TTL, role: "omp.toast.status" },
-		);
+		if (!action && spans.some(run => run.href !== undefined)) {
+			// Toasts only accept strings. Keep existing OSC 8 destinations on a
+			// text node, but never expose an href under the explicit off policy.
+			this.#native = text(
+				linksEnabled ? spans : spans.map(({ href: _href, ...run }) => run),
+				{ wrap: "word", role: "omp.status" },
+			);
+		} else {
+			const plain = spans.map(run => run.t).join("");
+			this.#native = node(
+				"toast",
+				action
+					? { text: plain, action: action.act, label: action.label, role: "omp.toast.status" }
+					: { text: plain, ttl: TOAST_TTL, role: "omp.toast.status" },
+			);
+		}
+		this.#nativeLinksEnabled = linksEnabled;
 		return this.#native;
 	}
 

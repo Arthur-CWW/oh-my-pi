@@ -3,11 +3,37 @@
 /** Maximum live peer rows embedded in child prompts. */
 export const DEFAULT_PEER_ROSTER_LIMIT = 32;
 
+/** Presentation-only sender identities; never used for addressing or model text. */
+export interface IrcSenderLink {
+	label: string;
+	href: string;
+}
+
+/** Read untrusted persisted presentation metadata without touching routing fields. */
+export function readIrcSenderLinks(value: unknown): IrcSenderLink[] | undefined {
+	if (!Array.isArray(value) || value.length === 0) return undefined;
+	const links: IrcSenderLink[] = [];
+	for (const entry of value) {
+		if (
+			!entry || typeof entry !== "object" ||
+			typeof entry.label !== "string" || !entry.label.trim() ||
+			typeof entry.href !== "string" ||
+			!entry.href.startsWith("arthur://tern/session/") ||
+			entry.href.length === "arthur://tern/session/".length ||
+			/[\x00-\x1f\x7f]/.test(entry.label + entry.href)
+		) return undefined;
+		links.push({ label: entry.label, href: entry.href });
+	}
+	return links;
+}
+
 /** Serializable peer message retained in coordination result snapshots. */
 export interface IrcMessage {
 	id: string;
 	/** Sender agent id. */
 	from: string;
+	/** Display-only links, separate from the routing sender and model-facing body. */
+	senderLinks?: IrcSenderLink[];
 	/** Recipient agent id (resolved; "all" is expanded by the tool, not stored). */
 	to: string;
 	body: string;
