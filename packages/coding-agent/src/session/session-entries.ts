@@ -226,6 +226,8 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	role?: string;
 	/** True when this transition selected a retry-fallback model rather than the configured model. */
 	resolvedModelIsFallback?: boolean;
+	/** Whether an operator pinned this selection or it was resolved from a role. */
+	source?: "explicit" | "role";
 }
 
 export interface ServiceTierChangeEntry extends SessionEntryBase {

@@ -426,7 +426,7 @@ export class ModelControls {
 			this.#host.clearActiveRetryFallback();
 			this.#host.assertPreparedModelControlIdle();
 			await this.#host.setPreparedModelWithProviderSessionReset(prepared.model, prepared.apply);
-			this.#host.sessionManager.appendModelChange(modelKey, "default");
+			this.#host.sessionManager.appendModelChange(modelKey, "default", false, "explicit");
 			this.#host.sessionManager.recordModelUsage(modelKey, this.#host.settings.getStorage());
 			this.#reapplyThinkingLevel(prepared.model.thinking?.defaultLevel);
 			await this.#host.syncAfterModelChange(previousEditMode);
@@ -453,7 +453,7 @@ export class ModelControls {
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(targetModel);
-		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role);
+		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role, false, "explicit");
 		if (options?.persist) {
 			this.#host.settings.setModelRole(
 				role,
