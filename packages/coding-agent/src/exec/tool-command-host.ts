@@ -5,7 +5,8 @@ import type { Tool, ToolSession } from "../tools";
 import { specialToolCommands } from "../tools/resolve";
 import {
 	dispatchToolCommand,
-	resolveMountedToolCommand,
+	enabledToolCommandNames,
+	resolveToolCommand,
 	type ToolCommandDispatch,
 	type ToolCommandState,
 } from "../tools/tool-commands";
@@ -19,11 +20,11 @@ function commandTransportActive(session: ToolSession): boolean {
 	return session.toolCommands !== undefined && session.isToolActive?.("bash") === true;
 }
 
-/** Mounted tools plus special commands while `bash` is active in a session with tool-command state; `[]` otherwise. */
+/** Enabled legal tool commands plus special commands while the bash transport is active; `[]` otherwise. */
 export function toolCommandNames(session: ToolSession): string[] {
 	const state = session.toolCommands;
 	if (!state || !commandTransportActive(session)) return [];
-	const names = new Set(state.mountedNames);
+	const names = new Set([...state.mountedNames, ...enabledToolCommandNames(state)]);
 	for (const special of specialToolCommands(session)) names.add(special.name);
 	return [...names];
 }
@@ -84,20 +85,15 @@ export function createToolCommandHandler(options: {
 		const name = request.name;
 		const fallback: ToolCommandDispatch = {
 			tool: name,
-			mode:
-				request.argv.length === 1 && (request.argv[0] === "-h" || request.argv[0] === "--help")
-					? "help"
-					: "execute",
+			mode: request.argv.some(argument => argument === "-h" || argument === "--help") ? "help" : "execute",
 			exitCode: 1,
 		};
 
-		const state = session.toolCommands;
-		const special = commandTransportActive(session)
-			? specialToolCommands(session).find(tool => tool.name === name)
-			: undefined;
+		const state = commandTransportActive(session) ? session.toolCommands : undefined;
+		const special = state ? specialToolCommands(session).find(tool => tool.name === name) : undefined;
 		const tool = special
 			? session.wrapSpecialToolCommand?.(special)
-			: (state ? resolveMountedToolCommand(state, name) : undefined);
+			: (state ? resolveToolCommand(state, name) : undefined);
 		if (!state || !tool) {
 			onDispatch?.(fallback, index);
 			return { stdout: "", stderr: `${name}: command is no longer available\n`, exitCode: 1 };

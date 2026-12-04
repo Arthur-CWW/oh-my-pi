@@ -204,18 +204,15 @@ function isNullSchema(schema: unknown): boolean {
 function combineAlternatives(alternatives: JsonObject[]): JsonObject {
 	const combined = createJsonObject();
 	const types = alternatives.map(schemaType).filter((type): type is string => type !== undefined);
-	if (types.length > 0 && types.every(type => type === types[0])) combined.type = types[0];
+	if (types.length === alternatives.length && types.every(type => type === types[0])) combined.type = types[0];
 
-	const enumValues = uniqueValues(
-		alternatives.flatMap(alternative =>
-			Array.isArray(alternative.enum)
-				? alternative.enum
-				: Object.hasOwn(alternative, "const")
-					? [alternative.const]
-					: [],
-		),
-	);
-	if (enumValues.length > 0) combined.enum = enumValues;
+	// An enum constrains the union only when every arm has a finite domain.
+	// Number | {"NaN", "Infinity", "-Infinity"}, for example, is not a finite enum.
+	if (alternatives.every(alternative => Array.isArray(alternative.enum) || Object.hasOwn(alternative, "const"))) {
+		combined.enum = uniqueValues(
+			alternatives.flatMap(alternative => Array.isArray(alternative.enum) ? alternative.enum : [alternative.const]),
+		);
+	}
 
 	const properties = createJsonObject();
 	for (const alternative of alternatives) {
@@ -426,8 +423,44 @@ function valueUsage(leaf: SchemaLeaf): string {
 	return `${usage[leaf.kind]}${leaf.repeatable ? "..." : ""}`;
 }
 
+/** Select a unique branch of a tagged union for `<tool> <tag> --help`, without executing or binding inputs. */
+function subcommandHelpDefinition(definition: ToolCliDefinition, subcommand: string): ToolCliDefinition {
+	const root = definition.schema;
+	const normalized = normalizeToolCliSchema(root);
+	const discriminator = unambiguousCliLeaves(schemaLeaves(normalized)).leaves.find(leaf => leaf.positional);
+	if (!discriminator?.values?.includes(subcommand)) {
+		throw new ToolCliUsageError(`unknown help subcommand \`${subcommand}\``);
+	}
+	let node = root;
+	const visited = new Set<string>();
+	while (isObject(node) && typeof node.$ref === "string" && !visited.has(node.$ref)) {
+		visited.add(node.$ref);
+		node = resolvePointer(root, node.$ref);
+	}
+	if (!isObject(node)) throw new ToolCliUsageError("subcommand help requires a tagged schema union");
+	const key = Array.isArray(node.anyOf) ? "anyOf" : "oneOf";
+	const alternatives = node[key];
+	if (!Array.isArray(alternatives)) throw new ToolCliUsageError("subcommand help requires a tagged schema union");
+	const field = discriminator.path[0]!;
+	const matches = alternatives.filter(alternative => {
+		const branch = normalizeNode(root, alternative, new Set());
+		if (!isObject(branch) || !isObject(branch.properties)) return false;
+		const tag = branch.properties[field];
+		return isObject(tag) && (tag.const === subcommand || (Array.isArray(tag.enum) && tag.enum.includes(subcommand)));
+	});
+	if (matches.length !== 1) throw new ToolCliUsageError(`ambiguous help subcommand \`${subcommand}\``);
+	const selected = normalizeNode(root, { ...node, [key]: matches }, new Set());
+	if (!isObject(selected) || !isObject(selected.properties)) {
+		throw new ToolCliUsageError("subcommand help requires an object schema");
+	}
+	delete selected.properties[field];
+	if (Array.isArray(selected.required)) selected.required = selected.required.filter(name => name !== field);
+	return { ...definition, name: `${definition.name} ${subcommand}`, schema: selected };
+}
+
 /** Render complete command help directly from the live JSON schema. */
-export function renderToolHelp(definition: ToolCliDefinition): string {
+export function renderToolHelp(definition: ToolCliDefinition, subcommand?: string): string {
+	if (subcommand !== undefined) definition = subcommandHelpDefinition(definition, subcommand);
 	const normalized = normalizeToolCliSchema(definition.schema);
 	const cli = unambiguousCliLeaves(schemaLeaves(normalized));
 	const leaves = cli.leaves;
@@ -786,10 +819,11 @@ export async function runToolCli(
 	const argv = request.argv;
 	try {
 		if (argv.some(argument => argument === "-h" || argument === "--help")) {
-			if (argv.length !== 1) {
+			const subcommand = argv.length === 2 && !argv[0]!.startsWith("-") ? argv[0] : undefined;
+			if (argv.length !== 1 && subcommand === undefined) {
 				return errorResult(name, "--help cannot be combined with invocation arguments", 2);
 			}
-			return { stdout: renderToolHelp(await host.definition(name)), stderr: "", exitCode: 0 };
+			return { stdout: renderToolHelp(await host.definition(name), subcommand), stderr: "", exitCode: 0 };
 		}
 		const definition = await host.definition(name);
 		const args = await parseToolArgs(definition.schema, argv, {

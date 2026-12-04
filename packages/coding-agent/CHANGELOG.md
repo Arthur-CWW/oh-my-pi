@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Exposed legal active top-level tools as native bash commands alongside mounted tools, retaining the shared argument validation and permission pipeline.
+- Fixed schema-derived CLI parsing for unions with both open scalar and finite enum arms, without weakening true finite enums.
+- Added operation-specific help for uniquely tagged schema unions with `<tool> <operation> --help`.
+
 ## [19.1.1] - 2026-11-23
 
 ### Breaking Changes

@@ -440,7 +440,7 @@ describe("tool command help and runner", () => {
 		const { host, calls } = createRunnerHost();
 		expect(await runToolCli({ name: "fixture", argv: ["hello", "--help"], cwd: "/", stdin: "" }, host)).toEqual({
 			stdout: "",
-			stderr: "fixture: --help cannot be combined with invocation arguments\n",
+			stderr: "fixture: unknown help subcommand `hello`\nfixture: run `fixture --help`\n",
 			exitCode: 2,
 		});
 		expect(calls).toEqual([]);

@@ -228,6 +228,17 @@ function compileInlineGlobs(patterns: readonly string[]): Bun.Glob[] {
 	return globs;
 }
 
+/** Legal canonical commands from the enabled union, independent of prompt placement. */
+export function enabledToolCommandNames(
+	state: Pick<ToolCommandState, "mountedNames" | "isActive"> & { readonly tools: ReadonlyMap<string, unknown> },
+): string[] {
+	const names: string[] = [];
+	for (const name of state.tools.keys()) {
+		if (isToolCommandName(name) && (state.mountedNames.has(name) || state.isActive(name))) names.push(name);
+	}
+	return names;
+}
+
 /** Resolve enabled canonical names or unambiguous wire aliases through the session map. */
 export function resolveToolCommand(state: ToolCommandState, name: string): Tool | undefined {
 	const resolved = resolveToolWireName(state.tools, name);
