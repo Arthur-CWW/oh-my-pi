@@ -106,6 +106,8 @@ async function runStep(
 		}
 	}
 	const stepOptions = {
+		sessionFile:
+			typeof options.providerOptions?.sessionFile === "string" ? options.providerOptions.sessionFile : undefined,
 		cwd: nativeCwd,
 		accountKey: account,
 		reasoning: options.reasoning,

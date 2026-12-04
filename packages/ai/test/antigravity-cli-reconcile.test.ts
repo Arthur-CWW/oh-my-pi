@@ -185,7 +185,7 @@ describe("replayPrompt", () => {
 		const firstImage = { type: "image" as const, data: "dXNlcg==", mimeType: "image/png" };
 		const secondImage = { type: "image" as const, data: "YXNzaXN0YW50", mimeType: "image/png" };
 		const thirdImage = { type: "image" as const, data: "dG9vbA==", mimeType: "image/jpeg" };
-		const reply = assistant("image response");
+		const reply = assistant("image response", ["a"]);
 		reply.content.push(secondImage);
 		const body = toolResult("a", "before");
 		body.content.push(thirdImage, { type: "text", text: "after" });
@@ -246,5 +246,180 @@ describe("replayPrompt", () => {
 		expect(text).toContain("read a.txt");
 		expect(text).toContain('id="call-1"');
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "what did it say?" });
+	});
+
+	it("budgets serialized ACP bytes while retaining the summary, newest turns and all live Unicode inputs", () => {
+		const summary = {
+			...user("Prior model work/tool state available.\n<summary>COMPACTED-STATE</summary>"),
+			historyRewriteAt: 1,
+		};
+		const history: Message[] = [summary];
+		for (let index = 0; index < 12; index++) {
+			history.push(
+				user(`historical request ${index}`),
+				assistant(`historical response ${index}`, [`call-${index}-a`, `call-${index}-b`]),
+				toolResult(`call-${index}-a`, `RESULT-${index}-A ${'汉字🧭"\\\n\u0000'.repeat(1_500)}`),
+				toolResult(`call-${index}-b`, `RESULT-${index}-B`),
+				assistant(`finished ${index}`),
+			);
+		}
+		const liveText = `NEWEST-LIVE ${'汉字🧭"\\\n\u0000'.repeat(1_000)}`;
+		const irc = `IRC-LIVE ${'🧑‍💻"\\\t'.repeat(800)}`;
+		const image = { type: "image" as const, data: "aW1hZ2U=", mimeType: "image/png" };
+		const blocks = replayPrompt(
+			[...history, { ...user(liveText), content: [{ type: "text", text: liveText }, image] }, user(irc)],
+			"/sessions/project/full-session.jsonl",
+		);
+		const payload = JSON.stringify({
+			jsonrpc: "2.0",
+			id: 1,
+			method: "session/prompt",
+			params: { sessionId: "00000000-0000-0000-0000-000000000000", prompt: blocks },
+		});
+		expect(Buffer.byteLength(payload, "utf8")).toBeLessThanOrEqual(160_000);
+		expect(blocks.slice(-3)).toEqual([{ type: "text", text: liveText }, image, { type: "text", text: irc }]);
+		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+		expect(text).toContain("COMPACTED-STATE");
+		expect(text).toContain("historical request 11");
+		expect(text).not.toContain("historical request 0");
+		expect(text).toContain("older complete turns were omitted");
+		expect(text).toContain("/sessions/project/full-session.jsonl");
+		const calls = [...text.matchAll(/<tool_call id="([^"]+)"/g)].map(match => match[1]);
+		const results = [...text.matchAll(/<tool_result id="([^"]+)"/g)].map(match => match[1]);
+		expect(results.length).toBeGreaterThan(0);
+		expect(results).toEqual(calls);
+		for (const id of results) {
+			expect(text.indexOf(`<tool_call id="${id}"`)).toBeLessThan(text.indexOf(`<tool_result id="${id}"`));
+		}
+	});
+
+	it("drops a whole oversized historical tool group even when a steer separates its parallel results", () => {
+		const blocks = replayPrompt([
+			user("OLD-GROUP"),
+			assistant("parallel", ["parallel-a", "parallel-b"]),
+			toolResult("parallel-a", "x".repeat(170_000)),
+			user("OLD-STEER"),
+			toolResult("parallel-b", "OLD-RESULT"),
+			assistant("old done"),
+			user("new request"),
+			assistant("recent done"),
+			user("LIVE"),
+		]);
+		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+		expect(text).toContain("new request");
+		expect(text).not.toContain("OLD-GROUP");
+		expect(text).not.toContain("OLD-STEER");
+		expect(text).not.toContain("OLD-RESULT");
+		expect(text).not.toContain('id="parallel-');
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "LIVE" });
+	});
+
+	it("reserves the entire active turn when an effort-change checkpoint ends in a pending tool result", () => {
+		const result = `PENDING-RESULT ${'汉字🧭"\\\n\u0000'.repeat(2_000)}`;
+		const blocks = replayPrompt([
+			{ ...user("<summary>COMPACTED-STATE</summary>"), historyRewriteAt: 1 },
+			user("OLD"),
+			assistant("x".repeat(200_000)),
+			user("ACTIVE-USER"),
+			assistant("ACTIVE-ASSISTANT", ["pending-a", "pending-b"]),
+			toolResult("pending-a", "ACTIVE-FIRST-RESULT"),
+			user("ACTIVE-IRC"),
+			toolResult("pending-b", result),
+		]);
+		const payload = JSON.stringify({
+			jsonrpc: "2.0",
+			id: 1,
+			method: "session/prompt",
+			params: { sessionId: "00000000-0000-0000-0000-000000000000", prompt: blocks },
+		});
+		expect(Buffer.byteLength(payload, "utf8")).toBeLessThanOrEqual(160_000);
+		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+		expect(text).toContain("COMPACTED-STATE");
+		expect(text).toContain("ACTIVE-USER");
+		expect(text).toContain("ACTIVE-ASSISTANT");
+		expect(text).toContain("ACTIVE-FIRST-RESULT");
+		expect(text).toContain("ACTIVE-IRC");
+		expect(blocks).toContainEqual({ type: "text", text: result });
+		expect(text).toContain('<tool_call id="pending-b"');
+		expect(text).toContain('<tool_result id="pending-b"');
+		expect(text).not.toContain("<user>\nOLD\n</user>");
+	});
+
+	it("rejects oversized live user/IRC inputs explicitly instead of sending them for agy to truncate", () => {
+		const live = `LIVE ${'🧭"\\\u0000'.repeat(30_000)}`;
+		const messages = [user("OLD"), assistant("old reply"), user(live), user("NEWEST IRC")];
+		expect(() => replayPrompt(messages, "/sessions/full.jsonl")).toThrow(
+			"Compact the session before retrying. Full history remains in the session JSONL on disk: \"/sessions/full.jsonl\".",
+		);
+		expect(() => replayPrompt([user(live)])).toThrow("safe ACP prompt limit");
+		expect(messages.at(-2)?.content).toBe(live);
+	});
+
+	it("rejects an oversized active tool turn without truncating its pending result", () => {
+		const result = "LIVE-TOOL-RESULT " + "🧭".repeat(50_000);
+		const messages = [
+			user("OLD"),
+			assistant("old reply"),
+			user("LIVE-USER"),
+			assistant("LIVE-CALL", ["live-call"]),
+			toolResult("live-call", result),
+		];
+		expect(() => replayPrompt(messages)).toThrow("active turn and live input cannot be replayed intact");
+		expect(messages.at(-1)?.content).toEqual([{ type: "text", text: result }]);
+	});
+
+	it("rejects an oversized newest summary rather than silently discarding session state", () => {
+		const messages = [
+			{ ...user("<summary>" + "🧭".repeat(50_000) + "</summary>"), historyRewriteAt: 1 },
+			user("LIVE"),
+		];
+		expect(() => replayPrompt(messages, "/sessions/full.jsonl")).toThrow(
+			"the newest summary, active turn and live input cannot be replayed intact",
+		);
+		expect(() => replayPrompt(messages, "/sessions/full.jsonl")).toThrow(
+			"Compact the session before retrying. Full history remains in the session JSONL on disk: \"/sessions/full.jsonl\".",
+		);
+	});
+
+	it("can omit older summaries while preserving the newest summary within the ACP budget", () => {
+		const blocks = replayPrompt([
+			{ ...user("<summary>OLD-SUMMARY " + "🧭".repeat(50_000) + "</summary>"), historyRewriteAt: 1 },
+			{ ...user("<summary>NEWEST-STATE</summary>"), historyRewriteAt: 2 },
+			user("LIVE"),
+		]);
+		const payload = JSON.stringify({
+			jsonrpc: "2.0",
+			id: 1,
+			method: "session/prompt",
+			params: { sessionId: "00000000-0000-0000-0000-000000000000", prompt: blocks },
+		});
+		expect(Buffer.byteLength(payload, "utf8")).toBeLessThanOrEqual(160_000);
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "LIVE" });
+		expect(payload).toContain("NEWEST-STATE");
+		expect(payload).not.toContain("OLD-SUMMARY");
+	});
+
+	it("rejects when the newest summary and live input exceed the budget together", () => {
+		expect(() =>
+			replayPrompt([
+				{ ...user("<summary>" + "s".repeat(85_000) + "</summary>"), historyRewriteAt: 1 },
+				user("u".repeat(85_000)),
+			]),
+		).toThrow("Compact the session before retrying");
+	});
+
+	it("does not let an interrupted call without a result pin unrelated older turns", () => {
+		const blocks = replayPrompt([
+			user("OLD-INTERRUPTED"),
+			assistant("x".repeat(170_000), ["abandoned"]),
+			user("RECENT-USER"),
+			assistant("recent done"),
+			user("LIVE"),
+		]);
+		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+		expect(text).not.toContain("OLD-INTERRUPTED");
+		expect(text).not.toContain('id="abandoned"');
+		expect(text).toContain("RECENT-USER");
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "LIVE" });
 	});
 });

@@ -83,47 +83,168 @@ export function transcriptDigest(messages: readonly Message[]): string {
 	return hash.digest("hex");
 }
 
-/** Replay earlier turns as labelled text and image blocks, then send trailing input directly. */
-export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+// Stay below agy's per-message cap, including UTF-8, JSON escaping and ACP's envelope.
+const REPLAY_PROMPT_BYTES = 160_000 - 1_024;
+
+/** Bound old checkpoint history without ever cutting the active turn or trailing input. */
+export function replayPrompt(replay: readonly Message[], sessionFile?: string): ContentBlock[] {
 	let split = replay.length;
-	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
-	const blocks: ContentBlock[] = [];
-	if (split > 0) {
-		blocks.push({ type: "text", text: prompt.render(transcriptTemplate, {}) });
-		for (const message of replay.slice(0, split)) {
-			const tag = message.role === "toolResult" ? "tool_result" : message.role;
-			const attrs =
-				message.role === "toolResult"
-					? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
-					: "";
-			blocks.push({ type: "text", text: `<${tag}${attrs}>` });
-			if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
-			else
-				for (const part of message.content) {
-					switch (part.type) {
-						case "text":
-							blocks.push({ type: "text", text: part.text });
-							break;
-						case "image":
-							blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-							break;
-						case "thinking":
-							blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
-							break;
-						case "toolCall":
-							blocks.push({
-								type: "text",
-								text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
-							});
-							break;
-					}
-				}
-			blocks.push({ type: "text", text: `</${tag}>` });
-		}
-		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
+	while (split > 0) {
+		const message = replay[split - 1]!;
+		if (!isInputMessage(message) || (message.role === "user" && message.historyRewriteAt !== undefined)) break;
+		split--;
 	}
-	for (const message of replay.slice(split)) {
-		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
+	const turns = replayTurns(replay);
+	const active = turns.at(-1);
+	const live = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
+	const liveBytes = blocksBytes(live) + 2;
+	assertReplayBudget(liveBytes, sessionFile);
+	const chunks = turns
+		.filter(turn => turn.start < split)
+		.map(turn => ({
+			...turn,
+			blocks: replayBlocks(replay.slice(turn.start, Math.min(turn.end, split))),
+		}));
+	if (chunks.length === 0) return live;
+	const opening: ContentBlock = { type: "text", text: prompt.render(transcriptTemplate, {}) };
+	const closing: ContentBlock = { type: "text", text: "</conversation-checkpoint>" };
+	const fixedBytes = blocksBytes([opening, closing]) + liveBytes;
+	const sizes = chunks.map(chunk => blocksBytes(chunk.blocks));
+	if (fixedBytes + sizes.reduce((sum, size) => sum + size, 0) <= REPLAY_PROMPT_BYTES) {
+		return [opening, ...chunks.flatMap(chunk => chunk.blocks), closing, ...live];
+	}
+	const omission: ContentBlock = {
+		type: "text",
+		text:
+			"[Checkpoint replay shortened: older complete turns were omitted to fit the ACP prompt budget. " +
+			"Full conversation history, including omitted tool calls and results, remains in the session JSONL on disk" +
+			(sessionFile ? `: ${JSON.stringify(sessionFile)}.` : "; locate it with the session/history tools.") +
+			" Read it if needed; do not repeat completed work.]",
+	};
+	const retained = new Set<number>();
+	let remaining = REPLAY_PROMPT_BYTES - fixedBytes - blocksBytes([omission]);
+	// A reconnect/effort change can replay in the middle of a tool loop. Its whole
+	// newest turn is live, even when the last message is a tool result, not a user.
+	const activeIndex = chunks.findIndex(chunk => chunk.start === active?.start && !chunk.summary);
+	if (activeIndex !== -1) {
+		retained.add(activeIndex);
+		remaining -= sizes[activeIndex]!;
+	}
+	// The newest rewrite summary is irreplaceable session state, not optional history.
+	const summaryIndex = chunks.findLastIndex(chunk => chunk.summary);
+	if (summaryIndex !== -1) {
+		retained.add(summaryIndex);
+		remaining -= sizes[summaryIndex]!;
+	}
+	assertReplayBudget(REPLAY_PROMPT_BYTES - remaining, sessionFile);
+	// Older compaction/branch summaries may still be useful when they fit.
+	for (let index = chunks.length - 1; index >= 0; index--) {
+		if (!retained.has(index) && chunks[index]!.summary && sizes[index]! <= remaining) {
+			retained.add(index);
+			remaining -= sizes[index]!;
+		}
+	}
+	for (let index = chunks.length - 1; index >= 0; index--) {
+		if (retained.has(index) || chunks[index]!.summary) continue;
+		if (sizes[index]! > remaining) break;
+		retained.add(index);
+		remaining -= sizes[index]!;
+	}
+	return [
+		opening,
+		omission,
+		...chunks.flatMap((chunk, index) => (retained.has(index) ? chunk.blocks : [])),
+		closing,
+		...live,
+	];
+}
+
+function assertReplayBudget(bytes: number, sessionFile: string | undefined): void {
+	if (bytes <= REPLAY_PROMPT_BYTES) return;
+	throw new Error(
+		"Antigravity CLI checkpoint exceeds the safe ACP prompt limit (160 KB): " +
+			"the newest summary, active turn and live input cannot be replayed intact. Compact the session before retrying. " +
+			"Full history remains in the session JSONL on disk" +
+			(sessionFile ? `: ${JSON.stringify(sessionFile)}.` : "; locate it with the session/history tools."),
+	);
+}
+
+/** Only cut at user-turn boundaries outside a complete tool-call/result group. */
+function replayTurns(messages: readonly Message[]): { start: number; end: number; summary: boolean }[] {
+	const turns: { start: number; end: number; summary: boolean }[] = [];
+	const resultPositions = new Map<string, number>();
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index]!;
+		if (message.role === "toolResult") resultPositions.set(message.toolCallId, index);
+	}
+	const pending = new Set<string>();
+	let start = 0;
+	let sawOutput = false;
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index]!;
+		if (message.role === "user" && message.historyRewriteAt !== undefined && pending.size === 0) {
+			if (start < index) turns.push({ start, end: index, summary: false });
+			turns.push({ start: index, end: index + 1, summary: true });
+			start = index + 1;
+			sawOutput = false;
+			continue;
+		}
+		if (isInputMessage(message) && sawOutput && pending.size === 0) {
+			turns.push({ start, end: index, summary: false });
+			start = index;
+			sawOutput = false;
+		}
+		if (message.role === "assistant") {
+			sawOutput = true;
+			for (const part of message.content) {
+				// An interrupted call without any result must not pin all later turns.
+				if (part.type === "toolCall" && (resultPositions.get(part.id) ?? -1) > index) pending.add(part.id);
+			}
+		} else if (message.role === "toolResult") {
+			sawOutput = true;
+			pending.delete(message.toolCallId);
+		}
+	}
+	if (start < messages.length) turns.push({ start, end: messages.length, summary: false });
+	return turns;
+}
+
+/** Add one comma per block; together with two brackets this conservatively sizes the array. */
+function blocksBytes(blocks: readonly ContentBlock[]): number {
+	return blocks.reduce((size, block) => size + Buffer.byteLength(JSON.stringify(block), "utf8") + 1, 0);
+}
+
+function replayBlocks(messages: readonly Message[]): ContentBlock[] {
+	const blocks: ContentBlock[] = [];
+	for (const message of messages) {
+		const tag = message.role === "toolResult" ? "tool_result" : message.role;
+		const attrs =
+			message.role === "toolResult"
+				? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
+				: "";
+		blocks.push({ type: "text", text: `<${tag}${attrs}>` });
+		if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
+		else
+			for (const part of message.content) {
+				switch (part.type) {
+					case "text":
+						blocks.push({ type: "text", text: part.text });
+						break;
+					case "image":
+						blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+						break;
+					case "thinking":
+						blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
+						break;
+					case "toolCall":
+						blocks.push({
+							type: "text",
+							text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
+						});
+						break;
+				}
+			}
+		blocks.push({ type: "text", text: `</${tag}>` });
 	}
 	return blocks;
 }

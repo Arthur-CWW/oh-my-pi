@@ -5715,6 +5715,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				let wirePrefix = replaySnapshot?.providerPrefix;
 				const merged: SimpleStreamOptions = {
 					...streamOptions,
+					providerOptions:
+						streamModel.api === "antigravity-acp"
+							? { ...streamOptions?.providerOptions, sessionFile: sessionManager.getSessionFile() }
+							: streamOptions?.providerOptions,
 					promptCacheKey: streamOptions?.promptCacheKey ?? session?.getPromptCacheKeyForModel(streamModel),
 					forceReasoningOff: externalThinking || streamOptions?.forceReasoningOff,
 					omitDemotedReasoning: session?.omitsDemotedReasoning(streamModel) || streamOptions?.omitDemotedReasoning,

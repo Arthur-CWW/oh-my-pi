@@ -70,6 +70,8 @@ const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
 export interface AgyStepOptions {
 	accountKey?: string;
 	cwd?: string;
+	/** Full omp transcript, used to locate checkpoint history omitted from replay. */
+	sessionFile?: string;
 	reasoning?: string;
 	signal?: AbortSignal;
 	/** Non-secret credential revision; a changed revision restarts agy's native token cache. */
@@ -368,7 +370,7 @@ export class AgyHost implements ProviderSessionState {
 					}
 				}
 			} else {
-				const blocks = replayPrompt(plan.replay);
+				const blocks = replayPrompt(plan.replay, options.sessionFile);
 				if (blocks.length === 0) throw new Error("Antigravity CLI has nothing new to send for this request");
 				this.#prompt(blocks);
 			}
