@@ -4,13 +4,10 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
-import { homedir } from "node:os";
-import * as path from "node:path";
-import { $which, isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import {
 	type ContentBlock,
-	ClientSideConnection,
-	ndJsonStream,
+	type ClientSideConnection,
 	type PromptResponse,
 	RequestError,
 	type SessionConfigOption,
@@ -30,13 +27,9 @@ import type {
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
 import { acquireAgyAccountPermit } from "./account-queue";
-import agentDefinition from "./agent.md" with { type: "text" };
-import skillsAgentDefinition from "./skills-agent.md" with { type: "text" };
-import { resolveAgyBinary } from "./binary";
 import { conversationStorePath, deleteConversation } from "./conversation-store";
 import { forkConversationOffThread, readConversationCheckpointOffThread } from "./conversation-store-client";
-import { agyCredentialEnv } from "./credentials";
-import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
+import type { McpCallHandler, McpToolDefinition, McpToolOutput } from "./mcp-bridge";
 import {
 	inputBlocks,
 	type Ledger,
@@ -50,7 +43,6 @@ import {
 import { agyPromptUsage, type StepWriter } from "./step-writer";
 import toolResultImageReferenceTemplate from "./tool-result-image-reference.md" with { type: "text" };
 
-const AGENT_NAME = "bridge";
 const STARTUP_TIMEOUT_MS = 60_000;
 const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
@@ -105,7 +97,7 @@ export interface AgyTransport {
 	close(): void;
 }
 
-/** Arguments for the production transport or an isolated test transport. */
+/** Arguments for the injected historical ACP transport. */
 export interface AgyTransportOptions {
 	geminiDir: string;
 	cwd: string;
@@ -125,7 +117,7 @@ export type AgyScheduler = (delayMs: number, callback: () => void) => AgyTimer;
 
 /** Dependency seam for deterministic ACP lifecycle tests, not an alternative inference API. */
 export interface AgyHostOptions {
-	startTransport?: (options: AgyTransportOptions) => Promise<AgyTransport>;
+	startTransport: (options: AgyTransportOptions) => Promise<AgyTransport>;
 	holdLimitMs?: number;
 	cancelTimeoutMs?: number;
 	announcementTimeoutMs?: number;
@@ -226,10 +218,10 @@ export class AgyHost implements ProviderSessionState {
 	#announcementWaiters = new Set<{ name: string; finish(announced: boolean): void }>();
 
 	/** geminiDir is the account-scoped agy configuration and conversation directory. */
-	constructor(geminiDir: string, options: AgyHostOptions = {}) {
+	constructor(geminiDir: string, options: AgyHostOptions) {
 		this.#geminiDir = geminiDir;
 		this.#options = {
-			startTransport: options.startTransport ?? startTransport,
+			startTransport: options.startTransport,
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
 			cancelTimeoutMs: options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS,
 			announcementTimeoutMs: options.announcementTimeoutMs ?? ANNOUNCEMENT_TIMEOUT_MS,
@@ -948,7 +940,7 @@ export class AgyHost implements ProviderSessionState {
 
 	/**
 	 * agy retries quota failures itself and only reports each attempt as message text.
-	 * Stop its retry loop and surface a 429 so omp can rotate credentials or fall back.
+	 * Stop its retry loop and surface the original 429.
 	 */
 	#rateLimited(detail: string): void {
 		const error = new ProviderHttpError(`Antigravity CLI rate limited: ${detail}`, 429, {
@@ -1061,82 +1053,6 @@ export class AgyHost implements ProviderSessionState {
 		}
 		this.#stopProcess();
 	}
-}
-
-/** Production ACP subprocess. Every resource is closed if spawning or setup throws. */
-async function startTransport(options: AgyTransportOptions): Promise<AgyTransport> {
-	const binary = await resolveAgyBinary();
-	options.signal.throwIfAborted();
-	if (!$which("nc")) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
-	const marker = Bun.file(path.join(options.cwd, ".native-skills"));
-	const skills = options.cwd.startsWith(`${path.join(homedir(), ".omp", "agy-guidance")}${path.sep}`) &&
-		await marker.exists() && await marker.text() === "1\n";
-	const agentName = skills ? "bridge-skills" : AGENT_NAME;
-	await writeAgentDefinition(options.geminiDir, agentName, skills ? skillsAgentDefinition : agentDefinition);
-	options.signal.throwIfAborted();
-	let closeProcess: (() => void) | undefined;
-	const bridge = new McpBridge(options.tools, options.onCall, () => closeProcess?.());
-	try {
-		const child = Bun.spawn(
-			[
-				binary,
-				"acp",
-				"--agent",
-				agentName,
-				"--gemini-dir",
-				options.geminiDir,
-				"--ide-mcp-port",
-				String(bridge.port),
-				"--dangerously-skip-permissions",
-			],
-			{
-				cwd: options.cwd,
-				stdin: "pipe",
-				stdout: "pipe",
-				stderr: "ignore",
-				env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
-			},
-		);
-		let closed = false;
-		const close = () => {
-			if (closed) return;
-			closed = true;
-			bridge.close();
-			child.kill("SIGKILL");
-		};
-		closeProcess = close;
-		try {
-			const input = new WritableStream<Uint8Array>({
-				write: async chunk => {
-					child.stdin.write(chunk);
-					await child.stdin.flush();
-				},
-				close: async () => {
-					await child.stdin.end();
-				},
-			});
-			const connection = new ClientSideConnection(
-				() => ({
-					requestPermission: () => ({ outcome: { outcome: "cancelled" } }),
-					sessionUpdate: options.onUpdate,
-				}),
-				ndJsonStream(input, child.stdout),
-			);
-			return { connection, exited: child.exited, close };
-		} catch (error) {
-			close();
-			throw error;
-		}
-	} catch (error) {
-		bridge.close();
-		throw error;
-	}
-}
-
-async function writeAgentDefinition(geminiDir: string, name: string, definition: string): Promise<void> {
-	const file = Bun.file(path.join(geminiDir, "config", "agents", `${name}.md`));
-	if ((await file.exists()) && (await file.text()) === definition) return;
-	await Bun.write(file, definition);
 }
 
 function systemMeta(system: string): Record<string, unknown> {

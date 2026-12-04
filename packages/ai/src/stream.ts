@@ -37,7 +37,6 @@ import { assertProviderEnabled } from "./registry/oauth";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
-import type { AntigravityCliOptions } from "./providers/antigravity-cli";
 import type { AppleFoundationModelsOptions } from "./providers/apple-foundation-models";
 import type { CursorOptions } from "./providers/cursor";
 import type { DevinOptions } from "./providers/devin";
@@ -57,7 +56,6 @@ import { streamPiNative } from "./providers/pi-native-client";
 import { streamSynthetic } from "./providers/synthetic";
 import {
 	streamAnthropic,
-	streamAntigravityCli,
 	streamAppleFoundationModels,
 	streamAzureOpenAIResponses,
 	streamBedrock,
@@ -958,9 +956,10 @@ function streamDispatch<TApi extends Api>(
 	options: OptionsForApi<TApi> | undefined,
 	limited: boolean,
 ): AssistantMessageEventStream {
-	// A provider turned off in its auth rules is never called, even with a key passed in directly.
-	context = perturbContext(model, context);
+	// Retired Antigravity transport cannot be revived by aliasing it under another provider id.
+	if (model.api === "antigravity-acp") assertProviderEnabled("antigravity-cli");
 	assertProviderEnabled(model.provider);
+	context = perturbContext(model, context);
 	const requestOptions = withSupportedSamplingParams(
 		model,
 		withTransportFetch(model, (options || {}) as StreamOptions),
@@ -1104,13 +1103,6 @@ function streamDispatch<TApi extends Api>(
 
 		case "devin-agent":
 			return streamDevin(providerModel as Model<"devin-agent">, context, providerOptions as DevinOptions);
-
-		case "antigravity-acp":
-			return streamAntigravityCli(
-				providerModel as Model<"antigravity-acp">,
-				context,
-				providerOptions as AntigravityCliOptions,
-			);
 
 		case "apple-foundation-models":
 			return streamAppleFoundationModels(

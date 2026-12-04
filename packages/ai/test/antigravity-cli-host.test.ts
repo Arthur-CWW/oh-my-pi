@@ -221,7 +221,7 @@ afterEach(async () => {
 	for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
 
-async function fixture(options: AgyHostOptions = {}, roster?: string[]) {
+async function fixture(options: Partial<AgyHostOptions> = {}, roster?: string[]) {
 	const dir = await mkdtemp(path.join(tmpdir(), "agy-host-test-"));
 	const started = new Queue<FakeAgy>();
 	const clock = new Clock();
@@ -274,7 +274,7 @@ function result(message: AssistantMessage, text = "actual file body"): ToolResul
 	};
 }
 
-async function parked(options: AgyHostOptions = {}, stepOptions: Parameters<typeof step>[4] = {}) {
+async function parked(options: Partial<AgyHostOptions> = {}, stepOptions: Parameters<typeof step>[4] = {}) {
 	const state = await fixture(options, stepOptions.selectedModel ? [stepOptions.selectedModel.id] : undefined);
 	const messages = [user("read a.txt")];
 	const first = step(state.host, messages, {}, undefined, stepOptions);

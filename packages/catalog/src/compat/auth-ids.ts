@@ -119,7 +119,6 @@ export type LoginProviderId =
 	| "alibaba-coding-plan"
 	| "alibaba-token-plan"
 	| "anthropic"
-	| "antigravity-cli"
 	| "baseten"
 	| "bifrost"
 	| "cerebras"

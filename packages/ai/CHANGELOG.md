@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Removed
+
+- Retire Antigravity model-provider execution, OAuth login and refresh, and quota probes. Old credential rows and session records are left intact. Open a native `/agy` session instead.
+
 ### Fixed
 
 - Preserve Antigravity ACP's live tool continuation when a new image arrives or the model emits reasoning-like text. Do not evict previously sent images with a whole-history count cap or reclassify the native stream's blocks after writing its receipt.
