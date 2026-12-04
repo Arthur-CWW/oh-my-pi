@@ -133,6 +133,8 @@ import type {
 	SessionBeforeSwitchResult,
 	SessionBeforeTreeEvent,
 	SessionBeforeTreeResult,
+	SessionBeforeRecoveryEvent,
+	SessionBeforeRecoveryResult,
 	SessionBranchEvent,
 	SessionClearEvent,
 	SessionCompactEvent,
@@ -753,6 +755,9 @@ export type ExtensionAnnotationsFactory = (
 	sendUserMessage: (text: string, options?: SendUserMessageOptions) => void,
 ) => ExtensionAnnotationsAPI;
 
+export type { NavigateTreeOptions, ScheduleTreeNavigationOptions } from "../session-handler-types";
+import type { NavigateTreeOptions, ScheduleTreeNavigationOptions } from "../session-handler-types";
+
 /** Options for {@link ExtensionContext.startLive}. */
 export interface ExtensionLiveStartOptions {
 	/**
@@ -798,6 +803,13 @@ export interface ExtensionLiveSession {
 }
 
 export interface ExtensionContext {
+	/**
+	 * Queue replacement-tool-result recovery after the current turn and its event handlers settle.
+	 * Safe in agent_end: returns immediately, never await idle inside that handler.
+	 * Skipped if the session, leaf, or prompt generation changes before execution.
+	 * Deferred failures are reported as session notices.
+	 */
+	scheduleTreeNavigation(targetId: string, options: ScheduleTreeNavigationOptions): void;
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
 	/** Current run mode. Use `"tui"` to guard terminal-only UI such as custom components. */
@@ -977,7 +989,7 @@ export interface ExtensionCommandContext extends ExtensionContext {
 	branch(entryId: string): Promise<{ cancelled: boolean }>;
 
 	/** Navigate to a different point in the session tree. */
-	navigateTree(targetId: string, options?: { summarize?: boolean }): Promise<{ cancelled: boolean }>;
+	navigateTree(targetId: string, options?: NavigateTreeOptions): Promise<{ cancelled: boolean }>;
 
 	/** Switch to a different session file. */
 	switchSession(sessionPath: string): Promise<{ cancelled: boolean }>;
@@ -1172,6 +1184,7 @@ export type {
 	SessionBeforeShutdownEvent,
 	SessionBeforeSwitchEvent,
 	SessionBeforeTreeEvent,
+	SessionBeforeRecoveryEvent,
 	SessionBranchEvent,
 	SessionBranchReason,
 	SessionClearEvent,
@@ -1821,6 +1834,7 @@ export type {
 	SessionBeforeShutdownResult,
 	SessionBeforeSwitchResult,
 	SessionBeforeTreeResult,
+	SessionBeforeRecoveryResult,
 	SessionCompactingResult,
 } from "../shared-events";
 
@@ -1955,6 +1969,7 @@ export interface ExtensionAPI {
 	): void;
 	on(event: "session_shutdown", handler: ExtensionHandler<SessionShutdownEvent>): void;
 	on(event: "session_before_tree", handler: ExtensionHandler<SessionBeforeTreeEvent, SessionBeforeTreeResult>): void;
+	on(event: "session_before_recovery", handler: ExtensionHandler<SessionBeforeRecoveryEvent, SessionBeforeRecoveryResult>): void;
 	on(event: "session_tree", handler: ExtensionHandler<SessionTreeEvent>): void;
 	on(event: "context", handler: ExtensionHandler<ContextEvent, ContextEventResult>): void;
 	on(
@@ -2530,6 +2545,7 @@ export interface ExtensionActions {
 
 /** Actions for ExtensionContext (ctx.* in event handlers). */
 export interface ExtensionContextActions {
+	scheduleTreeNavigation?: (targetId: string, options: ScheduleTreeNavigationOptions) => void;
 	getModel: () => Model | undefined;
 	isIdle: () => boolean;
 	abort: () => void;
@@ -2561,7 +2577,7 @@ export interface ExtensionCommandContextActions {
 		setup?: (sessionManager: SessionManager) => Promise<void>;
 	}) => Promise<{ cancelled: boolean }>;
 	branch: (entryId: string) => Promise<{ cancelled: boolean }>;
-	navigateTree: (targetId: string, options?: { summarize?: boolean }) => Promise<{ cancelled: boolean }>;
+	navigateTree: (targetId: string, options?: NavigateTreeOptions) => Promise<{ cancelled: boolean }>;
 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
 	switchSession: (sessionPath: string) => Promise<{ cancelled: boolean }>;
 	reload: () => Promise<void>;

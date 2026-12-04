@@ -148,6 +148,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			shutdown,
 			getContextUsage: () => session.getContextUsage(),
 			getSystemPrompt: () => session.systemPrompt,
+			scheduleTreeNavigation: (targetId, options) => session.scheduleTreeNavigation(targetId, options),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
 		},
@@ -177,7 +178,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			navigateTree: (targetId, navOptions) =>
 				wrapSessionChange(
 					async () => {
-						const result = await session.navigateTree(targetId, { summarize: navOptions?.summarize });
+						const result = await session.navigateTree(targetId, navOptions);
 						return { cancelled: result.cancelled };
 					},
 					{ detachesRun: false },

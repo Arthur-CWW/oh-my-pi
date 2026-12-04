@@ -14,7 +14,7 @@
  */
 import { type AgentMessage, isNonBlankContext, joinAdditionalContext } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation, CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantRetryRecovery, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantRetryRecovery, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { Rule } from "../capability/rule";
 import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
 import type { GoalModeState } from "../goals/state";
@@ -145,6 +145,17 @@ export interface TreePreparation {
 	userWantsSummary: boolean;
 }
 
+/** Fired after message persistence and before automatic end-of-turn recovery. */
+export interface SessionBeforeRecoveryEvent {
+	type: "session_before_recovery";
+	message: AssistantMessage;
+}
+
+/** Cancel automatic recovery; the ordinary agent_end notification still follows. */
+export interface SessionBeforeRecoveryResult {
+	cancel?: boolean;
+}
+
 /** Fired before navigating to a different node in the session tree (can be cancelled) */
 export interface SessionBeforeTreeEvent {
 	type: "session_before_tree";
@@ -188,6 +199,7 @@ export type SessionEvent =
 	| SessionBeforeShutdownEvent
 	| SessionShutdownEvent
 	| SessionBeforeTreeEvent
+	| SessionBeforeRecoveryEvent
 	| SessionTreeEvent
 	| GoalUpdatedEvent;
 

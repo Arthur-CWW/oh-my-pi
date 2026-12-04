@@ -7,6 +7,7 @@ import type { ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai"
 import type { Component, TUI } from "@oh-my-pi/pi-tui";
 import type { logger as PiLogger } from "@oh-my-pi/pi-utils";
 import type { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import type { NavigateTreeOptions } from "../session-handler-types";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { EditToolDetails } from "@oh-my-pi/pi-tui/tools/edit";
 import type { ExecOptions, ExecResult } from "../../exec/exec";
@@ -253,7 +254,7 @@ export interface HookCommandContext extends HookContext {
 	 * @param options.summarize - Whether to summarize the abandoned branch
 	 * @returns Object with `cancelled: true` if a hook cancelled the navigation
 	 */
-	navigateTree(targetId: string, options?: { summarize?: boolean }): Promise<{ cancelled: boolean }>;
+	navigateTree(targetId: string, options?: NavigateTreeOptions): Promise<{ cancelled: boolean }>;
 }
 
 // ============================================================================

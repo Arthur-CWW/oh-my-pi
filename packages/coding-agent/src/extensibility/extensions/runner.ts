@@ -104,6 +104,7 @@ import type {
 	SessionBeforeShutdownResult,
 	SessionBeforeSwitchResult,
 	SessionBeforeTreeResult,
+	SessionBeforeRecoveryResult,
 	SessionCompactingResult,
 	SessionStopEvent,
 	SessionStopEventResult,
@@ -207,6 +208,7 @@ const SESSION_BEFORE_EVENTS: Record<string, true> = {
 	session_before_branch: true,
 	session_before_compact: true,
 	session_before_tree: true,
+	session_before_recovery: true,
 	session_before_shutdown: true,
 };
 
@@ -483,6 +485,7 @@ type SessionBeforeEvent = Extract<
 			| "session_before_branch"
 			| "session_before_compact"
 			| "session_before_tree"
+			| "session_before_recovery"
 			| "session_before_shutdown";
 	}
 >;
@@ -492,6 +495,7 @@ type SessionBeforeEventResult =
 	| SessionBeforeBranchResult
 	| SessionBeforeCompactResult
 	| SessionBeforeTreeResult
+	| SessionBeforeRecoveryResult
 	| SessionBeforeShutdownResult;
 
 type RunnerEmitResult<TEvent extends RunnerEmitEvent> = TEvent extends { type: "session_before_switch" }
@@ -502,13 +506,15 @@ type RunnerEmitResult<TEvent extends RunnerEmitEvent> = TEvent extends { type: "
 			? SessionBeforeCompactResult | undefined
 			: TEvent extends { type: "session_before_tree" }
 				? SessionBeforeTreeResult | undefined
-				: TEvent extends { type: "session_before_shutdown" }
-					? SessionBeforeShutdownResult | undefined
-					: TEvent extends { type: "session.compacting" }
-						? SessionCompactingResult | undefined
-						: TEvent extends { type: "session_stop" }
-							? SessionStopEventResult | undefined
-							: undefined;
+				: TEvent extends { type: "session_before_recovery" }
+					? SessionBeforeRecoveryResult | undefined
+					: TEvent extends { type: "session_before_shutdown" }
+						? SessionBeforeShutdownResult | undefined
+						: TEvent extends { type: "session.compacting" }
+							? SessionCompactingResult | undefined
+							: TEvent extends { type: "session_stop" }
+								? SessionStopEventResult | undefined
+								: undefined;
 
 // Session-lifecycle handler types live once in session-handler-types (imported
 // above for local use); re-exported here to keep this module's public API stable.
@@ -629,6 +635,7 @@ export class ExtensionRunner {
 	#getSystemPromptFn: () => string[] = () => [];
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
+	#scheduleTreeNavigationFn?: ExtensionContextActions["scheduleTreeNavigation"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
 	#getAsyncJobSnapshotFn: () => AsyncJobSnapshot | null = () => null;
 	#newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
@@ -1018,6 +1025,7 @@ export class ExtensionRunner {
 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
 		this.#startLiveFn = contextActions.startLive;
+		this.#scheduleTreeNavigationFn = contextActions.scheduleTreeNavigation;
 
 		// Command context actions (optional, only for interactive mode)
 		if (commandContextActions) {
@@ -1967,6 +1975,10 @@ export class ExtensionRunner {
 		};
 		const getSessionModes = () => this.#sessionModes;
 		return {
+			scheduleTreeNavigation: (targetId, options) => {
+				if (!this.#scheduleTreeNavigationFn) throw new Error("Tree recovery is not available in this runtime");
+				this.#scheduleTreeNavigationFn(targetId, options);
+			},
 			ui: this.#uiContext,
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),

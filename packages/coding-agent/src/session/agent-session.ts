@@ -180,6 +180,7 @@ import { extensionEventFromSessionEvent } from "../extensibility/extensions/life
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
+import type { ScheduleTreeNavigationOptions } from "../extensibility/session-handler-types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
@@ -5342,6 +5343,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!isUserInterruptAbort(msg)) this.#turnSettledSinceUserInterrupt = true;
 			if (msg.stopReason !== "aborted" && msg.stopReason !== "error") this.#maybeRefreshTitleAfterPrompts();
 
+			// Give narrowly scoped extension recovery policies first refusal, before
+			// retries or fallback selection can change the model or abandon evidence.
+			if (this.#extensionRunner?.hasHandlers("session_before_recovery")) {
+				await this.#waitForSessionMessagePersistence(msg);
+				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+				const recovery = await this.#extensionRunner.emit({ type: "session_before_recovery", message: msg });
+				if (recovery?.cancel) {
+					this.#recovery.resolveRetry();
+					this.#resetSessionStopContinuationState();
+					endLoop();
+					return;
+				}
+			}
+
 			const yieldOnThisMessage = this.#assistantEndedWithSuccessfulYield(msg);
 			const successfulYieldMessage = yieldOnThisMessage
 				? msg
@@ -5775,7 +5790,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// for retries; the primary can still be restored on the next user
 			// prompt or after the saga terminates.
 			const isAutomaticRetry = request.options.source === "automatic-retry";
-			const reverted = isAutomaticRetry ? false : await this.#recovery.maybeRestoreRetryFallbackPrimary();
+			const reverted =
+				isAutomaticRetry || request.options.source === "tree-navigation"
+					? false
+					: await this.#recovery.maybeRestoreRetryFallbackPrimary();
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "post-restore-unavailable" };
 			}
@@ -5790,7 +5808,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return { status: "skipped", reason: "post-restore-unavailable" };
 				}
 			}
-			if (cfgRetryUsageAwareFallback.get(this.settings)) {
+			if (request.options.source !== "tree-navigation" && cfgRetryUsageAwareFallback.get(this.settings)) {
 				if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
 					return { status: "skipped", reason: "session-unavailable" };
 				}
@@ -6254,7 +6272,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * run goes on (`willContinue`, plus `awaitingAsyncWork` when only outside work resumes
 	 * it); without it the notification is the run's end.
 	 */
-	async #notifyExtensionsLoopEnd(messages: AgentMessage[], pause?: { awaiting: boolean }): Promise<void> {
+	#notifyExtensionsLoopEnd(messages: AgentMessage[], pause?: { awaiting: boolean }): Promise<void> {
+		const notification = this.#dispatchExtensionsLoopEnd(messages, pause);
+		this.#inFlightEventHandlers.add(notification);
+		void notification.finally(() => this.#inFlightEventHandlers.delete(notification)).catch(() => {});
+		return notification;
+	}
+
+	async #dispatchExtensionsLoopEnd(messages: AgentMessage[], pause?: { awaiting: boolean }): Promise<void> {
 		try {
 			await this.#extensionRunner?.emit({
 				type: "agent_end",
@@ -10366,7 +10391,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return { cancelled: result.cancelled };
 			},
 			navigateTree: async (targetId, options) => {
-				const result = await this.navigateTree(targetId, { summarize: options?.summarize });
+				const result = await this.navigateTree(targetId, options);
 				return { cancelled: result.cancelled };
 			},
 			compact: async instructionsOrOptions => {
@@ -10383,6 +10408,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.reload();
 			},
 			getSystemPrompt: () => this.systemPrompt,
+			scheduleTreeNavigation: (targetId, options) => this.scheduleTreeNavigation(targetId, options),
 			runEphemeralTurn: args => this.runEphemeralTurn(args),
 			// The SDK always builds a runner (which receives the annotations factory); this runner-less
 			// context only exists for directly constructed sessions, which have no `/annotate` wiring.
@@ -15397,6 +15423,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// =========================================================================
 
 	/**
+	 * Schedule recovery from an extension event without waiting on the event's own
+	 * turn. A changed branch or newly admitted prompt invalidates the request.
+	 */
+	scheduleTreeNavigation(targetId: string, options: ScheduleTreeNavigationOptions): void {
+		const generation = this.#promptGeneration;
+		const sessionId = this.sessionId;
+		const leafId = this.sessionManager.getLeafId();
+		const replacementOptions = structuredClone(options);
+		this.#schedulePostPromptTask(async signal => {
+			await this.agent.waitForIdle();
+			if (this.#promptInFlightCount > 0) {
+				await new Promise<void>(resolve => this.#inFlightSettledCallbacks.push(resolve));
+			}
+			await this.#drainInFlightEventHandlers();
+			if (
+				signal.aborted ||
+				this.#isDisposed ||
+				this.#abortInProgress ||
+				this.#promptGeneration !== generation ||
+				this.sessionId !== sessionId ||
+				this.sessionManager.getLeafId() !== leafId
+			) return;
+			try {
+				await this.navigateTree(targetId, replacementOptions);
+			} catch (error) {
+				this.emitNotice("warning", `Tree recovery failed: ${toError(error).message}`, "tree-recovery");
+			}
+		}, { generation });
+	}
+
+	/**
 	 * Navigate to a different node in the session tree.
 	 * Unlike branch() which creates a new session file, this stays in the same file.
 	 *
@@ -15409,6 +15466,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		targetId: string,
 		options: {
 			summarize?: boolean;
+			/** Complete results for every tool call on the target assistant, appended as a new branch. */
+			replaceToolResults?: ToolResultMessage[];
+			/** Schedule an agent continuation after the session_tree event. */
+			resume?: boolean;
 			customInstructions?: string;
 			/**
 			 * Opts into the two-phase `ask` toolResult re-answer protocol
@@ -15439,14 +15500,52 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<NavigateTreeResult> {
 		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
 		if (queued) return queued;
+		if (options.replaceToolResults !== undefined || options.resume) {
+			this.#assertIdleForSnapshot("navigate and resume the session tree");
+			if (this.#isDisposed || this.#abortInProgress) throw new Error("Session is unavailable for tree recovery");
+			if (this.#sessionTransitionDepth > 0) throw new Error("A session transition is already in progress");
+		}
 		using _transition = this.#beginSessionTransition();
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
+		if (options.replaceToolResults !== undefined || options.resume) {
+			this.#assertIdleForSnapshot("navigate and resume the session tree");
+		}
 		const oldLeafId = this.sessionManager.getLeafId();
 
 		const targetEntry = this.sessionManager.getEntry(targetId);
 		if (!targetEntry) {
 			throw new Error(`Entry ${targetId} not found`);
+		}
+		let replacementResults: ToolResultMessage[] | undefined;
+		if (options.replaceToolResults !== undefined) {
+			if (options.summarize) throw new Error("Tool-result replacement requires summarization disabled");
+			if (options.allowAskReopen || options.reanswerAskResult !== undefined) {
+				throw new Error("Tool-result replacement cannot be combined with ask re-answering");
+			}
+			if (targetEntry.type !== "message" || targetEntry.message.role !== "assistant") {
+				throw new Error("Tool-result replacement target must be an assistant message with tool calls");
+			}
+			const toolCalls = targetEntry.message.content.filter(part => part.type === "toolCall");
+			if (toolCalls.length === 0 || options.replaceToolResults.length !== toolCalls.length) {
+				throw new Error("Replacement results must exactly match every target tool call");
+			}
+			const resultsById = new Map<string, ToolResultMessage>();
+			for (const result of options.replaceToolResults) {
+				if (result.role !== "toolResult" || resultsById.has(result.toolCallId)) {
+					throw new Error("Replacement results must be tool results with unique tool-call IDs");
+				}
+				resultsById.set(result.toolCallId, result);
+			}
+			replacementResults = toolCalls.map(call => {
+				const result = resultsById.get(call.id);
+				if (!result || result.toolName !== call.name) {
+					throw new Error(`Missing or mismatched replacement result for ${call.id} (${call.name})`);
+				}
+				resultsById.delete(call.id);
+				return result;
+			});
+			if (resultsById.size !== 0) throw new Error("Unexpected replacement tool results");
 		}
 		const targetIsAskResult =
 			targetEntry.type === "message" &&
@@ -15464,7 +15563,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// navigated straight onto the ask result), and must still return
 		// `reopenAsk` / branch the new answer instead of silently reporting a
 		// no-op (chatgpt-codex review on #5895).
-		if (targetId === oldLeafId && !targetIsUserMessage && !(options.allowAskReopen && targetIsAskResult)) {
+		if (
+			targetId === oldLeafId &&
+			!targetIsUserMessage &&
+			!replacementResults &&
+			!options.resume &&
+			!(options.allowAskReopen && targetIsAskResult)
+		) {
 			return { cancelled: false };
 		}
 
@@ -15611,7 +15716,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// model consumes it, mirroring a live `ask` completion (issue #6483).
 		let isAskReanswerCompletion = false;
 
-		if (isTranscriptEntry(targetEntry) && isUserRequestEntry(targetEntry)) {
+		if (replacementResults) {
+			newLeafId = targetId;
+			for (const result of replacementResults) {
+				newLeafId = this.sessionManager.appendMessageToBranch(result, newLeafId);
+			}
+		} else if (isTranscriptEntry(targetEntry) && isUserRequestEntry(targetEntry)) {
 			// User request (plain prompt, or a user-invoked skill/collab prompt): leaf = parent
 			// (null if root), the draft the user typed goes back to the editor with its images.
 			newLeafId = targetEntry.parentId;
@@ -15731,6 +15841,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				maxFrameDataBytes: frameDataBytesBudget(this.model),
 				model: this.model,
 			});
+			if (options.resume) this.#scheduleAgentContinue({ source: "tree-navigation", generation: this.#promptGeneration });
 			return {
 				editorText,
 				editorImages,
@@ -15740,6 +15851,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				askReanswerCommitted: isAskReanswerCompletion,
 			};
 		}
+		if (options.resume) this.#scheduleAgentContinue({ source: "tree-navigation", generation: this.#promptGeneration });
 		return {
 			editorText,
 			editorImages,

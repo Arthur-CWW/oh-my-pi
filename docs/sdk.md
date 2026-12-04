@@ -437,6 +437,36 @@ Use `setToolUIContext(...)` only if your embedder provides UI capabilities that 
 
 `subagentEventBus` carries `task:subagent:*` observability frames across the session tree. UI hosts can call `startBackgroundModelDiscovery()` after their first paint to start cache-aware online model discovery.
 
+## Branch-preserving tool-result recovery
+
+`session.navigateTree(assistantEntryId, { replaceToolResults, summarize: false, resume: true })`
+creates a new branch under an existing assistant tool-call message. Supply one
+`ToolResultMessage` for every tool call, matching both `toolCallId` and `toolName`;
+missing, extra, duplicate, or mismatched results are rejected before appending.
+Results are appended in the assistant's tool-call order. The original assistant,
+its prefix, and the abandoned branch remain unchanged. Summarization and ask
+re-answering cannot be combined with replacement. Replacement or resumption
+requires an idle session (including no foreground bash/eval, compaction, handoff,
+or retry). `resume` schedules the normal continuation after `session_tree` handlers
+finish, without changing the selected model.
+
+Extension commands and hook commands accept these options through
+`ctx.navigateTree`. Event handlers instead use
+`ctx.scheduleTreeNavigation(assistantEntryId, { replaceToolResults, resume: true })`,
+which returns `void` immediately and waits for the current turn and its event
+handlers to finish. It is safe to call in `agent_end`; do not await idle from
+inside that handler. Requests are discarded if the session identity, prompt
+generation, or leaf changes before execution. Deferred errors become session
+warning notices.
+
+Extensions may register `session_before_recovery`, receiving
+`{ type: "session_before_recovery", message: AssistantMessage }` after message
+persistence but before automatic end-of-turn recovery. Return `{ cancel: true }`
+only when taking responsibility for that turn: this bypasses automatic recovery
+and model fallback while still delivering the ordinary `agent_end` notification.
+The latter can then schedule branch-preserving replacement. A handler that
+returns nothing leaves normal recovery unchanged.
+
 ## Startup performance
 
 `createAgentSession()` runs two background optimizations to overlap I/O with the rest of session setup:

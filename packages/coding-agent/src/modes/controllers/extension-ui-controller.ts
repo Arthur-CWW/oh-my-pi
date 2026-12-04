@@ -312,6 +312,7 @@ export class ExtensionUiController {
 			getContextUsage: () => this.ctx.session.getContextUsage(),
 			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
 			getSystemPrompt: () => this.ctx.session.systemPrompt,
+			scheduleTreeNavigation: (targetId, options) => this.ctx.session.scheduleTreeNavigation(targetId, options),
 			runEphemeralTurn: args => this.ctx.session.runEphemeralTurn(args),
 			startLive: options => this.ctx.startRemoteLive(options),
 		};
@@ -373,7 +374,7 @@ export class ExtensionUiController {
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
-				const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
+				const result = await this.ctx.session.navigateTree(targetId, options);
 				if (result.cancelled) {
 					return { cancelled: true };
 				}
@@ -537,6 +538,7 @@ export class ExtensionUiController {
 			getContextUsage: () => this.ctx.session.getContextUsage(),
 			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
 			getSystemPrompt: () => this.ctx.session.systemPrompt,
+			scheduleTreeNavigation: (targetId, options) => this.ctx.session.scheduleTreeNavigation(targetId, options),
 			runEphemeralTurn: args => this.ctx.session.runEphemeralTurn(args),
 			startLive: options => this.ctx.startRemoteLive(options),
 		};
@@ -595,7 +597,7 @@ export class ExtensionUiController {
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
-				const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
+				const result = await this.ctx.session.navigateTree(targetId, options);
 				if (result.cancelled) {
 					return { cancelled: true };
 				}
