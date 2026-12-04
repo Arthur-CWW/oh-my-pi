@@ -34,8 +34,8 @@
 //! shell: `PI_DISABLE_UUTILS_BUILTINS` hands every utility to `PATH`,
 //! `PI_DISABLE_UUTILS_DESTRUCTIVE` the ones that overwrite or delete (`rm`,
 //! `mv`, `cp`, `ln`, `dd`, `rsync`, `tar`), and `PI_DISABLE_RM_BUILTIN` /
-//! `PI_DISABLE_MV_BUILTIN` one each. Process builtins (`ps`, `sleep`, …) are
-//! not gated.
+//! `PI_DISABLE_MV_BUILTIN` / `PI_DISABLE_RG_BUILTIN` one each. Process
+//! builtins (`ps`, `sleep`, …) are not gated.
 //!
 //! **Descriptors.** An engine fd object with an OS handle (a host file or
 //! pipe, the session's streams) reaches the extra as a duplicate of that
@@ -104,6 +104,8 @@ pub struct ExtrasGate {
 	pub rm_off:          bool,
 	/// `PI_DISABLE_MV_BUILTIN`: `mv` is the system's.
 	pub mv_off:          bool,
+	/// `PI_DISABLE_RG_BUILTIN`: `rg` is the system's.
+	pub rg_off:          bool,
 }
 
 impl ExtrasGate {
@@ -115,6 +117,7 @@ impl ExtrasGate {
 			destructive_off: on("PI_DISABLE_UUTILS_DESTRUCTIVE"),
 			rm_off:          on("PI_DISABLE_RM_BUILTIN"),
 			mv_off:          on("PI_DISABLE_MV_BUILTIN"),
+			rg_off:          on("PI_DISABLE_RG_BUILTIN"),
 		}
 	}
 
@@ -126,6 +129,7 @@ impl ExtrasGate {
 					&& match name {
 						"rm" => !(self.destructive_off || self.rm_off),
 						"mv" => !(self.destructive_off || self.mv_off),
+						"rg" => !self.rg_off,
 						// cp, dd (`of=`), rsync and tar -x overwrite files (rsync
 						// also deletes with --delete), ln -f clobbers them.
 						"cp" | "ln" | "dd" | "rsync" | "tar" => !self.destructive_off,
@@ -540,6 +544,13 @@ mod tests {
 		let rm = gate(&[("PI_DISABLE_RM_BUILTIN", "1"), ("PI_DISABLE_MV_BUILTIN", "0")]);
 		assert!(rm.native("rm".into()).is_none());
 		assert!(rm.native("mv".into()).is_some());
+
+		assert!(all.native("rg".into()).is_some());
+		let rg = gate(&[("PI_DISABLE_RG_BUILTIN", "1")]);
+		assert!(rg.native("rg".into()).is_none());
+		assert!(rg.native("sort".into()).is_some());
+		assert!(gate(&[("PI_DISABLE_RG_BUILTIN", "0")]).native("rg".into()).is_some());
+		assert!(off.native("rg".into()).is_none());
 	}
 
 	#[test]
