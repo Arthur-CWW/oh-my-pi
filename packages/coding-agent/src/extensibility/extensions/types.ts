@@ -1140,6 +1140,9 @@ export type ToolShellEnvironmentHook = (context: ToolShellEnvironmentContext) =>
 export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = unknown> {
 	/** Tool name (used in LLM tool calls) */
 	name: string;
+	/** Opt in the local complain tool to restricted sessions. Honored only for the
+	 *  deployed omp-session extension's verified registration origin, never by name alone. */
+	restrictedSafeComplaint?: boolean;
 	/** Human-readable label for UI */
 	label: string;
 	/** Description for LLM */

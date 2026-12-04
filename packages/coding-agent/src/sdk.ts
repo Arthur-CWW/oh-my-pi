@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import * as path from "node:path";
 import { ChangeJournal } from "./commit/selective/journal";
 import { createCommitPrelude } from "./commit/selective/prelude-definition";
@@ -4137,7 +4139,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// stay unwrapped. The extension runner exposes it to re-registered tools via createContext.
 		const nativeToolsByName = new Map<string, Tool>(toolSession.toolCommands?.tools ?? undefined);
 
-		const registeredTools = restrictToolNames ? [] : extensionRunner.getAllRegisteredTools();
+		const registeredTools = extensionRunner.getAllRegisteredTools().filter(tool => {
+			if (!restrictToolNames) return true;
+			if (tool.definition.name !== "complain" || tool.definition.restrictedSafeComplaint !== true) return false;
+			// Check the loader-owned registration origin, not definition.sourcePath /
+			// sourceInfo (extension-controlled metadata). No discovery or extra loading.
+			let origin: string;
+			try {
+				origin = realpathSync(resolvePath(tool.extensionPath, cwd));
+			} catch {
+				return false;
+			}
+			const deployedRoot = path.join(homedir(), "agents-runtime/packages/omp-session");
+			for (const entry of ["index.ts", "src/friction/extension.ts"]) {
+				try {
+					if (origin === realpathSync(path.join(deployedRoot, entry))) return true;
+				} catch {
+					// An absent deployed entry cannot confer restricted-tool admission.
+				}
+			}
+			return false;
+		});
 		const initialRegisteredTools = new WeakSet(registeredTools);
 		// Manager-owned proxies register like SDK custom tools but are classified
 		// as manager tools via their origins. An explicitly supplied custom tool
@@ -5009,9 +5031,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let initialToolNames = [...initialRequestedActiveToolNames];
 
 		// Custom tools and extension-registered tools are always included
-		// unless the effective registry winner is hidden / defaultInactive. Restricted callers own the list.
+		// unless the effective registry winner is hidden / defaultInactive. Restricted
+		// callers own the list except for the admitted local complaint tool. An SDK
+		// replacement with the same name must not inherit that automatic inclusion.
 		const alwaysInclude: string[] = restrictToolNames
-			? []
+			? registeredTools
+					.map(t => t.definition.name)
+					.filter(name => !sdkCustomToolNames.has(name) && !defaultInactiveToolNames.has(name))
 			: [
 					...sdkCustomTools.map(t => t.name),
 					...registeredTools.map(t => t.definition.name),
