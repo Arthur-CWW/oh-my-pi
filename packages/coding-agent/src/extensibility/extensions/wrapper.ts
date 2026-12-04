@@ -270,6 +270,15 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// unconditionally so it cannot go stale; emit here only for dispatches
 		// the loop never saw — tool commands run inside bash and direct
 		// (non-loop) execution such as Cursor exec handlers.
+		const preparedCall = context?.toolCall;
+		const scheduledCall = preparedCall?.toolCalls[preparedCall.index];
+		if (
+			preparedCall?.preparedExecution &&
+			scheduledCall?.id === toolCallId &&
+			(scheduledCall.name === this.tool.name || scheduledCall.name === this.tool.customWireName)
+		) {
+			this.runner.validateToolCallExecution(preparedCall.executionToken, toolCallId, this.tool.name);
+		}
 		const inheritedLoopDispatch = (context as LoopAwareToolContext | undefined)?.[LOOP_DISPATCH_CONTEXT] === true;
 		const loopDispatchedToolCall =
 			(this.runner.consumeLoopToolCall?.(toolCallId, this.tool.name) ?? false) || inheritedLoopDispatch;
@@ -315,6 +324,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// matches the loop's rule for context prepared at arg-prep time.
 		let pendingAdditionalContext: string | undefined;
 		let effectiveParams = params;
+		let replacementExecute = loopEmittedToolCall?.execute;
 		const cancelPreflight = (): void => {
 			if (!loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
 		};
@@ -339,6 +349,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					const reason = callResult.reason || "Tool execution was blocked by an extension";
 					throw new Error(reason);
 				}
+				replacementExecute = callResult?.execute;
 				if (isNonBlankContext(callResult?.additionalContext)) {
 					pendingAdditionalContext = callResult.additionalContext;
 				}
@@ -346,7 +357,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				// input passed to `execute` (handler-owned; not re-normalized). Skipped for `computer`
 				// tool calls, whose event input is a synthetic {actions,pendingSafetyChecks} view
 				// (see toolEventArgs) rather than the real execution params.
-				if (callResult?.input !== undefined && context?.toolCall?.providerMetadata?.type !== "computer") {
+				if (callResult?.input !== undefined && !replacementExecute && context?.toolCall?.providerMetadata?.type !== "computer") {
 					effectiveParams = callResult.input as typeof params;
 				}
 			} catch (err) {
@@ -541,9 +552,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// trigger. `sdk.ts` wraps the whole tool registry with this class whenever
 			// a runner exists.
 			result = await this.runner.runScoped(() =>
-				withFileMutationSession(this.runner.sessionId, () =>
-					this.tool.execute(toolCallId, effectiveParams, signal, onUpdate, context),
-				),
+				withFileMutationSession(this.runner.sessionId, () => {
+					if (replacementExecute) {
+						signal?.throwIfAborted();
+						return replacementExecute() as Promise<AgentToolResult<TDetails, TParameters>>;
+					}
+					return this.tool.execute(toolCallId, effectiveParams, signal, onUpdate, context);
+				}),
 			);
 		} catch (err) {
 			executionError = toError(err);
@@ -592,7 +607,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				// original execution outcome stands. This lets a handler rewrite a failed
 				// call's model-visible content/details while keeping it an error, flip a
 				// failure to success, or flag a success as an error.
-				const effectiveError = resultResult.isError ?? !!executionError;
+				const effectiveError = resultResult.isError ?? (!!executionError || result.isError === true);
 				if (!effectiveError && pendingAdditionalContext !== undefined) {
 					context?.addAdditionalContext?.(pendingAdditionalContext);
 				}

@@ -12,7 +12,7 @@
  * carry subsystem-specific message types — lives in the per-subsystem
  * `types.ts` files and is documented there.
  */
-import { type AgentMessage, isNonBlankContext, joinAdditionalContext } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, type AgentToolResult, isNonBlankContext, joinAdditionalContext } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation, CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, AssistantRetryRecovery, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { Rule } from "../capability/rule";
@@ -377,6 +377,16 @@ export interface ToolCallEventResult {
 	 */
 	input?: Record<string, unknown>;
 	/**
+	 * Defer replacement execution until the original native tool's approval and provider-safety
+	 * gates pass. The handler itself must remain side-effect free. The callback replaces exactly
+	 * one native execution, not its preflight, postflight, or tool_result processing.
+	 * Approval uses the original tool and arguments; `input` revisions are ignored when set.
+	 * Last defined callback wins across handlers; a later block/timeout/abort still wins.
+	 * Requires `pi.supportsToolCallExecutionReplacement === true`; older hosts ignore this field.
+	 * Supported by ExtensionAPI only; legacy HookToolWrapper refuses this field without executing.
+	 */
+	execute?: () => Promise<AgentToolResult<unknown>>;
+	/**
 	 * Trusted handler-authored instructions for the next provider request. The
 	 * host emits them after tool results with developer/system priority where
 	 * supported. Raw tool output and other untrusted data must stay in the tool
@@ -393,7 +403,7 @@ export interface ToolCallEventResult {
  * result short-circuits the caller, discarding everything collected so far.
  */
 export function accumulateToolCallResult(
-	aggregated: { input?: Record<string, unknown>; additionalContext: string[] },
+	aggregated: { input?: Record<string, unknown>; execute?: ToolCallEventResult["execute"]; additionalContext: string[] },
 	handlerResult: ToolCallEventResult,
 ): void {
 	if (isNonBlankContext(handlerResult.additionalContext)) {
@@ -401,6 +411,9 @@ export function accumulateToolCallResult(
 	}
 	if (handlerResult.input !== undefined) {
 		aggregated.input = handlerResult.input;
+	}
+	if (handlerResult.execute !== undefined) {
+		aggregated.execute = handlerResult.execute;
 	}
 }
 
@@ -410,15 +423,16 @@ export function accumulateToolCallResult(
  */
 export function buildAggregatedToolCallResult(
 	result: ToolCallEventResult | undefined,
-	aggregated: { input?: Record<string, unknown>; additionalContext: string[] },
+	aggregated: { input?: Record<string, unknown>; execute?: ToolCallEventResult["execute"]; additionalContext: string[] },
 ): ToolCallEventResult | undefined {
-	const { input } = aggregated;
+	const { input, execute } = aggregated;
 	const additionalContext = joinAdditionalContext(aggregated.additionalContext);
-	if (additionalContext === undefined && input === undefined) return result;
-	const { additionalContext: _dropped, input: _droppedInput, ...controlResult } = result ?? {};
+	if (additionalContext === undefined && input === undefined && execute === undefined) return result;
+	const { additionalContext: _dropped, input: _droppedInput, execute: _droppedExecute, ...controlResult } = result ?? {};
 	return {
 		...controlResult,
 		...(input !== undefined ? { input } : {}),
+		...(execute !== undefined ? { execute } : {}),
 		...(additionalContext !== undefined ? { additionalContext } : {}),
 	};
 }

@@ -4306,7 +4306,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#activeToolExecutionUpdates.set(event.toolCallId, event);
 		} else if (event.type === "tool_execution_end") {
 			this.#activeToolExecutionUpdates.delete(event.toolCallId);
+			this.#extensionRunner?.clearLoopToolCall(event.toolCallId, event.toolName);
 		}
+		if (event.type === "agent_end") this.#extensionRunner?.clearPendingToolCalls();
 		if (event.type === "message_update") {
 			this.#emit(event);
 			// Per-delta hot path: only queue the serialized extension emit when
@@ -6121,13 +6123,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #beforeToolCall(ctx: BeforeToolCallContext, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
 		const runner = this.#extensionRunner;
-		runner?.markLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
+		const executionToken = runner?.markLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
+		try {
 		const ttsrResult = await this.#ttsr.beforeToolCall(ctx);
 		if (ttsrResult) {
-			runner?.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
-			return ttsrResult;
+			if (ttsrResult.block) runner?.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
+			return { ...ttsrResult, executionToken, preparedExecution: true };
 		}
-		if (!runner?.hasHandlers("tool_call")) return undefined;
+		if (!runner?.hasHandlers("tool_call")) return { executionToken, preparedExecution: true };
 		const metadata = ctx.toolCall.providerMetadata;
 		const computer = metadata?.type === "computer" ? metadata : undefined;
 		// Parity with the wrapper's pre-emit short-circuit: an already-denied
@@ -6137,7 +6140,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.settings);
 		const approvalArgs = computer ? { actions: computer.actions } : ctx.args;
 		if (resolveApproval(ctx.tool, approvalArgs, "yolo", userPolicies).policy === "deny") {
-			return undefined;
+			return { executionToken, preparedExecution: true };
 		}
 		const eventArgs = computer
 			? { actions: computer.actions, pendingSafetyChecks: computer.pendingSafetyChecks }
@@ -6162,12 +6165,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			runner.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
 			return { block: true, reason: callResult.reason || "Tool execution was blocked by an extension" };
 		}
+		runner.markToolCallEmitted(ctx.toolCall.id, ctx.tool.name, callResult);
 		// A computer call's event input is a synthetic {actions, pendingSafetyChecks}
 		// view, not the execution params — a revision cannot map back onto them.
-		const args = callResult?.input !== undefined && !computer ? callResult.input : undefined;
+		const args = callResult?.input !== undefined && !computer && !callResult.execute ? callResult.input : undefined;
 		const additionalContext = callResult?.additionalContext;
-		if (args === undefined && additionalContext === undefined) return undefined;
-		return { args, additionalContext };
+		return { args, additionalContext, executionToken, preparedExecution: true };
+		} catch (error) {
+			runner?.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
+			throw error;
+		}
 	}
 
 	/** Find the last assistant message in agent state (including aborted ones) */

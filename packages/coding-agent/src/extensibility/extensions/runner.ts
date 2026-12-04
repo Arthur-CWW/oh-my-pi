@@ -760,39 +760,66 @@ export class ExtensionRunner {
 	 * marker tells `ExtensionToolWrapper.execute` not to emit a second event for
 	 * the same dispatch. Keyed by call id + tool name because a tool command run
 	 * inside a `bash` call reuses the model's toolCallId while dispatching under
-	 * its own name and must still emit its own event. Bounded: markers for calls whose
-	 * execute path never runs (policy deny, validation failure) would otherwise
-	 * accumulate for the session's lifetime.
+	 * its own name and must still emit its own event. Admission is bounded and fails closed:
+	 * live callbacks must never be evicted while a whole assistant batch is prepared.
+	 * Completion, blocked preparation, and agent-end teardown release abandoned markers.
 	 */
-	#emittedToolCalls = new Set<string>();
-	#loopToolCalls = new Set<string>();
+	#emittedToolCalls = new Map<string, ToolCallEventResult>();
+	#loopToolCalls = new Map<string, { emitted: boolean }>();
 
 	/** Records that the loop already emitted `tool_call` for this dispatch. */
-	markToolCallEmitted(toolCallId: string, toolName: string): void {
-		if (this.#emittedToolCalls.size >= 512) {
-			const oldest = this.#emittedToolCalls.values().next().value;
-			if (oldest !== undefined) this.#emittedToolCalls.delete(oldest);
+	markToolCallEmitted(toolCallId: string, toolName: string, result: ToolCallEventResult = {}): void {
+		const key = `${toolCallId}:${toolName}`;
+		if (!this.#emittedToolCalls.has(key) && this.#emittedToolCalls.size >= 512) {
+			throw new Error("Too many pending tool calls; refusing dispatch without discarding approved replacement state");
 		}
-		this.#emittedToolCalls.add(`${toolCallId}:${toolName}`);
+		this.#emittedToolCalls.set(key, result);
+		const token = this.#loopToolCalls.get(key);
+		if (token) token.emitted = true;
 	}
 
-	/** Consumes a {@link markToolCallEmitted} marker; true when the loop already emitted. */
-	consumeToolCallEmitted(toolCallId: string, toolName: string): boolean {
-		return this.#emittedToolCalls.delete(`${toolCallId}:${toolName}`);
+	/** Consumes the loop's hook result, including its deferred execution callback, exactly once. */
+	consumeToolCallEmitted(toolCallId: string, toolName: string): ToolCallEventResult | undefined {
+		const key = `${toolCallId}:${toolName}`;
+		const result = this.#emittedToolCalls.get(key);
+		this.#emittedToolCalls.delete(key);
+		return result;
 	}
 
 	/** Marks every dispatch prepared by the agent loop, independent of extension handlers. */
-	markLoopToolCall(toolCallId: string, toolName: string): void {
-		if (this.#loopToolCalls.size >= 512) {
-			const oldest = this.#loopToolCalls.values().next().value;
-			if (oldest !== undefined) this.#loopToolCalls.delete(oldest);
+	markLoopToolCall(toolCallId: string, toolName: string): object {
+		const key = `${toolCallId}:${toolName}`;
+		if (!this.#loopToolCalls.has(key) && this.#loopToolCalls.size >= 512) {
+			throw new Error("Too many pending tool calls; refusing dispatch without discarding approved replacement state");
 		}
-		this.#loopToolCalls.add(`${toolCallId}:${toolName}`);
+		let token = this.#loopToolCalls.get(key);
+		if (!token) {
+			token = { emitted: false };
+			this.#loopToolCalls.set(key, token);
+		}
+		return token;
 	}
 
 	/** Clears a loop marker when pre-dispatch blocked execution before the wrapper ran. */
 	clearLoopToolCall(toolCallId: string, toolName: string): void {
-		this.#loopToolCalls.delete(`${toolCallId}:${toolName}`);
+		const key = `${toolCallId}:${toolName}`;
+		this.#loopToolCalls.delete(key);
+		this.#emittedToolCalls.delete(key);
+	}
+
+	/** Release prepared calls abandoned by a cancelled/finished agent turn. */
+	clearPendingToolCalls(): void {
+		this.#loopToolCalls.clear();
+		this.#emittedToolCalls.clear();
+	}
+
+	/** A prepared model call may never fall back to a fresh hook or native execution. */
+	validateToolCallExecution(token: object | undefined, toolCallId: string, toolName: string): void {
+		const key = `${toolCallId}:${toolName}`;
+		const current = this.#loopToolCalls.get(key);
+		if (!token || !current || current !== token || (current.emitted && !this.#emittedToolCalls.has(key))) {
+			throw new Error("Prepared tool execution token is missing, cancelled, or already consumed");
+		}
 	}
 
 	/** Consumes the marker for a loop dispatch; false means non-loop execution. */

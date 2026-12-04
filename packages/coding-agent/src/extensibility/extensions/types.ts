@@ -1917,6 +1917,8 @@ export type ShortcutConflict =
  * Methods retain their extension binding when destructured or passed as callbacks.
  */
 export interface ExtensionAPI {
+	/** Deferred tool_call execution replacement is supported after the original native approval gate. */
+	readonly supportsToolCallExecutionReplacement: true;
 	// =========================================================================
 	// Module Access
 	// =========================================================================

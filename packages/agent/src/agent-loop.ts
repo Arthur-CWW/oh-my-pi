@@ -2956,6 +2956,8 @@ interface PreparedToolCall {
 	 * tool's own approval gate denies (or that otherwise fails) injects nothing.
 	 */
 	additionalContext?: string;
+	executionToken?: object;
+	preparedExecution?: true;
 	/** Transformed args shared by final reconciliation and eventual dispatch. */
 	executionArgs?: Record<string, unknown>;
 	/** Transform failure retained for execution's scheduled error result. */
@@ -3259,6 +3261,8 @@ async function prepareToolCallDispatch(
 			entry.blockReason = beforeResult.reason;
 			continue;
 		}
+		entry.executionToken = beforeResult?.executionToken;
+		entry.preparedExecution = beforeResult?.preparedExecution;
 		if (isNonBlankContext(beforeResult?.additionalContext)) {
 			entry.additionalContext = beforeResult.additionalContext;
 		}
@@ -3459,6 +3463,8 @@ async function executeToolCalls(
 			blocked: prepared.blocked === true,
 			blockReason: prepared.blockReason,
 			prepareError: prepared.prepareError,
+			executionToken: prepared.executionToken,
+			preparedExecution: prepared.preparedExecution,
 			preparedContext: prepared.additionalContext,
 			reportedContext: [] as string[],
 			executionArgs: prepared.executionArgs,
@@ -3750,6 +3756,8 @@ async function executeToolCalls(
 						toolCalls: toolCallInfos,
 						steeringSignal: steeringSoftController.signal,
 						providerMetadata: toolCall.providerMetadata,
+						preparedExecution: record.preparedExecution,
+						executionToken: record.executionToken,
 						...(earlierEffectsSettled ? { earlierEffectsSettled } : {}),
 						addAdditionalContext: context => {
 							if (isNonBlankContext(context)) record.reportedContext.push(context);

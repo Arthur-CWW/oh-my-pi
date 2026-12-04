@@ -67,6 +67,9 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 					const reason = callResult.reason || "Tool execution was blocked by a hook";
 					throw new Error(reason);
 				}
+				if (callResult?.execute !== undefined) {
+					throw new Error("Deferred tool execution replacement requires the ExtensionAPI native approval gate");
+				}
 				if (isNonBlankContext(callResult?.additionalContext)) {
 					pendingAdditionalContext = callResult.additionalContext;
 				}

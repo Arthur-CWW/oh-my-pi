@@ -707,6 +707,10 @@ export interface ToolCallContext {
 	index: number;
 	total: number;
 	toolCalls: Array<{ id: string; name: string }>;
+	/** This call opted into the host preparation-token protocol, not merely an Agent loop. */
+	preparedExecution?: true;
+	/** Opaque host-owned, single-use preparation state; never serialized into model messages. */
+	executionToken?: object;
 	/** Provider-native metadata for the current call, when present. */
 	providerMetadata?: ToolCallProviderMetadata;
 	/**
@@ -968,6 +972,10 @@ export interface BeforeToolCallResult {
 	reason?: string;
 	args?: Record<string, unknown>;
 	additionalContext?: string;
+	/** Opaque host-owned preparation state forwarded unchanged to ToolCallContext. */
+	executionToken?: object;
+	/** Opt into the host's single-use execution-token protocol; unrelated hooks leave this absent. */
+	preparedExecution?: true;
 }
 
 /**
