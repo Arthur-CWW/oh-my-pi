@@ -2,6 +2,7 @@
  * Emits one omp assistant message (a "step") from agy's ACP events: thinking
  * and text deltas, at most one tool call, then a terminal `done` or `error`.
  */
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { PromptResponse } from "@oh-my-pi/pi-utils/acp";
 import type { FinalizeResult } from "../../error/finalize";
 import type { Api, AntigravityCliPayload, AssistantMessage, Model, ToolCall } from "../../types";
@@ -9,12 +10,14 @@ import type { AssistantMessageEventStream } from "../../utils/event-stream";
 
 export class StepWriter {
 	readonly output: AssistantMessage;
+	readonly #model: Model<Api>;
 	#stream: AssistantMessageEventStream;
 	#textIndex: number | undefined;
 	#thinkingIndex: number | undefined;
 
 	/** Start one assistant stream; subsequent methods are inert after its terminal event. */
 	constructor(model: Model<Api>, stream: AssistantMessageEventStream) {
+		this.#model = model;
 		this.#stream = stream;
 		this.output = {
 			role: "assistant",
@@ -88,23 +91,29 @@ export class StepWriter {
 		this.#stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: this.output });
 	}
 
-	/**
-	 * Records occupied context; a turn end also carries the turn's token totals,
-	 * which agy reports only once for all of the turn's steps.
-	 */
-	usage(contextTokens: number, turn?: PromptResponse["usage"]): void {
+	/** Record unpriced estimates for context accounting when ACP has not reported usage. */
+	estimateUsage(contextTokens: number, outputTokens: number): void {
 		if (this.done) return;
 		const usage = this.output.usage;
 		usage.contextTokens = contextTokens;
-		if (turn) {
-			usage.cacheRead = turn.cachedReadTokens ?? 0;
-			usage.cacheWrite = turn.cachedWriteTokens ?? 0;
-			// ACP reports uncached input separately from cached reads and writes.
-			usage.input = turn.inputTokens;
-			usage.output = turn.outputTokens;
-			if (turn.thoughtTokens != null) usage.reasoningTokens = turn.thoughtTokens;
-		}
+		usage.input = Math.max(0, contextTokens - outputTokens);
+		usage.output = outputTokens;
+		usage.totalTokens = usage.input + outputTokens;
+	}
+
+	/** Record and price the completed ACP prompt ledger, which covers all tool steps. */
+	usage(contextTokens: number, turn: NonNullable<PromptResponse["usage"]>): void {
+		if (this.done) return;
+		const { usage, timestamp } = this.output;
+		usage.contextTokens = contextTokens;
+		usage.cacheRead = turn.cachedReadTokens ?? 0;
+		usage.cacheWrite = turn.cachedWriteTokens ?? 0;
+		// agy reports uncached input separately and includes thinking in output.
+		usage.input = turn.inputTokens;
+		usage.output = turn.outputTokens;
+		if (turn.thoughtTokens != null) usage.reasoningTokens = turn.thoughtTokens;
 		usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+		calculateCost(this.#model, usage, timestamp);
 	}
 
 	/** Finish once, retaining the conversation fingerprint needed by the next request. */

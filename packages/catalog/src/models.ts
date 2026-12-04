@@ -41,6 +41,12 @@ function getProviderModels(provider: string): Map<string, Model<Api>> | undefine
 		// Rows baked before the compat engine (and stale cache snapshots) lack
 		// `identity`; classify lazily so consumers can rely on the field.
 		row.identity ??= classifyModel(provider, id, { lenient: true });
+		if (provider === "antigravity-cli" && id === "gemini-4-neon") {
+			// Downstream 19.1.1 catalog override: API-equivalent usage, not Antigravity plan charges.
+			// Neon has implicit caching only, with no separate cache-write rate.
+			// https://aistudio.google.com/docs/whats-new-gemini-4-neon#pricing
+			row.cost = { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 };
+		}
 		providerModels.set(id, row);
 	}
 	modelRegistry.set(provider, providerModels);

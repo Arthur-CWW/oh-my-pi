@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Report Gemini 4 Neon API-equivalent cost from Antigravity CLI's completed prompt usage, not from intermediate context estimates or subscription charges.
 - Preserve the opening Antigravity assignment when a fresh checkpoint replay omits history; a restored native checkpoint already carries its opening assignment.
 - Fix Antigravity checkpoint fork SQLite open flags and visibly warn when checkpoint replay omits history.
 - Bound Antigravity CLI checkpoint replay to a safe serialized ACP budget. Keep the latest compaction summary, active tool turn and live user input intact; omit older complete turns with a pointer to the session JSONL. Reject oversized mandatory input explicitly instead of allowing tail truncation.

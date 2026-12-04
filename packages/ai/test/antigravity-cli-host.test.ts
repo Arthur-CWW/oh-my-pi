@@ -22,6 +22,7 @@ import type { AssistantMessage, Context, Message, Tool, ToolResultMessage } from
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ContentBlock, PromptRequest, PromptResponse, SessionConfigOption } from "@oh-my-pi/pi-utils/acp";
 
 const model = buildModel({
@@ -36,6 +37,7 @@ const model = buildModel({
 	contextWindow: 200_000,
 	reasoning: true,
 });
+const neon = getBundledModel<"antigravity-acp">("antigravity-cli", "gemini-4-neon");
 const tools: Tool[] = [{ name: "read", description: "Read a file", parameters: type({ path: "string" }) }];
 const user = (text: string): Message => ({ role: "user", content: text, timestamp: 0 });
 
@@ -240,11 +242,12 @@ function step(
 	messages: Message[],
 	extra: Partial<Context> = {},
 	signal?: AbortSignal,
-	options: Omit<AgyStepOptions, "signal"> = {},
+	options: Omit<AgyStepOptions, "signal"> & { selectedModel?: typeof model } = {},
 ) {
+	const { selectedModel = model, ...stepOptions } = options;
 	const stream = new AssistantMessageEventStream();
-	const writer = new StepWriter(model, stream);
-	const done = host.step(model, { messages, tools, ...extra }, { ...options, signal }, writer);
+	const writer = new StepWriter(selectedModel, stream);
+	const done = host.step(selectedModel, { messages, tools, ...extra }, { ...stepOptions, signal }, writer);
 	done.catch(() => undefined);
 	return { writer, done, stream };
 }
@@ -1063,21 +1066,46 @@ describe("AgyHost stateful steps", () => {
 		gate.resolve();
 	});
 
-	it("does not subtract cache reads from ACP's already-uncached input usage", () => {
-		const writer = new StepWriter(model, new AssistantMessageEventStream());
-		writer.usage(408, {
-			inputTokens: 319,
-			outputTokens: 25,
-			cachedReadTokens: 64,
+	it("prices Neon's uncached input, thinking-inclusive output and cached reads at the flat API rates", () => {
+		const writer = new StepWriter(neon, new AssistantMessageEventStream());
+		// Captured agy 1.5.12 whole-turn usage from a multi-request tool turn.
+		writer.usage(90_000, {
+			inputTokens: 192_984,
+			outputTokens: 50_553,
+			cachedReadTokens: 1_559_852,
 			cachedWriteTokens: 0,
-			thoughtTokens: 0,
-			totalTokens: 408,
+			thoughtTokens: 39_843,
+			totalTokens: 1_803_389,
 		});
-		expect(writer.output.usage.input).toBe(319);
-		expect(writer.output.usage.cacheRead).toBe(64);
-		expect(writer.output.usage.output).toBe(25);
-		expect(writer.output.usage.totalTokens).toBe(408);
-		expect(writer.output.usage.contextTokens).toBe(408);
+		const { usage } = writer.output;
+		expect(usage.input).toBe(192_984);
+		expect(usage.cacheRead).toBe(1_559_852);
+		expect(usage.output).toBe(50_553);
+		expect(usage.reasoningTokens).toBe(39_843);
+		expect(usage.totalTokens).toBe(1_803_389);
+		expect(usage.contextTokens).toBe(90_000);
+		expect(usage.cost.input).toBeCloseTo(0.578952, 12);
+		expect(usage.cost.output).toBeCloseTo(0.758295, 12);
+		expect(usage.cost.cacheRead).toBeCloseTo(0.2339778, 12);
+		expect(usage.cost.cacheWrite).toBe(0);
+		expect(usage.cost.total).toBeCloseTo(1.5712248, 12);
+	});
+
+	it("uses the selected custom token rates instead of applying Neon's default card again", () => {
+		const writer = new StepWriter(
+			{ ...neon, cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 3 } },
+			new AssistantMessageEventStream(),
+		);
+		writer.usage(1_500, {
+			inputTokens: 500,
+			outputTokens: 200,
+			cachedReadTokens: 700,
+			cachedWriteTokens: 100,
+			totalTokens: 1_500,
+		});
+		expect(writer.output.usage.cacheWrite).toBe(100);
+		expect(writer.output.usage.cost.cacheWrite).toBeCloseTo(0.0003, 12);
+		expect(writer.output.usage.cost.total).toBeCloseTo(0.0012, 12);
 	});
 	it("keeps completed stream output immutable and emits exactly one terminal event", () => {
 		const stream = new AssistantMessageEventStream();
@@ -1088,7 +1116,8 @@ describe("AgyHost stateful steps", () => {
 		const snapshot = JSON.stringify(writer.output);
 		writer.text("late");
 		writer.thinking("late");
-		writer.usage(999);
+		writer.estimateUsage(999, 5);
+		writer.usage(999, { inputTokens: 102, outputTokens: 10, totalTokens: 112 });
 		writer.fail({ stopReason: "error", message: "late failure", status: 500, id: 500 });
 		expect(JSON.stringify(writer.output)).toBe(snapshot);
 		expect(stream.queue.map(event => event.type)).toEqual([
@@ -1240,10 +1269,11 @@ describe("AgyHost quota retry notices", () => {
 		expect(third.writer.output.usage.contextTokens).toBeGreaterThanOrEqual(secondUsage.contextTokens ?? 0);
 	});
 
-	it("advances contextTokens from a real usage_update across subsequent silent toolUse steps", async () => {
-		const state = await fixture();
+	it("advances Neon context estimates across silent tool steps but prices the final prompt ledger only once", async () => {
+		const state = await fixture({}, [neon.id]);
 		const messages = [user("read a.txt")];
-		const first = step(state.host, messages);
+		const neonStep = (transcript: Message[]) => step(state.host, transcript, {}, undefined, { selectedModel: neon });
+		const first = neonStep(messages);
 		const fake = await state.started.next();
 		const prompt = await fake.prompts.next();
 		fake.options.onUpdate({
@@ -1255,9 +1285,10 @@ describe("AgyHost quota retry notices", () => {
 		await first.done;
 		expect(first.writer.output.usage.contextTokens).toBe(50_000);
 		expect(first.writer.output.usage.totalTokens).toBe(50_000);
+		expect(first.writer.output.usage.cost.total).toBe(0);
 
 		const bigResult = "payload ".repeat(5_000);
-		const second = step(state.host, [...messages, first.writer.output, result(first.writer.output, bigResult)]);
+		const second = neonStep([...messages, first.writer.output, result(first.writer.output, bigResult)]);
 		await out1;
 		fake.text("Reading next.");
 		const out2 = fake.call("read", { path: "b.txt" });
@@ -1265,8 +1296,9 @@ describe("AgyHost quota retry notices", () => {
 		expect(second.writer.output.usage.contextTokens).toBeGreaterThan(58_000);
 		expect(second.writer.output.usage.input).toBeGreaterThan(58_000);
 		expect(second.writer.output.usage.output).toBeGreaterThan(0);
+		expect(second.writer.output.usage.cost.total).toBe(0);
 
-		const third = step(state.host, [
+		const third = neonStep([
 			...messages,
 			first.writer.output,
 			result(first.writer.output, bigResult),
@@ -1288,5 +1320,22 @@ describe("AgyHost quota retry notices", () => {
 		expect(third.writer.output.usage.input).toBe(500);
 		expect(third.writer.output.usage.cacheRead).toBe(63_000);
 		expect(third.writer.output.usage.output).toBe(821);
+		expect(third.writer.output.usage.cost.total).toBeCloseTo(0.023265, 12);
+	});
+
+	it("does not price a completed Neon prompt without a provider usage ledger", async () => {
+		const state = await fixture({}, [neon.id]);
+		const run = step(state.host, [user("hi")], {}, undefined, { selectedModel: neon });
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.options.onUpdate({
+			sessionId: fake.currentId,
+			update: { sessionUpdate: "usage_update", used: 123_456, size: 1_000_000 },
+		});
+		fake.text("Done.");
+		prompt.response.resolve({ stopReason: "end_turn", usage: null });
+		await run.done;
+		expect(run.writer.output.usage.contextTokens).toBe(123_456);
+		expect(run.writer.output.usage.cost.total).toBe(0);
 	});
 });

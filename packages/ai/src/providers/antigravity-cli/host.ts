@@ -928,11 +928,7 @@ export class AgyHost implements ProviderSessionState {
 		if (turn) {
 			step.writer.usage(contextTokens, turn);
 		} else {
-			step.writer.usage(contextTokens, {
-				inputTokens: Math.max(0, contextTokens - outputTokens),
-				outputTokens,
-				totalTokens: contextTokens,
-			});
+			step.writer.estimateUsage(contextTokens, outputTokens);
 		}
 	}
 
