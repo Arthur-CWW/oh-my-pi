@@ -972,7 +972,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (pending + issued.size >= 16) throw new Error("This turn has reached its task worker limit.");
 				pending++;
 				try {
-					const params = { agent: this.#defaultAgent(), task };
+					const params = { agent: role, task };
 					await this.#resolveSpawnPreflight(params, role);
 					const child = await this.#outputManager().allocate(generateTaskName());
 					check();

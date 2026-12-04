@@ -141,6 +141,47 @@ afterEach(() => {
 });
 
 describe("structured subagent primitive", () => {
+	const workerRole = "native-worker-astra";
+	const workerAgent: AgentDefinition = { ...AGENT, name: workerRole, source: "user", model: ["mock/target"] };
+	const workerRequest = (overrides: Record<string, string> = { task: "@task" }) =>
+		request({
+			agent: workerRole,
+			extensionWorkerRole: workerRole,
+			session: session({
+				settings: Settings.isolated({
+					"task.extensionWorkerRoles": [workerRole],
+					"task.agentModelOverrides": overrides,
+					"task.perCallModel": "off",
+					modelRoles: { task: "mock/other", [workerRole]: "mock/target" },
+				}),
+			}),
+		});
+
+	it("selects the pinned user agent without treating the role as a per-call model", async () => {
+		mockDiscovery(workerAgent);
+		const policy = await resolveEffectiveSubagentPolicy(workerRequest());
+		expect(policy.agent).toBe(workerAgent);
+		expect(policy.modelOverride).toEqual(["mock/target"]);
+		expect(policy.perCallModelGrants?.extensionWorker).toEqual({ role: workerRole, model: "mock/target" });
+	});
+
+	it("rejects project shadowing and mismatched agent pins", async () => {
+		for (const agent of [
+			{ ...workerAgent, source: "project" as const },
+			{ ...workerAgent, model: ["mock/other"] },
+		]) {
+			mockDiscovery(agent);
+			await expect(resolveEffectiveSubagentPolicy(workerRequest())).rejects.toThrow("requires a same-named user agent");
+		}
+	});
+
+	it("rejects an ordinary override that would reroute an extension worker", async () => {
+		mockDiscovery(workerAgent);
+		await expect(resolveEffectiveSubagentPolicy(workerRequest({ [workerRole]: "@task" }))).rejects.toThrow(
+			"reroute extension worker",
+		);
+	});
+
 	it("resolves user-tagged model agents for task and eval but rejects untagged names", async () => {
 		mockDiscovery();
 		const taggedSession = session();

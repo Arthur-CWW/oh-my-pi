@@ -421,13 +421,12 @@ function preflightPerCallModel(
 	userTaggedEffort: boolean,
 	parentModelPattern: string | undefined,
 ): PerCallModelGrants {
-	const { settings, modelRegistry } = request.session;
+	const { settings } = request.session;
 	const fail = (message: string): never => {
 		throw new StructuredSubagentError("preflight", message);
 	};
 	if (request.model !== undefined) fail("A call cannot supply both a host model and a per-call model.");
-	const workerRole = request.extensionWorkerRole;
-	const disabled = workerRole === undefined ? perCallModelDisabledReason(settings, request.invocationKind) : undefined;
+	const disabled = perCallModelDisabledReason(settings, request.invocationKind);
 	if (disabled) fail(disabled);
 	if (hasModelOverride) {
 		fail(
@@ -439,11 +438,19 @@ function preflightPerCallModel(
 			`Per-call model conflicts with the user's \`^model:level\` tag for agent "${agent.name}". Omit model to use the tagged model and effort.`,
 		);
 	}
-	const selectorProblem = workerRole === undefined
-		? invalidModelSelectorReason(selector, "The call", { settings, invocationKind: request.invocationKind })
-		: undefined;
-	if (selectorProblem) fail(selectorProblem);
-	const perCallModel = selector as string;
+	const problem = invalidModelSelectorReason(selector, "The call", { settings, invocationKind: request.invocationKind });
+	if (problem) fail(problem);
+	return captureExactModelGrant(request.session, selector as string, agent, parentModelPattern);
+}
+
+/** Preserve exact-model admission through dispatch, even if discovery finishes after preflight. */
+function captureExactModelGrant(
+	{ settings, modelRegistry }: ToolSession,
+	modelSelector: string,
+	agent: AgentDefinition,
+	parentModelPattern?: string,
+	extensionWorker?: PerCallModelGrants["extensionWorker"],
+): PerCallModelGrants {
 	const grants: PerCallModelGrants = {
 		settings,
 		agentName: agent.name,
@@ -451,12 +458,12 @@ function preflightPerCallModel(
 		agentSource: agent.source,
 		parentModelPattern,
 		matchPreferences: structuredClone(getModelMatchPreferences(settings.grantAuthority())),
-		...(workerRole !== undefined ? { extensionWorker: { role: workerRole, model: perCallModel } } : {}),
+		extensionWorker,
 	};
 	// A cold registry is checked again in the executor once models are loaded.
 	const available = modelRegistry?.getAvailable("all");
 	if (!modelRegistry || !available?.length) return grants;
-	const model = resolveModelOverride([perCallModel], { getAvailable: () => available }, settings, {
+	const model = resolveModelOverride([modelSelector], { getAvailable: () => available }, settings, {
 		exactOnly: true,
 	}).model;
 	// Discovery still running may add it; the executor checks again once the refresh settles.
@@ -465,14 +472,14 @@ function preflightPerCallModel(
 		throw new StructuredSubagentError(
 			"preflight",
 			model
-				? `\`model\` ${JSON.stringify(perCallModel)} is a ${modelKind(model)} model; a subagent needs a chat model.`
-				: `No available model matches \`model\` ${JSON.stringify(perCallModel)}. Use the exact provider/model-id and a supported thinking level. Stop and report an unavailable model instead of substituting another or dropping \`model\`.`,
+				? `\`model\` ${JSON.stringify(modelSelector)} is a ${modelKind(model)} model; a subagent needs a chat model.`
+				: `No available model matches \`model\` ${JSON.stringify(modelSelector)}. Use the exact provider/model-id and a supported thinking level. Stop and report an unavailable model instead of substituting another or dropping \`model\`.`,
 		);
 	}
 	try {
 		assertPerCallModelApproved(model, grants, modelRegistry);
 	} catch (error) {
-		if (error instanceof PerCallModelError) fail(error.message);
+		if (error instanceof PerCallModelError) throw new StructuredSubagentError("preflight", error.message);
 		throw error;
 	}
 	return grants;
@@ -522,9 +529,9 @@ export async function resolveEffectiveSubagentPolicy(
 	const diagnosticData = diagnosticEnabled ? { agent: request.agent ?? null } : undefined;
 	const settingsStart = diagnosticEnter("omp.task.admission.settings", diagnosticData);
 	try {
-		// A per-call model is approved against the operator settings behind any overlay, so reload those too.
+		// Model grants are approved against the operator settings behind any overlay, so reload those too.
 		await request.session.settings.reloadFromDisk({
-			includeParents: request.perCallModel !== undefined,
+			includeParents: request.perCallModel !== undefined || request.extensionWorkerRole !== undefined,
 		});
 	} finally {
 		diagnosticExit("omp.task.admission.settings", settingsStart, diagnosticData);
@@ -597,32 +604,39 @@ export async function resolveEffectiveSubagentPolicy(
 	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
 	const workerRole = request.extensionWorkerRole;
 	const workerModel = workerRole === undefined ? undefined : getExtensionWorkerModel(request.session.settings, workerRole);
-	if (workerRole !== undefined && (!workerModel || request.perCallModel !== undefined)) {
-		throw new StructuredSubagentError("preflight", `Extension worker role @${workerRole} is not authorized.`);
+	if (workerRole !== undefined) {
+		if (!workerModel || request.perCallModel !== undefined || request.model !== undefined) {
+			throw new StructuredSubagentError("preflight", `Extension worker role @${workerRole} is not authorized.`);
+		}
+		if (agent.name !== workerRole || agent.source !== "user" || agent.model?.length !== 1 || agent.model[0] !== workerModel) {
+			throw new StructuredSubagentError(
+				"preflight",
+				`Extension worker role @${workerRole} requires a same-named user agent pinned to ${workerModel}.`,
+			);
+		}
 	}
-	const perCallSelector: unknown = workerModel ?? request.perCallModel;
+	const perCallSelector = request.perCallModel;
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTaggedEffort =
 		sessionAgents.includes(agent) &&
 		agent.thinkingLevel !== undefined &&
 		agent.thinkingLevel !== AUTO_THINKING &&
 		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
-	const perCallModelGrants =
+	const callerModelGrants =
 		perCallSelector === undefined
 			? undefined
 			: preflightPerCallModel(
 					request,
 					perCallSelector,
 					agent,
-					Object.hasOwn(agentModelOverrides, agentName) &&
-						(workerModel === undefined || agentModelOverrides[agentName] !== workerModel),
+					Object.hasOwn(agentModelOverrides, agentName),
 					userTaggedEffort,
 					// A multi-upstream or otherwise richer parent route cannot grant a simpler selector.
 					parentActiveModel
 						? parentModelGrantPattern(parentActiveModel)
 						: request.session.getActiveModelString?.(),
 				);
-	const parentActiveModelPattern = perCallModelGrants ? undefined : request.session.getActiveModelString?.();
+	const parentActiveModelPattern = callerModelGrants || workerModel ? undefined : request.session.getActiveModelString?.();
 	const modelResolution = {
 		requestModel: request.model,
 		settingsOverride: agentModelOverrides[agentName],
@@ -635,9 +649,20 @@ export async function resolveEffectiveSubagentPolicy(
 	// from different sources: the expansion below discards the alias, and the
 	// child's inherited retry-fallback chain is keyed off the role. A per-call
 	// model is already one exact selector and stays literal, never a role alias.
-	const { patterns: modelOverride, role: modelRole, explicit: modelSelectionExplicit } = perCallModelGrants
-		? { patterns: [(perCallSelector as string).trim()], role: workerRole, explicit: true }
-		: resolveAgentModelSelection(modelResolution);
+	const { patterns: modelOverride, role: modelRole, explicit: modelSelectionExplicit } =
+		perCallSelector === undefined
+			? resolveAgentModelSelection(modelResolution)
+			: { patterns: [perCallSelector.trim()], role: undefined, explicit: true };
+	let perCallModelGrants = callerModelGrants;
+	if (workerRole !== undefined && workerModel !== undefined) {
+		if (modelOverride.length !== 1 || modelOverride[0] !== workerModel) {
+			throw new StructuredSubagentError("preflight", `Task settings reroute extension worker @${workerRole} from ${workerModel}.`);
+		}
+		perCallModelGrants = captureExactModelGrant(request.session, workerModel, agent, undefined, {
+			role: workerRole,
+			model: workerModel,
+		});
+	}
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
 	if (isIsolated && !isolationEnabled) {
