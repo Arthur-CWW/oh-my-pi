@@ -76,6 +76,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 					handler: createToolCommandHandler({
 						session,
 						toolCallId: `sh-${crypto.randomUUID()}`,
+						parentToolCallId: options.parentToolCallId ?? null,
 						signal,
 						context: toolContext && {
 							...toolContext,

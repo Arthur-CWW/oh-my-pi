@@ -28,6 +28,7 @@ import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
+import { mountedCommandProvenance, type MountedCommandProvenance } from "../../exec/mounted-command-provenance";
 import { normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
 import { applyToolProxy } from "../tool-proxy";
@@ -141,17 +142,25 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 		// call, so a bare `ctx.invokeTool(params)` keeps the caller's `toolCall`/provider metadata
 		// (write/edit LSP batching, computer safety acknowledgement), stops when the outer call is
 		// aborted, and still streams native progress.
+		const extensionContext = this.runner.createContext(undefined, {
+			toolName: this.registeredTool.definition.name,
+			context,
+			signal,
+			onUpdate,
+		});
+		const provenance = (context as (AgentToolContext & {
+			[mountedCommandProvenance]?: MountedCommandProvenance;
+		}) | undefined)?.[mountedCommandProvenance];
+		const scopedContext = Object.create(extensionContext) as typeof extensionContext;
+		if (provenance?.toolCallId === toolCallId && provenance.toolName === this.registeredTool.definition.name) {
+			Object.defineProperty(scopedContext, "mountedCommand", { value: provenance, enumerable: true });
+		}
 		return this.registeredTool.definition.execute(
 			toolCallId,
 			params,
 			signal,
 			onUpdate,
-			this.runner.createContext(undefined, {
-				toolName: this.registeredTool.definition.name,
-				context,
-				signal,
-				onUpdate,
-			}),
+			scopedContext,
 		);
 	}
 }

@@ -171,6 +171,93 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		removeSyncWithRetries(registryAuthDir);
 	});
 
+	it("exposes only trusted mounted-command provenance through real bash and eval dispatch", async () => {
+		const tempDir = makeTempDir();
+		const settings = Settings.isolated({ "bash.autoBackground.enabled": false, "tools.approvalMode": "yolo" });
+		cfgToolsCommands.set(settings, true);
+		const seen: Array<{ value: string; id: string; provenance: unknown }> = [];
+		const { promise: firstEntered, resolve: signalFirst } = Promise.withResolvers<void>();
+		const { promise: releaseFirst, resolve: signalSecond } = Promise.withResolvers<void>();
+		const extension: ExtensionFactory = pi => {
+			pi.registerTool({
+				name: "provenance_probe",
+				label: "Provenance probe",
+				description: "Records command execution provenance.",
+				parameters: type({ value: "string" }),
+				async execute(id, args, _signal, _update, ctx) {
+					const { value } = args as { value: string };
+					if (value === "first") {
+						signalFirst();
+						await releaseFirst;
+					}
+					if (value === "second") signalSecond();
+					seen.push({ value, id, provenance: ctx.mountedCommand });
+					return { content: [{ type: "text", text: value }] };
+				},
+			});
+		};
+		const { session } = await createAgentSession({ ...baseOptions(tempDir), settings, extensions: [extension] });
+		try {
+			expect(session.getMountedToolCommandNames()).toContain("provenance_probe");
+			const bash = session.getToolByName("bash");
+			const direct = session.getToolByName("provenance_probe");
+			const evalTool = session.getToolByName("eval");
+			if (!bash || !direct || !evalTool) throw new Error("expected bash, eval and registered extension tool");
+			const directParity = await direct.execute("direct-parity", { value: "direct-parity" });
+			expect(directParity.isError).not.toBe(true);
+
+
+			const first = bash.execute("parent:cmd:7", { command: "provenance_probe --value first" }, AbortSignal.timeout(10_000));
+			await Promise.race([firstEntered, first.then(result => { throw new Error(`mounted command did not enter: ${JSON.stringify(result)}`); })]);
+			const second = bash.execute("other-parent", { command: "provenance_probe --value second" });
+			const [firstResult, secondResult] = await Promise.all([first, second]);
+			expect([firstResult.isError, secondResult.isError]).not.toContain(true);
+			const sequential = await bash.execute("sequence", {
+				command: "provenance_probe --value sequential-one; provenance_probe --value sequential-two",
+			});
+			expect(sequential.isError).not.toBe(true);
+			await direct.execute("parent:cmd:7:cmd:0", { value: "forged" });
+			await direct.execute("top-level", { value: "direct" });
+			const evaluated = await evalTool.execute("eval-parent", {
+				language: "js",
+				code: 'await sh("provenance_probe --value eval-one"); await sh("provenance_probe --value eval-two")',
+			});
+			expect(evaluated.isError).not.toBe(true);
+
+			const byValue = new Map(seen.map(item => [item.value, item]));
+			expect(byValue.get("first")).toEqual({
+				value: "first", id: "parent:cmd:7:cmd:0",
+				provenance: { toolCallId: "parent:cmd:7:cmd:0", parentToolCallId: "parent:cmd:7", index: 0, toolName: "provenance_probe" },
+			});
+			expect(byValue.get("second")).toEqual({
+				value: "second", id: "other-parent:cmd:0",
+				provenance: { toolCallId: "other-parent:cmd:0", parentToolCallId: "other-parent", index: 0, toolName: "provenance_probe" },
+			});
+			expect(byValue.get("sequential-one")?.provenance).toEqual({
+				toolCallId: "sequence:cmd:0", parentToolCallId: "sequence", index: 0, toolName: "provenance_probe",
+			});
+			expect(byValue.get("sequential-two")?.provenance).toEqual({
+				toolCallId: "sequence:cmd:1", parentToolCallId: "sequence", index: 1, toolName: "provenance_probe",
+			});
+			expect(byValue.get("forged")).toEqual({ value: "forged", id: "parent:cmd:7:cmd:0", provenance: undefined });
+			expect(byValue.get("direct-parity")).toEqual({ value: "direct-parity", id: "direct-parity", provenance: undefined });
+			expect(byValue.get("direct")).toEqual({ value: "direct", id: "top-level", provenance: undefined });
+			const evalOne = byValue.get("eval-one");
+			const evalTwo = byValue.get("eval-two");
+			expect(evalOne?.id).toMatch(/^sh-[0-9a-f-]+:cmd:0$/);
+			expect(evalTwo?.id).toMatch(/^sh-[0-9a-f-]+:cmd:0$/);
+			expect(evalOne?.id).not.toBe(evalTwo?.id);
+			for (const entry of [evalOne, evalTwo]) {
+				expect(entry?.provenance).toEqual({
+					toolCallId: entry?.id, parentToolCallId: "eval-parent", index: 0, toolName: "provenance_probe",
+				});
+			}
+		} finally {
+			signalSecond();
+			await session.dispose();
+		}
+	}, 60_000);
+
 	it("excludes defaultInactive extension tools from the initial active set unless explicitly requested", async () => {
 		const tempDir = makeTempDir();
 

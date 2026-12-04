@@ -888,6 +888,13 @@ export interface TaskDetachSource {
 }
 
 export interface ExtensionContext {
+	/** Trusted provenance for this exact mounted-command execution, absent for direct calls. */
+	readonly mountedCommand?: Readonly<{
+		toolCallId: string;
+		parentToolCallId: string;
+		index: number;
+		toolName: string;
+	}>;
 	distress?: ExtensionDistressAPI;
 	/**
 	 * Queue replacement-tool-result recovery after the current turn and its event handlers settle.

@@ -11,6 +11,7 @@ import {
 } from "../tools/tool-commands";
 import { throwIfAborted } from "../tools/tool-errors";
 import { encodeTerminalImage } from "../utils/terminal-graphics";
+import { mountedCommandProvenance } from "./mounted-command-provenance";
 import { runToolCli, type ToolCliHost } from "./tool-cli";
 
 /** Whether the session runs tool commands: tool-command state exists and the `bash` tool is active. */
@@ -65,6 +66,8 @@ async function renderToolResult(result: AgentToolResult<unknown>): Promise<Shell
 export function createToolCommandHandler(options: {
 	session: ToolSession;
 	toolCallId: string;
+	/** Persisted enclosing call, or null when the transport has no persisted parent. Defaults to toolCallId. */
+	parentToolCallId?: string | null;
 	signal?: AbortSignal;
 	context?: AgentToolContext;
 	/** A dispatch finished (help or execute), in invocation order. */
@@ -119,7 +122,15 @@ export function createToolCommandHandler(options: {
 								if (partial.details) onProgress(partial.details, index);
 							}
 						: undefined,
-					context,
+					{
+						...(context ?? { settings: session.settings }),
+						[mountedCommandProvenance]: options.parentToolCallId === null ? undefined : Object.freeze({
+							toolCallId: invocationId,
+							parentToolCallId: options.parentToolCallId ?? toolCallId,
+							index,
+							toolName: tool.name,
+						}),
+					} as AgentToolContext,
 				);
 				dispatch = outcome.dispatch;
 				throwIfAborted(signal);

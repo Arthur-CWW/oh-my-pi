@@ -1093,6 +1093,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			handler: createToolCommandHandler({
 				session: this.session,
 				toolCallId: options.toolCallId,
+				parentToolCallId: options.context?.programmatic ? options.context.parentToolCallId ?? null : options.toolCallId,
 				signal: options.signal,
 				context: options.context,
 				onDispatch: (dispatch, index) => {

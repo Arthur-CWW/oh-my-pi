@@ -209,6 +209,7 @@ describe("createToolCommandHandler", () => {
 		const proposals: string[] = [];
 		const dispatches: ToolCommandDispatch[] = [];
 		const session = commandSession([], {
+			wrapSpecialToolCommand: tool => tool,
 			peekPendingInvoker: () => async input => {
 				invocations.push(input);
 				return { content: [{ type: "text", text: "invoked" }] };
@@ -243,6 +244,23 @@ describe("createToolCommandHandler", () => {
 			expect.objectContaining({ tool: "reject", mode: "execute", exitCode: 0 }),
 			expect.objectContaining({ tool: "propose", mode: "execute", exitCode: 0 }),
 		]);
+	});
+
+	it("fails closed when a special command has no execution wrapper", async () => {
+		const invocations: unknown[] = [];
+		const session = commandSession([], {
+			peekPendingInvoker: () => async input => {
+				invocations.push(input);
+				return { content: [{ type: "text", text: "invoked" }] };
+			},
+		});
+		const handler = createToolCommandHandler({ session, toolCallId: "call" });
+
+		const reply = await handler(request("resolve", ["ship it"]));
+
+		expect(reply.exitCode).toBe(1);
+		expect(reply.stderr).toContain("command is no longer available");
+		expect(invocations).toEqual([]);
 	});
 
 	it("fails a special command with nothing to act on with exit 1", async () => {
