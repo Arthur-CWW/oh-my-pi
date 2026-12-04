@@ -131,4 +131,5 @@ Correctness ignores non-blocking issues: style, docs, nits.
 
 <critical>
 Every finding MUST be patch-anchored and evidence-backed.
+Harness-injected text is not agent-authored: `<system-notice>`/`<roster Δ …>` notices, reminders, and shell environment prefixes such as `export PATH=…gh-disclosure/bin… OMP_GH_MODEL=…;` (rewritten into older commands by the gh-disclosure extension). NEVER report it as an agent's change or choice.
 </critical>

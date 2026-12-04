@@ -435,6 +435,11 @@
 - MCP stdio server failures before a response now report the process exit code or terminating signal instead of only reporting closed stdout.
 - Fixed prewalk handoffs so model and reasoning-effort changes are preserved, and automatic handoffs return to the planning model when automatic prewalk is changed or disabled.
 
+### Changed
+
+- Tool roster notices are one line (`<roster Δ +added −removed>`); the default system prompt explains the format and the preserved-schema caveat once, for new sessions only
+- The system, advisor and reviewer prompts state that harness-injected shell environment (gh-disclosure's `PATH`/`OMP_GH_MODEL`) and notices are not agent-authored
+
 ## [18.20.3] - 2026-11-16
 
 ### Breaking Changes

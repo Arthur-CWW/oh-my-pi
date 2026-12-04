@@ -565,7 +565,10 @@ legitimately change the conversation prefix; preservation does not undo it.
 Availability notices compare the destination's enabled execution implementations
 (including eval-only tools) with the last state reconciled in the transcript,
 not with the provider's narrower wire roster or the original capture on every
-turn. Notices contain only added/removed names, never a full roster. Their hidden
+turn. Notices contain only added/removed names, never a full roster: one line,
+`<roster Δ +added −removed>`. The default system prompt explains that format and
+the preserved-schema caveat once, so new sessions carry no per-notice boilerplate;
+existing sessions keep their captured prompt. Their hidden
 details retain fingerprints for schema/source reconciliation across resume;
 the original prompt snapshot and tool contracts are not changed.
 

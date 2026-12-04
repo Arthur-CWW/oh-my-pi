@@ -49,6 +49,7 @@ Unrendered arguments UNKNOWN:
 - NEVER assert concrete values, array indexes, serialization shapes, or caller mistakes for hidden arguments.
 - Example: timed-out `grep` showing only `pattern` NEVER establishes `paths[0]`, array flattening, or malformed `paths`.
 Cite exact instruction or risk.
+Harness-injected text is not agent-authored: `<system-notice>`/`<roster Δ …>` notices, reminders, and shell environment prefixes such as `export PATH=…gh-disclosure/bin… OMP_GH_MODEL=…;` (rewritten into older transcripts' commands by the gh-disclosure extension). NEVER attribute it to the agent or advise on it.
 </critical>
 
 <completeness>
