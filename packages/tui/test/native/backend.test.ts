@@ -328,12 +328,14 @@ describe("native backend", () => {
 		expect(h.terminal.surface).toBe(surface);
 		expect(h.terminal.docs.get(surface)).toBe(document);
 		expect(h.byId(liveId)?.p).toEqual({ text: "live after" });
-		expect(opsOf(h, sent).some(op => op[0] === "del" && op[1] === "main")).toBe(true);
-		expect(opsOf(h, sent).some(op => op[0] === "add" && op[1] === "main")).toBe(true);
+		expect(h.frames[sent]?.ops.slice(0, 2)).toEqual([
+			["del", "main"],
+			["add", "main", surface, null, { id: "main", k: "col" }],
+		]);
+		expect(h.errors).toEqual([]);
 		expect(document.focus).toBe(nativeComponentId(editor));
 
-		// Unchanged history may emit no ops on resume. Mutate an old settled
-		// root and its child afterwards to expose any stale retained ids.
+		// Mutate the rebuilt settled root and child afterwards to expose stale ids.
 		block.current = card({ status: "done", collapsed: false }, [md("after")]);
 		await h.render();
 		expect(h.byId(id)).toEqual({
@@ -571,15 +573,23 @@ describe("native backend", () => {
 		expect(trailingCloses).toEqual([{ verb: "x", body: { id: secondSf, keep: false } }]);
 		expect(h.byId(nativeComponentId(label))?.p).toEqual({ text: "hello" });
 
-		// A pending trailing resync is canceled if a healthy ack arrives for that surface before cooldown expires.
+		// A newer frame can be acknowledged without restoring a missing, unchanged subtree.
 		h.stall(500);
-		h.event({ ev: "error", sf: thirdSf, msg: "unknown id bar" });
+		const id = nativeComponentId(label);
+		const doc = h.terminal.docs.get(thirdSf)!;
+		const rejected = h.frames.at(-1)!;
+		expect(doc.applyFrame({ sf: thirdSf, s: rejected.s, ops: [["del", id]] })).toEqual([]);
+		h.event({ ev: "error", sf: thirdSf, s: rejected.s, op: 0, msg: `unknown id ${id}` });
 		expect(h.terminal.surface).toBe(thirdSf);
+		h.tui.showOverlay(new Probe(md("acknowledged overlay")));
+		await h.render();
+		expect(h.frames.at(-1)!.s).toBeGreaterThan(rejected.s);
+		expect(h.byId(id)).toBeUndefined();
+		h.stall(1500);
+		expect(h.terminal.surface).not.toBe(thirdSf);
+		expect(h.byId(id)?.p).toEqual({ text: "hello" });
 		label.text = "updated";
 		await h.render();
-		h.stall(2000);
-		expect(h.terminal.surface).toBe(thirdSf);
-		expect(h.byId(nativeComponentId(label))?.p).toEqual({ text: "updated" });
 
 		// After cooldown expires, each structural desync pattern triggers a resync.
 		for (const msg of ["unknown id foo", "chunked f message dropped", "malformed f body", "unknown surface"]) {
@@ -590,6 +600,58 @@ describe("native backend", () => {
 			expect(h.byId(nativeComponentId(label))?.p).toEqual({ text: "updated" });
 		}
 		expect(h.errors).toEqual([]);
+	});
+
+	it("repairs the visible screen (not inline) on unscoped frame-parser errors", async () => {
+		const inline = new Probe(md("history"));
+		const screen = new Probe(md("fullscreen tree"));
+		harness = await TspHarness.start(tui => tui.addChild(inline));
+		const h = harness;
+		const inlineSf = h.terminal.surface!;
+		const doc = h.terminal.docs.get(inlineSf);
+		h.tui.showOverlay(screen, { fullscreen: true });
+		await h.render();
+		const originalScreen = h.terminal.surface!;
+		expect(originalScreen).not.toBe(inlineSf);
+
+		h.event({ ev: "error", msg: "chunked b message c=30 dropped: timed out" });
+		expect(h.terminal.surface).toBe(originalScreen);
+		h.event({ ev: "error", msg: "chunked f message c=30 dropped: timed out" });
+		const repairedScreen = h.terminal.surface!;
+		expect(repairedScreen).not.toBe(originalScreen);
+		expect(h.byId(nativeComponentId(screen))?.p).toEqual({ text: "fullscreen tree" });
+
+		h.event({ ev: "error", msg: "malformed f body: expected value at line 1 column 1" });
+		expect(h.terminal.surface).toBe(repairedScreen);
+		h.stall(2000);
+		expect(h.terminal.surface).not.toBe(repairedScreen);
+		expect(h.byId(nativeComponentId(screen))?.p).toEqual({ text: "fullscreen tree" });
+		expect(h.terminal.docs.get(inlineSf)).toBe(doc);
+		expect(h.errors).toEqual([]);
+	});
+
+	it("logs the first frame rejection, not every operation rejected on a retired or pending surface", async () => {
+		harness = await TspHarness.start(tui => tui.addChild(new Probe(md("history"))));
+		const h = harness;
+		const logged: LogEvent[] = [];
+		const removeLog = registerLogSink(event => {
+			if (event.message === "TSP: terminal reported an error") logged.push(event);
+		});
+		try {
+			const retired = h.terminal.surface!;
+			h.event({ ev: "error", sf: retired, s: 1, op: 0, msg: "unknown id first" });
+			const pending = h.terminal.surface!;
+			expect(pending).not.toBe(retired);
+			for (let op = 1; op <= 1000; op++) {
+				h.event({ ev: "error", sf: retired, s: 1, op, msg: `unknown id old-${op}` });
+				h.event({ ev: "error", sf: pending, s: 1, op, msg: `unknown id new-${op}` });
+			}
+			expect(logged.map(event => event.context?.msg)).toEqual(["unknown id first", "unknown id new-1"]);
+			h.stall(2000);
+			expect(h.terminal.surface).not.toBe(pending);
+		} finally {
+			removeLog();
+		}
 	});
 
 	it("caps consecutive desync resyncs without a healthy ack and cancels pending retry on stop", async () => {

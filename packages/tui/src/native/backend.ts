@@ -137,8 +137,10 @@ const MAX_BLOB_QUERIES = 16;
 const DESYNC_RESYNC_COOLDOWN_MS = 2000;
 /** Maximum consecutive resyncs without a healthy ack before pausing to avoid infinite loops. */
 const MAX_CONSECUTIVE_RESYNCS = 5;
-/** Terminal error messages indicating structural TSP tree/frame desync recoverable by close→reopen. */
-const DESYNC_ERROR_PATTERN = /is not a child of|unknown id|chunked\b.*\bdropped|malformed f body|unknown surface/i;
+/** Frame transport can fail before Tern can decode a surface id. */
+const FRAME_TRANSPORT_ERROR_PATTERN = /^(?:chunked f\b.*\bdropped|malformed f body\b)/i;
+/** Scoped TSP tree errors recoverable by close→reopen. */
+const TREE_DESYNC_ERROR_PATTERN = /is not a child of|unknown id|unknown surface/i;
 
 /** A `blobs` query awaiting its reply; `timer` is unset once its ids no longer depend on it. */
 interface BlobQuery {
@@ -360,6 +362,7 @@ export class NativeBackend {
 	#lastResyncAt: number | undefined;
 	/** Consecutive resyncs since the last healthy terminal ack. */
 	#consecutiveResyncs = 0;
+	#reportedResyncCap = false;
 	/** Single coalesced trailing retry timer when a desync error arrives during cooldown. */
 	#resyncTimer: RenderTimer | undefined;
 	/** Pending surface id and error message for {@link #resyncTimer}. */
@@ -924,8 +927,11 @@ export class NativeBackend {
 					surface.stallResets = 0;
 				}
 				this.#clearStallTimer(surface);
-				this.#consecutiveResyncs = 0;
-				if (this.#pendingResync?.sf === surface.id) this.#clearResyncTimer();
+				// ACK releases credit; it does not repair a rejected operation or dropped frame.
+				if (!this.#pendingResync) {
+					this.#consecutiveResyncs = 0;
+					this.#reportedResyncCap = false;
+				}
 				if (surface.dirty) this.#host.requestRender();
 				return;
 			}
@@ -957,18 +963,29 @@ export class NativeBackend {
 			case "visible":
 				return;
 			case "error": {
-				logger.warn("TSP: terminal reported an error", event);
-				if (!this.#live || !DESYNC_ERROR_PATTERN.test(event.msg)) return;
-				const surface = this.#surfaceFor(event.sf);
-				if (!surface) return;
-				if (this.#consecutiveResyncs >= MAX_CONSECUTIVE_RESYNCS) {
-					logger.warn("TSP: surface resync cap reached; waiting for terminal ack", {
-						sf: surface.id,
-						consecutiveResyncs: this.#consecutiveResyncs,
-						msg: event.msg,
-					});
+				const transportError = FRAME_TRANSPORT_ERROR_PATTERN.test(event.msg);
+				const recoverable = transportError || (event.sf !== undefined && TREE_DESYNC_ERROR_PATTERN.test(event.msg));
+				if (!recoverable) {
+					logger.warn("TSP: terminal reported an error", event);
 					return;
 				}
+				if (!this.#live) return;
+				// The undecodable frame has no `sf`; target the surface currently receiving frames.
+				const surface = event.sf === undefined ? this.#screen ?? this.#inline : this.#surfaceFor(event.sf);
+				// A single rejected frame can report thousands of operations after its surface is retired.
+				if (!surface || this.#pendingResync?.sf === surface.id) return;
+				if (this.#consecutiveResyncs >= MAX_CONSECUTIVE_RESYNCS) {
+					if (!this.#reportedResyncCap) {
+						this.#reportedResyncCap = true;
+						logger.warn("TSP: surface resync cap reached; waiting for terminal ack", {
+							sf: surface.id,
+						consecutiveResyncs: this.#consecutiveResyncs,
+							msg: event.msg,
+						});
+					}
+					return;
+				}
+				logger.warn("TSP: terminal reported an error", event);
 				const now = this.#scheduler.now();
 				const elapsed = this.#lastResyncAt === undefined ? DESYNC_RESYNC_COOLDOWN_MS : now - this.#lastResyncAt;
 				if (elapsed < DESYNC_RESYNC_COOLDOWN_MS) {
