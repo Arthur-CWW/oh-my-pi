@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed the agent hub freezing the UI while it refreshes agent activity. Transcript syncs now run one agent at a time on separate event-loop turns, and a transcript that grew past the 256 KiB activity window restarts from that tail instead of parsing the whole gap.
 - A branch larger than the active model's window is compacted before any prompt, retry, compaction retry or tree-navigation continue is sent, even with `compaction.enabled: false` or a server-only `methodOrder`; folded `soft` summarization is the guaranteed last resort and a branch that still cannot fit is refused instead of looping on provider 400s (switching from a long Antigravity stretch to a smaller Claude window no longer traps the session).
 - Provider-proven context overflow always recovers: a failed server compaction falls through to folded `soft` summarization instead of a dead-end notice.
 - Long Antigravity CLI runs keep the omp branch within the model's window with a non-agy summarizer, without blocking agy requests; omp compaction decisions no longer read agy's native usage, which measures agy's own compacted conversation rather than the omp branch.

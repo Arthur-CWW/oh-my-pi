@@ -215,6 +215,8 @@ export class AgentActivityIndex {
 	#mergedRevision = -1;
 	#merged = new Map<string, AgentActivityRow[]>();
 	#queryCache: QueryCacheEntry | undefined;
+	/** Tail of the serialized {@link sync} chain. */
+	#syncQueue: Promise<void> = Promise.resolve();
 
 	constructor(options?: { remote?: AgentActivityRemote }) {
 		this.#remote = options?.remote;
@@ -233,13 +235,23 @@ export class AgentActivityIndex {
 		this.#notify();
 	}
 
-	async sync(agentId: string, sessionFile?: string | null): Promise<void> {
-		if (this.#remote) {
-			await this.#syncRemote(agentId);
-			return;
-		}
-		if (!sessionFile) return;
-		await this.#syncLocal(agentId, sessionFile);
+	/**
+	 * Syncs run one at a time, each on its own macrotask: a hub refresh syncs
+	 * every agent at once, and parsing all of their transcript tails in one
+	 * uninterrupted burst of promise continuations blocks the UI loop.
+	 */
+	sync(agentId: string, sessionFile?: string | null): Promise<void> {
+		if (!this.#remote && !sessionFile) return Promise.resolve();
+		const run = this.#syncQueue.then(async () => {
+			// A later macrotask: timers, input and renders run between agents.
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			await promise;
+			if (this.#remote) await this.#syncRemote(agentId);
+			else await this.#syncLocal(agentId, sessionFile!);
+		});
+		this.#syncQueue = run.catch(() => {});
+		return run;
 	}
 
 	/** Test/diag helper: number of toolCallId mappings retained for an agent. */
@@ -339,7 +351,10 @@ export class AgentActivityIndex {
 			!state ||
 			state.path !== sessionFile ||
 			stat.size < state.offset ||
-			(stat.size === state.offset && stat.mtimeMs !== state.mtimeMs)
+			(stat.size === state.offset && stat.mtimeMs !== state.mtimeMs) ||
+			// Grew past the initial window since the last sync (the hub was closed while the
+			// agent worked): restart from the same bounded tail instead of parsing the gap.
+			stat.size - state.offset > INITIAL_TAIL_BYTES
 		) {
 			const hadRows = (state?.rows.length ?? 0) > 0;
 			state = {

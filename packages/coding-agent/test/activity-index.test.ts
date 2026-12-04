@@ -213,4 +213,70 @@ describe("AgentActivityIndex", () => {
 		expect(rows[0]?.summary).toBe("answer 744");
 		expect(rows.at(-1)?.summary).toBe("answer 999");
 	});
+
+	it("restarts from the bounded tail when a transcript grew past it since the last sync", async () => {
+		using tempDir = TempDir.createSync("@activity-index-gap-");
+		const sessionFile = path.join(tempDir.path(), "worker.jsonl");
+		await Bun.write(
+			sessionFile,
+			`${[
+				messageEntry("old-response", 1_000, { role: "assistant", content: "Old answer" }),
+				messageEntry("old-call", 1_001, {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "old-tool", name: "bash", arguments: { command: "sleep 1" } }],
+				}),
+			].join("\n")}\n`,
+		);
+		const activity = new AgentActivityIndex();
+		await activity.sync("Worker", sessionFile);
+		expect(activity.query().map(row => row.entryId)).toEqual(["old-response", "old-call"]);
+
+		// ~1 MiB appended while nobody synced: far past the 256 KiB window.
+		const filler = "z".repeat(4_000);
+		const backlog = Array.from({ length: 256 }, (_, index) =>
+			messageEntry(`result-${index}`, 2_000 + index, {
+				role: "toolResult",
+				toolCallId: index === 0 ? "old-tool" : `other-${index}`,
+				content: [{ type: "text", text: filler }],
+			}),
+		);
+		backlog.push(messageEntry("new-response", 9_000, { role: "assistant", content: "New answer" }));
+		await fs.appendFile(sessionFile, `${backlog.join("\n")}\n`);
+		await activity.sync("Worker", sessionFile);
+		// The old rows (and the pending call whose result fell in the skipped gap) are gone,
+		// exactly as for a first sync of the same file; the newest rows are present.
+		expect(activity.query().map(row => row.entryId)).toEqual(["new-response"]);
+		expect(activity.retainedToolMappings("Worker")).toBe(0);
+	});
+
+	it("runs concurrent syncs one per macrotask so a hub refresh never parses every tail in one burst", async () => {
+		using tempDir = TempDir.createSync("@activity-index-serial-");
+		const files: string[] = [];
+		for (let index = 0; index < 8; index++) {
+			const file = path.join(tempDir.path(), `agent-${index}.jsonl`);
+			await Bun.write(
+				file,
+				`${messageEntry(`r${index}`, 1_000 + index, { role: "assistant", content: `answer ${index}` })}\n`,
+			);
+			files.push(file);
+		}
+		const activity = new AgentActivityIndex();
+		const observed: number[] = [];
+		let ticks = 0;
+		const unsubscribe = activity.onChange(() => observed.push(ticks));
+		let ticking = true;
+		const tick = (): void => {
+			ticks++;
+			if (ticking) setImmediate(tick);
+		};
+		setImmediate(tick);
+		await Promise.all(files.map((file, index) => activity.sync(`agent-${index}`, file)));
+		ticking = false;
+		unsubscribe();
+		expect(observed).toHaveLength(8);
+		// Every consume ran on a later macrotask than the previous one.
+		for (let index = 1; index < observed.length; index++)
+			expect(observed[index]!).toBeGreaterThan(observed[index - 1]!);
+		expect(activity.query().map(row => row.agentId)).toEqual(files.map((_, index) => `agent-${index}`));
+	});
 });
