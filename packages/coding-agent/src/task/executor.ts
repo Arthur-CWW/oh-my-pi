@@ -3592,9 +3592,9 @@ function extractIrcRecordText(content: string | ReadonlyArray<{ type: string; te
  * and the persisted cold-revive path; the observer finishes after the session
  * has flushed its post-prompt settle (see {@link AgentSession.setIrcWakeTurnObserver}).
  *
- * The turn's output reaches the parent as an async job when its message woke
- * the turn, its mid-turn request was consumed, the turn yielded, or a user
- * prompt completed a message result, and the other waking peers via
+ * A requested wake turn's output reaches the immutable spawning parent as an
+ * async job, regardless of who woke it. Direct peer replies remain routed to
+ * the waking peers via
  * {@link relayWakeTurnOutput}; the relay is registered as a pending reply on
  * the session up front so a `send await:true` waiter holds its "stopped
  * without replying" verdict until the relay has been delivered.
@@ -3632,12 +3632,13 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		session.trackIrcReply(relay.promise);
 		const sessionFile = AgentRegistry.global().get(id)?.sessionFile ?? options.sessionFile ?? undefined;
 		// The parent receives this turn's outcome through an owner-routed job:
-		// ordinary async-result delivery, and what its `wait` blocks on. A
-		// parent wake owns the whole turn; a mid-turn parent request owns it only
-		// after its steer is consumed. Otherwise only an accepted yield registers
-		// a job, before the ref goes idle.
+		// ordinary async-result delivery, and what its `wait` blocks on. Waking
+		// a child never transfers its completion ownership to the sender. Relays,
+		// broadcasts and progress notes still create no new reply obligation.
 		const ownerId = AgentRegistry.global().get(id)?.parentId;
-		const ownerWoken = wakeSources(records, id).some(source => source.from === ownerId);
+		const sources = wakeSources(records, id);
+		const requestedWake = sources.length > 0;
+		const ownerWoken = sources.some(source => source.from === ownerId);
 		// Cancelling the job cancels the turn it stands for.
 		const jobCancel = new AbortController();
 		// The turn's finished tool calls, which the job's widget reads like a first run's.
@@ -3721,7 +3722,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 
 		turnMonitor.setActiveSession(session);
 		const unsubscribeTurn = turnMonitor.attach(session);
-		if (ownerWoken) registerWakeJob();
+		if (requestedWake) registerWakeJob();
 		// Only a message_end from the agent loop proves the queued parent steer
 		// entered this turn. Receipt alone cannot claim a peer's earlier answer.
 		let ownerPrompted = false;
@@ -3809,7 +3810,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					parentToolCallId: options.parentToolCallId,
 					detached: true,
 					followUpTurn: true,
-					publishMessageResult: ownerWoken || ownerPrompted || userPrompted,
+					publishMessageResult: requestedWake || ownerPrompted || userPrompted,
 					// A cancelled wake job must not replace the accepted result.
 					signal: jobCancel.signal,
 					sessionFile,
@@ -3825,7 +3826,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// A focused-user result can complete without a registered wake job;
 				// enqueue its delivery without reserving an execution slot.
 				const messageResult =
-					(userPrompted || ownerPrompted) && !usesYield(options.outputSchema) && result?.outputPath !== undefined;
+					(requestedWake || userPrompted || ownerPrompted) &&
+					!usesYield(options.outputSchema) && result?.outputPath !== undefined;
 				if (messageResult && !wakeJob && ownerId && session.asyncJobManager && result) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					try {
