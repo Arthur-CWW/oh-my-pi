@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Pruning and shake keep reads of Antigravity CLI native reference skills (the relocated operating rules and tool references) intact, like `skill://` reads.
+
 ## [19.1.1] - 2026-11-23
 
 ### Fixed

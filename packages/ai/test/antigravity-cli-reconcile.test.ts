@@ -285,6 +285,8 @@ describe("replayPrompt", () => {
 		expect(text).not.toContain("historical request 0");
 		expect(text).toContain("Checkpoint replay shortened to fit the ACP prompt budget");
 		expect(text).toContain("/sessions/project/full-session.jsonl");
+		// Relocated guidance (agy native skills) arrives as tool results, which this replay may omit.
+		expect(text).toContain("Re-read any skill or reference instructions loaded earlier");
 		const calls = [...text.matchAll(/<tool_call id="([^"]+)"/g)].map(match => match[1]);
 		const results = [...text.matchAll(/<tool_result id="([^"]+)"/g)].map(match => match[1]);
 		expect(results.length).toBeGreaterThan(0);

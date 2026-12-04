@@ -99,4 +99,32 @@ describe("conditional tool-result protection", () => {
 		expect(regions[0]?.kind).toBe("toolResult");
 		expect(regions[0]?.entry).toBe(fileResult);
 	});
+
+	it("keeps Antigravity native reference-skill reads, which carry the relocated system prompt", () => {
+		const skills = `/home/a/.omp/agy-guidance/${crypto.randomUUID()}/native-skills/${"a".repeat(64)}/.agents/skills`;
+		const rules = readResult("rules-read", "operating rules that replace the system prompt ".repeat(20));
+		const ranged = readResult("ranged-read", "ranged computer reference ".repeat(20));
+		const lookalike = readResult("lookalike-read", "a project file that only resembles a skill ".repeat(20));
+		const entries = [
+			assistantReadCall("rules-read", `${skills}/operating-rules/SKILL.md`),
+			rules,
+			assistantReadCall("ranged-read", `${skills}/computer/SKILL.md:1-40`),
+			ranged,
+			assistantReadCall("lookalike-read", "/home/a/project/.agents/skills/operating-rules/SKILL.md"),
+			lookalike,
+		];
+
+		const result = pruneToolOutputs(entries, tokenizer, {
+			...DEFAULT_PRUNE_CONFIG,
+			protectTokens: 0,
+			minimumSavings: 0,
+		});
+
+		expect(result.prunedCount).toBe(1);
+		expect((rules.message as ToolResultMessage).prunedAt).toBeUndefined();
+		expect((ranged.message as ToolResultMessage).prunedAt).toBeUndefined();
+		expect(typeof (lookalike.message as ToolResultMessage).prunedAt).toBe("number");
+		const regions = collectShakeRegions(entries.slice(0, 4), tokenizer, { ...AGGRESSIVE_SHAKE_CONFIG, protectTokens: 0 });
+		expect(regions).toHaveLength(0);
+	});
 });

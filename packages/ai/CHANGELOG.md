@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Shortened Antigravity checkpoint replays now tell the model to re-read skills and reference instructions whose earlier results were omitted.
 - Record Antigravity CLI turn-end checkpoints and fork rewinds on a worker thread; fingerprinting a long conversation's history no longer blocks the interactive UI for hundreds of milliseconds per turn.
 - Report Gemini 4 Neon API-equivalent cost from Antigravity CLI's completed prompt usage, not from intermediate context estimates or subscription charges.
 - Preserve the opening Antigravity assignment when a fresh checkpoint replay omits history; a restored native checkpoint already carries its opening assignment.

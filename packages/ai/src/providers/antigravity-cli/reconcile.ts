@@ -126,7 +126,8 @@ export function replayPrompt(
 			"[Checkpoint replay shortened to fit the ACP prompt budget. Earlier middle turns or tool details were omitted. " +
 			"Full history remains in the session JSONL on disk" +
 			(sessionFile ? `: ${JSON.stringify(sessionFile)}.` : "; locate it with the session/history tools.") +
-			" Read it if needed; do not repeat completed work.]",
+			" Read it if needed; do not repeat completed work. Re-read any skill or reference instructions loaded earlier" +
+			" (for example operating rules) instead of relying on results this replay omitted.]",
 	};
 	const retained = new Set<number>();
 	let remaining = REPLAY_PROMPT_BYTES - fixedBytes - blocksBytes([omission]);

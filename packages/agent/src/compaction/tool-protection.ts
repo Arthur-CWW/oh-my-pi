@@ -50,8 +50,17 @@ export function getReadToolPath({ toolResult, toolCall }: ProtectedToolContext):
 	return typeof path === "string" ? path : undefined;
 }
 
+/**
+ * Antigravity CLI sessions relocate the system prompt's operating rules and tool references into
+ * session-local native skills that the model reads by filesystem path (`skill://` is not offered).
+ * Those reads stand in for the system prompt, so pruning must keep them exactly like skill reads.
+ */
+const AGY_NATIVE_SKILL_READ =
+	/(?:^|\/)\.omp\/agy-guidance\/[0-9a-f-]{36}\/native-skills\/[0-9a-f]{64}\/\.agents\/skills\/[^/]+\/SKILL\.md(?::[^/]*)?$/i;
+
 export function isSkillReadToolResult(context: ProtectedToolContext): boolean {
-	return getReadToolPath(context)?.startsWith(SKILL_INTERNAL_URL_PREFIX) ?? false;
+	const path = getReadToolPath(context);
+	return path !== undefined && (path.startsWith(SKILL_INTERNAL_URL_PREFIX) || AGY_NATIVE_SKILL_READ.test(path));
 }
 
 /** Whether `path` reads a session spill (`local://N.log`, with or without a selector). */
