@@ -21,7 +21,5 @@ export const SUBAGENT_WORKER_ARG = "__omp_worker_subagent";
 export const STATS_ACTIVITY_WORKER_ARG = "__omp_worker_stats_activity";
 /** Distress journal-flush thread; durable disk work never runs on the control thread. */
 export const PERSISTENCE_FLUSH_WORKER_ARG = "__omp_worker_persistence_flush";
-/** Antigravity CLI conversation-store thread; must equal pi-ai's `AGY_CONVERSATION_STORE_WORKER_ARG`. */
-export const AGY_CONVERSATION_STORE_WORKER_ARG = "__omp_worker_agy_conversation_store";
 /** Transcript-index worker selector shared by the CLI dispatcher and `transcript-index-client.ts`. */
 export const TRANSCRIPT_INDEX_WORKER_ARG = "__omp_worker_transcript_index";

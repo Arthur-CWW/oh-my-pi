@@ -10,10 +10,7 @@ import type {
 	Tool,
 } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
-import { planTurn, transcriptFingerprint } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
-import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { streamFactoryDroid } from "@oh-my-pi/pi-ai/providers/factory-droid";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
@@ -265,33 +262,6 @@ async function anthropicRequestBody(model: Model<"anthropic-messages">, context:
 }
 
 describe("provider context image budgets", () => {
-	it("resumes the live Antigravity ACP tool when a new image would evict an earlier image", () => {
-		const model = getBundledModel<"antigravity-acp">("antigravity-cli", "gemini-4-neon");
-		const frame = image("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX1sAAAAASUVORK5CYII=");
-		const prompt: Message = {
-			role: "user",
-			content: [text("Compare these five frames with the next frame."), ...Array<ImageContent>(5).fill(frame)],
-			timestamp: 0,
-		};
-		const prior = clampProviderContextImages({ messages: [prompt] }, model).messages;
-		const writer = new StepWriter(model, new AssistantMessageEventStream());
-		const id = "agy_read_next_frame";
-		writer.toolCall({ type: "toolCall", id, name: "read", arguments: { path: "next.png" } });
-		const ledger = { ...transcriptFingerprint([...prior, writer.output]), count: prior.length + 1, pendingToolCallId: id };
-		writer.finish("toolUse", { type: "antigravityCli", conversationId: "conv-a", digest: ledger.digest });
-		const result: Message = {
-			role: "toolResult",
-			toolCallId: id,
-			toolName: "read",
-			content: [text("Read the next frame."), frame],
-			isError: false,
-			timestamp: 1,
-		};
-
-		const next = clampProviderContextImages({ messages: [prompt, writer.output, result] }, model).messages;
-		expect(planTurn(next, ledger)).toEqual({ kind: "resume", toolResult: result, input: [] });
-	});
-
 	it("drops oldest images above the active provider cap while preserving text", () => {
 		const context: Context = {
 			systemPrompt: ["system"],

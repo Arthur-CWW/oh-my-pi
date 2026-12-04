@@ -102,6 +102,7 @@ const OPTION_TIERS = {
 	fallbackCreditRedemption: "server",
 	anthropicSlowMode: "server",
 	antigravityEndpointMode: "server",
+	onAntigravityCliCancelledPrompt: "server",
 	fallbacks: "server",
 	disableServerSideFallback: "server",
 	textVerbosity: "server",

@@ -4,7 +4,6 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
-import { AgyCheckpointBudgetError } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -455,33 +454,6 @@ describe("AgentSession payload-rejection 413 handling", () => {
 			checkSpy.mock.results.map(r => r.value as { automaticContinuationBlocked?: boolean }),
 		);
 		expect(checkResults.some(r => r.automaticContinuationBlocked === true)).toBe(true);
-	});
-
-	it("folds reclaimable ACP history on a checkpoint budget error with remote-only methods", async () => {
-		const model = getBundledModel("antigravity-cli", "gemini-4-neon");
-		if (!model) throw new Error("Expected built-in Antigravity CLI model");
-		const old = { ...payloadRejectionAssistant(), stopReason: "stop" as const, content: [{ type: "text" as const, text: "Old work recorded. ".repeat(2_000) }] };
-		await createSession(1_048_576, undefined, {
-			model,
-			extraSettings: { "compaction.methodOrder": ["remote"], "compaction.keepRecentTokens": 1 },
-			initialMessages: [old, { role: "user", content: "Continue the assignment.", timestamp: Date.now() }],
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const starts = countCompactionEvents("auto_compaction_start");
-		const notices = collectNotices();
-		const failure = new AgyCheckpointBudgetError("Antigravity CLI checkpoint exceeds the safe ACP prompt limit (160 KB)");
-		const failed: AssistantMessage = {
-			...payloadRejectionAssistant(), api: model.api, provider: model.provider, model: model.id,
-			errorMessage: failure.message, errorId: undefined,
-		};
-		failed.errorId = AIError.classifyMessage(failed);
-		session.agent.emitExternalEvent({ type: "message_end", message: failed });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [failed] });
-		await session.waitForIdle();
-		expect(starts()).toBe(1);
-		expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(true);
-		expect(notices.some(notice => notice.message.includes("413"))).toBe(false);
 	});
 
 	it("compacts old live screenshot history on a generic byte-limit 413 with token headroom", async () => {
