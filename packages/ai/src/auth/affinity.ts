@@ -108,7 +108,12 @@ export class SessionAffinity implements SessionsApi {
 		if (allowed === undefined) return true;
 		if (credential.type !== "oauth") return false;
 		const identityKey = resolveCredentialIdentityKey(provider, credential);
-		return identityKey !== null && allowed.has(identityKey);
+		if (identityKey !== null && allowed.has(identityKey)) return true;
+		// ACP login may export only email, then learn a subject on token refresh.
+		// Keep that original email pool valid, just like agyCredentialKey's namespace;
+		// account-keyed pools remain exact and never acquire an email fallback.
+		return provider === "antigravity-cli" && Boolean(credential.email)
+			&& allowed.has(`email:${credential.email!.trim().toLowerCase()}`);
 	}
 
 	/** Whether the stored row at `index` may serve `sessionId` (see {@link allows}). */

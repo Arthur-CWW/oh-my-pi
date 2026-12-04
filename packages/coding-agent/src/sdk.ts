@@ -74,6 +74,7 @@ import {
 import { bucketRules } from "./capability/rule-buckets";
 import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
+import { discoverAntigravityAccountRoute, unwrapAntigravityAccountRegistry } from "./config/antigravity-account-routing";
 import { shouldEnableAppendOnlyContext } from "./config/append-only-context-mode";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
 import { isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
@@ -2338,15 +2339,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			(provider, explicit) => explicit || !ownPins.has(provider),
 		);
 	}
+	modelRegistry = unwrapAntigravityAccountRegistry(modelRegistry);
+	const antigravityAccountRoute = await discoverAntigravityAccountRoute(authStorage, sessionManager, options);
+	const effectiveAccountPools = antigravityAccountRoute?.pools(options.oauthAccountPools) ?? options.oauthAccountPools;
 	// From here on the session resolves every key through its pools; see
 	// SessionAccountPoolScope. A startup failure leaves no session to lift them.
-	const accountPoolScope = options.oauthAccountPools
-		? new SessionAccountPoolScope(modelRegistry.authStorage, options.oauthAccountPools, providerSessionId)
+	const accountPoolScope = effectiveAccountPools
+		? new SessionAccountPoolScope(modelRegistry.authStorage, effectiveAccountPools, providerSessionId)
 		: undefined;
 	if (accountPoolScope) {
 		modelRegistry = accountPoolScope.registry(modelRegistry);
 		startupCleanup.defer(() => accountPoolScope.release());
 	}
+	if (antigravityAccountRoute) modelRegistry = antigravityAccountRoute.registry(modelRegistry);
 	const preservePrompt = options.preservePrompt ?? cfgPreservePrompt.get(settings);
 	const sourceInit = sessionManager.getSessionInit();
 	let sourceSnapshot = preservePrompt ? sourceInit?.promptSnapshot : undefined;
@@ -2537,6 +2542,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	}
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");
+	if (antigravityAccountRoute) {
+		const restoredPatterns = !hasExplicitModel && hasExistingSession
+			? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
+			: [];
+		antigravityAccountRoute.assertRequested(options.model?.provider, hasExplicitModel
+			? deferredModelPatterns
+			: restoredPatterns.length > 0
+				? restoredPatterns.slice(0, 1)
+				: (resolveConfiguredModelPatterns(defaultRoleValue, settings) ?? []));
+	}
 	let explicitDefaultProviders: Set<string> | undefined;
 	if ((cfgEnabledModels.get(settings)?.length ?? 0) === 0) {
 		const patterns = resolveConfiguredModelPatterns(defaultRoleValue, settings);
@@ -2781,8 +2796,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let contextFiles = initialContextFiles;
 
 	let agent: Agent;
-	const effectiveGetApiKey =
-		options.getApiKey ?? (requestModel => modelRegistry.resolver(requestModel, agent.sessionId));
+	const effectiveGetApiKey: NonNullable<CreateAgentSessionOptions["getApiKey"]> = requestModel => {
+		antigravityAccountRoute?.assertCustomResolver(requestModel.provider, options.getApiKey);
+		return options.getApiKey
+			? options.getApiKey(requestModel)
+			: modelRegistry.resolver(requestModel, agent.sessionId);
+	};
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
@@ -6202,6 +6221,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();
 		credentialNoticeSession = session;
+		if (antigravityAccountRoute) {
+			const announceAccount = () => {
+				if (session.model?.provider !== "antigravity-cli") return;
+				antigravityAccountRoute.assertConfigured();
+				session.emitNotice("info", `Antigravity account: ${antigravityAccountRoute.label}`, "antigravity-account");
+				process.stderr.write(`Antigravity account: ${antigravityAccountRoute.label}\n`);
+			};
+			announceAccount();
+			session.registerSessionChangeCallback(announceAccount);
+		}
 		// Tool state belongs to one conversation: /new and switchSession fire the
 		// change callbacks, so start a fresh one there. Stale hashline tags would
 		// otherwise surface as "issued in this session" in mismatch diagnostics
