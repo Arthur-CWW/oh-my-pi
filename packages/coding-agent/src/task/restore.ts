@@ -18,6 +18,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { AsyncJobError } from "../async";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import { AgentRegistry } from "../registry/agent-registry";
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import type { AgentSession } from "../session/agent-session";
 import { hasRestorableTurn } from "../session/exit-diagnostics";
 import { extractSessionInit } from "../session/session-manager";
@@ -74,7 +75,7 @@ async function restoreSubagents(session: AgentSession, options: RestoreOptions):
 	const restored: string[] = [];
 	for (const key of keys) {
 		const sub = subSessions[key]!;
-		if (sub.aborted || !hasRestorableTurn(sub.entries)) continue;
+		if (sub.aborted) continue;
 		const id = sub.agentId;
 		const ref = registry.get(id);
 		const init = extractSessionInit(sub.entries);
@@ -83,6 +84,29 @@ async function restoreSubagents(session: AgentSession, options: RestoreOptions):
 			continue;
 		}
 		const sessionFileOfRef = ref.sessionFile;
+		// Extension admission precedes opening a child journal or registering its task. Keep
+		// its reservation until revival has acquired the child's in-process driver lease.
+		type Admission = { action: "restore" | "adopt" | "skip"; release?(): void };
+		const admissionKey = Symbol.for("wirebabel.omp.subagent-restore-admission.v1");
+		// SAFETY: this versioned, process-local capability is installed only by trusted extensions.
+		const host = globalThis as typeof globalThis & {
+			[admissionKey]?: (request: { parentFile: string; childFile: string; agentId: string }) => Promise<Admission>;
+		};
+		const restorable = hasRestorableTurn(sub.entries);
+		let admission: Admission | undefined;
+		try {
+			admission = await host[admissionKey]?.({ parentFile: sessionFile, childFile: sessionFileOfRef, agentId: id });
+			if (admission?.action === "skip") continue;
+			// An idle standalone child reattaches without receiving a new prompt. Ordinary
+			// idle persisted children remain parked; only a reclaimed incarnation is revived.
+			if (admission && (restorable || admission.action === "adopt")) {
+				await AgentLifecycleManager.global().ensureLive(id);
+			}
+		} catch (error) {
+			logger.warn("Subagent restore admission or reattachment failed; not restored", { id, error });
+			continue;
+		} finally { admission?.release?.(); }
+		if (!restorable) continue;
 		const agentName = persistedAgentName(ref.displayName, init);
 		const steps = readStepProgress(sub.entries);
 		manager.register(
