@@ -4,7 +4,7 @@ import type { Subprocess } from "bun";
 import type { Browser, CDPSession } from "puppeteer-core";
 import { ToolAbortError } from "../tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { findFreeCdpPort, findReusableCdp, gracefulKillTreeOnce, resolveSpawnArgs, waitForCdp } from "./attach";
+import { findFreeCdpPort, findReusableCdp, gracefulKillTreeOnce, resolveSpawnArgs, secureCdpWebSocketEndpoint, waitForCdp } from "./attach";
 import { type CmuxKind, CmuxUnavailableError } from "./cmux/rpc";
 import { CmuxSocketClient } from "./cmux/socket-client";
 import {
@@ -322,7 +322,9 @@ async function openBrowserHandle(
 		const browser = await connectPuppeteer(puppeteer, {
 			...(kind.remote
 				? { browserWSEndpoint: await tunnelWebSocketEndpoint(cdpUrl, opts.signal) }
-				: { browserURL: cdpUrl }),
+				: cdpUrl.startsWith("https:")
+					? { browserWSEndpoint: await secureCdpWebSocketEndpoint(cdpUrl, opts.signal) }
+					: { browserURL: cdpUrl }),
 			defaultViewport: null,
 			protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
 		});

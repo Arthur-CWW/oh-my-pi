@@ -68,6 +68,24 @@ async function rawHttpGet(url: string, opts: RawGetOptions): Promise<CdpProbeRes
 		return null;
 	}
 	if (opts.signal?.aborted) return null;
+	if (target.protocol === "https:") {
+		const timeout = AbortSignal.timeout(opts.timeoutMs);
+		try {
+			// Native fetch supplies TLS verification, SNI, Host and HTTP framing.
+			// Disable environment proxies just as the loopback TCP path does.
+			const response = await fetch(target, {
+				proxy: "",
+				redirect: "error",
+				signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
+			});
+			const body = opts.readBody ? await response.text() : "";
+			if (!opts.readBody) await response.body?.cancel();
+			return { status: response.status, body };
+		} catch {
+			return null;
+		}
+	}
+	if (target.protocol !== "http:") return null;
 	const port = target.port ? Number(target.port) : 80;
 	const requestPath = `${target.pathname}${target.search}` || "/";
 	const { promise, resolve } = Promise.withResolvers<CdpProbeResponse | null>();
@@ -136,6 +154,25 @@ async function rawHttpGet(url: string, opts: RawGetOptions): Promise<CdpProbeRes
 		finish(null);
 	}
 	return promise;
+}
+
+/** Resolve a TLS discovery endpoint through its public WSS authority. */
+export async function secureCdpWebSocketEndpoint(cdpUrl: string, signal?: AbortSignal): Promise<string> {
+	const response = await probeCdpResponse(`${cdpUrl.replace(/\/+$/, "")}/json/version`, {
+		timeoutMs: 5_000,
+		signal,
+	});
+	if (!response || response.status !== 200) throw new ToolError(`CDP discovery failed for ${cdpUrl}`);
+	const endpoint = new URL(JSON.parse(response.body).webSocketDebuggerUrl);
+	if (endpoint.protocol !== "ws:" && endpoint.protocol !== "wss:") {
+		throw new ToolError(`Invalid CDP websocket protocol: ${endpoint.protocol}`);
+	}
+	endpoint.protocol = "wss:";
+	const discovery = new URL(cdpUrl);
+	endpoint.host = discovery.host;
+	// URL.host without a port preserves an existing port: explicitly clear Chromium's internal port.
+	endpoint.port = discovery.port;
+	return endpoint.href;
 }
 
 /**
