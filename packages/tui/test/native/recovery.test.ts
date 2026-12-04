@@ -1,0 +1,253 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import { card, md, node } from "@oh-my-pi/pi-tui/native/describe";
+import type { NativeNode } from "@oh-my-pi/pi-tui/native/node";
+import { nativeComponentId } from "@oh-my-pi/pi-tui/native/reconcile";
+import { RECOVERY_MAX_BYTES, RECOVERY_MAX_OPS } from "@oh-my-pi/pi-tui/native/recovery";
+import { settleNative } from "@oh-my-pi/pi-tui/native/settle";
+import { type Component, Container } from "@oh-my-pi/pi-tui/tui";
+import type { TspFrame } from "@oh-my-pi/pi-wire";
+import { TspHarness } from "./tsp-harness";
+
+class Probe implements Component {
+	#revision = 0;
+	constructor(public current: NativeNode) {}
+	render(): readonly string[] {
+		return [];
+	}
+	describe(): NativeNode {
+		return this.current;
+	}
+	getTranscriptBlockVersion(): number {
+		return this.#revision;
+	}
+	change(node: NativeNode): void {
+		this.current = node;
+		this.#revision++;
+	}
+}
+
+let harness: TspHarness | undefined;
+afterEach(() => harness?.stop());
+
+function transcript(): { group: Container; blocks: Probe[] } {
+	const group = new Container();
+	const blocks = Array.from({ length: 32 }, (_, i) => {
+		const block = new Probe(
+			card(
+				{},
+				Array.from({ length: 96 }, (_, j) => md(`${i}/${j} ${"🙂".repeat(40)}`)),
+			),
+		);
+		if (i < 30) settleNative(block);
+		group.addChild(block);
+		return block;
+	});
+	return { group, blocks };
+}
+
+function ack(h: TspHarness): void {
+	h.terminal.ackAll();
+	h.flush();
+}
+
+function finish(h: TspHarness): void {
+	for (let i = 0; i < 100; i++) {
+		const sent = h.frames.length;
+		ack(h);
+		if (h.frames.length === sent) return;
+	}
+	throw new Error("recovery did not finish");
+}
+
+function expectBounded(frames: readonly TspFrame[]): void {
+	expect(frames.length).toBeGreaterThan(1);
+	for (const frame of frames) {
+		expect(frame.ops.length).toBeLessThanOrEqual(RECOVERY_MAX_OPS);
+		expect(Buffer.byteLength(JSON.stringify(frame))).toBeLessThanOrEqual(RECOVERY_MAX_BYTES);
+	}
+}
+
+describe("paced native surface recovery", () => {
+	it("paints the focused dock and recent tail before walking an oversized nested transcript", async () => {
+		const { group, blocks } = transcript();
+		const composer = new Probe(node("editor", { text: "draft", cursor: 5 }));
+		harness = await TspHarness.start(
+			tui => {
+				const provider = {
+					renderFrame: () => ({ viewport: [] }),
+					acknowledgeHistory: () => {},
+					describeSurface: () => ({ main: [group], dock: [composer] }),
+				};
+				tui.setFrameProvider(provider);
+				tui.setFocus(composer);
+			},
+			{ autoAck: false, credits: 1 },
+		);
+		const h = harness;
+		const doc = h.terminal.docs.get(h.terminal.surface!)!;
+		const editor = nativeComponentId(composer);
+		const first = nativeComponentId(blocks[0]!);
+		const last = nativeComponentId(blocks.at(-1)!);
+		expect(h.frames).toHaveLength(1);
+		expect(doc.focus).toBe(editor);
+		expect(doc.has(`${last}.95`)).toBe(true);
+		expect(doc.has(first)).toBe(false);
+
+		composer.change(node("editor", { text: "draft updated", cursor: 13 }));
+		h.tui.requestComponentRender(composer);
+		h.flush();
+		expect(h.frames).toHaveLength(1); // No backfill or editor update without a credit.
+		ack(h);
+		expect(doc.get(editor)?.p).toEqual({ text: "draft updated", cursor: 13 });
+		expect(doc.has(first)).toBe(false);
+
+		const pasted = `draft ${"🙂".repeat(28_000)} updated`;
+		composer.change(node("editor", { text: pasted, cursor: pasted.length }));
+		h.tui.requestComponentRender(composer);
+		h.flush();
+		ack(h);
+		expect(doc.has(first)).toBe(false);
+		blocks.at(-1)!.change(md("live changed during recovery"));
+		await h.render();
+		finish(h);
+		expect(doc.get(editor)?.p).toEqual({ text: pasted, cursor: pasted.length });
+		expect(doc.get(last)?.p).toEqual({ text: "live changed during recovery" });
+		expect(doc.get(nativeComponentId(group))?.c?.map(child => child.id)).toEqual(blocks.map(nativeComponentId));
+		expect(doc.settled.has(first)).toBe(true);
+		expectBounded(h.frames);
+		expect(h.errors).toEqual([]);
+	});
+
+	it("rebuilds adopted IDs and pauses backfill under a /tree-like screen", async () => {
+		const { group, blocks } = transcript();
+		harness = await TspHarness.start(tui => tui.addChild(group), { autoAck: false, credits: 1 });
+		const h = harness;
+		finish(h);
+		const sf = h.terminal.surface!;
+		const doc = h.terminal.docs.get(sf)!;
+		const first = nativeComponentId(blocks[0]!);
+		const last = nativeComponentId(blocks.at(-1)!);
+		h.tui.stop();
+		h.flush();
+		expect(
+			doc.applyFrame({
+				sf,
+				s: 999,
+				ops: [
+					["del", first],
+					["del", last],
+				],
+			}),
+		).toEqual([]);
+		const start = h.frames.length;
+		h.tui.start();
+		h.flush();
+		expect(h.terminal.surface).toBe(sf);
+		expect(h.frames[start]?.ops[0]).toEqual(["del", "main"]);
+		expect(doc.has(last)).toBe(true);
+		expect(doc.has(first)).toBe(false);
+
+		const overlay = h.tui.showOverlay(new Probe(md("tree")), { fullscreen: true });
+		h.flush();
+		const screen = h.terminal.surface!;
+		expect(screen).not.toBe(sf);
+		ack(h);
+		expect(doc.has(first)).toBe(false);
+		overlay.hide();
+		h.flush();
+		finish(h);
+		expect(h.terminal.surface).toBe(sf);
+		expect(h.terminal.docs.get(sf)).toBe(doc);
+		expect(doc.get(nativeComponentId(group))?.c?.map(child => child.id)).toEqual(blocks.map(nativeComponentId));
+		expectBounded(h.frames.slice(start).filter(frame => frame.sf === sf));
+		blocks[0]!.change(md("settled block edited"));
+		await h.render();
+		expect(doc.get(first)?.p).toEqual({ text: "settled block edited" });
+		expect(h.errors).toEqual([]);
+	});
+
+	it("discards outstanding recovery work on resync and on failed adoption", async () => {
+		const { group, blocks } = transcript();
+		harness = await TspHarness.start(tui => tui.addChild(group), { autoAck: false, credits: 1 });
+		const h = harness;
+		const original = h.terminal.surface!;
+		const start = h.frames.length;
+		h.event({ ev: "error", sf: original, msg: "unknown id child" });
+		const fresh = h.terminal.surface!;
+		expect(fresh).not.toBe(original);
+		expect(h.frames.slice(start).every(frame => frame.sf === fresh)).toBe(true);
+		finish(h);
+		expectBounded(h.frames.slice(start));
+
+		h.tui.stop();
+		h.flush();
+		h.terminal.docs.delete(fresh);
+		h.tui.start();
+		h.flush();
+		const replacement = h.terminal.surface!;
+		expect(replacement).not.toBe(fresh);
+		const replacementStart = h.frames.findIndex(frame => frame.sf === replacement);
+		finish(h);
+		expect(h.frames.slice(replacementStart).every(frame => frame.sf === replacement)).toBe(true);
+		expect(h.byId(nativeComponentId(group))?.c?.map(child => child.id)).toEqual(blocks.map(nativeComponentId));
+		expectBounded(h.frames.slice(replacementStart));
+		expect(h.errors).toEqual([]);
+	});
+
+	it("does not prepend against a sibling evicted during backfill", async () => {
+		const { group, blocks } = transcript();
+		harness = await TspHarness.start(tui => tui.addChild(group), { autoAck: false, credits: 1 });
+		const h = harness;
+		const sf = h.terminal.surface!;
+		const doc = h.terminal.docs.get(sf)!;
+		const groupId = nativeComponentId(group);
+		const evicted = doc.get(groupId)!.c![0]!.id;
+		expect(doc.applyFrame({ sf, s: 999, ops: [["del", evicted]] })).toEqual([]);
+		h.event({ ev: "gone", sf, ids: [evicted] });
+		finish(h);
+		expect(doc.get(groupId)?.c?.map(child => child.id)).toEqual(
+			blocks.map(nativeComponentId).filter(id => id !== evicted),
+		);
+		expectBounded(h.frames);
+		expect(h.errors).toEqual([]);
+	});
+
+	it("paces history committed after startup prepaint", async () => {
+		harness = await TspHarness.start(undefined, { autoAck: false, credits: 1 });
+		const h = harness;
+		const original = h.terminal.surface!;
+		const start = h.frames.length;
+		const { group, blocks } = transcript();
+		h.tui.addChild(group);
+		h.tui.requestRender(false, { hydrateNativeMain: true });
+		h.flush();
+		expect(h.terminal.surface).not.toBe(original);
+		expect(h.frames).toHaveLength(start + 1);
+		expect(h.byId(nativeComponentId(blocks[0]!))).toBeUndefined();
+		finish(h);
+		expectBounded(h.frames.slice(start));
+		expect(h.byId(nativeComponentId(group))?.c?.map(child => child.id)).toEqual(blocks.map(nativeComponentId));
+		expect(h.errors).toEqual([]);
+	});
+
+	it("preserves long Unicode text and isolates indivisible oversized props", async () => {
+		const text = `${"x".repeat(4095)}🙂${"日本語\n\x1b".repeat(20_000)}`;
+		const editor = new Probe(node("editor", { text, cursor: text.length, anchor: 2 }));
+		const atomic = new Probe(node("rows", { cols: 80, lines: ["z".repeat(RECOVERY_MAX_BYTES + 1)] }));
+		harness = await TspHarness.start(tui => {
+			tui.addChild(editor);
+			tui.addChild(atomic);
+			tui.setFocus(editor);
+		});
+		const h = harness;
+		const id = nativeComponentId(editor);
+		expect(h.byId(id)?.p).toEqual({ text, cursor: text.length, anchor: 2 });
+		expect(h.byId(nativeComponentId(atomic))?.p).toEqual(atomic.current.p);
+		const oversized = h.frames.filter(frame => Buffer.byteLength(JSON.stringify(frame)) > RECOVERY_MAX_BYTES);
+		expect(oversized).toHaveLength(1);
+		expect(oversized[0]?.ops).toHaveLength(1);
+		expect(oversized[0]?.ops[0]?.[1]).toBe(nativeComponentId(atomic));
+		expectBounded(h.frames.filter(frame => !oversized.includes(frame)));
+		expect(h.errors).toEqual([]);
+	});
+});

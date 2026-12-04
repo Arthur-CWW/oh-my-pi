@@ -53,6 +53,7 @@ import type { DescribeContext, NativeChild, NativeNode, NativeSurface, NativeUiE
 import { NARROW_SHEET_COLS } from "./overlay";
 import { resetQuietMotion } from "./quiet";
 import { nativeComponentId, Reconciler } from "./reconcile";
+import { RecoveryFrames } from "./recovery";
 import { setNativeButtons, setNativePacing, setNativeRendering } from "./state";
 
 /** Share of the viewport's rows a centered sheet's content must reach to fill a narrow pane. */
@@ -90,6 +91,8 @@ export interface NativeHost {
 	requestRender(): void;
 	/** A self-contained change of `component` (`TUI.requestComponentRender`). */
 	requestComponentRender(component: Component): void;
+	/** Schedule another recovery slice without discarding queued component render scopes. */
+	requestRecoveryRender(): void;
 	/** The terminal switched appearance. */
 	appearanceChanged(dark: boolean): void;
 	/** Reduce Motion toggled. */
@@ -277,6 +280,13 @@ class Surface {
 	reconciler: Reconciler;
 	readonly doc: TspDocument | null;
 	replaceMain = false;
+	hydrate = false;
+	cold = true;
+	recovery: RecoveryFrames | undefined;
+	dockRecovery: RecoveryFrames | undefined;
+	recoveryChromeReady = false;
+	recoveryNeedsDiff = false;
+	recoveryDockDirty = false;
 	seq = 0;
 	acked = 0;
 	/** Time credits were first exhausted, or undefined while credits are available. */
@@ -499,6 +509,8 @@ export class NativeBackend {
 		// Retained descendants may have been evicted while the editor owned the terminal.
 		// Replace the retained main root rather than diffing against stale client IDs.
 		surface.reconciler = new Reconciler(surface.id);
+		surface.cold = true;
+		surface.hydrate = false;
 		surface.replaceMain = true;
 		surface.blockedSince = undefined;
 		surface.nextProbeAt = undefined;
@@ -538,6 +550,11 @@ export class NativeBackend {
 		)
 			this.#host.invalidate();
 		this.#host.requestRender();
+	}
+
+	/** The startup prepaint mounted the editor before the initial history was ready. */
+	hydrateMain(): void {
+		this.#inline.hydrate = !this.#inline.cold;
 	}
 
 	/** SIGWINCH: refresh the width used for `rows` fallback until the terminal reports one. */
@@ -603,32 +620,68 @@ export class NativeBackend {
 				this.#close(this.#screen, false);
 				this.#screen = null;
 			}
+			if (this.#inline.hydrate) {
+				this.#close(this.#inline, false);
+				this.#inline = this.#newSurface("inline", this.#inline.role);
+				this.#inlineSurface = null;
+				this.#open(this.#inline);
+			}
 			surface = this.#inline;
 			const last = this.#inlineSurface;
 			keepMain = scope !== undefined && last !== null && surface.reconciler.mountedUnder(scope, last.dock);
+			if (surface.recovery) {
+				if (!keepMain) surface.recoveryNeedsDiff = true;
+				surface.recoveryDockDirty ||= keepMain && scope!.size > 0;
+				if (surface.dockRecovery || !surface.recoveryChromeReady || !surface.recoveryDockDirty || last === null) {
+					if (this.#canRender(surface)) this.#advanceRecovery(surface, overlays);
+					return;
+				}
+				keepMain = true;
+			}
 			described = keepMain && last !== null ? last : this.#host.describeSurface(this.#cx);
 			main = described.main;
 			dock = described.dock;
 			layer = overlays.map(overlay => this.#overlayNode(overlay));
 		}
 		this.#pruneOverlayNodes(overlays);
-		if (!this.#hasCredit(surface)) {
-			surface.dirty = true;
-			this.#armStallTimer(surface);
+		if (!this.#canRender(surface)) return;
+		if (surface.cold) {
+			surface.cold = false;
+			if (described) this.#inlineSurface = described;
+			// Some hosts expose mutable region arrays; the recovery cursor owns its slots.
+			const regions = { main: main.slice(), dock: dock.slice(), layer };
+			surface.recovery = new RecoveryFrames(
+				surface.reconciler.recover(
+					regions,
+					this.#cx,
+					surface.replaceMain,
+					ready => {
+						surface.recoveryChromeReady = ready;
+					},
+					() => this.#focusOp(surface),
+				),
+			);
+			surface.replaceMain = false;
+			this.#advanceRecovery(surface, overlays);
 			return;
 		}
-		surface.dirty = false;
-		const ops = surface.reconciler.reconcile({ main, dock, layer }, this.#cx, keepMain);
-		if (surface.replaceMain) {
-			ops.unshift(["del", "main"]);
-			surface.replaceMain = false;
+		if (surface.recovery && surface.mode === "screen") {
+			surface.recoveryNeedsDiff ||= scope === undefined || scope.size > 0;
+			this.#advanceRecovery(surface, overlays);
+			return;
 		}
+		surface.recoveryDockDirty = false;
+		const ops = surface.reconciler.reconcile({ main, dock, layer }, this.#cx, keepMain);
 		if (described) this.#inlineSurface = described;
-		const focused = this.#host.focused();
-		const focus = focused ? surface.reconciler.focusTarget(focused) : null;
-		if (focus !== surface.focus) {
-			ops.push(["focus", focus]);
-			surface.focus = focus;
+		const focus = this.#focusOp(surface);
+		if (focus) ops.push(focus);
+		if (surface.recovery) {
+			if (ops.length === 0) this.#host.requestRecoveryRender();
+			else {
+				surface.dockRecovery = new RecoveryFrames(ops);
+				this.#advanceRecovery(surface, overlays);
+			}
+			return;
 		}
 		if (this.#stats) {
 			logger.debug("TSP frame", { sf: surface.id, ops: ops.length, rows: surface.reconciler.fallbackCount });
@@ -637,6 +690,52 @@ export class NativeBackend {
 		if (ops.length === 0) return;
 		this.#uploadBlobs(ops);
 		this.#sendFrame(surface, ops);
+	}
+
+	#canRender(surface: Surface): boolean {
+		surface.dirty = !this.#hasCredit(surface);
+		if (surface.dirty) this.#armStallTimer(surface);
+		return !surface.dirty;
+	}
+
+	#focusOp(surface: Surface): TspOp | undefined {
+		const focused = this.#host.focused();
+		const focus = focused ? surface.reconciler.focusTarget(focused) : null;
+		if (focus === surface.focus) return;
+		surface.focus = focus;
+		return ["focus", focus];
+	}
+
+	#advanceRecovery(surface: Surface, overlays: readonly NativeOverlay[]): void {
+		const dock = surface.dockRecovery;
+		const recovery = dock ?? surface.recovery!;
+		pushLoopPhase("ui.native-recovery");
+		try {
+			const filter = dock ? undefined : (op: TspOp) => surface.reconciler.filterRecoveryOp(op);
+			const { ops, json } = recovery.take(surface.id, surface.seq + 1, filter);
+			if (this.#stats && ops.length > 0) {
+				logger.debug("TSP recovery frame", { sf: surface.id, ops: ops.length, bytes: Buffer.byteLength(json) });
+			}
+			if (ops.length > 0) {
+				this.#uploadBlobs(ops);
+				this.#sendFrame(surface, ops, json);
+			}
+			if (recovery.done) {
+				if (dock) surface.dockRecovery = undefined;
+				else surface.recovery = undefined;
+				this.#measureSheets(surface, overlays);
+			}
+			// The normal TUI scheduler yields, observes pty backpressure, and lets a
+			// screen overlay take over. One final diff catches changes coalesced
+			// during backfill (the same model as a credit-blocked normal render).
+			if (surface.recovery) this.#host.requestRecoveryRender();
+			else if (surface.recoveryNeedsDiff || surface.recoveryDockDirty) {
+				surface.recoveryNeedsDiff = false;
+				this.#host.requestRender();
+			}
+		} finally {
+			popLoopPhase();
+		}
 	}
 
 	/**
@@ -682,6 +781,11 @@ export class NativeBackend {
 	}
 
 	#close(surface: Surface, keep: boolean): void {
+		surface.recovery = undefined;
+		surface.dockRecovery = undefined;
+		surface.recoveryChromeReady = false;
+		surface.recoveryNeedsDiff = false;
+		surface.recoveryDockDirty = false;
 		this.#clearStallTimer(surface);
 		if (this.#pendingResync?.sf === surface.id) this.#clearResyncTimer();
 		this.#write("x", { id: surface.id, keep });
@@ -743,7 +847,8 @@ export class NativeBackend {
 		surface.stallTimer = this.#scheduler.scheduleRender(
 			() => {
 				surface.stallTimer = undefined;
-				this.#host.requestRender();
+				if (surface.recovery) this.#host.requestRecoveryRender();
+				else this.#host.requestRender();
 			},
 			Math.max(0, delay),
 		);
@@ -754,7 +859,7 @@ export class NativeBackend {
 		surface.stallTimer = undefined;
 	}
 
-	#sendFrame(surface: Surface, ops: readonly TspOp[]): void {
+	#sendFrame(surface: Surface, ops: readonly TspOp[], json?: string): void {
 		surface.seq++;
 		const frame: TspFrame = { sf: surface.id, s: surface.seq, ops };
 		if (surface.doc) {
@@ -763,7 +868,11 @@ export class NativeBackend {
 			this.#recent.push(frame);
 			if (this.#recent.length > RECENT_FRAMES) this.#recent.splice(0, this.#recent.length - RECENT_FRAMES);
 		}
-		this.#write("f", frame);
+		if (json === undefined) this.#write("f", frame);
+		else {
+			this.#record("out", "f", undefined, frame);
+			this.#host.terminal.write(encodeTspMessage("f", json, undefined, this.#limit));
+		}
 	}
 
 	/** Deliver the blobs `ops` reference that this connection hasn't handled yet (see the module doc). */
@@ -932,7 +1041,10 @@ export class NativeBackend {
 					this.#consecutiveResyncs = 0;
 					this.#reportedResyncCap = false;
 				}
-				if (surface.dirty) this.#host.requestRender();
+				if (surface.dirty) {
+					if (surface.recovery) this.#host.requestRecoveryRender();
+					else this.#host.requestRender();
+				}
 				return;
 			}
 			case "resize": {

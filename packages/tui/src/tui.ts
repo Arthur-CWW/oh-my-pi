@@ -428,6 +428,8 @@ export interface Focusable {
 export interface RenderRequestOptions {
 	/** Clear terminal scrollback for intentional transcript replacement. */
 	clearScrollback?: boolean;
+	/** The first transcript replay just committed onto a native startup prepaint. */
+	hydrateNativeMain?: boolean;
 }
 /**
  * Controls how a settled terminal resize refreshes native history.
@@ -1941,6 +1943,7 @@ export class TUI extends Container {
 			focused: () => this.#focusedComponent,
 			focusFromPointer: (owners, field, sheet) => this.#focusFromPointer(owners, field, sheet),
 			requestRender: () => this.requestRender(),
+			requestRecoveryRender: () => this.#requestOrdinaryRender(),
 			requestComponentRender: component => this.requestComponentRender(component),
 			appearanceChanged: () => {
 				this.terminal.refreshAppearance?.();
@@ -2864,6 +2867,7 @@ export class TUI extends Container {
 
 	requestRender(force = false, options?: RenderRequestOptions): void {
 		if (this.#stopped) return;
+		if (options?.hydrateNativeMain && this.#nativeLive) this.#native!.hydrateMain();
 		const diagnosticData = diagnosticEnabled
 			? { queueDepth: Number(this.#renderRequested) + Number(!!this.#renderTimer), force }
 			: undefined;
@@ -2913,6 +2917,7 @@ export class TUI extends Container {
 	 */
 	renderNow(options?: RenderRequestOptions): void {
 		if (this.#stopped) return;
+		if (options?.hydrateNativeMain && this.#nativeLive) this.#native!.hydrateMain();
 		this.#prepareForcedRender(options?.clearScrollback === true);
 		this.#renderRequested = false;
 		this.#executeRender();
@@ -4174,7 +4179,7 @@ export class TUI extends Container {
 		// Only native frames read the scope: row frames start each one unscoped.
 		this.#renderScope = this.#nativeLive ? new Set() : undefined;
 		if (this.#nativeLive) {
-			this.#native!.render(scope !== undefined && scope.size > 0 ? scope : undefined);
+			this.#native!.render(scope);
 			return;
 		}
 		// Awaiting the TSP hello: its resolution (or the hold timeout) repaints.

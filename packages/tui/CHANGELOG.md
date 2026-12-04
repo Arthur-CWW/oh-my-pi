@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Keep the Tern composer responsive when opening or recovering a large transcript. Paint the composer and newest history first, then backfill older blocks in credit-paced frames.
 - Repair the active Tern screen when a frame cannot be decoded, keep queued repairs pending through acknowledgements, and avoid logging every rejected operation on a damaged surface.
 
 ## [19.1.1] - 2026-11-23

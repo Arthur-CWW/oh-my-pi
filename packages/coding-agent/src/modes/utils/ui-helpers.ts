@@ -1322,7 +1322,11 @@ export class UiHelpers {
 			// text renderer set; retire them as the direct renderer-change rebuild does.
 			const staleRendererRows = this.#textRendererSetChangedDuringReplay && this.#chatRenderedBeforeReplay;
 			this.#textRendererSetChangedDuringReplay = false;
-			if (options.clearTerminalHistory || staleRendererRows) {
+			const clearScrollback = options.clearTerminalHistory === true || staleRendererRows;
+			// Startup may have already painted the composer before the detached replay commits.
+			if (this.ctx.ui.nativeRendering && !this.#chatRenderedBeforeReplay && replayedChatChildren.length > 0) {
+				this.ctx.ui.requestRender(clearScrollback, { clearScrollback, hydrateNativeMain: true });
+			} else if (clearScrollback) {
 				this.ctx.ui.requestRender(true, { clearScrollback: true });
 			} else {
 				this.ctx.ui.requestRender();

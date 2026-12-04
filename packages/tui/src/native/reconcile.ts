@@ -217,6 +217,17 @@ interface Walk {
 	readonly hoist: boolean;
 }
 
+interface RecoveryWalk {
+	readonly cx: DescribeContext;
+	readonly frame: number;
+	readonly epoch: number;
+	readonly path: string[];
+	rows: number;
+	anchorEntries: readonly Entry[];
+	anchorIndex: number;
+	anchorTail: string | null;
+}
+
 interface PendingMove {
 	readonly id: string;
 	readonly parent: string;
@@ -233,6 +244,7 @@ export class Reconciler {
 	readonly #descriptionContext = new DescribeContextVersion();
 	#descriptionEpoch = 0;
 	#byId = new Map<string, CompState>();
+	#recoveryWalk: RecoveryWalk | undefined;
 	#frame = 0;
 	#ops: TspOp[] = [];
 	#dels: Entry[] = [];
@@ -288,6 +300,151 @@ export class Reconciler {
 		} finally {
 			popLoopPhase();
 		}
+	}
+
+	/** Build a cold document in wire order, yielding before walking the next node. */
+	*recover(
+		regions: NativeRegions,
+		cx: DescribeContext,
+		replaceMain: boolean,
+		chrome: (ready: boolean) => void,
+		focus: () => TspOp | undefined,
+	): Generator<TspOp> {
+		const recovery: RecoveryWalk = {
+			cx,
+			frame: ++this.#frame,
+			epoch: this.#descriptionContext.update(cx, getThemeEpoch()),
+			path: [],
+			rows: 0,
+			anchorEntries: EMPTY_ENTRIES,
+			anchorIndex: -1,
+			anchorTail: null,
+		};
+		this.#recoveryWalk = recovery;
+		const dockPortals: NodeEntry[] = [];
+		const mainPortals: NodeEntry[] = [];
+		if (replaceMain) yield ["del", "main"];
+		for (const region of REGION_IDS) yield ["add", region, this.surface, null, { id: region, k: "col" }];
+		const dock = yield* this.#recoverRegion("dock", regions.dock, dockPortals, recovery);
+		const layer = yield* this.#recoverRegion("layer", regions.layer, [], recovery);
+		this.#prevPortals = dockPortals.reverse();
+		yield* this.#recoverList(this.#prevPortals, "layer", layer[0]?.id ?? null, null, [], recovery);
+		this.#regions = { main: EMPTY_ENTRIES, dock, layer };
+		const firstFocus = focus();
+		if (firstFocus) yield firstFocus;
+		chrome(true);
+		const chromeRows = recovery.rows;
+		const main = yield* this.#recoverRegion("main", regions.main, mainPortals, recovery);
+		chrome(false); // Chrome diffs must not race the layer insertion anchors below.
+		const current = this.#regions;
+		const before = this.#prevPortals[0]?.id ?? current.layer[0]?.id ?? null;
+		mainPortals.reverse();
+		yield* this.#recoverList(mainPortals, "layer", before, null, [], recovery);
+		this.#prevPortals = mainPortals.concat(this.#prevPortals);
+		this.#mainWalk = { portals: mainPortals, rows: recovery.rows - chromeRows };
+		this.#regions = { ...current, main };
+		this.#rows = recovery.rows;
+		const finalFocus = focus();
+		if (finalFocus) yield finalFocus;
+		this.#recoveryWalk = undefined;
+	}
+
+	*#recoverRegion(
+		region: RegionId,
+		children: readonly NativeChild[],
+		portals: NodeEntry[],
+		recovery: RecoveryWalk,
+	): Generator<TspOp, readonly Entry[]> {
+		const owner = this.#regionOwners[region];
+		const local: NodeEntry[] = [];
+		const entries = this.#entries(children, "", owner, region !== "layer", null, local);
+		yield* this.#recoverList(entries, region, null, null, portals, recovery);
+		for (let i = local.length - 1; i >= 0; i--) portals.push(local[i]!);
+		return entries;
+	}
+
+	/** Newest children first; inserting before an already mounted sibling preserves the final scroll order. */
+	*#recoverList(
+		entries: readonly Entry[],
+		parent: string,
+		before: string | null,
+		walk: Walk | null,
+		portals: NodeEntry[],
+		recovery: RecoveryWalk,
+	): Generator<TspOp> {
+		const tail = before;
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i]!;
+			const existing = entry.comp === undefined ? undefined : this.#states.get(entry.comp);
+			if (existing) {
+				this.#warnDuplicate(existing);
+				continue;
+			}
+			recovery.path.push(entry.id);
+			recovery.anchorEntries = entries;
+			recovery.anchorIndex = i;
+			recovery.anchorTail = tail;
+			if (entry.comp === undefined) {
+				yield* this.#recoverNode(entry, parent, before, walk, portals, recovery);
+			} else {
+				walk?.inner?.push({ comp: entry.comp, parent, before });
+				const state = this.#createState(entry.comp, parent);
+				state.frame = recovery.frame;
+				const node = this.#resolve(state, recovery.cx, recovery);
+				const settled = (walk?.settled ?? false) || isNativeSettled(state.comp);
+				const inner: Inner[] = [];
+				state.version = state.comp.getTranscriptBlockVersion?.();
+				state.contextVersion = recovery.epoch;
+				yield* this.#recoverNode(
+					this.#rootEntry(state, node),
+					parent,
+					before,
+					{ owner: state.owner, inner, settled, hoist: true },
+					portals,
+					recovery,
+				);
+				state.inner = inner.reverse();
+				if (!settled) state.node = node;
+				if (settled) {
+					state.settled = state.settleSent = true;
+					yield ["settle", state.id];
+				}
+			}
+			recovery.path.pop();
+			before = entry.id;
+		}
+	}
+
+	*#recoverNode(
+		entry: NodeEntry,
+		parent: string,
+		before: string | null,
+		walk: Walk | null,
+		portals: NodeEntry[],
+		recovery: RecoveryWalk,
+	): Generator<TspOp> {
+		const { id, node, owner, keypath, hoist } = entry;
+		const local: NodeEntry[] = [];
+		const entries = this.#entries(node.c, keypath, owner, hoist, null, local);
+		const props = this.#wireProps(node, owner, entries, false);
+		const wire = this.#wire(id, node.k, props, [], false);
+		yield ["add", id, parent, before, wire];
+		yield* this.#recoverList(entries, id, null, walk, portals, recovery);
+		for (let i = local.length - 1; i >= 0; i--) {
+			const portal = local[i]!;
+			portals.push(portal);
+			walk?.inner?.push({ portal });
+		}
+		if (
+			node.k === "list" &&
+			typeof props?.selected === "string" &&
+			entries.some(child => child.id === props.selected)
+		) {
+			yield ["reveal", props.selected, "nearest"];
+		}
+		if (typeof node.reveal === "string") yield ["reveal", id, node.reveal];
+		const state = keypath === "" && walk?.settled ? owner.state : null;
+		if (state) this.#saveSettled(state, node, entries, props);
 	}
 
 	#reconcileRegions(regions: NativeRegions, cx: DescribeContext, keepMain: boolean): TspOp[] {
@@ -467,6 +624,26 @@ export class Reconciler {
 		for (const id of ids) this.#gone.add(id);
 	}
 
+	/** A `gone` event can arrive between generating a recovery op and sending it. */
+	filterRecoveryOp(op: TspOp): TspOp | null {
+		if (this.#gone.size === 0) return op;
+		const recovery = this.#recoveryWalk;
+		if (recovery?.path.some(id => this.#gone.has(id))) return null;
+		if (op[0] === "add" && op[3] !== null && this.#gone.has(op[3]) && recovery) {
+			// Earlier siblings are inserted before the nearest already mounted sibling.
+			const { anchorEntries, anchorIndex, anchorTail } = recovery;
+			let before = anchorTail !== null && !this.#gone.has(anchorTail) ? anchorTail : null;
+			for (let i = anchorIndex + 1; i < anchorEntries.length; i++) {
+				const sibling = anchorEntries[i]!.id;
+				if (this.#gone.has(sibling)) continue;
+				before = sibling;
+				break;
+			}
+			op = ["add", op[1], op[2], before, op[4]];
+		}
+		return this.#touchesGone(op) ? null : op;
+	}
+
 	#touchesGone(op: TspOp): boolean {
 		const gone = this.#gone;
 		switch (op[0]) {
@@ -537,6 +714,7 @@ export class Reconciler {
 		owner: Owner,
 		hoist: boolean,
 		walk: Walk | null,
+		recoveryPortals?: NodeEntry[],
 	): readonly Entry[] {
 		if (!children || children.length === 0) return EMPTY_ENTRIES;
 		const out: Entry[] = [];
@@ -568,7 +746,7 @@ export class Reconciler {
 			};
 			// A picker is its own sheet: hoisted like an overlay.
 			if (hoist && (child.k === "overlay" || child.k === "picker")) {
-				if (walk) {
+				if (walk || recoveryPortals) {
 					// Its own id namespace (`^` marks the hoisted segment): the node now
 					// lives under `layer`, so a same-keypath node in place must not collide.
 					const portalPath = keypath === "" ? `^${path}` : `${keypath}/^${path.slice(keypath.length + 1)}`;
@@ -578,8 +756,11 @@ export class Reconciler {
 						keypath: portalPath,
 						hoist: false,
 					};
-					walk.inner?.push({ portal });
-					this.#framePortals.push(portal);
+					if (recoveryPortals) recoveryPortals.push(portal);
+					else {
+						walk?.inner?.push({ portal });
+						this.#framePortals.push(portal);
+					}
 				}
 				continue;
 			}
@@ -835,16 +1016,18 @@ export class Reconciler {
 		node: NativeNode,
 		owner: Owner,
 		entries: readonly Entry[],
+		trackSelection = true,
 	): Readonly<Record<string, unknown>> | undefined {
 		// Dereferencing pins the blob through this synchronous reconcile/upload job, even after settling drops its node.
 		if (node.k === "image" && node.p?.blob) getNativeBlob(node.p.blob);
-		return normalizeIconProps(node.k, this.#resolveRefs(node, owner, entries));
+		return normalizeIconProps(node.k, this.#resolveRefs(node, owner, entries, trackSelection));
 	}
 
 	#resolveRefs(
 		node: NativeNode,
 		owner: Owner,
 		entries: readonly Entry[],
+		trackSelection: boolean,
 	): Readonly<Record<string, unknown>> | undefined {
 		const props = asProps(node);
 		switch (node.k) {
@@ -853,7 +1036,7 @@ export class Reconciler {
 				if (typeof selected !== "string") return props;
 				const item = entries.find(entry => entry.comp === undefined && entry.node.key === selected);
 				if (!item) return props;
-				this.#selectedIds.add(item.id);
+				if (trackSelection) this.#selectedIds.add(item.id);
 				return { ...props, selected: item.id };
 			}
 			case "card":
@@ -925,8 +1108,9 @@ export class Reconciler {
 		k: TspKind,
 		props: Readonly<Record<string, unknown>> | undefined,
 		children: readonly TspNode[],
+		trackSelection = true,
 	): TspNode {
-		if (k === "list") this.#noteSelected(props?.selected);
+		if (trackSelection && k === "list") this.#noteSelected(props?.selected);
 		const out: { id: string; k: TspKind; p?: Record<string, unknown>; c?: readonly TspNode[] } = { id, k };
 		if (props) {
 			let p: Record<string, unknown> | undefined;
@@ -1028,12 +1212,13 @@ export class Reconciler {
 	}
 
 	/** The component's description, or a `rows` node rendered at `cx.cols`. */
-	#resolve(state: CompState): NativeNode {
+	#resolve(state: CompState, cx = this.#cx!, recovery?: RecoveryWalk): NativeNode {
 		const comp = state.comp;
-		const node = ownDescription(comp, this.#cx!);
+		const node = ownDescription(comp, cx);
 		if (node) return quietMotion(node);
-		this.#rows++;
-		const cols = Math.max(1, this.#cx!.cols);
+		if (recovery) recovery.rows++;
+		else this.#rows++;
+		const cols = Math.max(1, cx.cols);
 		const lines = comp.render(cols);
 		if (state.rowsNode && lines === state.rowsLines && cols === state.rowsCols) return state.rowsNode;
 		state.rowsLines = lines;
@@ -1169,7 +1354,15 @@ export class Reconciler {
 			this.#settles.push(state.id);
 		}
 		const entries = this.#entries(node.c, "", state.owner, true, null);
-		const props = this.#wireProps(node, state.owner, entries);
+		this.#saveSettled(state, node, entries, this.#wireProps(node, state.owner, entries));
+	}
+
+	#saveSettled(
+		state: CompState,
+		node: NativeNode,
+		entries: readonly Entry[],
+		props: Readonly<Record<string, unknown>> | undefined,
+	): void {
 		const keys: string[] = [];
 		if (props) for (const key in props) if (props[key] !== undefined) keys.push(key);
 		state.kind = node.k;
