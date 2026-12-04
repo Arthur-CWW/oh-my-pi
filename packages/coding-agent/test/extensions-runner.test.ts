@@ -5527,6 +5527,39 @@ describe("ExtensionRunner", () => {
 			expect(last !== undefined && "cache_control" in last && last.cache_control != null).toBe(true);
 		});
 
+		it("isolates in-place tool-result rewrites while retaining graph aliases and host-object fallback", async () => {
+			await Bun.write(path.join(extensionsDir, "rewrite.ts"), `
+				export default function(pi) {
+					pi.on("context", ({ messages }) => {
+						const result = messages[1];
+						result.details.left.text += " updated";
+						result.content[0].text += " visible";
+						result.details.date?.setUTCFullYear(2027);
+					});
+				}
+			`);
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir.path(), sessionManager, modelRegistry);
+			const history = toolLoopStep("toolu_1", 2);
+			const toolResult = history[1];
+			if (toolResult?.role !== "toolResult") throw new Error("Expected tool result");
+			const shared = { text: "original" };
+			for (const date of [undefined, new Date("2026-01-01T00:00:00Z")]) {
+				toolResult.details = { left: shared, right: shared, date };
+				const [, rewritten] = await runner.emitContext(history);
+				expect(rewritten).toMatchObject({
+					content: [{ type: "text", text: "result toolu_1 visible" }],
+					details: {
+						left: { text: "original updated" }, right: { text: "original updated" },
+						date: date ? new Date("2027-01-01T00:00:00Z") : undefined,
+					},
+				});
+				expect(toolResult.content).toEqual([{ type: "text", text: "result toolu_1" }]);
+				expect(shared.text).toBe("original");
+				if (date) expect(date.getUTCFullYear()).toBe(2026);
+			}
+		});
+
 		it("still marks a hook rewrite per-call once it differs from the previous call", async () => {
 			const runner = await createRewritingRunner(`"[" + calls + "] "`);
 			const messages: AgentMessage[] = [

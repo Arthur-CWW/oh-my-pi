@@ -137,6 +137,8 @@ import {
 	cfgExtensionHandlersToolCallTimeoutMs,
 	cfgExtensionTranscriptPresenters,
 } from "../settings";
+import { setImmediate as yieldContextWork } from "node:timers/promises";
+import { isProxy } from "node:util/types";
 
 /** Combined result from all before_agent_start handlers */
 interface BeforeAgentStartCombinedResult {
@@ -629,6 +631,66 @@ export const UNAVAILABLE_ANNOTATIONS: ExtensionAnnotationsAPI = Object.freeze({
 	submit: () => Promise.reject(new Error("ctx.annotations is not available in this host.")),
 	open: () => Promise.reject(new Error("ctx.annotations is not available in this host.")),
 });
+
+const unsupportedContextValue = Symbol("non-plain context value");
+
+/** Clone the mutable containers in ordinary journal data, not its immutable
+ * text/base64 strings. Native structured cloning serializes those strings on
+ * every provider request; one large historical tool result can block the UI.
+ * Keep the native path for host objects and accessor-backed metadata. */
+function cloneContextValue(value: unknown, seen: Map<object, object>): unknown {
+	if (value === null || typeof value !== "object") {
+		if (typeof value === "function" || typeof value === "symbol") throw unsupportedContextValue;
+		return value;
+	}
+	const existing = seen.get(value);
+	if (existing !== undefined) return existing;
+	if (isProxy(value)) throw unsupportedContextValue;
+	const prototype = Object.getPrototypeOf(value);
+	const array = Array.isArray(value);
+	if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) {
+		throw unsupportedContextValue;
+	}
+	const copy = array ? new Array(value.length) : {};
+	seen.set(value, copy);
+	for (const key of Object.keys(value)) {
+		const descriptor = Object.getOwnPropertyDescriptor(value, key);
+		if (!descriptor || !("value" in descriptor)) throw unsupportedContextValue;
+		descriptor.value = cloneContextValue(descriptor.value, seen);
+		descriptor.writable = descriptor.configurable = true;
+		Object.defineProperty(copy, key, descriptor);
+	}
+	return copy;
+}
+
+const contextWorkSliceMs = 8;
+
+/** Return undefined for payloads that need the native structured-clone path. */
+async function cloneContextHistory(
+	history: AgentMessage[],
+	original: AgentMessage[],
+	signal?: AbortSignal,
+): Promise<AgentMessage[] | undefined> {
+	const copy: AgentMessage[] = new Array(history.length);
+	const seen = new Map<object, object>([[original, copy]]);
+	let slice = performance.now() + contextWorkSliceMs;
+	try {
+		for (let index = 0; index < history.length; index++) {
+			if (!Object.hasOwn(history, index)) continue;
+			copy[index] = cloneContextValue(history[index], seen) as AgentMessage;
+			if (performance.now() >= slice) {
+				await yieldContextWork();
+				if (signal?.aborted) break;
+				slice = performance.now() + contextWorkSliceMs;
+			}
+		}
+	} catch {
+		// Non-plain data or extreme nesting falls back to the existing clone.
+		return undefined;
+	}
+	signal?.throwIfAborted();
+	return copy;
+}
 
 export class ExtensionRunner {
 	#uiContext: ExtensionUIContext;
@@ -2837,14 +2899,19 @@ export class ExtensionRunner {
 		if (!this.hasHandlers("context")) return messages;
 		const ctx = this.createContext();
 
-		let currentMessages: AgentMessage[];
-		try {
-			currentMessages = structuredClone(messages);
-		} catch {
-			// Messages may contain non-cloneable objects (e.g. in ToolResultMessage.details
-			// or ProviderPayload). Fall back to a shallow array clone — extensions should
-			// return new message arrays rather than mutating in place.
-			currentMessages = [...messages];
+		signal?.throwIfAborted();
+		// Preserve the original index association even if the caller appends to
+		// or replaces positions in its array while context work yields to the UI.
+		const history = messages.slice();
+		let currentMessages = await cloneContextHistory(history, messages, signal);
+		if (!currentMessages) {
+			try {
+				currentMessages = structuredClone(history);
+			} catch {
+				// Non-cloneable details or provider payloads retain the existing shallow
+				// fallback. Extensions should return new messages rather than mutate in place.
+				currentMessages = history.slice();
+			}
 		}
 		for (let index = 0; index < currentMessages.length; index++) {
 			const message = currentMessages[index];
@@ -2884,9 +2951,15 @@ export class ExtensionRunner {
 			}
 		}
 
+		let slice = performance.now() + contextWorkSliceMs;
 		for (const message of currentMessages) {
+			if (performance.now() >= slice) {
+				await yieldContextWork();
+				if (signal?.aborted) break;
+				slice = performance.now() + contextWorkSliceMs;
+			}
 			const historyIndex = getContextHistoryIndex(message);
-			const historyMessage = historyIndex === undefined ? undefined : messages[historyIndex];
+			const historyMessage = historyIndex === undefined ? undefined : history[historyIndex];
 			if (historyMessage && historyIndex !== undefined) setContextHistoryIndex(historyMessage, historyIndex);
 			const unchanged = historyMessage !== undefined && Bun.deepEquals(message, historyMessage);
 			clearContextHistoryIndex(message);
@@ -2899,7 +2972,7 @@ export class ExtensionRunner {
 				markPerCallContextMessage(message);
 			}
 		}
-		for (const message of messages) clearContextHistoryIndex(message);
+		for (const message of history) clearContextHistoryIndex(message);
 		// An aborted handler is skipped and its input kept unchanged. Never hand that
 		// untransformed (possibly unredacted) context back to a caller as if every hook ran.
 		signal?.throwIfAborted();
