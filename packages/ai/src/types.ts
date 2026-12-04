@@ -1473,6 +1473,10 @@ export interface AssistantMessage {
 	cyberAccessProgram?: string;
 	/** Stored credential row that produced this turn; absent for external or unknown keys. */
 	credentialId?: number;
+	/** Non-secret account key supplied by a provider that owns its own authentication. */
+	providerAccount?: string;
+	/** Typed terminal failure supplied by a provider that owns its own turn protocol. */
+	providerFailure?: "QuotaExceeded" | "AuthFailed" | "PermissionDenied" | "ProviderError" | "TimedOut" | "Cancelled";
 	contextSnapshot?: ContextSnapshot;
 	retryRecovery?: AssistantRetryRecovery;
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one

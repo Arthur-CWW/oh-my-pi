@@ -29,6 +29,8 @@ scripts_dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P)
 cli=$scripts_dir/../src/cli.ts
 preload=$scripts_dir/omp.ts
 timing_preload=$scripts_dir/../../utils/src/module-timer.ts
+OMP_DEV_REV=$(git -C "$scripts_dir" rev-parse HEAD 2>/dev/null || true)
+export OMP_DEV_REV
 
 launch_dir=${OMP_DEV_LAUNCH_DIR:-${HOME}/.omp/.dev-cwd}
 [ -d "$launch_dir" ] || mkdir -p "$launch_dir"

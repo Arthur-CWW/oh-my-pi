@@ -15236,13 +15236,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// sync, RPC, TUI status line) — callers that bypass ModelControls never
 		// need to remember to notify separately. `switchSession`'s rollback
 		// restores via `agent.setModel` directly and emits its own corrective
-		// event.
-		//
-		// Fan-out uses the synchronous `#emit`, matching `thinking_level_changed`:
-		// `model_changed` has no extension-facing hook (`#emitExtensionEvent`
-		// never maps it), so routing it through `#emitSessionEvent` would only
-		// add an extension-delivery await inside every model switch — including
-		// retry-fallback on the error path.
+		// event. The separate extension notification below follows reconciliation.
 		if (isChanging) {
 			this.restoreHeldComposerFollowUps();
 			this.#emit({ type: "model_changed" });
@@ -15261,6 +15255,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#tools.reconcileThinkTool();
 		} else {
 			await this.#reconcileModelDependentState(model);
+		}
+		if (isChanging && this.#extensionRunner?.hasHandlers("model_change")) {
+			await this.#extensionRunner.emit({ type: "model_change", previousModel: currentModel, model });
 		}
 	}
 

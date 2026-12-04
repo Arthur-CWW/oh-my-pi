@@ -1914,10 +1914,18 @@ export function isToolCallEventType(toolName: string, event: ToolCallEvent): boo
 	return event.toolName === toolName;
 }
 
+/** Fired after the live model and its dependent provider state have changed. */
+export interface ModelChangeEvent {
+	type: "model_change";
+	previousModel: Model | undefined;
+	model: Model;
+}
+
 /** Union of all event types */
 export type ExtensionEvent =
 	| ResourcesDiscoverEvent
 	| SessionEvent
+	| ModelChangeEvent
 	| ContextEvent
 	| CacheWarmingDecisionEvent
 	| IdleCompactionDecisionEvent
@@ -2163,6 +2171,7 @@ export interface ExtensionAPI {
 		handler: ExtensionHandler<SessionBeforeSwitchEvent, SessionBeforeSwitchResult>,
 	): void;
 	on(event: "session_switch", handler: ExtensionHandler<SessionSwitchEvent>): void;
+	on(event: "model_change", handler: ExtensionHandler<ModelChangeEvent>): void;
 	on(event: "session_clear", handler: ExtensionHandler<SessionClearEvent>): void;
 	on(
 		event: "session_before_branch",
