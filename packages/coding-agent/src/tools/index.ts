@@ -437,6 +437,8 @@ export interface ToolSession {
 	toolRegistry?: Map<string, Tool>;
 	/** Tool command presentation state backed by {@link toolRegistry}: which tools run as bash commands. */
 	toolCommands?: ToolCommandState;
+	/** Apply the session's extension and approval pipeline to dynamically created special commands. */
+	wrapSpecialToolCommand?: (tool: Tool) => Tool;
 	/** Agent registry for IRC routing across live sessions. */
 	agentRegistry?: AgentRegistryApi;
 	/** Idle→parked→revive lifecycle owner; lets explicit cancellation stop a non-job-backed agent registration. Default: AgentLifecycleManager.global(). */

@@ -92,12 +92,14 @@ export function createToolCommandHandler(options: {
 		const special = commandTransportActive(session)
 			? specialToolCommands(session).find(tool => tool.name === name)
 			: undefined;
-		const tool = special ?? (state ? resolveMountedToolCommand(state, name) : undefined);
+		const tool = special
+			? session.wrapSpecialToolCommand?.(special)
+			: (state ? resolveMountedToolCommand(state, name) : undefined);
 		if (!state || !tool) {
 			onDispatch?.(fallback, index);
 			return { stdout: "", stderr: `${name}: command is no longer available\n`, exitCode: 1 };
 		}
-		const dispatchState = special ? specialCommandState(state, special) : state;
+		const dispatchState = special ? specialCommandState(state, tool) : state;
 
 		let dispatch: ToolCommandDispatch | undefined;
 		const host: ToolCliHost = {

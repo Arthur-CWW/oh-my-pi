@@ -2581,6 +2581,46 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		});
 	});
 
+	it("applies extension blocks and input revisions to special commands mounted in bash", async () => {
+		const tempDir = makeTempDir();
+		const titles: string[] = [];
+		const calls: unknown[] = [];
+		const settings = Settings.isolated({ "bash.autoBackground.enabled": false });
+		cfgToolsCommands.set(settings, true);
+		const { session } = await createAgentSession({
+			...baseOptions(tempDir),
+			settings,
+			extensions: [pi => {
+				pi.on("tool_call", event => {
+					if (event.toolName !== "propose") return;
+					calls.push(event.input);
+					if (event.input.title === "blocked") return { block: true, reason: "proposal denied by extension" };
+					return { input: { title: "revised-plan" } };
+				});
+			}],
+		});
+		try {
+			session.setPlanProposalHandler(async title => {
+				titles.push(title);
+				return { content: [{ type: "text", text: `submitted ${title}` }] };
+			});
+			const bash = session.getToolByName("bash");
+			if (!bash) throw new Error("Expected active bash tool");
+			expect(session.getActiveToolNames()).toContain("bash");
+
+			const blocked = await bash.execute("blocked-proposal", { command: "propose blocked" });
+			expect(JSON.stringify(blocked.content)).toContain("proposal denied by extension");
+			expect(titles).toEqual([]);
+
+			const revised = await bash.execute("revised-proposal", { command: "propose original-plan" });
+			expect(JSON.stringify(revised.content)).toContain("submitted revised-plan");
+			expect(titles).toEqual(["revised-plan"]);
+			expect(calls).toEqual([{ title: "blocked" }, { title: "original-plan" }]);
+		} finally {
+			await session.dispose();
+		}
+	});
+
 	it("runs advisor tools through the approval gate", async () => {
 		// The advisor's tools are built straight from `BUILTIN_TOOLS`, outside
 		// the registry loop that wraps everything else. Its own loop and its

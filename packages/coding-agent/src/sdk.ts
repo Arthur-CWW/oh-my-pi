@@ -4348,6 +4348,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		for (const tool of toolRegistry.values()) {
 			toolRegistry.set(tool.name, new ExtensionToolWrapper(tool, extensionRunner));
 		}
+		// Special commands are constructed on demand rather than read from the
+		// registry; they still need the same extension and approval pipeline.
+		toolSession.wrapSpecialToolCommand = tool => new ExtensionToolWrapper(tool, extensionRunner);
 		// Image and speech generation are optional custom tools gated by live settings.
 		// They install here, not through the custom-tools extension, so the settings
 		// reconcile can add and remove exactly the entries it owns and never a
