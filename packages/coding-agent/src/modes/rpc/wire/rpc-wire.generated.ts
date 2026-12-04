@@ -422,6 +422,7 @@ export interface ContextUsage {
 	tokens: number;
 	contextWindow: number;
 	percent: number;
+	nativeContextTokens?: number;
 }
 
 /** Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. */

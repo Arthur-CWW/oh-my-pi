@@ -578,6 +578,7 @@ class ContextUsage:
     tokens: int
     context_window: int
     percent: float
+    native_context_tokens: int | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2047,6 +2048,7 @@ def parse_context_usage(value: object, path: str = "ContextUsage") -> ContextUsa
         tokens=required(payload, "tokens", decode_int, path),
         context_window=required(payload, "contextWindow", decode_int, path),
         percent=required(payload, "percent", decode_float, path),
+        native_context_tokens=optional(payload, "nativeContextTokens", decode_int, path),
     )
 
 

@@ -2447,6 +2447,9 @@
 				},
 				"percent": {
 					"type": "number"
+				},
+				"nativeContextTokens": {
+					"type": "integer"
 				}
 			},
 			"required": [

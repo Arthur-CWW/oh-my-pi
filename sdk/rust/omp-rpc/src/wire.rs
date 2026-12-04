@@ -2957,6 +2957,8 @@ pub struct ContextUsage {
 	#[serde(rename = "contextWindow")]
 	pub context_window: i64,
 	pub percent: f64,
+	#[serde(rename = "nativeContextTokens", default, skip_serializing_if = "Option::is_none")]
+	pub native_context_tokens: Option<i64>,
 }
 
 /// Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`.

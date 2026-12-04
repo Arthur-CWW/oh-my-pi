@@ -2215,9 +2215,10 @@ func (v *TodoPhase) decodeFrom(raw map[string]json.RawMessage) error {
 }
 
 type ContextUsage struct {
-	Tokens        int64   `json:"tokens"`
-	ContextWindow int64   `json:"contextWindow"`
-	Percent       float64 `json:"percent"`
+	Tokens              int64   `json:"tokens"`
+	ContextWindow       int64   `json:"contextWindow"`
+	Percent             float64 `json:"percent"`
+	NativeContextTokens *int64  `json:"nativeContextTokens,omitempty"`
 }
 
 func (v *ContextUsage) UnmarshalJSON(data []byte) error {
@@ -2230,6 +2231,7 @@ func (v *ContextUsage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("tokens", &out.Tokens)
 	d.required("contextWindow", &out.ContextWindow)
 	d.required("percent", &out.Percent)
+	d.optional("nativeContextTokens", &out.NativeContextTokens)
 	if d.err != nil {
 		return d.err
 	}

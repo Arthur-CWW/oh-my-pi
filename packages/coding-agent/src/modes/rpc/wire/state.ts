@@ -37,7 +37,12 @@ export const stateDefs = {
 		"notes?": "string[]",
 	},
 	TodoPhase: { name: "string", tasks: "TodoItem[]" },
-	ContextUsage: { tokens: "number.integer", contextWindow: "number.integer", percent: "number" },
+	ContextUsage: {
+		tokens: "number.integer",
+		contextWindow: "number.integer",
+		percent: "number",
+		"nativeContextTokens?": "number.integer",
+	},
 	QueuedMessagesState: doc(
 		{
 			steering: "string[]",
