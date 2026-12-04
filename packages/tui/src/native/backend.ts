@@ -150,6 +150,8 @@ const MAX_CONSECUTIVE_RESYNCS = 5;
 const FRAME_TRANSPORT_ERROR_PATTERN = /^(?:chunked f\b.*\bdropped|malformed f body\b)/i;
 /** Scoped TSP tree errors recoverable by close→reopen. */
 const TREE_DESYNC_ERROR_PATTERN = /is not a child of|unknown id|unknown surface/i;
+/** Evicted-anchor error during older `main` scrollback backfill; stop backfill instead of resyncing. */
+const MAIN_CHILD_MISSING_ERROR_PATTERN = /^(\S+) is not a child of main$/;
 
 /** A `blobs` query awaiting its reply; `timer` is unset once its ids no longer depend on it. */
 interface BlobQuery {
@@ -293,6 +295,8 @@ class Surface {
 	recoveryChromeReady = false;
 	recoveryNeedsDiff = false;
 	recoveryDockDirty: "scoped" | "full" | undefined;
+	/** Top-level `main` node ids added by the most recent backfill frame, in case Tern rejects that frame on scrollback eviction. */
+	lastBackfillIds: string[] = [];
 	seq = 0;
 	acked = 0;
 	/** Time credits were first exhausted, or undefined while credits are available. */
@@ -650,8 +654,10 @@ export class NativeBackend {
 					return;
 				}
 				if (!surface.recoveryDockDirty) {
-					// Don't arm a probe timer or spend a probe slot just to send old history.
-					if (surface.stalledSince === undefined && this.#hasCredit(surface, false)) {
+					// Keep older `main` backfill strictly 1 frame in flight so Tern's `gone`
+					// eviction events arrive before the next frame references an evicted anchor,
+					// and never spend stalled probes on old history.
+					if (surface.stalledSince === undefined && surface.seq === surface.acked) {
 						this.#advanceRecovery(surface, overlays);
 					}
 					return;
@@ -785,12 +791,20 @@ export class NativeBackend {
 				logger.debug("TSP recovery frame", { sf: surface.id, ops: ops.length, bytes: Buffer.byteLength(json) });
 			}
 			if (ops.length > 0) {
+				if (!dock && surface.recoveryChromeReady) {
+					const ids: string[] = [];
+					for (const op of ops) if (op[0] === "add" && op[2] === "main") ids.push(op[1]);
+					surface.lastBackfillIds = ids;
+				}
 				this.#uploadBlobs(ops);
 				this.#sendFrame(surface, ops, json);
 			}
 			if (recovery.done) {
 				if (dock) surface.dockRecovery = undefined;
-				else surface.recovery = undefined;
+				else {
+					surface.recovery = undefined;
+					surface.lastBackfillIds = [];
+				}
 				this.#measureSheets(surface, overlays);
 			}
 			// The normal TUI scheduler yields, observes pty backpressure, and lets a
@@ -1111,8 +1125,8 @@ export class NativeBackend {
 					surface.stallResets = 0;
 				}
 				this.#clearStallTimer(surface);
-				// ACK releases credit; it does not repair a rejected operation or dropped frame.
-				if (!this.#pendingResync) {
+				// ACK releases credit; only reset the resync loop breaker once recovery itself has finished.
+				if (!this.#pendingResync && !surface.recovery) {
 					this.#consecutiveResyncs = 0;
 					this.#reportedResyncCap = false;
 				}
@@ -1159,6 +1173,21 @@ export class NativeBackend {
 				const surface = event.sf === undefined ? (this.#screen ?? this.#inline) : this.#surfaceFor(event.sf);
 				// A single rejected frame can report thousands of operations after its surface is retired.
 				if (!surface || this.#pendingResync?.sf === surface.id) return;
+				const mainChildMissing = MAIN_CHILD_MISSING_ERROR_PATTERN.exec(event.msg);
+				if (mainChildMissing && surface.recovery && surface.recoveryChromeReady && !surface.dockRecovery) {
+					const missingId = mainChildMissing[1]!;
+					surface.reconciler.abortMainBackfill([missingId, ...surface.lastBackfillIds]);
+					surface.lastBackfillIds = [];
+					const rejectedSeq = event.s !== undefined ? Math.min(event.s, surface.seq) : surface.seq;
+					if (rejectedSeq > surface.acked) surface.acked = rejectedSeq;
+					logger.info("TSP: stopped older main backfill at terminal scrollback limit", {
+						sf: surface.id,
+						s: event.s,
+						missing: missingId,
+					});
+					this.#host.requestRecoveryRender();
+					return;
+				}
 				if (this.#consecutiveResyncs >= MAX_CONSECUTIVE_RESYNCS) {
 					if (!this.#reportedResyncCap) {
 						this.#reportedResyncCap = true;

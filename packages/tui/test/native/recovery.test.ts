@@ -380,4 +380,109 @@ describe("paced native surface recovery", () => {
 		expect(h.byId("main")?.c?.map(child => child.id)).toEqual([...history, ...added, editor].map(nativeComponentId));
 		expect(h.errors).toEqual([]);
 	});
+
+	it("keeps main backfill to one frame in flight even with higher credits, and stops older backfill cleanly on main eviction", async () => {
+		const editor = new Probe(node("editor", { text: "", cursor: 0 }));
+		const blocks = replayed(300);
+		harness = await TspHarness.start(
+			tui => {
+				for (const block of blocks) tui.addChild(block);
+				tui.addChild(editor);
+				tui.setFocus(editor);
+			},
+			{ autoAck: false, credits: 4 },
+		);
+		const h = harness;
+		const sf = h.terminal.surface!;
+		const doc = h.terminal.docs.get(sf)!;
+		// Even with credits=4, older main backfill must not pipeline ahead of an unacked backfill frame.
+		const initialFrames = h.frames.length;
+		h.flush();
+		expect(h.frames.length).toBe(initialFrames);
+		ack(h);
+		const afterOneAck = h.frames.length;
+		expect(afterOneAck).toBe(initialFrames + 1);
+		h.flush();
+		expect(h.frames.length).toBe(afterOneAck);
+
+		// Simulate Tern evicting the oldest mounted direct child of `main` once scrollback fills.
+		const mountedMain = doc.get("main")!.c!.map(child => child.id);
+		const evicted = mountedMain[0]!;
+		expect(doc.applyFrame({ sf, s: 9999, ops: [["del", evicted]] })).toEqual([]);
+		h.event({ ev: "gone", sf, ids: [evicted] });
+		finish(h);
+
+		// Recovery completed on the SAME surface (no resync), older blocks were not churned, and newest blocks stay intact.
+		expect(h.terminal.surface).toBe(sf);
+		expect(doc.has(nativeComponentId(blocks[0]!))).toBe(false);
+		expect(doc.has(nativeComponentId(blocks[blocks.length - 1]!))).toBe(true);
+		expect(h.errors).toEqual([]);
+
+		// Subsequent normal diffs must NOT attempt to re-mount the skipped older blocks or trigger a rebuild.
+		const framesBeforeDiff = h.frames.length;
+		editor.change(node("editor", { text: "still responsive", cursor: 16 }));
+		h.tui.requestRender();
+		h.flush();
+		expect(h.terminal.surface).toBe(sf);
+		expect(h.frames.length).toBe(framesBeforeDiff + 1);
+		expect(doc.get(nativeComponentId(editor))?.p).toEqual({ text: "still responsive", cursor: 16 });
+	});
+
+	it("stops older main backfill in place on '<id> is not a child of main' error instead of resyncing in a loop", async () => {
+		const editor = new Probe(node("editor", { text: "", cursor: 0 }));
+		const blocks = replayed(300);
+		harness = await TspHarness.start(
+			tui => {
+				for (const block of blocks) tui.addChild(block);
+				tui.addChild(editor);
+				tui.setFocus(editor);
+			},
+			{ autoAck: false, credits: 4 },
+		);
+		const h = harness;
+		const sf = h.terminal.surface!;
+		const doc = h.terminal.docs.get(sf)!;
+		ack(h);
+		const rejectedSeq = h.frames.at(-1)!.s;
+		const missingId = doc.get("main")!.c![0]!.id;
+
+		// Simulate Tern rejecting an older main prepend frame because its anchor was already evicted.
+		h.event({ ev: "error", sf, s: rejectedSeq, op: 0, msg: `${missingId} is not a child of main` });
+		h.flush();
+		finish(h);
+
+		// Surface stays intact (zero resyncs), recovery finishes cleanly, and typing continues without errors.
+		expect(h.terminal.surface).toBe(sf);
+		expect(doc.has(nativeComponentId(blocks[blocks.length - 1]!))).toBe(true);
+		expect(doc.has(nativeComponentId(blocks[0]!))).toBe(false);
+		editor.change(node("editor", { text: "after eviction error", cursor: 20 }));
+		h.tui.requestRender();
+		h.flush();
+		expect(h.terminal.surface).toBe(sf);
+		expect(doc.get(nativeComponentId(editor))?.p).toEqual({ text: "after eviction error", cursor: 20 });
+	});
+
+	it("does not reset the consecutive resync cap on an in-recovery ack", async () => {
+		const editor = new Probe(node("editor", { text: "", cursor: 0 }));
+		const blocks = replayed(600);
+		harness = await TspHarness.start(
+			tui => {
+				for (const block of blocks) tui.addChild(block);
+				tui.addChild(editor);
+			},
+			{ autoAck: false, credits: 1 },
+		);
+		const h = harness;
+		const surfaces = new Set<string>([h.terminal.surface!]);
+		for (let i = 0; i < 10; i++) {
+			// Advance time past cooldown, ack one recovery frame, then inject an unrelated structural error mid-recovery.
+			ack(h);
+			h.flush(2_500);
+			h.event({ ev: "error", sf: h.terminal.surface!, msg: "unknown id bogus" });
+			h.flush();
+			surfaces.add(h.terminal.surface!);
+		}
+		// Must cap at initial surface + MAX_CONSECUTIVE_RESYNCS (5), never looping forever.
+		expect(surfaces.size).toBe(6);
+	});
 });

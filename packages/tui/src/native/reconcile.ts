@@ -237,6 +237,9 @@ interface RecoveryWalk {
 	readonly frame: number;
 	readonly epoch: number;
 	readonly path: string[];
+	readonly mainMounted: Set<string>;
+	inMainBackfill: boolean;
+	mainEvicted: boolean;
 	rows: number;
 	anchorEntries: readonly Entry[];
 	anchorIndex: number;
@@ -333,6 +336,9 @@ export class Reconciler {
 			frame: ++this.#frame,
 			epoch: this.#descriptionContext.update(cx, getThemeEpoch()),
 			path: [],
+			mainMounted: new Set(),
+			inMainBackfill: false,
+			mainEvicted: false,
 			rows: 0,
 			anchorEntries: EMPTY_ENTRIES,
 			anchorIndex: -1,
@@ -352,7 +358,9 @@ export class Reconciler {
 		if (firstFocus) yield firstFocus;
 		chrome(true);
 		const chromeRows = recovery.rows;
+		recovery.inMainBackfill = true;
 		const main = yield* this.#recoverRegion("main", regions.main, mainPortals, recovery);
+		recovery.inMainBackfill = false;
 		chrome(false); // Chrome diffs must not race the layer insertion anchors below.
 		const current = this.#regions;
 		const before = this.#prevPortals[0]?.id ?? current.layer[0]?.id ?? null;
@@ -392,6 +400,23 @@ export class Reconciler {
 	): Generator<TspOp> {
 		const tail = before;
 		for (let i = entries.length - 1; i >= 0; i--) {
+			if (parent === "main" && recovery.mainEvicted) {
+				// The terminal already started evicting older `main` children from its scrollback buffer;
+				// prepending further older history would only be evicted immediately. Record remaining
+				// older entries as gone+settled so subsequent normal diffs never attempt to re-mount them.
+				for (let j = i; j >= 0; j--) {
+					const skipped = entries[j]!;
+					this.#gone.add(skipped.id);
+					if (skipped.comp !== undefined && !this.#states.has(skipped.comp)) {
+						const state = this.#createState(skipped.comp, parent);
+						state.frame = recovery.frame;
+						state.settled = state.settleSent = true;
+						state.version = state.comp.getTranscriptBlockVersion?.();
+						state.contextVersion = recovery.epoch;
+					}
+				}
+				break;
+			}
 			const entry = entries[i]!;
 			const existing = entry.comp === undefined ? undefined : this.#states.get(entry.comp);
 			if (existing) {
@@ -399,6 +424,7 @@ export class Reconciler {
 				continue;
 			}
 			recovery.path.push(entry.id);
+			if (parent === "main") recovery.mainMounted.add(entry.id);
 			recovery.anchorEntries = entries;
 			recovery.anchorIndex = i;
 			recovery.anchorTail = tail;
@@ -641,13 +667,26 @@ export class Reconciler {
 
 	/** Stop referencing ids the terminal dropped (`gone`). */
 	forget(ids: readonly string[]): void {
+		const recovery = this.#recoveryWalk;
+		for (const id of ids) {
+			this.#gone.add(id);
+			if (recovery?.inMainBackfill && recovery.mainMounted.has(id)) {
+				recovery.mainEvicted = true;
+			}
+		}
+	}
+
+	/** Stop remaining older `main` backfill after the terminal evicted an anchor before `gone` arrived. */
+	abortMainBackfill(ids: readonly string[]): void {
 		for (const id of ids) this.#gone.add(id);
+		if (this.#recoveryWalk) this.#recoveryWalk.mainEvicted = true;
 	}
 
 	/** A `gone` event can arrive between generating a recovery op and sending it. */
 	filterRecoveryOp(op: TspOp): TspOp | null {
-		if (this.#gone.size === 0) return op;
 		const recovery = this.#recoveryWalk;
+		if (recovery?.inMainBackfill && recovery.mainEvicted) return null;
+		if (this.#gone.size === 0) return op;
 		if (recovery?.path.some(id => this.#gone.has(id))) return null;
 		if (op[0] === "add" && op[3] !== null && this.#gone.has(op[3]) && recovery) {
 			// Earlier siblings are inserted before the nearest already mounted sibling.
@@ -1277,6 +1316,7 @@ export class Reconciler {
 
 	#visit(state: CompState, parent: string, before: string | null, settledAbove: boolean, next?: NativeNode): void {
 		state.frame = this.#frame;
+		if (this.#gone.has(state.id)) return;
 		const version = state.comp.getTranscriptBlockVersion?.();
 		if (
 			next === undefined &&
