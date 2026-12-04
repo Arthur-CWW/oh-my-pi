@@ -825,7 +825,7 @@ function normalizeOptionalNullsForSchema(
 		if (!(key in nextValue)) continue;
 		const currentValue = nextValue[key];
 		const isNullish =
-			currentValue === null ||
+			(currentValue === null && !branchMatchesSchema(propertySchema, null, root)) ||
 			(currentValue === "null" &&
 				!(Object.hasOwn(CONTENT_CARRYING_KEYS, key) && branchMatchesSchema(propertySchema, currentValue, root)));
 		const isInvalidEmptyString =
