@@ -262,6 +262,8 @@ Pruned tool results are replaced with:
 
 If pruning changes entries, session storage is rewritten and agent message state is refreshed before compaction decisions.
 
+Each per-turn prune persists through a whole-file rewrite, so large transcripts are rate-gated (`session/prune-rewrite-gate.ts`): once the persisted transcript is at least 1 MiB, a prune pass (stale-result or tool-output) that lands sooner than `transcriptBytes / 256 KiB/s` after the previous prune rewrite is undone before anything is written and retried on a later turn, unless it frees at least 32k tokens or the un-pruned context is within twice the speculation lead of a compaction trigger (the threshold trigger, or `compaction.idleThresholdTokens` when idle compaction is enabled). A deferred pass leaves live context and the transcript identical; compaction and shutdown are not gated.
+
 ### Useless-result elision
 
 Tools can flag a finished result as contextually useless — a search with zero matches or a `wait` whose window elapsed with only still-running work. The flag originates on the tool result (`AgentToolResult.useless`, set via `ToolResultBuilder.useless()` or directly on the returned object), is copied by the agent loop onto the persisted `ToolResultMessage` (never together with `isError` — errors always win), and is consumed in three places:

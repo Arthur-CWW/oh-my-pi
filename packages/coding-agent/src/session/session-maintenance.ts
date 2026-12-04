@@ -110,6 +110,7 @@ import {
 	stripImagesFromMessage,
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
+import { PRUNE_REWRITE_GATE_MIN_BYTES, shouldDeferPruneRewrite } from "./prune-rewrite-gate";
 import { isTerminalTextAssistantAnswer } from "./queued-messages";
 import {
 	resolveCompactionConfiguredTarget,
@@ -720,6 +721,8 @@ export class SessionMaintenance {
 	/** Normal-mode, fully materialized reader messages for strict model reconciliation. */
 	#preparedModelControlArchives: PreparedModelControlArchives | undefined;
 	readonly #host: SessionMaintenanceHost;
+	/** Epoch ms of the last persisted per-turn prune rewrite (write-rate gate). */
+	#lastPruneRewriteAt: number | undefined;
 
 	get #model(): Model | undefined {
 		return this.#host.model();
@@ -846,20 +849,79 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * Write-rate gate ({@link shouldDeferPruneRewrite}) for a pass that just
+	 * blanked results in place. MUST stay synchronous and be called immediately
+	 * after the prune, with no `await` in between: when it defers, the pass is
+	 * undone before any other code (rendering, appends, a concurrent rewrite) can
+	 * observe or persist the blanked entries, so live context and the transcript
+	 * keep matching and a later pass blanks the candidates.
+	 *
+	 * `nearCompaction` (see {@link #pruneRewriteNearCompaction}) always admits the
+	 * rewrite: deferring the reclaim there would make the next compaction check
+	 * fire early, which costs more than the rewrite it avoided.
+	 */
+	#deferPruneRewrite(result: PruneResult, nearCompaction: boolean): boolean {
+		if (nearCompaction) return false;
+		if (
+			!shouldDeferPruneRewrite({
+				transcriptBytes: this.#host.sessionManager.persistedTranscriptBytes,
+				lastRewriteAt: this.#lastPruneRewriteAt,
+				now: Date.now(),
+				tokensSaved: result.tokensSaved,
+			})
+		)
+			return false;
+		result.undo();
+		return true;
+	}
+
+	/**
+	 * Whether the un-pruned context sits within twice the speculation lead of any
+	 * compaction trigger: the threshold trigger (compaction enabled, known window,
+	 * a configured method) or the idle trigger. Measured once, before the per-turn
+	 * prune passes mutate anything. Skipped (false) while the transcript is too
+	 * small for the write-rate gate to apply, so small sessions pay nothing.
+	 */
+	#pruneRewriteNearCompaction(
+		assistantMessage: AssistantMessage,
+		assistantPredatesCompaction: boolean,
+		contextWindow: number,
+	): boolean {
+		if ((this.#host.sessionManager.persistedTranscriptBytes ?? 0) < PRUNE_REWRITE_GATE_MIN_BYTES) return false;
+		const settings = this.#compactionSettings;
+		const triggers: number[] = [];
+		if (settings.enabled && contextWindow > 0 && hasConfiguredCompactionMethod(settings)) {
+			triggers.push(resolveThresholdTokens(contextWindow, settings));
+		}
+		if (settings.idleEnabled && settings.idleThresholdTokens > 0) triggers.push(settings.idleThresholdTokens);
+		if (triggers.length === 0) return false;
+		const usageTokens =
+			assistantMessage.stopReason === "error" || assistantPredatesCompaction
+				? 0
+				: calculateContextTokens(assistantMessage.usage);
+		const contextTokens = compactionContextTokens(usageTokens, this.#estimateStoredContextTokens());
+		return triggers.some(trigger => trigger - contextTokens <= 2 * resolveSpeculationLeadTokens(trigger));
+	}
+
+	/**
 	 * Durably commit a prune pass, restoring the blanked results when the rewrite
 	 * fails so live context never diverges from the history its derived state
 	 * (advisor prefix, todo phases, provider sessions) was built from.
 	 */
 	async #persistPrune(result: PruneResult): Promise<void> {
+		const now = Date.now();
 		try {
 			await this.#host.sessionManager.rewriteEntries();
 		} catch (error) {
 			result.undo();
 			throw error;
 		}
+		this.#lastPruneRewriteAt = now;
 	}
 
-	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
+	async #pruneToolOutputs(
+		nearCompaction: boolean,
+	): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const branchEntries = this.#host.sessionManager.getBranchView();
 		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
 		const model = this.#host.model();
@@ -881,6 +943,8 @@ export class SessionMaintenance {
 		if (result.prunedCount === 0) {
 			return undefined;
 		}
+		// Synchronously after the prune: see #deferPruneRewrite.
+		if (this.#deferPruneRewrite(result, nearCompaction)) return undefined;
 
 		await this.#persistPrune(result);
 		const sessionContext = this.#host.buildDisplaySessionContext();
@@ -902,9 +966,12 @@ export class SessionMaintenance {
 	 * Persists via `rewriteEntries` like every other history rewrite — the
 	 * session file must match the live (pruned) context or file-based forks
 	 * (`/fork`, `/tan`) and resume rebuild a divergent prefix and cold-miss the
-	 * provider prompt cache.
+	 * provider prompt cache. On large transcripts the write-rate gate may defer
+	 * the pass (undone, nothing written) instead.
 	 */
-	async #pruneStaleToolResults(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
+	async #pruneStaleToolResults(
+		nearCompaction: boolean,
+	): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
 		const branchEntries = this.#host.sessionManager.getBranchView();
@@ -931,6 +998,8 @@ export class SessionMaintenance {
 		if (result.prunedCount === 0) {
 			return undefined;
 		}
+		// Synchronously after the prune: see #deferPruneRewrite.
+		if (this.#deferPruneRewrite(result, nearCompaction)) return undefined;
 
 		await this.#persistPrune(result);
 		const sessionContext = this.#host.buildDisplaySessionContext();
@@ -3853,12 +3922,17 @@ export class SessionMaintenance {
 			return COMPACTION_CHECK_NONE;
 		}
 
+		// Measured on the un-pruned context, before either per-turn pass mutates
+		// anything: near a compaction trigger the prune rewrite is never deferred.
+		const pruneNearCompaction =
+			!this.#usesExperimentalContextManagement() &&
+			this.#pruneRewriteNearCompaction(assistantMessage, errorIsFromBeforeCompaction, contextWindow);
 		// Stale-result pass runs every turn, before any threshold gating: it is
 		// cheap (bails when no candidate) and independent of the compaction
 		// setting.
 		const supersedeResult = this.#usesExperimentalContextManagement()
 			? undefined
-			: await this.#pruneStaleToolResults();
+			: await this.#pruneStaleToolResults(pruneNearCompaction);
 
 		const compactionSettings = this.#compactionSettings;
 		if (
@@ -3870,7 +3944,9 @@ export class SessionMaintenance {
 		// Case 4: Threshold - turn succeeded but context is getting large
 		// Skip if this was an error (non-overflow errors don't have usage data)
 		if (assistantMessage.stopReason === "error") return COMPACTION_CHECK_NONE;
-		const pruneResult = this.#usesExperimentalContextManagement() ? undefined : await this.#pruneToolOutputs();
+		const pruneResult = this.#usesExperimentalContextManagement()
+			? undefined
+			: await this.#pruneToolOutputs(pruneNearCompaction);
 		const maintenanceTokensFreed = (supersedeResult?.tokensSaved ?? 0) + (pruneResult?.tokensSaved ?? 0);
 		// `errorIsFromBeforeCompaction` (computed above) is the general
 		// "this assistant message predates the latest compaction" predicate here,

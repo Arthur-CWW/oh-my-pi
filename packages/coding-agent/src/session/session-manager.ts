@@ -4165,6 +4165,15 @@ export class SessionManager {
 		return this.#loadedMalformedRecords;
 	}
 
+	/**
+	 * Byte length of the persisted session body as last written or loaded by this
+	 * manager, or `undefined` when unknown (not persisted yet, relocated, or a
+	 * foreign writer invalidated it). Cheap: no filesystem access.
+	 */
+	get persistedTranscriptBytes(): number | undefined {
+		return this.#expectedDiskSize ?? undefined;
+	}
+
 	/** Invalidate older generated renames before starting a new request. */
 	reserveTitleRevision(): number {
 		this.#assertLifecycleMutationAllowed();
