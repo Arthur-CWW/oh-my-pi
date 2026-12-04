@@ -1117,10 +1117,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	 * omp process, since an env overlay cannot unset.
 	 */
 	#sessionEnv(toolCallId: string): Record<string, string> {
+		const model = this.session.getActiveModel?.();
 		return {
 			PI_SESSION_ID: this.session.sessionManager?.getSessionId?.() ?? this.session.getSessionId?.() ?? "",
 			PI_SESSION_FILE: this.session.getSessionFile() ?? "",
 			PI_TOOL_CALL_ID: toolCallId,
+			// Local patch: the live model, for caller policy that must not read the journal
+			// (omp-session distress mode). Empty when unknown, masking an inherited value.
+			OMP_MODEL: model ? `${model.provider}/${model.id}` : "",
 		};
 	}
 
