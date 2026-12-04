@@ -607,6 +607,19 @@ Use `--no-extensions` to skip ambient extension discovery; or use `--trusted-ext
 
 ## Development
 
+### Fork development loop
+
+1. Run `omp-dev --prepare` once in a fresh checkout, and after changing `bun.lock`.
+2. Edit the real TypeScript in `~/oh-my-pi`, not patch files in infra.
+3. Run `omp-dev` from the project you want to test; use `OMP_DEV_SRC` for another checkout.
+4. Restart the dev CLI after a core edit. No Nix build or profile switch is needed.
+5. Restart `omp-dev` after changing extension code; `/reload-plugins` does not re-import loaded TypeScript modules.
+6. Reuse the release addon for unchanged Rust; for Rust edits, remove its symlink and run `bun run build:native`.
+7. Canary in a disposable Tern session/journal; do not resume or replace a live production session.
+8. Once the canary passes, publish the reviewed fork revision through `land`.
+9. Update infra's OMP fork revision and source hash, then build and smoke the pinned release once.
+10. Promote that exact artifact through the normal deployment window; keep the prior generation for rollback.
+
 ### Getting started from source
 
 Fresh clones need both workspace dependencies and the local Rust/N-API addon before the source CLI can start.
