@@ -125,7 +125,8 @@ const DEFAULT_SCHEDULER: RenderScheduler = {
 /** Frames kept for the debug `tsp` op. */
 const RECENT_FRAMES = 64;
 /** An unanswered frame older than this no longer holds rendering back. */
-const STALLED_ACK_MS = 5000;
+const STALLED_ACK_MS = 250;
+const MAX_STALL_PROBE_MS = 2000;
 /** Role of the session's surfaces; a screen page may name its own. */
 const SESSION_ROLE = "omp.session";
 /** A `blobs` query unanswered this long counts its ids as missing: they go inline. */
@@ -271,18 +272,23 @@ class Surface {
 	readonly mode: "inline" | "screen";
 	/** The `o` role: `omp.session`, or a screen page's own (`NativeScreen.role`). */
 	readonly role: string;
-	readonly reconciler: Reconciler;
+	reconciler: Reconciler;
 	readonly doc: TspDocument | null;
+	replaceMain = false;
 	seq = 0;
 	acked = 0;
-	/** Send times of unacknowledged frames, oldest first. */
-	unacked: number[] = [];
+	/** Time credits were first exhausted, or undefined while credits are available. */
+	blockedSince: number | undefined;
+	/** Earliest next coalesced probe; backed off while acknowledgements do not advance. */
+	nextProbeAt: number | undefined;
+	probeDelay = STALLED_ACK_MS;
 	/** Send time of the oldest frame left unanswered when the current stall began; cleared by the next ack. */
 	stalledSince: number | undefined;
 	/** Credit resets since {@link stalledSince}. */
 	stallResets = 0;
 	focus: string | null = null;
 	dirty = false;
+	stallTimer: RenderTimer | undefined;
 
 	constructor(id: string, mode: "inline" | "screen", role: string, mirror: boolean) {
 		this.id = id;
@@ -350,8 +356,6 @@ export class NativeBackend {
 	#recordPath: string | undefined;
 	#stats: boolean;
 	#scheduler: RenderScheduler;
-	/** Wakes a render when the oldest unacked frame of a credit-blocked surface turns stalled. */
-	#stallTimer: RenderTimer | undefined;
 	/** Timestamp of the last self-healing surface resync, for rate limiting. */
 	#lastResyncAt: number | undefined;
 	/** Consecutive resyncs since the last healthy terminal ack. */
@@ -467,7 +471,7 @@ export class NativeBackend {
 		this.#unbindMotion?.();
 		this.#unbindMotion = undefined;
 		this.#useNerdSymbols(false);
-		this.#clearStallTimer();
+		this.#clearStallTimer(this.#inline);
 		this.#clearResyncTimer();
 		// Replies no longer reach the backend: forget the queries outright.
 		this.#resetBlobs();
@@ -489,8 +493,13 @@ export class NativeBackend {
 		this.#resetBlobs();
 		this.#watchMotion();
 		const surface = this.#inline;
-		surface.reconciler.detachLive();
-		surface.unacked = [];
+		// Retained descendants may have been evicted while the editor owned the terminal.
+		// Replace the retained main root rather than diffing against stale client IDs.
+		surface.reconciler = new Reconciler(surface.id);
+		surface.replaceMain = true;
+		surface.blockedSince = undefined;
+		surface.nextProbeAt = undefined;
+		surface.probeDelay = STALLED_ACK_MS;
 		surface.acked = surface.seq;
 		surface.stalledSince = undefined;
 		surface.stallResets = 0;
@@ -607,6 +616,10 @@ export class NativeBackend {
 		}
 		surface.dirty = false;
 		const ops = surface.reconciler.reconcile({ main, dock, layer }, this.#cx, keepMain);
+		if (surface.replaceMain) {
+			ops.unshift(["del", "main"]);
+			surface.replaceMain = false;
+		}
 		if (described) this.#inlineSurface = described;
 		const focused = this.#host.focused();
 		const focus = focused ? surface.reconciler.focusTarget(focused) : null;
@@ -666,6 +679,7 @@ export class NativeBackend {
 	}
 
 	#close(surface: Surface, keep: boolean): void {
+		this.#clearStallTimer(surface);
 		if (this.#pendingResync?.sf === surface.id) this.#clearResyncTimer();
 		this.#write("x", { id: surface.id, keep });
 	}
@@ -677,7 +691,7 @@ export class NativeBackend {
 	}
 
 	#resyncSurface(surface: Surface, msg: string): void {
-		this.#clearStallTimer();
+		this.#clearStallTimer(surface);
 		this.#clearResyncTimer();
 		this.#close(surface, false);
 		let replacement: Surface;
@@ -702,45 +716,43 @@ export class NativeBackend {
 	}
 
 	#hasCredit(surface: Surface): boolean {
-		if (surface.unacked.length < this.#credits) return true;
-		const oldest = surface.unacked[0]!;
-		if (this.#scheduler.now() - oldest < STALLED_ACK_MS) return false;
-		// One warning per stall: a terminal that never acks would otherwise log one every `STALLED_ACK_MS`.
+		if (surface.seq - surface.acked < this.#credits) return true;
+		const now = this.#scheduler.now();
+		surface.blockedSince ??= now;
+		surface.nextProbeAt ??= surface.blockedSince + surface.probeDelay;
+		if (now < surface.nextProbeAt) return false;
 		if (surface.stalledSince === undefined) {
-			surface.stalledSince = oldest;
-			logger.warn("TSP: terminal stopped acknowledging frames; resuming without credits", {
-				sf: surface.id,
-				s: surface.seq,
-				acked: surface.acked,
+			surface.stalledSince = surface.blockedSince;
+			logger.warn("TSP: terminal stopped acknowledging frames; probing without credits", {
+				sf: surface.id, s: surface.seq, acked: surface.acked,
 			});
 		}
 		surface.stallResets++;
-		surface.unacked = [];
-		surface.acked = surface.seq;
+		surface.probeDelay = Math.min(surface.probeDelay * 2, MAX_STALL_PROBE_MS);
+		surface.nextProbeAt = now + surface.probeDelay;
 		return true;
 	}
 
 	/** Render again once `surface`'s oldest unacked frame counts as stalled, in case no ack ever arrives. */
 	#armStallTimer(surface: Surface): void {
-		if (this.#stallTimer) return;
-		const delay = surface.unacked[0]! + STALLED_ACK_MS - this.#scheduler.now();
-		this.#stallTimer = this.#scheduler.scheduleRender(
+		if (surface.stallTimer) return;
+		const delay = surface.nextProbeAt! - this.#scheduler.now();
+		surface.stallTimer = this.#scheduler.scheduleRender(
 			() => {
-				this.#stallTimer = undefined;
+				surface.stallTimer = undefined;
 				this.#host.requestRender();
 			},
 			Math.max(0, delay),
 		);
 	}
 
-	#clearStallTimer(): void {
-		this.#stallTimer?.cancel();
-		this.#stallTimer = undefined;
+	#clearStallTimer(surface: Surface): void {
+		surface.stallTimer?.cancel();
+		surface.stallTimer = undefined;
 	}
 
 	#sendFrame(surface: Surface, ops: readonly TspOp[]): void {
 		surface.seq++;
-		surface.unacked.push(this.#scheduler.now());
 		const frame: TspFrame = { sf: surface.id, s: surface.seq, ops };
 		if (surface.doc) {
 			const errors = surface.doc.applyFrame(frame);
@@ -896,9 +908,12 @@ export class NativeBackend {
 			case "ack": {
 				const surface = this.#surfaceFor(event.sf);
 				if (!surface || event.s <= surface.acked) return;
-				const newly = Math.min(event.s, surface.seq) - surface.acked;
-				surface.acked = Math.min(event.s, surface.seq);
-				surface.unacked.splice(0, newly);
+				const acked = Math.min(event.s, surface.seq);
+				if (acked <= surface.acked) return;
+				surface.acked = acked;
+				surface.blockedSince = undefined;
+				surface.nextProbeAt = undefined;
+				surface.probeDelay = STALLED_ACK_MS;
 				if (surface.stalledSince !== undefined) {
 					logger.debug("TSP: terminal acknowledging frames again", {
 						sf: surface.id,
@@ -908,7 +923,7 @@ export class NativeBackend {
 					surface.stalledSince = undefined;
 					surface.stallResets = 0;
 				}
-				this.#clearStallTimer();
+				this.#clearStallTimer(surface);
 				this.#consecutiveResyncs = 0;
 				if (this.#pendingResync?.sf === surface.id) this.#clearResyncTimer();
 				if (surface.dirty) this.#host.requestRender();

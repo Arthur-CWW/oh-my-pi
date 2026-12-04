@@ -327,7 +327,8 @@ export class TspTestTerminal implements Terminal {
 				const frame = JSON.parse(body) as TspFrame;
 				this.frames.push(frame);
 				const doc = this.docs.get(frame.sf);
-				if (!doc) throw new Error(`frame for unopened surface ${frame.sf}`);
+				// An optimistic frame can follow adopt before its queued gone reply arrives.
+				if (!doc) return;
 				this.errors.push(...doc.applyFrame(frame));
 				if (this.#options.autoAck !== false) this.send(tspEvent({ ev: "ack", sf: frame.sf, s: frame.s }));
 				return;

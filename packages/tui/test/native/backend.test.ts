@@ -69,7 +69,7 @@ describe("native backend", () => {
 		await h.render();
 		const sent = h.frames.length;
 
-		h.stall(4999);
+		h.stall(249);
 		expect(h.frames.length).toBe(sent);
 		h.stall(1);
 		expect(h.frames.length).toBe(sent + 1);
@@ -93,7 +93,7 @@ describe("native backend", () => {
 					stream.current = md(text, { stream: true });
 					await h.render();
 				}
-				h.stall(5000);
+				h.stall(250 * 2 ** stall);
 			}
 			h.terminal.ackAll();
 			h.flush();
@@ -102,7 +102,46 @@ describe("native backend", () => {
 		}
 		expect(logged.map(event => event.level)).toEqual(["warn", "debug"]);
 		expect(logged[0]?.message).toContain("stopped acknowledging");
-		expect(logged[1]?.context).toMatchObject({ stalledMs: 20_000, resets: 4 });
+		expect(logged[1]?.context).toMatchObject({ stalledMs: 3750, resets: 4 });
+	});
+
+	it("coalesces changes to one probe per backoff interval without acknowledging frames", async () => {
+		const stream = new Probe(md("start"));
+		harness = await TspHarness.start(tui => tui.addChild(stream), { credits: 2, autoAck: false });
+		const h = harness;
+		for (const [round, delay] of [250, 500, 1000, 2000, 2000].entries()) {
+			for (let i = 0; i < 20; i++) {
+				stream.current = md(`${round}-${i}`);
+				await h.render();
+			}
+			const sent = h.frames.length;
+			h.stall(delay - 1);
+			expect(h.frames.length).toBe(sent);
+			h.stall(1);
+			expect(h.frames.length).toBe(sent + 1);
+			expect(h.byId(nativeComponentId(stream))?.p).toEqual({ text: `${round}-19` });
+		}
+	});
+
+	it("keeps a screen stall timer when a late inline acknowledgement arrives", async () => {
+		const inline = new Probe(md("inline"));
+		const screen = new Probe(md("one"));
+		harness = await TspHarness.start(tui => tui.addChild(inline), { credits: 2, autoAck: false });
+		const h = harness;
+		const inlineId = h.terminal.surface!;
+		h.tui.showOverlay(screen, { fullscreen: true });
+		await h.render();
+		const screenId = h.terminal.surface!;
+		screen.current = md("two");
+		await h.render();
+		screen.current = md("three");
+		await h.render();
+		const sent = h.frames.length;
+		h.event({ ev: "ack", sf: inlineId, s: 1 });
+		h.stall(250);
+		expect(h.frames.length).toBe(sent + 1);
+		expect(h.frames.at(-1)?.sf).toBe(screenId);
+		expect(h.byId(nativeComponentId(screen))?.p).toEqual({ text: "three" });
 	});
 
 	it("routes pointer events to the component that described the node, with its keypath and item key", async () => {
@@ -231,6 +270,21 @@ describe("native backend", () => {
 		expect(h.region("dock")).toBeDefined();
 	});
 
+	it("opens a fresh surface when optimistic adoption reports gone", async () => {
+		const block = new Probe(md("kept"));
+		harness = await TspHarness.start(tui => tui.addChild(block));
+		const h = harness;
+		const original = h.terminal.surface!;
+		h.tui.stop();
+		h.flush();
+		h.terminal.docs.delete(original);
+		h.tui.start();
+		h.flush();
+		expect(h.terminal.surface).not.toBe(original);
+		expect(h.byId(nativeComponentId(block))?.p).toEqual({ text: "kept" });
+		expect(h.errors).toEqual([]);
+	});
+
 	it("keeps settled and live main nodes editable after adopting a closed surface", async () => {
 		const block = new Probe(card({ status: "running", collapsed: true }, [md("before")]));
 		const inner = new Container();
@@ -265,6 +319,8 @@ describe("native backend", () => {
 		expect(document.has("layer")).toBe(false);
 		expect(document.focus).toBeNull();
 
+		// The retained tree can lose descendants while the external editor runs.
+		expect(document.applyFrame({ sf: surface, s: 999, ops: [["del", id], ["del", liveId]] })).toEqual([]);
 		live.current = md("live after");
 		const sent = h.frames.length;
 		h.tui.start();
@@ -272,7 +328,8 @@ describe("native backend", () => {
 		expect(h.terminal.surface).toBe(surface);
 		expect(h.terminal.docs.get(surface)).toBe(document);
 		expect(h.byId(liveId)?.p).toEqual({ text: "live after" });
-		expect(opsOf(h, sent).some(op => op[0] === "add" && op[1] === "main")).toBe(false);
+		expect(opsOf(h, sent).some(op => op[0] === "del" && op[1] === "main")).toBe(true);
+		expect(opsOf(h, sent).some(op => op[0] === "add" && op[1] === "main")).toBe(true);
 		expect(document.focus).toBe(nativeComponentId(editor));
 
 		// Unchanged history may emit no ops on resume. Mutate an old settled
