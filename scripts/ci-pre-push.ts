@@ -48,7 +48,8 @@ if (all || changed.some(file => /^(?:packages\/(?:coding-agent|natives)\/|crates
 	const scratch = await mkdtemp(path.join(tmpdir(), "omp-pre-push-"));
 	try {
 		const env = { HOME: scratch, TMPDIR: scratch, PATH: process.env.PATH ?? "", PI_SKIP_VERSION_CHECK: "1" };
-		await run([process.execPath, "test", "packages/coding-agent/test/sdk-extension-restart.test.ts", "packages/coding-agent/test/reload-plugins-mcp.test.ts"], { env });
+		const tests = ["sdk-extension-restart", "reload-plugins-mcp", "provider-model-overrides", "extension-durable-compaction"];
+		await run([process.execPath, "test", ...tests.map(name => `packages/coding-agent/test/${name}.test.ts`)], { env });
 	} finally {
 		await rm(scratch, { recursive: true, force: true });
 	}
