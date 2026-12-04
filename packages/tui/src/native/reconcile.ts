@@ -53,6 +53,21 @@ export interface NativeTarget {
 	readonly keypath: string;
 }
 
+/**
+ * Thrown by {@link Reconciler.reconcile} when the `main` walk would mount more
+ * new components than its budget in one frame (a transcript replay, a session
+ * switch). Describing and sending thousands of blocks synchronously blocks the
+ * UI for seconds and emits one huge frame; the caller discards this
+ * reconciler, whose frame was left half-built, and rebuilds the surface
+ * through paced {@link Reconciler.recover}.
+ */
+export class NativeRebuildRequired extends Error {
+	constructor(surface: string) {
+		super(`TSP surface ${surface}: main mounts too many components for one frame`);
+		this.name = "NativeRebuildRequired";
+	}
+}
+
 const kNativeId = Symbol("native.id");
 
 interface IdTagged {
@@ -269,6 +284,8 @@ export class Reconciler {
 	/** Hoisted overlays and `rows` fallbacks the last walk of `main` produced, replayed by a frame that keeps it. */
 	#mainWalk: { readonly portals: readonly NodeEntry[]; readonly rows: number } = { portals: [], rows: 0 };
 	#rows = 0;
+	/** Components the `main` walk of this frame may still mount (see {@link NativeRebuildRequired}). */
+	#mountBudget = Infinity;
 	#gone = new Set<string>();
 	/** Live-only regions to re-add after the surface was closed and adopted. */
 	#readd: readonly RegionId[] = [];
@@ -293,11 +310,12 @@ export class Reconciler {
 	 * (see {@link mountedUnder}), so `main` stays as last reconciled without a
 	 * walk; `regions.main` is ignored.
 	 */
-	reconcile(regions: NativeRegions, cx: DescribeContext, keepMain = false): TspOp[] {
+	reconcile(regions: NativeRegions, cx: DescribeContext, keepMain = false, mainMountBudget = Infinity): TspOp[] {
 		pushLoopPhase("ui.native-reconcile");
 		try {
-			return this.#reconcileRegions(regions, cx, keepMain);
+			return this.#reconcileRegions(regions, cx, keepMain, mainMountBudget);
 		} finally {
+			this.#mountBudget = Infinity;
 			popLoopPhase();
 		}
 	}
@@ -447,7 +465,7 @@ export class Reconciler {
 		if (state) this.#saveSettled(state, node, entries, props);
 	}
 
-	#reconcileRegions(regions: NativeRegions, cx: DescribeContext, keepMain: boolean): TspOp[] {
+	#reconcileRegions(regions: NativeRegions, cx: DescribeContext, keepMain: boolean, mainMountBudget: number): TspOp[] {
 		this.#cx = cx;
 		this.#descriptionEpoch = this.#descriptionContext.update(cx, getThemeEpoch());
 		this.#frame++;
@@ -485,7 +503,9 @@ export class Reconciler {
 			const entries = sameSlots(input, prev[region])
 				? prev[region]
 				: this.#entries(input, "", walk.owner, hoist, walk);
+			if (region === "main") this.#mountBudget = mainMountBudget;
 			this.#diffChildren(region, prev[region], entries, null, walk);
+			this.#mountBudget = Infinity;
 			next[region] = entries;
 			if (region === "main") {
 				this.#mainWalk = { portals: this.#framePortals.slice(portalsBefore), rows: this.#rows - rowsBefore };
@@ -1239,6 +1259,7 @@ export class Reconciler {
 	}
 
 	#materializeComponent(state: CompState, settledAbove: boolean): TspNode {
+		if (--this.#mountBudget < 0) throw new NativeRebuildRequired(this.surface);
 		state.frame = this.#frame;
 		const node = this.#resolve(state);
 		const settled = settledAbove || state.settled || isNativeSettled(state.comp);

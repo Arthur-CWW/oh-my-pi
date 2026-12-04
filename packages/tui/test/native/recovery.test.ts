@@ -304,4 +304,80 @@ describe("paced native surface recovery", () => {
 		expectBounded(h.frames.filter(frame => !oversized.includes(frame)));
 		expect(h.errors).toEqual([]);
 	});
+
+	/** Many small settled blocks, as a replayed session transcript mounts them. */
+	function replayed(count: number): Probe[] {
+		return Array.from({ length: count }, (_, i) => {
+			const block = new Probe(card({}, [md(`message ${i} ${"word ".repeat(40)}`)]));
+			settleNative(block);
+			return block;
+		});
+	}
+
+	it("rebuilds a warm surface through paced recovery when a replay mounts thousands of blocks", async () => {
+		const editor = new Probe(node("editor", { text: "", cursor: 0 }));
+		const intro = new Probe(md("before replay"));
+		harness = await TspHarness.start(
+			tui => {
+				tui.addChild(intro);
+				tui.addChild(editor);
+				tui.setFocus(editor);
+			},
+			{ autoAck: false, credits: 1 },
+		);
+		const h = harness;
+		finish(h);
+		const original = h.terminal.surface!;
+		const start = h.frames.length;
+		const blocks = replayed(3_600);
+		h.tui.clear();
+		for (const block of blocks) h.tui.addChild(block);
+		h.tui.addChild(editor);
+		await h.render();
+		// One bounded frame on a fresh surface, not a synchronous 3,600-block add.
+		expect(h.terminal.surface).not.toBe(original);
+		expect(h.frames.length - start).toBe(1);
+		expect(h.byId(nativeComponentId(blocks[0]!))).toBeUndefined();
+		finish(h);
+		const doc = h.terminal.docs.get(h.terminal.surface!)!;
+		expect(doc.get("main")?.c?.map(child => child.id)).toEqual([...blocks, editor].map(nativeComponentId));
+		expect(doc.focus).toBe(nativeComponentId(editor));
+		expect(doc.settled.has(nativeComponentId(blocks[0]!))).toBe(true);
+		expectBounded(h.frames.slice(start));
+		expect(h.errors).toEqual([]);
+	});
+
+	it("rebuilds when the blocks mount nested under one transcript component", async () => {
+		const group = new Container();
+		harness = await TspHarness.start(tui => tui.addChild(group), { autoAck: false, credits: 1 });
+		const h = harness;
+		finish(h);
+		const original = h.terminal.surface!;
+		const blocks = replayed(500);
+		for (const block of blocks) group.addChild(block);
+		await h.render();
+		expect(h.terminal.surface).not.toBe(original);
+		finish(h);
+		expect(h.byId(nativeComponentId(group))?.c?.map(child => child.id)).toEqual(blocks.map(nativeComponentId));
+		expect(h.errors).toEqual([]);
+	});
+
+	it("keeps streaming additions as ordinary diffs on the same surface", async () => {
+		const editor = new Probe(node("editor", { text: "", cursor: 0 }));
+		const history = replayed(400);
+		harness = await TspHarness.start(tui => {
+			for (const block of history) tui.addChild(block);
+			tui.addChild(editor);
+		});
+		const h = harness;
+		const original = h.terminal.surface!;
+		const added = replayed(8);
+		h.tui.removeChild(editor);
+		for (const block of added) h.tui.addChild(block);
+		h.tui.addChild(editor);
+		await h.render();
+		expect(h.terminal.surface).toBe(original);
+		expect(h.byId("main")?.c?.map(child => child.id)).toEqual([...history, ...added, editor].map(nativeComponentId));
+		expect(h.errors).toEqual([]);
+	});
 });

@@ -52,7 +52,7 @@ import { estimateRows } from "./measure";
 import type { DescribeContext, NativeChild, NativeNode, NativeSurface, NativeUiEvent } from "./node";
 import { NARROW_SHEET_COLS } from "./overlay";
 import { resetQuietMotion } from "./quiet";
-import { nativeComponentId, Reconciler } from "./reconcile";
+import { NativeRebuildRequired, nativeComponentId, Reconciler } from "./reconcile";
 import { RecoveryFrames } from "./recovery";
 import { setNativeButtons, setNativePacing, setNativeRendering } from "./state";
 
@@ -130,6 +130,12 @@ const RECENT_FRAMES = 64;
 /** An unanswered frame older than this no longer holds rendering back. */
 const STALLED_ACK_MS = 250;
 const MAX_STALL_PROBE_MS = 2000;
+/**
+ * New components one warm frame may mount in `main`. Streaming adds a few
+ * blocks per frame; a replayed transcript adds thousands, which go through
+ * paced recovery on a fresh surface instead (see `NativeRebuildRequired`).
+ */
+const MAIN_MOUNT_BUDGET = 32;
 /** Role of the session's surfaces; a screen page may name its own. */
 const SESSION_ROLE = "omp.session";
 /** A `blobs` query unanswered this long counts its ids as missing: they go inline. */
@@ -662,23 +668,7 @@ export class NativeBackend {
 		this.#pruneOverlayNodes(overlays);
 		if (!(surface.recovery && surface.mode === "inline") && !this.#canRender(surface)) return;
 		if (surface.cold) {
-			surface.cold = false;
-			if (described) this.#inlineSurface = described;
-			// Some hosts expose mutable region arrays; the recovery cursor owns its slots.
-			const regions = { main: main.slice(), dock: dock.slice(), layer };
-			surface.recovery = new RecoveryFrames(
-				surface.reconciler.recover(
-					regions,
-					this.#cx,
-					surface.replaceMain,
-					ready => {
-						surface.recoveryChromeReady = ready;
-					},
-					() => this.#focusOp(surface),
-				),
-			);
-			surface.replaceMain = false;
-			this.#advanceRecovery(surface, overlays);
+			this.#startRecovery(surface, main, dock, layer, described, overlays);
 			return;
 		}
 		if (surface.recovery && surface.mode === "screen") {
@@ -687,7 +677,26 @@ export class NativeBackend {
 			return;
 		}
 		surface.recoveryDockDirty = undefined;
-		const ops = surface.reconciler.reconcile({ main, dock, layer }, this.#cx, keepMain);
+		let ops: TspOp[];
+		try {
+			ops = surface.reconciler.reconcile(
+				{ main, dock, layer },
+				this.#cx,
+				keepMain,
+				surface.recovery ? Infinity : MAIN_MOUNT_BUDGET,
+			);
+		} catch (error) {
+			if (!(error instanceof NativeRebuildRequired)) throw error;
+			// The aborted frame sent nothing; its reconciler is discarded with the surface.
+			const replacement = this.#replaceSurface(surface);
+			logger.debug("TSP: rebuilding surface through paced recovery", {
+				oldSf: surface.id,
+				newSf: replacement.id,
+				main: main.length,
+			});
+			this.#startRecovery(replacement, main, dock, layer, described, overlays);
+			return;
+		}
 		if (described) this.#inlineSurface = described;
 		const focus = this.#focusOp(surface);
 		if (focus) ops.push(focus);
@@ -706,6 +715,49 @@ export class NativeBackend {
 		if (ops.length === 0) return;
 		this.#uploadBlobs(ops);
 		this.#sendFrame(surface, ops);
+	}
+
+	/** Build `surface`'s document from scratch in paced, credit-gated recovery frames. */
+	#startRecovery(
+		surface: Surface,
+		main: readonly NativeChild[],
+		dock: readonly NativeChild[],
+		layer: NativeChild[],
+		described: NativeSurface | null,
+		overlays: readonly NativeOverlay[],
+	): void {
+		surface.cold = false;
+		if (described) this.#inlineSurface = described;
+		// Some hosts expose mutable region arrays; the recovery cursor owns its slots.
+		const regions = { main: main.slice(), dock: dock.slice(), layer };
+		surface.recovery = new RecoveryFrames(
+			surface.reconciler.recover(
+				regions,
+				this.#cx,
+				surface.replaceMain,
+				ready => {
+					surface.recoveryChromeReady = ready;
+				},
+				() => this.#focusOp(surface),
+			),
+		);
+		surface.replaceMain = false;
+		this.#advanceRecovery(surface, overlays);
+	}
+
+	/** Close `surface` and open a cold one of the same mode and role in its place. */
+	#replaceSurface(surface: Surface): Surface {
+		this.#close(surface, false);
+		const replacement = this.#newSurface(surface.mode, surface.role);
+		if (surface === this.#inline) {
+			this.#resetBlobs();
+			this.#inline = replacement;
+			this.#inlineSurface = null;
+		} else {
+			this.#screen = replacement;
+		}
+		this.#open(replacement);
+		return replacement;
 	}
 
 	#canRender(surface: Surface): boolean {
@@ -852,7 +904,9 @@ export class NativeBackend {
 		if (surface.stalledSince === undefined) {
 			surface.stalledSince = surface.blockedSince;
 			logger.warn("TSP: terminal stopped acknowledging frames; probing without credits", {
-				sf: surface.id, s: surface.seq, acked: surface.acked,
+				sf: surface.id,
+				s: surface.seq,
+				acked: surface.acked,
 			});
 		}
 		surface.stallResets++;
@@ -1102,7 +1156,7 @@ export class NativeBackend {
 				}
 				if (!this.#live) return;
 				// The undecodable frame has no `sf`; target the surface currently receiving frames.
-				const surface = event.sf === undefined ? this.#screen ?? this.#inline : this.#surfaceFor(event.sf);
+				const surface = event.sf === undefined ? (this.#screen ?? this.#inline) : this.#surfaceFor(event.sf);
 				// A single rejected frame can report thousands of operations after its surface is retired.
 				if (!surface || this.#pendingResync?.sf === surface.id) return;
 				if (this.#consecutiveResyncs >= MAX_CONSECUTIVE_RESYNCS) {
@@ -1110,7 +1164,7 @@ export class NativeBackend {
 						this.#reportedResyncCap = true;
 						logger.warn("TSP: surface resync cap reached; waiting for terminal ack", {
 							sf: surface.id,
-						consecutiveResyncs: this.#consecutiveResyncs,
+							consecutiveResyncs: this.#consecutiveResyncs,
 							msg: event.msg,
 						});
 					}
