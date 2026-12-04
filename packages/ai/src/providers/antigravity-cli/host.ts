@@ -28,6 +28,7 @@ import type {
 } from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
+import { acquireAgyAccountPermit } from "./account-queue";
 import agentDefinition from "./agent.md" with { type: "text" };
 import skillsAgentDefinition from "./skills-agent.md" with { type: "text" };
 import { resolveAgyBinary } from "./binary";
@@ -67,6 +68,7 @@ const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
 
 /** Per-step request settings. */
 export interface AgyStepOptions {
+	accountKey?: string;
 	cwd?: string;
 	reasoning?: string;
 	signal?: AbortSignal;
@@ -223,6 +225,20 @@ export class AgyHost implements ProviderSessionState {
 
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
 	async step(model: Model, context: Context, options: AgyStepOptions, writer: StepWriter): Promise<void> {
+		const permit = options.accountKey ? await acquireAgyAccountPermit(options.accountKey, options.signal) : undefined;
+		if (!permit) return this.#stepWithPermit(model, context, options, writer);
+		try {
+			await this.#stepWithPermit(model, context, options, writer);
+		} catch (error) {
+			// The failed step closes its transport. Keep its permit until native exit settles.
+			if (!this.#process) await Promise.allSettled(this.#exits);
+			throw error;
+		} finally {
+			permit.release();
+		}
+	}
+
+	async #stepWithPermit(model: Model, context: Context, options: AgyStepOptions, writer: StepWriter): Promise<void> {
 		if (this.#step) throw new Error("Antigravity CLI is already running a request for this session");
 		const step: ActiveStep = {
 			writer,

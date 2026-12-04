@@ -85,6 +85,7 @@ async function runStep(
 	}
 	const stepOptions = {
 		cwd: nativeCwd,
+		accountKey: account,
 		reasoning: options.reasoning,
 		signal: options.signal,
 		credentialVersion: agyCredentialVersion(options.apiKey),
