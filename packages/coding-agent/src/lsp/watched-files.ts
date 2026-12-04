@@ -452,6 +452,11 @@ export class WatchedFilesForwarder {
 	 * appearing or vanishing can change where bases are watched.
 	 */
 	#layoutPaths = new Set<string>();
+	/** Nested repository roots discovered while walking, keyed by case-folded absolute path. */
+	readonly #repositoryRoots = new Set<string>();
+	#repositoryLayoutChanged = false;
+	readonly #changedRepositories = new Set<string>();
+	readonly #discoveries = new Set<Promise<void>>();
 	/** Batches go out one after another, so a later batch's disk state never precedes an earlier one's. */
 	#delivery: Promise<void> = Promise.resolve();
 	/** Paths the client reported itself, with their size and mtime then (undefined: absent). */
@@ -613,12 +618,28 @@ export class WatchedFilesForwarder {
 				.filter(([key]) => !this.#watches.has(key) && !this.#failed.has(key))
 				.map(([key, target]) => this.#open(key, target.dir, target.recursive)),
 		);
+		const changedRepositories = [...this.#changedRepositories];
+		this.#changedRepositories.clear();
+		const repositoryLayoutChanged = this.#repositoryLayoutChanged;
+		this.#repositoryLayoutChanged = false;
 		const layout = treeLayout(specs);
 		for (const [key] of wanted) {
 			const tree = this.#watches.get(key)?.tree;
-			if (!tree || tree.layout === layout) continue;
+			if (!tree || (tree.layout === layout && !repositoryLayoutChanged)) continue;
 			tree.layout = layout;
 			await tree.refresh();
+		}
+		if (repositoryLayoutChanged) {
+			// Native recursive watchers have no per-directory tree to rediscover boundaries.
+			await Promise.all([...wanted].filter(([key, target]) => target.recursive && !this.#watches.get(key)?.tree)
+				.map(([, target]) => this.#walk(target.dir, true, { files: false })));
+			for (const dir of changedRepositories) {
+				if (!this.#repositoryRoots.has(foldCase(path.resolve(dir)))) {
+					void this.#rescan(dir, true, 0).catch(error => {
+						logger.debug("LSP watched-files rescan failed", { dir, error: String(error) });
+					});
+				}
+			}
 		}
 		if (this.#closed) return;
 		// A base that appeared since the last pass was watched only through an
@@ -661,7 +682,7 @@ export class WatchedFilesForwarder {
 			if (process.platform === "win32") {
 				const opening = this.#openNative(dir, recursive, error => ended(opening.watch, error));
 				this.#watches.set(key, opening.watch);
-				return opening.armed;
+				return recursive ? opening.armed.then(() => this.#walk(dir, true, { files: false }).then(() => {})) : opening.armed;
 			}
 			if (recursive && process.platform === "linux") {
 				const opening = this.#openTree(dir, error => ended(opening.watch, error));
@@ -670,6 +691,7 @@ export class WatchedFilesForwarder {
 			}
 			const watch: Watch = this.#openFsWatch(dir, recursive, error => ended(watch, error));
 			this.#watches.set(key, watch);
+			if (recursive) return this.#walk(dir, true, { files: false }).then(() => {});
 		} catch (error) {
 			fail(error);
 		}
@@ -693,6 +715,8 @@ export class WatchedFilesForwarder {
 			let renamedFrom: string | undefined;
 			for (const { path: name, action, directory } of batch.changes) {
 				const target = path.join(dir, name);
+				if (path.basename(target) === ".git" || path.basename(target) === ".jj")
+					this.#repositoryMarkerChanged(path.dirname(target));
 				if (action === DirectoryChangeAction.Modified) {
 					this.#record(target, true, true);
 					continue;
@@ -806,6 +830,9 @@ export class WatchedFilesForwarder {
 						wanted.add(foldCase(dir));
 						watchOne(dir);
 					},
+					onReadError: dir => {
+						for (const [key] of watchers) if (relativeWithin(dir, key) !== undefined) wanted.add(key);
+					},
 					files: false,
 				});
 				for (const [key, watcher] of watchers) {
@@ -834,6 +861,8 @@ export class WatchedFilesForwarder {
 		if (filename === null) return this.#lost(watch, root, recursive);
 		watch.seenAt = Date.now();
 		const target = path.join(dir, filename.toString());
+		if (eventType === "rename" && (path.basename(target) === ".git" || path.basename(target) === ".jj"))
+			this.#repositoryMarkerChanged(path.dirname(target));
 		if (eventType === "change") return this.#record(target, true, true);
 		this.#layoutChanged(target);
 		// A watched directory existed; the disk says whether it still does.
@@ -913,18 +942,23 @@ export class WatchedFilesForwarder {
 	async #walk(
 		dir: string,
 		recursive: boolean,
-		options: { onDirectory?: (dir: string) => void; files?: boolean } = {},
+		options: { onDirectory?: (dir: string) => void; onReadError?: (dir: string) => void; files?: boolean } = {},
 	): Promise<string[]> {
-		const { onDirectory, files: collect = true } = options;
+		const { onDirectory, onReadError, files: collect = true } = options;
 		const files: string[] = [];
 		let level = [dir];
 		while (level.length > 0 && !this.#closed) {
 			if (onDirectory) for (const entry of level) onDirectory(entry);
 			const { results } = await mapWithConcurrencyLimit(level, WALK_CONCURRENCY, entry =>
-				fs.promises.readdir(entry, { withFileTypes: true }).catch(() => []),
+				fs.promises.readdir(entry, { withFileTypes: true }).catch(() => undefined),
 			);
 			const next: string[] = [];
 			for (const [index, entries] of results.entries()) {
+				if (!entries) onReadError?.(level[index]);
+				const current = foldCase(path.resolve(level[index]));
+				if (entries?.some(entry => (entry.name === ".git" && (entry.isFile() || entry.isDirectory())) ||
+					(entry.name === ".jj" && entry.isDirectory()))) this.#repositoryRoots.add(current);
+				else if (entries) this.#repositoryRoots.delete(current);
 				for (const entry of entries ?? []) {
 					const target = path.join(level[index], entry.name);
 					if (!entry.isDirectory()) {
@@ -937,6 +971,22 @@ export class WatchedFilesForwarder {
 		return files;
 	}
 
+	#repositoryMarkerChanged(dir: string): void {
+		this.#changedRepositories.add(dir);
+		this.#repositoryLayoutChanged = true;
+		void this.#sync();
+	}
+
+	/** Whether a nested repository boundary separates a spec base from a path. */
+	#insideNestedRepository(base: string, target: string): boolean {
+		const baseKey = foldCase(path.resolve(base));
+		for (let dir = foldCase(path.resolve(target)); dir !== baseKey; dir = path.dirname(dir)) {
+			if (this.#repositoryRoots.has(dir) && relativeWithin(baseKey, dir)) return true;
+			if (path.dirname(dir) === dir) break;
+		}
+		return false;
+	}
+
 	/** Whether some spec watches paths below `dir`. */
 	#wantsBeneath(dir: string): boolean {
 		for (const { base, deep } of this.#specs) {
@@ -945,7 +995,9 @@ export class WatchedFilesForwarder {
 				if (relativeWithin(dir, base) !== undefined) return true;
 				continue;
 			}
-			if (rel === "" || (deep && !excludedWithin(`${rel}/_`))) return true;
+			if (rel === "") return true;
+			if (deep && !excludedWithin(`${rel}/_`) &&
+				(!this.#insideNestedRepository(base, dir) || this.#repositoryRoots.has(foldCase(path.resolve(dir))))) return true;
 		}
 		return false;
 	}
@@ -956,17 +1008,23 @@ export class WatchedFilesForwarder {
 	 * per-directory watch reached it. Report what it holds (repeats of events
 	 * are dropped at delivery) and extend a per-directory tree to it.
 	 */
-	#directoryAppeared(dir: string, renamedFrom?: string): void {
-		if (!this.#wantsBeneath(dir) && !renamedFrom) return;
+	#directoryAppeared(dir: string, renamedFrom?: string): Promise<void> {
+		if (!this.#wantsBeneath(dir) && !renamedFrom) return Promise.resolve();
 		const tree = [...this.#watches.values()].find(watch => watch.tree?.covers(dir))?.tree;
-		void this.#rescan(dir, true, 0, { renamedFrom, onDirectory: tree?.watch }).catch(error => {
+		const discovery = this.#rescan(dir, true, 0, { renamedFrom, onDirectory: tree?.watch }).catch(error => {
 			logger.debug("LSP watched-files rescan failed", { dir, error: String(error) });
 		});
+		this.#discoveries.add(discovery);
+		void discovery.then(() => this.#discoveries.delete(discovery));
+		return discovery;
 	}
 
 	/** A directory went away: its files went with it, reported or not. */
 	#directoryVanished(dir: string): void {
 		for (const watch of this.#watches.values()) watch.tree?.remove(dir);
+		for (const root of this.#repositoryRoots) {
+			if (relativeWithin(dir, root) !== undefined) this.#repositoryRoots.delete(root);
+		}
 		this.#reported.deleteWithin(foldCase(path.resolve(dir)));
 	}
 
@@ -1017,7 +1075,7 @@ export class WatchedFilesForwarder {
 				if (directory && (rel === "" || relativeWithin(target, base) !== undefined)) kinds |= kind & WATCH_DELETE;
 				continue;
 			}
-			if (excludedWithin(rel)) continue;
+			if (excludedWithin(rel) || this.#insideNestedRepository(base, target)) continue;
 			if (glob.match(rel)) kinds |= kind;
 			else if (directory && deep) kinds |= kind & WATCH_DELETE;
 		}
@@ -1030,15 +1088,7 @@ export class WatchedFilesForwarder {
 		this.#flushTimer = undefined;
 		this.#flushDeadline = undefined;
 		if (this.#closed) return;
-		const batch: Array<[target: string, change: PendingChange, kinds: number]> = [];
-		for (const [target, change] of this.#pending) {
-			const kinds = this.#wantedKinds(target, change.directory);
-			// An `fs.watch` "rename" of an unknown entry may be a directory that
-			// appeared with files in it; delivery finds out.
-			if (kinds !== 0 || (change.after === undefined && !change.directory && this.#wantsBeneath(target))) {
-				batch.push([target, change, kinds]);
-			}
-		}
+		const batch = [...this.#pending];
 		this.#pending.clear();
 		if (batch.length === 0) return;
 		this.#delivery = this.#delivery
@@ -1048,7 +1098,7 @@ export class WatchedFilesForwarder {
 			});
 	}
 
-	async #deliver(batch: Array<[target: string, change: PendingChange, kinds: number]>): Promise<void> {
+	async #deliver(batch: Array<[target: string, change: PendingChange]>): Promise<void> {
 		// The disk answers what the events leave open: whether an `fs.watch`
 		// "rename" left the path present, whether a changed path is a
 		// directory, which "changes" whenever its entries do (they report
@@ -1063,13 +1113,22 @@ export class WatchedFilesForwarder {
 					: undefined,
 			),
 		);
+		// Resolve appeared directories before filtering: a moved-in repository may
+		// already contain files whose events arrived in the same batch.
+		for (const [index, [target, change]] of batch.entries()) {
+			if (change.after === undefined && change.before !== true && !change.directory && stats[index]?.isDirectory())
+				void this.#directoryAppeared(target);
+		}
+		while (this.#discoveries.size > 0) await Promise.all(this.#discoveries);
+		if (this.#syncRun) await this.#syncRun;
 		const now = Date.now();
 		if (now - this.#reportedPrunedAt > REPORTED_TTL_MS) {
 			this.#reportedPrunedAt = now;
 			for (const [key, entry] of this.#reported) if (now - entry.at > REPORTED_TTL_MS) this.#reported.delete(key);
 		}
 		const changes: FileEvent[] = [];
-		for (const [index, [target, change, kinds]] of batch.entries()) {
+		for (const [index, [target, change]] of batch.entries()) {
+			const kinds = this.#wantedKinds(target, change.directory);
 			const stat = stats[index];
 			const key = foldCase(path.resolve(target));
 			const reported = this.#reported.get(key);
@@ -1083,7 +1142,6 @@ export class WatchedFilesForwarder {
 				last?.type === FileChangeType.Created && !!stat && !stat.isDirectory() && stat.ctimeMs > last.at;
 			// A "rename" seen first: present now means it appeared, gone means it went.
 			const before = touchedSinceCreated || (change.before ?? !after);
-			if (after && !before && change.directory === undefined && stat?.isDirectory()) this.#directoryAppeared(target);
 			if (!after && change.directory) this.#directoryVanished(target);
 			if (kinds === 0) continue;
 			let type: FileChangeType;

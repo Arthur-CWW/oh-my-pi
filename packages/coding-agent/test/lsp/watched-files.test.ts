@@ -306,6 +306,85 @@ describe("WatchedFilesForwarder", () => {
 		expect(sent.filter(change => change.uri === fileToUri(skipped))).toEqual([]);
 	});
 
+	it("forwards root and explicit nested changes while skipping other repositories and packages", async () => {
+		const { root, sent, forwarder } = setup();
+		const nested = path.join(root, "nested");
+		const explicit = path.join(nested, "inside");
+		await fs.mkdir(path.join(nested, ".jj"), { recursive: true });
+		await fs.mkdir(explicit);
+		const rootFile = path.join(root, "root.ts");
+		const packageFile = path.join(root, "node_modules", "pkg", "index.ts");
+		await fs.mkdir(path.dirname(packageFile), { recursive: true });
+		await fs.writeFile(rootFile, "before");
+		await fs.writeFile(path.join(root, ".git"), "root marker");
+		await forwarder.register("root", { watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*.ts" } }] });
+		await forwarder.register("nested", { watchers: [{ globPattern: { baseUri: fileToUri(explicit), pattern: "**/*.ts" } }] });
+		await untilWatching(sent, path.join(root, "ready.ts"));
+		const skipped = path.join(nested, "skipped.ts");
+		const wanted = path.join(explicit, "wanted.ts");
+		await fs.writeFile(rootFile, "after");
+		await fs.writeFile(packageFile, "skip");
+		await fs.writeFile(skipped, "skip");
+		await fs.writeFile(wanted, "watch");
+		await waitForEvent(sent, { uri: fileToUri(wanted), type: FileChangeType.Created });
+		await waitForEvent(sent, { uri: fileToUri(rootFile), type: FileChangeType.Changed });
+		await Bun.sleep(QUIET_MS);
+		expect(sent.filter(change => change.uri === fileToUri(skipped))).toEqual([]);
+		expect(sent.filter(change => change.uri === fileToUri(packageFile))).toEqual([]);
+		await forwarder.unregister("nested");
+		const after = path.join(explicit, "after.ts");
+		await fs.writeFile(after, "skip");
+		await Bun.sleep(QUIET_MS);
+		expect(sent.filter(change => change.uri === fileToUri(after))).toEqual([]);
+	});
+
+	it.skipIf(process.platform !== "linux")("updates watches when a worktree marker appears and disappears", async () => {
+		const { root, sent, forwarder } = setup();
+		const nested = path.join(root, "nested");
+		const child = path.join(nested, "child");
+		await fs.mkdir(child, { recursive: true });
+		await forwarder.register("root", { watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*.ts" } }] });
+		await untilWatching(sent, path.join(root, "ready.ts"));
+		const before = inotifyWatches();
+		await fs.writeFile(path.join(nested, ".git"), "gitdir: elsewhere");
+		const deadline = Date.now() + EVENT_TIMEOUT_MS;
+		while (inotifyWatches() >= before) {
+			if (Date.now() > deadline) throw new Error("nested repository watch was not removed");
+			await Bun.sleep(20);
+		}
+		const skipped = path.join(child, "skipped.ts");
+		await fs.writeFile(skipped, "skip");
+		await Bun.sleep(QUIET_MS);
+		expect(sent.filter(change => change.uri === fileToUri(skipped))).toEqual([]);
+		await fs.rm(path.join(nested, ".git"));
+		await waitForEvent(sent, { uri: fileToUri(skipped), type: FileChangeType.Created });
+		const wanted = path.join(child, "wanted.ts");
+		await fs.writeFile(wanted, "watch");
+		await waitForEvent(sent, { uri: fileToUri(wanted), type: FileChangeType.Created });
+	});
+
+	it("skips a repository moved into a watched tree", async () => {
+		const { root, sent, forwarder } = setup();
+		const staging = TempDir.createSync("@omp-lsp-nested-repo-");
+		cleanups.push(() => staging.removeSync());
+		const source = path.join(staging.path(), "repo");
+		await fs.mkdir(path.join(source, ".git"), { recursive: true });
+		await fs.mkdir(path.join(source, "src"));
+		await fs.writeFile(path.join(source, "src", "existing.ts"), "skip");
+		await forwarder.register("root", { watchers: [{ globPattern: { baseUri: fileToUri(root), pattern: "**/*.ts" } }] });
+		await untilWatching(sent, path.join(root, "ready.ts"));
+		const dest = path.join(root, "repo");
+		// These events can share the same native watcher batch as the move.
+		fsSync.renameSync(source, dest);
+		fsSync.writeFileSync(path.join(dest, "src", "later.ts"), "skip");
+		const valid = path.join(root, "valid.ts");
+		fsSync.writeFileSync(valid, "watch");
+		await waitForEvent(sent, { uri: fileToUri(valid), type: FileChangeType.Created });
+		await Bun.sleep(QUIET_MS);
+		expect(sent.filter(change => change.uri === fileToUri(path.join(dest, "src", "existing.ts")) ||
+			change.uri === fileToUri(path.join(dest, "src", "later.ts")))).toEqual([]);
+	});
+
 	// A recursive `fs.watch` on Linux adds an inotify watch per directory; package trees must not use up the user's limit.
 	it.skipIf(process.platform !== "linux")("puts no inotify watches on package contents or object stores", async () => {
 		const { root, sent, forwarder } = setup();
