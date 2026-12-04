@@ -61,6 +61,7 @@ export interface Args {
 	externalThinking?: boolean;
 	continue?: boolean;
 	resume?: string | true;
+	requireLease?: boolean;
 	/**
 	 * `--restore`: resume the session {@link resume} names, then go on with what its last
 	 * process left unfinished (the turn it was in, the subagents it was running).
@@ -381,6 +382,8 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			result.fromCodex = true;
 		} else if (arg === "--no-session") {
 			result.noSession = true;
+		} else if (arg === "--require-lease") {
+			result.requireLease = true;
 		} else if (arg === "--preserve-prompt") {
 			result.preservePrompt = true;
 		} else if (arg === "--no-tools") {

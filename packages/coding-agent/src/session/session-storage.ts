@@ -1425,20 +1425,21 @@ export class FileSessionStorage implements SessionStorage {
 	 * The lease is an OS lock (named mutex on Windows, otherwise an OFD or
 	 * `flock` lock on a sidecar under ~/.omp/run/session-owners), so the kernel
 	 * drops a dead owner's claim.
-	 * Never throws: a lock that cannot be taken for another reason counts as
-	 * owned, so it never moves a session off its file.
+	 * Ordinary claims preserve legacy behavior when the lock cannot be probed.
+	 * A required lease needs a matching journal and an exclusive OS lock.
 	 */
-	claimSession(sessionId: string, sessionPath: string): (() => void) | null {
+	claimSession(sessionId: string, sessionPath: string, requireLease = false): (() => void) | null {
 		const onDisk = readSessionHeaderIdSync(sessionPath);
-		if (onDisk !== undefined && onDisk !== sessionId) return null;
+		if (onDisk !== sessionId && (requireLease || onDisk !== undefined)) return null;
 		let held = sessionLeases.get(sessionId);
+		if (requireLease && held) return null;
 		if (!held) {
 			let lease: FileLockHandle | null;
 			try {
 				lease = tryAcquireSessionLease(sessionId);
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
-				return () => {};
+				return requireLease ? null : () => {};
 			}
 			if (!lease) return null;
 			held = { lease, holders: 0 };

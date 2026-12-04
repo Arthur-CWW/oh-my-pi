@@ -360,6 +360,7 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
 	"--from-claude",
 	"--from-codex",
 	"--no-session",
+	"--require-lease",
 	"--preserve-prompt",
 	"--no-tools",
 	"--no-judge",
@@ -440,6 +441,7 @@ export function flagConsumesValue(flag: string, next: string | undefined): boole
  */
 const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--resume": true,
+	"--require-lease": true,
 	"-r": true,
 	"--restore": true,
 	"--session": true,

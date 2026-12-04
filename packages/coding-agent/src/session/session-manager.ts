@@ -1187,6 +1187,7 @@ export class SessionManager {
 	 * `null` outside an active relocation.
 	 */
 	#sessionFileRelocating: { source: string; dest: string; copying?: boolean } | null = null;
+	#requiredLeaseFile: string | undefined;
 	/** Atomic entry batch currently staged for a full-file commit. */
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
 
@@ -1655,7 +1656,10 @@ export class SessionManager {
 		// The storage also checks that the path still holds this session: if
 		// another session was moved onto it, the claim fails and the next write
 		// moves this session to a sibling instead of appending into that journal.
-		this.#sessionClaim = { sessionId, release: this.#storage.claimSession(sessionId, sessionFile) ?? undefined };
+		const release = sessionFile === this.#requiredLeaseFile && this.#storage instanceof FileSessionStorage
+			? this.#storage.claimSession(sessionId, sessionFile, true)
+			: this.#storage.claimSession(sessionId, sessionFile);
+		this.#sessionClaim = { sessionId, release: release ?? undefined };
 	}
 
 	/**
@@ -1811,6 +1815,7 @@ export class SessionManager {
 	#moveOffSessionFile(reason: SessionPersistenceNotice["reason"]): string {
 		this.#assertLifecycleMutationAllowed();
 		const from = this.#sessionFile as string;
+		if (from === this.#requiredLeaseFile) throw new Error(`Cannot continue writing the required journal ${from}: ${reason}`);
 		const previousSessionId = this.#sessionId;
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
@@ -5285,11 +5290,39 @@ export class SessionManager {
 		}
 	}
 
+	/** Open an existing journal while holding its native writer lease, before any writes. */
+	static async openWithRequiredLease(filePath: string, sessionDir?: string): Promise<SessionManager> {
+		const sessionFile = path.resolve(filePath);
+		const sessionId = await readSessionHeaderId(sessionFile);
+		if (!sessionId) throw new Error(`Cannot verify the journal identity: ${sessionFile}`);
+		const storage = new FileSessionStorage();
+		const release = storage.claimSession(sessionId, sessionFile, true);
+		if (!release) throw new Error(`Cannot acquire the writer lease for ${sessionFile}`);
+		try {
+			const manager = await SessionManager.#openSession(sessionFile, sessionDir, storage, {
+				throwIfMissing: true,
+				leasedSessionId: sessionId,
+			});
+			manager.#sessionClaim = { sessionId, release };
+			manager.#requiredLeaseFile = sessionFile;
+			return manager;
+		} catch (error) {
+			release();
+			throw error;
+		}
+	}
+
 	static async #openSession(
 		filePath: string,
 		sessionDir: string | undefined,
 		storage: SessionStorage,
-		options: { initialCwd?: string; parentSession?: string; suppressBreadcrumb?: boolean; throwIfMissing?: boolean } | undefined,
+		options: {
+			initialCwd?: string;
+			parentSession?: string;
+			suppressBreadcrumb?: boolean;
+			throwIfMissing?: boolean;
+			leasedSessionId?: string;
+		} | undefined,
 	): Promise<SessionManager> {
 		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
 		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
@@ -5317,6 +5350,9 @@ export class SessionManager {
 		const loaded = options?.throwIfMissing
 			? await loadSessionFile(filePath, storage, { throwIfMissing: true })
 			: probed;
+		if (options?.leasedSessionId !== undefined && (header?.id !== options.leasedSessionId || loaded.entries[0]?.id !== options.leasedSessionId)) {
+			throw new Error(`Journal identity changed while acquiring its writer lease: ${filePath}`);
+		}
 		await manager.#setSessionFile(filePath, loaded, {
 			throwIfMissing: options?.throwIfMissing,
 			newSession: { parentSession: options?.parentSession },

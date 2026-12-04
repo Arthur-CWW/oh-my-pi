@@ -17,6 +17,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { createSessionManager, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { isSessionLeaseHeld, tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 class ProcessExitSignal extends Error {
@@ -104,6 +105,37 @@ describe("--resume <path> — missing path (#13928)", () => {
 		// user believed was being read.
 		await expect(fsp.stat(missingPath)).rejects.toThrow();
 	}, 20_000);
+});
+
+describe("--require-lease --resume <path>", () => {
+	it("refuses a contended journal untouched and holds the lock at successful open", async () => {
+		using tempDir = TempDir.createSync("@omp-require-lease-");
+		const cwd = tempDir.path();
+		const id = Bun.randomUUIDv7();
+		const file = await makeSessionFile(cwd, id);
+		const original = await Bun.file(file).text();
+		const args = parseArgs(["--require-lease", "--resume", file]);
+		const settings = Settings.isolated();
+		const held = tryAcquireSessionLease(id);
+		if (!held) throw new Error("Could not acquire fixture lease");
+		try {
+			await expect(createSessionManager(args, cwd, settings)).rejects.toThrow("Cannot acquire the writer lease");
+			expect(await Bun.file(file).text()).toBe(original);
+			expect((await fsp.readdir(cwd)).filter(name => name.endsWith(".jsonl"))).toEqual([path.basename(file)]);
+		} finally {
+			held.release();
+		}
+		const manager = await createSessionManager(args, cwd, settings);
+		try {
+			expect(manager?.getSessionFile()).toBe(file);
+			expect(manager?.getSessionId()).toBe(id);
+			expect(isSessionLeaseHeld(id)).toBe(true);
+			expect(await Bun.file(file).text()).toBe(original);
+		} finally {
+			await manager?.close();
+		}
+		expect(isSessionLeaseHeld(id)).toBe(false);
+	});
 });
 
 describe("--resume <path> — existing path (#13928)", () => {

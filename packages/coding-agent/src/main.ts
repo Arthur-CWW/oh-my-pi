@@ -134,7 +134,7 @@ import {
 	type SessionInfo,
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
-import { forkIfMovedAway } from "./session/session-transfer";
+import { forkIfMovedAway, lastSessionTransfer } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import {
 	discoverSystemPromptOverride,
@@ -1338,6 +1338,31 @@ export async function createSessionManager(
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
 	} = {},
 ): Promise<SessionManager | undefined> {
+	if (parsed.requireLease) {
+		const file = parsed.resume;
+		if (
+			typeof file !== "string" || !path.isAbsolute(file) || !file.endsWith(".jsonl") ||
+			parsed.noSession || parsed.fork || parsed.continue || parsed.restore || parsed.fromClaude || parsed.fromCodex || parsed.join
+		) {
+			throw new SessionResolutionError(
+				"--require-lease requires --resume with an absolute journal path and no other session selector",
+			);
+		}
+		try {
+			const manager = await SessionManager.openWithRequiredLease(file, parsed.sessionDir);
+			try {
+				if (lastSessionTransfer(manager.getEntries())?.kind === "departed" || await findSessionContinuation(file)) {
+					throw new Error(`Journal has moved or has a newer continuation: ${file}`);
+				}
+				return manager;
+			} catch (error) {
+				await manager.close();
+				throw error;
+			}
+		} catch (error) {
+			throw new SessionResolutionError(error instanceof Error ? error.message : String(error));
+		}
+	}
 	if (parsed.fork) {
 		if (parsed.noSession) {
 			throw new SessionResolutionError("--fork requires session persistence");
@@ -2219,6 +2244,7 @@ export async function runRootCommand(
 		try {
 			foreignSource = resolveForeignSessionSource(parsedArgs);
 			if (foreignSource) {
+				if (parsedArgs.requireLease) throw new SessionResolutionError("--require-lease does not support session imports");
 				if (isProtocolMode) {
 					throw new SessionResolutionError(`--from-${foreignSource} is not supported in ${mode} mode`);
 				}
