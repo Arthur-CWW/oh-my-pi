@@ -171,7 +171,7 @@ describe("outer startup collaboration gate", () => {
 		});
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
 		const authStorage = await AuthStorage.create(path.join(testSession.tempDir, "startup-auth.db"));
-		beginStartupComposer({
+		await beginStartupComposer({
 			terminal: new VirtualTerminal(),
 			version: "test",
 			cache: false,
@@ -280,7 +280,7 @@ describe("outer startup collaboration gate", () => {
 			writer?.close();
 			await mode?.collabController.shutdown("test cleanup");
 			mode?.stop();
-			stopPendingStartupComposer();
+			await stopPendingStartupComposer();
 			vi.restoreAllMocks();
 			uninstallInMemoryRelay();
 			authStorage.close();
@@ -315,8 +315,8 @@ describe("Composer prepaint", () => {
 		};
 	});
 
-	afterEach(() => {
-		stopPendingStartupComposer();
+	afterEach(async () => {
+		await stopPendingStartupComposer();
 		resetSettingsForTest();
 	});
 
@@ -511,7 +511,7 @@ describe("Composer prepaint", () => {
 		} finally {
 			releaseInit.resolve();
 			mode.stop();
-			lease.dispose();
+			await lease.dispose();
 			await testSession.cleanup();
 			vi.restoreAllMocks();
 		}
@@ -544,7 +544,7 @@ describe("Composer prepaint", () => {
 			expect(terminal.starts).toBe(1);
 		} finally {
 			mode.stop();
-			lease.dispose();
+			await lease.dispose();
 			await testSession.cleanup();
 			vi.restoreAllMocks();
 		}
@@ -589,19 +589,19 @@ describe("Composer prepaint", () => {
 			await initialTurn;
 		} finally {
 			mode.stop();
-			lease.dispose();
+			await lease.dispose();
 			await testSession.cleanup();
 			vi.restoreAllMocks();
 		}
 	});
 
-	it("tracks terminal ownership until a lease is adopted", () => {
+	it("tracks terminal ownership until a lease is adopted", async () => {
 		const abandonedTerminal = new CountingTerminal();
 		const abandonedComposer = new Composer({ preferences: config, terminal: abandonedTerminal });
 		abandonedComposer.start();
 		const abandonedLease = new ComposerLease(abandonedComposer);
-		abandonedLease.dispose();
-		abandonedLease.dispose();
+		await abandonedLease.dispose();
+		await abandonedLease.dispose();
 		expect(abandonedTerminal.stops).toBe(1);
 
 		const adoptedTerminal = new CountingTerminal();
@@ -609,15 +609,15 @@ describe("Composer prepaint", () => {
 		adoptedComposer.start();
 		const adoptedLease = new ComposerLease(adoptedComposer);
 		adoptedLease.adopt();
-		adoptedLease.dispose();
+		await adoptedLease.dispose();
 		expect(adoptedTerminal.stops).toBe(0);
 		adoptedLease.composer.ui.stop();
 		expect(adoptedTerminal.stops).toBe(1);
 	});
 
-	it("restores a partially started terminal and leaves no pending owner", () => {
+	it("restores a partially started terminal and leaves no pending owner", async () => {
 		const terminal = new ThrowingStartTerminal();
-		expect(() => beginStartupComposer({ preferences: config, terminal, cache: false })).toThrow(
+		await expect(beginStartupComposer({ preferences: config, terminal, cache: false })).rejects.toThrow(
 			"terminal start failed",
 		);
 		expect(terminal.starts).toBe(1);
@@ -657,7 +657,7 @@ describe("Composer prepaint", () => {
 			expect(terminal.getViewport().join("\n")).not.toContain("Starting OMP");
 		} finally {
 			mode.stop();
-			lease.dispose();
+			await lease.dispose();
 			await testSession.cleanup();
 			vi.restoreAllMocks();
 		}
@@ -811,7 +811,7 @@ describe("Composer prepaint", () => {
 			expect(adoptedEditorRow).toBe(prepaintEditorRow);
 		} finally {
 			mode?.stop();
-			lease.dispose();
+			await lease.dispose();
 			await testSession.cleanup();
 			vi.restoreAllMocks();
 		}
@@ -819,7 +819,7 @@ describe("Composer prepaint", () => {
 
 	it("preferences feed applies quiet mode", async () => {
 		const terminal = new CountingTerminal(80, 32);
-		beginStartupComposer({
+		await beginStartupComposer({
 			preferences: config,
 			terminal,
 			version: "9.9.9",
@@ -863,7 +863,7 @@ describe("Composer prepaint", () => {
 		// startup module-load stall; losing the enable leaves the keyboard dead
 		// for the whole session.
 		const terminal = new InputTrackingTerminal(80, 32);
-		beginStartupComposer({
+		await beginStartupComposer({
 			preferences: config,
 			terminal,
 			version: "9.9.9",
@@ -885,9 +885,9 @@ describe("Composer prepaint", () => {
 		lease?.composer.ui.stop();
 	});
 
-	it("adoption enables raw input when settings never resolved", () => {
+	it("adoption enables raw input when settings never resolved", async () => {
 		const terminal = new InputTrackingTerminal(80, 32);
-		beginStartupComposer({
+		await beginStartupComposer({
 			preferences: config,
 			terminal,
 			version: "9.9.9",

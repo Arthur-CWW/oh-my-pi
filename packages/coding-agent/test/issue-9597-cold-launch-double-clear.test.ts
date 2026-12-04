@@ -70,8 +70,8 @@ describe("issue #9597 — cold-launch welcome duplication", () => {
 		};
 	});
 
-	afterEach(() => {
-		stopPendingStartupComposer();
+	afterEach(async () => {
+		await stopPendingStartupComposer();
 		resetSettingsForTest();
 	});
 
@@ -83,7 +83,7 @@ describe("issue #9597 — cold-launch welcome duplication", () => {
 		scrollBuffer: string;
 	}> {
 		const terminal = new CapturingTerminal(100, 30);
-		beginStartupComposer({
+		await beginStartupComposer({
 			preferences: config,
 			terminal,
 			version: "18.0.4",

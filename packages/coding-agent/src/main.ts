@@ -702,7 +702,9 @@ async function runInteractiveMode(
 		);
 		startupLease?.adopt();
 	} catch (error) {
-		startupLease?.dispose();
+		try {
+			await startupLease?.dispose();
+		} catch {}
 		throw error;
 	}
 
@@ -846,8 +848,21 @@ async function runInteractiveMode(
 			await mode.collabController.shutdown("startup failed");
 		} catch (cleanupError) {
 			logger.warn("Failed to stop collaboration after startup failure", { error: String(cleanupError) });
+		}
+		try {
+			try {
+				mode.ui.closeNative();
+			} finally {
+				await mode.ui.terminal.drainInput(1000);
+			}
+		} catch (cleanupError) {
+			logger.warn("Failed to drain terminal after startup failure", { error: String(cleanupError) });
 		} finally {
-			mode.stop();
+			try {
+				mode.stop();
+			} catch (cleanupError) {
+				logger.warn("Failed to stop terminal after startup failure", { error: String(cleanupError) });
+			}
 		}
 		throw error;
 	}
@@ -2016,7 +2031,7 @@ export async function runRootCommand(
 		// title refresh) can tell a focusable process from a print/RPC/eval one.
 		setInteractiveHost(isInteractive);
 		if (!isInteractive) {
-			stopPendingStartupComposer();
+			await stopPendingStartupComposer();
 		}
 		// Account routing must use the effective settings, including `--config` and
 		// `PI_CONFIG_FILES` overlays, rather than independently re-reading only the
@@ -2964,8 +2979,13 @@ export async function runRootCommand(
 						parsedArgs.restore ? () => restoreSession(session, { eventBus, subagentEventBus }) : undefined,
 						modelFallbackMessage,
 					);
+				} catch (error) {
+					try {
+						await startupLease?.dispose();
+					} catch {}
+					throw error;
 				} finally {
-					startupLease?.dispose();
+					await startupLease?.dispose();
 				}
 			} else {
 				// Branch-only single-shot runner: keep print-mode code out of normal interactive startup.
@@ -2993,8 +3013,12 @@ export async function runRootCommand(
 			}
 		}
 	} catch (error) {
-		stopPendingStartupComposer();
-		stopStartupWatchdog();
+		try {
+			await stopPendingStartupComposer();
+		} catch {}
+		try {
+			stopStartupWatchdog();
+		} catch {}
 		throw error;
 	}
 }

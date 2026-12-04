@@ -1140,6 +1140,8 @@ export class TUI extends Container {
 	// stop/start so a restart adopts the surface.
 	#native: NativeBackend | undefined;
 	#nativeLive = false;
+	// Latched through the drain so a pending hello cannot reopen closed surfaces.
+	#nativeClosing = false;
 	// Holds the first paint while the `hello` probe is outstanding, so a TSP
 	// terminal never sees a row paint it would have to erase.
 	#nativeHoldTimer: RenderTimer | undefined;
@@ -1559,6 +1561,7 @@ export class TUI extends Container {
 		this.#outputDrainWait = undefined;
 		this.#renderRequested = false;
 		this.#stopped = false;
+		this.#nativeClosing = false;
 		this.#appearanceReportUnsubscribe?.();
 		let backgroundRgb: number | undefined;
 		let subscribed = true;
@@ -1755,6 +1758,12 @@ export class TUI extends Container {
 	 * `stop()`.
 	 */
 	closeNative(): void {
+		if (this.#nativeClosing) return;
+		this.#nativeClosing = true;
+		// A deferred probe can resolve while drainInput still owns stdin.
+		this.#nativeHoldTimer?.cancel();
+		this.#nativeHoldTimer = undefined;
+		this.#clearNativeConfirm();
 		if (!this.#nativeLive) return;
 		if (this.#renderRequested) {
 			this.#renderTimer?.cancel();
@@ -1782,7 +1791,7 @@ export class TUI extends Container {
 		const held = this.#nativeHoldTimer !== undefined;
 		this.#nativeHoldTimer?.cancel();
 		this.#nativeHoldTimer = undefined;
-		if (this.#stopped) return;
+		if (this.#stopped || this.#nativeClosing) return;
 		if (this.#nativeUnconfirmed) {
 			if (hello === null) {
 				this.#revokeNative("the DA1 sentinel came before a TSP hello reply, or the reply's version is unsupported");

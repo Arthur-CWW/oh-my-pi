@@ -319,7 +319,7 @@ describe("interactive collaboration startup", () => {
 		for (const remote of remoteHosts.splice(0)) await remote.stop("test cleanup");
 		await mode?.collabController.shutdown("test cleanup").catch(() => {});
 		mode?.stop();
-		stopPendingStartupComposer();
+		await stopPendingStartupComposer();
 		await testSession.cleanup();
 		vi.restoreAllMocks();
 		resetSettingsForTest();
@@ -442,7 +442,7 @@ describe("interactive collaboration startup", () => {
 				await render.call(this, options);
 			},
 		);
-		beginStartupComposer({
+		await beginStartupComposer({
 			terminal: new VirtualTerminal(),
 			version: "test",
 			cache: false,
@@ -782,7 +782,7 @@ describe("interactive collaboration startup", () => {
 					super.stop();
 				}
 			}
-			beginStartupComposer({
+			await beginStartupComposer({
 				terminal: new StartupTerminal(),
 				version: "test",
 				cache: false,

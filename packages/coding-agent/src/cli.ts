@@ -599,32 +599,32 @@ export async function runCli(argv: string[]): Promise<void> {
 	// A failed install is reported once the launch has a warning sink (`main.ts`,
 	// `ensureSqliteLockShim`); this module stays free of pi-utils' env snapshot.
 	if (isProcessEntry && !helpOrVersion) installSqliteLockShim();
-	let stopStartupComposer: (() => void) | undefined;
-	if (
-		!process.env.PI_TIMING &&
-		process.stdin.isTTY === true &&
-		process.stdout.isTTY === true &&
-		resolvedArgv.every(arg => PREPAINT_SAFE_FLAGS[arg] === true)
-	) {
-		// Intentional exception to the static-import convention: this latency boundary
-		// keeps the TUI graph out of worker, subcommand, help, and version launches.
-		// Loading it statically would erase the measured cold-start improvement.
-		const { beginStartupComposer, stopPendingStartupComposer } = await import("./modes/startup-composer");
-		beginStartupComposer({ version: VERSION });
-		stopStartupComposer = stopPendingStartupComposer;
-	}
-
-	// The speculative composer owns stdin before either loader yields, so input
-	// typed during initialization stays buffered. Neither graph is needed to
-	// produce that frame.
-	await Promise.all([setFullProcessName(), helpOrVersion ? Promise.resolve() : installNetworkBootstrap()]);
-
-	if (resolvedArgv[0] === "--smoke-test") {
-		await runSmokeTest();
-		return;
-	}
-
+	let stopStartupComposer: (() => Promise<void>) | undefined;
 	try {
+		if (
+			!process.env.PI_TIMING &&
+			process.stdin.isTTY === true &&
+			process.stdout.isTTY === true &&
+			resolvedArgv.every(arg => PREPAINT_SAFE_FLAGS[arg] === true)
+		) {
+			// Intentional exception to the static-import convention: this latency boundary
+			// keeps the TUI graph out of worker, subcommand, help, and version launches.
+			// Loading it statically would erase the measured cold-start improvement.
+			const { beginStartupComposer, stopPendingStartupComposer } = await import("./modes/startup-composer");
+			await beginStartupComposer({ version: VERSION });
+			stopStartupComposer = stopPendingStartupComposer;
+		}
+
+		// The speculative composer owns stdin before either loader yields, so input
+		// typed during initialization stays buffered. Neither graph is needed to
+		// produce that frame.
+		await Promise.all([setFullProcessName(), helpOrVersion ? Promise.resolve() : installNetworkBootstrap()]);
+
+		if (resolvedArgv[0] === "--smoke-test") {
+			await runSmokeTest();
+			return;
+		}
+
 		const [{ run }, { commands, resolveCliArgv }] = await Promise.all([
 			import("@oh-my-pi/pi-utils/cli"),
 			import("./cli-commands"),
@@ -639,8 +639,16 @@ export async function runCli(argv: string[]): Promise<void> {
 		}
 		runningCommand = resolved.argv[0];
 		await run({ bin: APP_NAME, version: VERSION, argv: resolved.argv, commands, metadataHelp: showHelp });
+	} catch (error) {
+		// Preserve the startup error even when terminal cleanup itself fails.
+		const cleanup = stopStartupComposer;
+		stopStartupComposer = undefined;
+		try {
+			await cleanup?.();
+		} catch {}
+		throw error;
 	} finally {
-		stopStartupComposer?.();
+		await stopStartupComposer?.();
 	}
 }
 

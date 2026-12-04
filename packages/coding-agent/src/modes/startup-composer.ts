@@ -36,10 +36,29 @@ interface PendingComposer {
 
 let pendingComposer: PendingComposer | undefined;
 
+/** Keep replies owned by the TUI until native surfaces and keyboard protocols settle. */
+async function stopStartupComposer(composer: Composer): Promise<void> {
+	try {
+		// Prepaint may still have deferred raw input when startup fails.
+		composer.enableInput();
+	} finally {
+		try {
+			composer.ui.closeNative();
+		} finally {
+			try {
+				await composer.ui.terminal.drainInput(1000);
+			} finally {
+				composer.stop();
+			}
+		}
+	}
+}
+
 /** Ownership token that transfers one already-started Composer to InteractiveMode. */
 export class ComposerLease {
 	readonly composer: Composer;
 	#adopted = false;
+	#disposed = false;
 
 	constructor(composer: Composer) {
 		this.composer = composer;
@@ -56,13 +75,15 @@ export class ComposerLease {
 	}
 
 	/** Stop an unadopted composer when startup exits before InteractiveMode. */
-	dispose(): void {
-		if (!this.#adopted) this.composer.stop();
+	async dispose(): Promise<void> {
+		if (this.#adopted || this.#disposed) return;
+		this.#disposed = true;
+		await stopStartupComposer(this.composer);
 	}
 }
 
 /** Start the canonical Composer with speculative cached state. */
-export function beginStartupComposer(options: PrepaintComposerOptions = {}): void {
+export async function beginStartupComposer(options: PrepaintComposerOptions = {}): Promise<void> {
 	if (pendingComposer) throw new Error("A prepaint composer is already active");
 	// Headless launches share the lease helpers, but never need the editor graph.
 	const { Composer, COMPOSER_DEFAULTS }: typeof ComposerRuntime = require("@oh-my-pi/pi-tui/prompt/composer.js");
@@ -86,7 +107,7 @@ export function beginStartupComposer(options: PrepaintComposerOptions = {}): voi
 		composer.start({ clearScrollback: true, deferInput: true });
 	} catch (error) {
 		try {
-			composer.stop();
+			await stopStartupComposer(composer);
 		} catch {}
 		throw error;
 	}
@@ -101,9 +122,10 @@ export function takeStartupComposerLease(): ComposerLease | undefined {
 }
 
 /** Stop and forget any prepaint composer that never reached InteractiveMode. */
-export function stopPendingStartupComposer(): void {
-	pendingComposer?.composer.stop();
+export async function stopPendingStartupComposer(): Promise<void> {
+	const pending = pendingComposer;
 	pendingComposer = undefined;
+	if (pending) await stopStartupComposer(pending.composer);
 }
 
 /** Apply final settings to the pending Composer and cache them for the next first frame. */
