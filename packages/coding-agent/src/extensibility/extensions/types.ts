@@ -122,6 +122,8 @@ import type {
 	AutoRetryStartEvent,
 	CacheWarmingDecisionEvent,
 	CacheWarmingDecisionEventResult,
+	IdleCompactionDecisionEvent,
+	IdleCompactionDecisionEventResult,
 	ContextEvent,
 	GoalUpdatedEvent,
 	RetryFallbackAppliedEvent,
@@ -1216,6 +1218,7 @@ export type { ContextEvent } from "../shared-events";
 // ============================================================================
 
 export type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../shared-events";
+export type { IdleCompactionDecisionEvent, IdleCompactionDecisionEventResult } from "../shared-events";
 export type {
 	CacheWarmingAction,
 	CacheWarmingDecision,
@@ -1747,6 +1750,7 @@ export type ExtensionEvent =
 	| SessionEvent
 	| ContextEvent
 	| CacheWarmingDecisionEvent
+	| IdleCompactionDecisionEvent
 	| BeforeProviderRequestEvent
 	| ProviderRequestSnapshotEvent
 	| ProviderRequestFinishedEvent
@@ -1991,6 +1995,10 @@ export interface ExtensionAPI {
 	on(
 		event: "cache_warming_decision",
 		handler: ExtensionHandler<CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult>,
+	): void;
+	on(
+		event: "idle_compaction_decision",
+		handler: ExtensionHandler<IdleCompactionDecisionEvent, IdleCompactionDecisionEventResult>,
 	): void;
 	on(event: "session_compact", handler: ExtensionHandler<SessionCompactEvent>): void;
 	on(

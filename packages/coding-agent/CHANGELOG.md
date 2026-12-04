@@ -502,6 +502,10 @@
 - Browser and computer Eval helpers can explicitly target a Mac over SSH, with background-owned browser pages, a private GUI-session computer satellite, Mac-local foreground confirmation, and bounded `computer.context()` snapshots.
 - Added opt-in `--preserve-prompt`, SDK `preservePrompt`, and `session.preservePrompt` for retaining recorded system blocks, ordered provider tool schemas, and cache affinity across fork/resume/move and cold subagent revival. Current environment changes use hidden tail notices; missing/incompatible destination tools fail explicitly. Legacy sessions require a fresh source request snapshot; snapshot-less legacy subagents whose latest recorded request is over an hour old revive normally with an explicit not-preserved notice and capture a fresh snapshot, while warm or age-unknown ones fail closed ([#8189](https://github.com/can1357/oh-my-pi/issues/8189), [#7196](https://github.com/can1357/oh-my-pi/issues/7196)).
 
+### Changed
+
+- Idle compaction follows the provider cache expiry (Anthropic 1h: 54m; 5m: 4m30s; DeepSeek 72h: 71h54m), skips OpenAI/Codex and unknown TTLs, and supports a typed ephemeral `idle_compaction_decision` deferral. Retired `compaction.idleTimeoutSeconds`; remove it from existing configuration. Manual compaction is unchanged.
+
 ### Fixed
 
 - Keep native provider request snapshot and completion observers live for startup-deferred extensions, so replay capture and request activity cleanup do not disappear when handlers load after session construction.

@@ -506,6 +506,29 @@ export interface CacheWarmingDecisionEventResult {
 	action?: CacheWarmingAction;
 }
 
+/** Ephemeral policy query; never appended to session history. All times are epoch milliseconds. */
+export interface IdleCompactionDecisionEvent {
+	type: "idle_compaction_decision";
+	provider: string;
+	model: string;
+	ttlMs: number;
+	lastRequestAt: number;
+	/** Exact final-wire snapshot identity of the latest successful real request, when available. */
+	lastRequestSnapshotId?: string;
+	proposedAt: number;
+	/** First finite deferral already supplied by an earlier handler. */
+	deferUntil?: number;
+	/** An earlier handler suppressed compaction for this idle epoch. */
+	skip?: true;
+}
+
+export interface IdleCompactionDecisionEventResult {
+	/** Absolute deadline; may postpone but never advance the provider deadline. */
+	deferUntil?: number;
+	/** Suppress this idle epoch until the next real agent run; never affects manual compaction. */
+	skip?: true;
+}
+
 /** Return type for `session_before_branch` handlers */
 export interface SessionBeforeBranchResult {
 	/**

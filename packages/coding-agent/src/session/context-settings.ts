@@ -335,26 +335,6 @@ export const cfgCompactionIdleThresholdTokens = register({
 	},
 });
 
-export const cfgCompactionIdleTimeoutSeconds = register({
-	id: "compaction.idleTimeoutSeconds",
-	type: "number",
-	default: 300,
-	ui: {
-		tab: "context",
-		group: "Compaction",
-		label: "Idle Compaction Delay",
-		description:
-			"Seconds to wait while idle before compacting; with a 1-hour prompt cache, compaction instead runs just before the cache expires",
-		options: [
-			{ value: "60", label: "1 minute" },
-			{ value: "120", label: "2 minutes" },
-			{ value: "300", label: "5 minutes" },
-			{ value: "600", label: "10 minutes" },
-			{ value: "1800", label: "30 minutes" },
-			{ value: "3600", label: "1 hour" },
-		],
-	},
-});
 
 export const cfgCompactionSupersedeReads = register({
 	id: "compaction.supersedeReads",
@@ -399,7 +379,6 @@ export const cfgCompaction = combine({
 	v2RetainedMessageBudget: cfgCompactionV2RetainedMessageBudget,
 	idleEnabled: cfgCompactionIdleEnabled,
 	idleThresholdTokens: cfgCompactionIdleThresholdTokens,
-	idleTimeoutSeconds: cfgCompactionIdleTimeoutSeconds,
 	supersedeReads: cfgCompactionSupersedeReads,
 	dropUseless: cfgCompactionDropUseless,
 });

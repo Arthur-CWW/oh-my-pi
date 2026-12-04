@@ -17,12 +17,12 @@ import idleRecapPrompt from "../prompts/system/recap-user.md" with { type: "text
 import { nextActionableTask } from "../tools/todo";
 import type { AgentSession } from "./agent-session";
 import type { AgentSessionEvent } from "./agent-session-events";
-import { getCacheWarmingDelayMs } from "./cache-warmer";
+import { cfgCompactionIdleEnabled, cfgCompactionIdleThresholdTokens } from "./context-settings";
 import {
-	cfgCompactionIdleEnabled,
-	cfgCompactionIdleThresholdTokens,
-	cfgCompactionIdleTimeoutSeconds,
-} from "./context-settings";
+	getIdleCompactionDeadline,
+	getIdleCompactionRequest,
+	shouldSkipIdleCompaction,
+} from "./idle-compaction-policy";
 import { isSessionSettled, type SessionSettleState } from "./session-settle";
 
 /** Probes the owner of the session supplies. Both are re-read whenever work could start. */
@@ -54,23 +54,18 @@ export type IdleMaintenanceSession = SessionSettleState &
 		| "runIdleCompaction"
 		| "promptCacheEntry"
 		| "runEphemeralTurn"
+		| "extensionRunner"
 	>;
 
 const RECAP_MIN_SECONDS = 1;
 const RECAP_MAX_SECONDS = 3600;
-const COMPACTION_MIN_SECONDS = 60;
-const COMPACTION_MAX_SECONDS = 3600;
-/**
- * Idle compaction fires this long before the warmer's own refresh point, so the
- * compaction request (not a one-token warm replay) reads the still-warm prefix.
- */
-const COMPACTION_CACHE_LEAD_MS = 5_000;
+/** Longest single timer; later deadlines are reached by re-deciding at each wake, never clamped. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 /** Only the idle-compaction inputs: unrelated `compaction.*` changes must not restart a deadline. */
 const cfgIdleCompaction = combine({
 	enabled: cfgCompactionIdleEnabled,
 	thresholdTokens: cfgCompactionIdleThresholdTokens,
-	timeoutSeconds: cfgCompactionIdleTimeoutSeconds,
 });
 
 /** Work the current stretch of activity still owes; each flag drops once its work has been done. */
@@ -202,7 +197,7 @@ export class IdleMaintenance {
 		}
 		if (this.#isBlocked() || !this.#isSettled()) return;
 		this.#armRecap();
-		this.#armCompaction();
+		await this.#armCompaction(isCurrent);
 	}
 
 	/** Start the recap delay, if this quiet stretch still owes a recap. */
@@ -215,44 +210,85 @@ export class IdleMaintenance {
 		this.#recapTimer.unref?.();
 	}
 
-	/** Start the idle compaction delay, if this settled stretch still owes it and the context is over the threshold. */
-	#armCompaction(): void {
-		if (!this.#pending?.compaction) return;
+	/** Idle compaction is enabled, the context is over its threshold, and the prompt cache can expire. */
+	#compactionWanted(): boolean {
 		const idle = cfgIdleCompaction.get(this.#session.settings);
-		if (
+		return (
 			idle.enabled &&
 			idle.thresholdTokens > 0 &&
 			!this.#promptCachePersistent() &&
 			this.#contextTokens() >= idle.thresholdTokens
-		) {
-			this.#compactionTimer = setTimeout(
-				() => this.#onCompactionDue(),
-				this.#compactionDelayMs(idle.timeoutSeconds),
-			);
-			this.#compactionTimer.unref?.();
-		}
+		);
 	}
 
 	/**
-	 * Compact just before a 1h (long-tier) prompt cache entry expires, while the summary request can still read the
-	 * cached prefix; a stretch that settles past that point but before expiry compacts right away. A 5-minute entry
-	 * lapses too soon after a turn for compaction to be worth starting on its schedule, so it, an unknown lifetime, and
-	 * an expired entry all fall back to the configured delay.
-	 * Deliberate cost: the delay counts from the quiet stretch while the entry's TTL counts from the request send
-	 * (`touchedAt`), so with the default 300s delay a short-tier idle summary always runs after the 5-minute entry
-	 * expired and pays a cold full-prefix read. That is the price of never compacting after a short break; do not
-	 * re-time short entries to dodge it.
+	 * Arm idle compaction from the confirmed prompt cache entry's provider TTL, if this settled stretch still owes
+	 * it. The deadline is `max(entry.touchedAt, lastRequestAt) + ttl - min(10% of ttl, 6 min)` (see
+	 * {@link getIdleCompactionDeadline}); without a confirmed, finite entry nothing is armed. Extensions answer the
+	 * ephemeral `idle_compaction_decision` query with a later `deferUntil` or `skip`. Every wake re-resolves cache
+	 * timestamps and policy instead of treating the timer as permission to compact.
 	 */
-	#compactionDelayMs(timeoutSeconds: number): number {
-		const entry = this.#session.promptCacheEntry;
-		const now = Date.now();
-		if (entry?.tier === "long" && entry.touchedAt + entry.ttlMs > now) {
-			const refreshDelayMs = getCacheWarmingDelayMs(entry.ttlMs);
-			if (refreshDelayMs !== undefined) {
-				return Math.max(0, entry.touchedAt + refreshDelayMs - COMPACTION_CACHE_LEAD_MS - now);
-			}
+	async #armCompaction(isCurrent: () => boolean): Promise<void> {
+		const pending = this.#pending;
+		if (!pending?.compaction || !this.#compactionWanted()) return;
+		const session = this.#session;
+		const entry = session.promptCacheEntry;
+		const model = session.model;
+		if (!entry || !model) return;
+		const request = getIdleCompactionRequest(session.messages, model.provider, model.id, entry.touchedAt);
+		const proposedAt = getIdleCompactionDeadline(model.provider, entry.ttlMs, request.lastRequestAt, entry.touchedAt);
+		if (proposedAt === undefined) return;
+		const decision = await session.extensionRunner?.emitIdleCompactionDecision({
+			type: "idle_compaction_decision",
+			provider: model.provider,
+			model: model.id,
+			ttlMs: entry.ttlMs,
+			...request,
+			proposedAt,
+		});
+		// Invalidation also discards an in-flight extension decision: activity, transitions and
+		// disposal must never resurrect an old timer.
+		if (!isCurrent() || this.#pending !== pending || this.#compactionTimer) return;
+		const current = session.promptCacheEntry;
+		const currentRequest = getIdleCompactionRequest(
+			session.messages,
+			model.provider,
+			model.id,
+			current?.touchedAt ?? Number.NaN,
+		);
+		if (
+			currentRequest.lastRequestAt !== request.lastRequestAt ||
+			currentRequest.lastRequestSnapshotId !== request.lastRequestSnapshotId ||
+			session.model !== model ||
+			current?.touchedAt !== entry.touchedAt ||
+			current?.ttlMs !== entry.ttlMs
+		) {
+			this.#schedule();
+			return;
 		}
-		return Math.max(COMPACTION_MIN_SECONDS, Math.min(COMPACTION_MAX_SECONDS, timeoutSeconds)) * 1000;
+		if (this.#isBlocked() || !this.#isSettled() || !this.#compactionWanted()) return;
+		const now = Date.now();
+		if (shouldSkipIdleCompaction(now, request.lastRequestAt, entry.touchedAt, entry.ttlMs, decision)) {
+			// Skipped for this idle stretch: refreshes and warm hits do not revive it, the next agent run does.
+			this.#complete(pending, "compaction");
+			return;
+		}
+		const deadline = Math.max(proposedAt, decision?.deferUntil ?? proposedAt);
+		const remaining = deadline - now;
+		if (remaining <= 0) {
+			this.#onCompactionDue();
+			return;
+		}
+		this.#compactionTimer = setTimeout(
+			() => {
+				this.#compactionTimer = undefined;
+				void this.#armCompaction(isCurrent).catch(error =>
+					logger.warn("Idle compaction decision failed", { error: String(error) }),
+				);
+			},
+			Math.min(MAX_TIMER_MS, remaining),
+		);
+		this.#compactionTimer.unref?.();
 	}
 
 	#onCompactionDue(): void {
@@ -266,15 +302,7 @@ export class IdleMaintenance {
 			return;
 		}
 		// Pruning may have run since arming and dropped usage back below the threshold.
-		const idle = cfgIdleCompaction.get(this.#session.settings);
-		if (
-			!idle.enabled ||
-			idle.thresholdTokens <= 0 ||
-			this.#promptCachePersistent() ||
-			this.#contextTokens() < idle.thresholdTokens
-		) {
-			return;
-		}
+		if (!this.#compactionWanted()) return;
 		this.#complete(pending, "compaction");
 		this.#session.runIdleCompaction().catch(error => logger.warn("Idle compaction failed", { error: String(error) }));
 	}

@@ -2,6 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { selectIdleCompactionDecision } from "../../session/idle-compaction-policy";
 import {
 	type AgentMessage,
 	type AgentTool,
@@ -98,6 +99,8 @@ import type {
 	CacheWarmingDecisionEvent,
 	CacheWarmingDecisionEventResult,
 	LinkActivateEvent,
+	IdleCompactionDecisionEvent,
+	IdleCompactionDecisionEventResult,
 	McpNotificationEvent,
 	MessageRenderer,
 	RegisteredCommand,
@@ -475,6 +478,7 @@ type RunnerEmitEvent = Exclude<
 	| UserBashEvent
 	| ContextEvent
 	| CacheWarmingDecisionEvent
+	| IdleCompactionDecisionEvent
 	| BeforeProviderRequestEvent
 	| ProviderRequestSnapshotEvent
 	| ProviderRequestFinishedEvent
@@ -1203,6 +1207,23 @@ export class ExtensionRunner {
 			}
 		}
 		return action;
+	}
+
+	/** The first valid action wins; subsequent handlers observe but cannot replace it. */
+	async emitIdleCompactionDecision(event: IdleCompactionDecisionEvent): Promise<IdleCompactionDecisionEventResult | undefined> {
+		let decision = selectIdleCompactionDecision(undefined, event);
+		for (const ext of this.extensions) {
+			const handlers = ext.handlers.get(event.type);
+			if (!handlers?.length) continue;
+			const ctx = this.createContext();
+			for (const handler of handlers) {
+				const result = (await this.#runHandlerWithTimeout(
+					handler, { ...event, ...decision }, ctx, ext, handlerTimeoutForEvent(event.type),
+				)) as IdleCompactionDecisionEventResult | undefined;
+				decision = selectIdleCompactionDecision(decision, result);
+			}
+		}
+		return decision;
 	}
 	/** Registers the interactive transcript gate that must settle before a tool approval is presented. */
 	setToolApprovalPreviewWaiter(waiter: (toolCallId: string) => Promise<void>): () => void {

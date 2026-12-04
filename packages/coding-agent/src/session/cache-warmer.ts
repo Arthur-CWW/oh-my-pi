@@ -183,9 +183,9 @@ export function resolvePromptCacheTier(
 }
 
 /**
- * Lifetime of the prompt cache entry a request writes, from the model's
- * `promptCache` tier for the retention the request used. Undefined when the
- * model has no lifetime for that tier or caching is off.
+ * Lifetime of the prompt cache entry a request writes, using the model's
+ * resolved tier and DeepSeek's known automatic-cache fallback. Undefined when
+ * no lifetime is known for that tier or caching is off.
  */
 export function getPromptCacheTtlMs(
 	model: Model<Api>,
@@ -193,8 +193,14 @@ export function getPromptCacheTtlMs(
 	isOAuthToken = false,
 ): number | undefined {
 	const tier = resolvePromptCacheTier(model, options, isOAuthToken);
-	const seconds = tier === undefined ? undefined : model.promptCache?.[tier];
-	return seconds === undefined ? undefined : seconds * 1000;
+	return tier === undefined ? undefined : promptCacheTierTtlMs(model, tier);
+}
+
+/** Preserve configured lifetimes; DeepSeek's automatic cache has an approximately 72h retention window. */
+function promptCacheTierTtlMs(model: Model<Api>, tier: PromptCacheTier): number | undefined {
+	const seconds = model.promptCache?.[tier];
+	if (seconds !== undefined) return seconds * 1000;
+	return model.provider === "deepseek" ? 72 * 60 * 60_000 : undefined;
 }
 
 /**
@@ -622,12 +628,11 @@ export class CacheWarmer {
 	}
 
 	#confirmed(entry: TrackedCacheEntry, change: PromptCacheChange | undefined): ConfirmedPromptCacheEntry {
-		const seconds = entry.model.promptCache?.[entry.tier];
 		return {
 			model: entry.model,
 			tier: entry.tier,
 			touchedAt: entry.touchedAt,
-			ttlMs: seconds === undefined ? undefined : seconds * 1000,
+			ttlMs: promptCacheTierTtlMs(entry.model, entry.tier),
 			change,
 			refreshMissed: entry.refreshMissed === true,
 			promptTokens: entry.promptTokens ?? 0,
