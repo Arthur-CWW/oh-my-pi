@@ -7,7 +7,7 @@
  * caller-supplied hooks.
  */
 import { toError } from "@oh-my-pi/pi-utils";
-import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
+import { runExtensionCompact, runExtensionCompactWithResult, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
 import type { AgentSession } from "../session/agent-session";
@@ -129,7 +129,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			setActiveTools: (toolNames: string[]) =>
 				session.setActiveToolsByName(filterActiveTools ? filterActiveTools(toolNames) : toolNames),
 			getCommands: () => getSessionSlashCommands(session),
-			setModel: model => runExtensionSetModel(session, model),
+			setModel: (model, options) => runExtensionSetModel(session, model, options),
 			getThinkingLevel: () => session.thinkingLevel,
 			setThinkingLevel: level => session.setThinkingLevel(level),
 			getServiceTiers: () => session.serviceTierByFamily,
@@ -156,6 +156,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			scheduleTreeNavigation: (targetId, options) => session.scheduleTreeNavigation(targetId, options),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
+			compactWithResult: instructionsOrOptions => runExtensionCompactWithResult(session, instructionsOrOptions),
+			measureModelAdmission: model => session.measureModelAdmission(model),
 		},
 		// ExtensionCommandContextActions — commands invokable via prompt("/command")
 		{
@@ -211,6 +213,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				if (result.cancelled && session.sessionFile) throw new Error("Session reload cancelled");
 			},
 			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
+			compactWithResult: instructionsOrOptions => runExtensionCompactWithResult(session, instructionsOrOptions),
 		},
 		uiContext,
 		mode,

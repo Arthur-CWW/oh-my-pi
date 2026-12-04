@@ -1364,6 +1364,33 @@ export class FileSessionStorage implements SessionStorage {
 		return Promise.resolve();
 	}
 
+	/** Sync the attested journal inode and any publication of its directory entry. */
+	syncJournal(fpath: string, expectedStamp: string): void {
+		const target = sessionPublishTarget(fpath);
+		this.#withPublishLock(target, () => {
+			const fd = fs.openSync(target, "r+");
+			try {
+				if (sessionStorageIdentity(fs.fstatSync(fd)).stamp !== expectedStamp) {
+					throw new Error(`Session journal changed before storage sync: ${fpath}`);
+				}
+				fs.fsyncSync(fd);
+				// Even a materialized session may have just been renamed or moved to a
+				// sibling by append. File fsync alone does not persist that name.
+				const dir = fs.openSync(path.dirname(target), "r");
+				try {
+					fs.fsyncSync(dir);
+				} finally {
+					fs.closeSync(dir);
+				}
+				if (sessionStorageIdentity(fs.statSync(fpath)).stamp !== expectedStamp) {
+					throw new Error(`Session journal changed during storage sync: ${fpath}`);
+				}
+			} finally {
+				fs.closeSync(fd);
+			}
+		});
+	}
+
 	openWriter(fpath: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
 		const lockPath = this.#publishLockPath(fpath);
 		const gatePath = this.#osGatePath(lockPath);

@@ -55,6 +55,7 @@ import {
 	wireToolsFingerprint,
 } from "@oh-my-pi/pi-agent-core";
 import {
+	CompactionCancelledError,
 	type CompactionPreparation,
 	type CompactionResult,
 	calculatePromptTokens,
@@ -183,10 +184,19 @@ import type {
 	TreePreparation,
 } from "../extensibility/extensions";
 import { emitSessionShutdownEvent, TOP_LEVEL_AGENT, UNAVAILABLE_ANNOTATIONS } from "../extensibility/extensions";
+import { runExtensionCompact, runExtensionCompactWithResult } from "../extensibility/extensions/compact-handler";
 import { extensionEventFromSessionEvent } from "../extensibility/extensions/lifecycle-mirror";
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
-import type { CompactOptions, ContextUsage, PreparedShutdownAdmission, TaskDetachSource } from "../extensibility/extensions/types";
+import type {
+	CompactOptions,
+	ContextUsage,
+	ExtensionCompactResult,
+	ModelAdmission,
+	PreparedShutdownAdmission,
+	SetModelOptions,
+	TaskDetachSource,
+} from "../extensibility/extensions/types";
 import type { ScheduleTreeNavigationOptions } from "../extensibility/session-handler-types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
@@ -9018,8 +9028,45 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Compact the active session history. */
 	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
+		if (options?.beforeFlush) throw new Error("beforeFlush requires compactWithResult");
 		if (this.#preparedModelControlInProgress) throw new AgentBusyError();
 		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
+	}
+
+	/** Compact and report the committed entry independently of post-commit hook failures. */
+	async compactWithResult(customInstructions?: string, options?: CompactOptions): Promise<ExtensionCompactResult> {
+		let receipt: ExtensionCompactResult = { compacted: false, durable: false };
+		const beforeFlush = options?.beforeFlush;
+		let callbackRejected = false;
+		try {
+			if (beforeFlush && !options?.durable) throw new Error("beforeFlush requires durable compaction");
+			if (this.#preparedModelControlInProgress) throw new AgentBusyError();
+			await this.#inLogContext(() =>
+				this.#maintenance.compact(customInstructions, options, {
+					onCommit: ({ id, summary, firstKeptEntryId, tokensBefore, tokensAfter }, durable) => {
+						receipt = { compacted: true, durable, entryId: id, summary, firstKeptEntryId, tokensBefore, tokensAfter };
+					},
+					beforeInputRelease: beforeFlush && (async () => {
+						if (!receipt.durable) throw new Error("Compaction checkpoint was not synced");
+						try {
+							await beforeFlush({ ...receipt });
+						} catch (error) {
+							callbackRejected = true;
+							throw error;
+						}
+					}),
+				}),
+			);
+			if (!receipt.compacted) throw new Error("Compaction completed without appending an entry");
+			return receipt;
+		} catch (error) {
+			if (callbackRejected) throw error;
+			return { ...receipt, aborted: error instanceof CompactionCancelledError, error: toError(error).message };
+		}
+	}
+
+	measureModelAdmission(model: Model): ModelAdmission {
+		return this.#maintenance.measureModelAdmission(this.#modelRegistry.fitContextWindow(model, this.settings));
 	}
 
 	/** Cancel active context maintenance, preserving an optional source reason. */
@@ -11118,12 +11165,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const result = await this.navigateTree(targetId, options);
 				return { cancelled: result.cancelled };
 			},
-			compact: async instructionsOrOptions => {
-				const instructions = typeof instructionsOrOptions === "string" ? instructionsOrOptions : undefined;
-				const options =
-					instructionsOrOptions && typeof instructionsOrOptions === "object" ? instructionsOrOptions : undefined;
-				await this.compact(instructions, options);
-			},
+			compact: instructionsOrOptions => runExtensionCompact(this, instructionsOrOptions),
+			compactWithResult: instructionsOrOptions => runExtensionCompactWithResult(this, instructionsOrOptions),
 			switchSession: async sessionPath => {
 				const success = await this.switchSession(sessionPath);
 				return { cancelled: !success };
@@ -14312,11 +14355,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async setModel(
 		model: Model,
 		role: string = "default",
-		options?: {
-			selector?: string;
-			thinkingLevel?: ThinkingLevel;
-			persist?: boolean;
-		},
+		options?: SetModelOptions & { selector?: string; thinkingLevel?: ThinkingLevel; persist?: boolean },
 	): Promise<{ switched: boolean }> {
 		return this.#models.setModel(model, role, options);
 	}

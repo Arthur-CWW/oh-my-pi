@@ -707,6 +707,8 @@ export class ExtensionRunner {
 	#hasPendingMessagesFn: () => boolean = () => false;
 	#getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	#compactFn: (instructionsOrOptions?: string | CompactOptions) => Promise<void> = async () => {};
+	#compactWithResultFn?: ExtensionContext["compactWithResult"];
+	#measureModelAdmissionFn?: ExtensionContext["measureModelAdmission"];
 	#getSystemPromptFn: () => string[] = () => [];
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
@@ -1135,6 +1137,8 @@ export class ExtensionRunner {
 		this.#keybindings = contextActions.keybindings;
 		this.#getContextUsageFn = contextActions.getContextUsage;
 		this.#compactFn = contextActions.compact;
+		this.#compactWithResultFn = contextActions.compactWithResult;
+		this.#measureModelAdmissionFn = contextActions.measureModelAdmission;
 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
 		this.#distress = contextActions.distress;
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
@@ -1155,6 +1159,7 @@ export class ExtensionRunner {
 			this.#reloadHandler = commandContextActions.reload;
 			this.#getContextUsageFn = commandContextActions.getContextUsage;
 			this.#compactFn = commandContextActions.compact;
+			this.#compactWithResultFn = commandContextActions.compactWithResult ?? this.#compactWithResultFn;
 		}
 
 		this.#uiContext =
@@ -2133,6 +2138,13 @@ export class ExtensionRunner {
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
+			compactWithResult: async instructionsOrOptions =>
+				this.#compactWithResultFn?.(instructionsOrOptions) ??
+				{ compacted: false, durable: false, error: "Compaction results are not available in this runtime" },
+			measureModelAdmission: model => {
+				if (!this.#measureModelAdmissionFn) throw new Error("Model admission is not available in this runtime");
+				return this.#measureModelAdmissionFn(model);
+			},
 			getAsyncJobSnapshot: () => this.#getAsyncJobSnapshotFn(),
 			distress: this.#distress,
 			hasUI: this.hasUI(),

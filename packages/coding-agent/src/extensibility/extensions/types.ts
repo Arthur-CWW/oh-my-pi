@@ -532,6 +532,20 @@ export type { ContextUsage };
 
 /** One invocation's history-rewrite options and lifecycle callbacks. */
 export interface CompactOptions {
+	/** Public summary focus, equivalent to the string form of the extension API. */
+	customInstructions?: string;
+	/** Require a materialized file journal and sync the new entry to storage before reporting success. */
+	durable?: boolean;
+	/**
+	 * `compactWithResult` only; requires foreground compaction with `durable: true`.
+	 * Runs after the checkpoint is flushed and synced, while queued input is still fenced.
+	 * Not called on failure or cancellation. Rejection propagates after queue cleanup.
+	 */
+	beforeFlush?: (result: ExtensionCompactResult) => void | Promise<void>;
+	/** Only use a summarizer on the active session model's provider. */
+	sourceProviderOnly?: boolean;
+	/** Cap retained recent-history tokens for this invocation, without changing settings. */
+	keepRecentTokens?: number;
 	onComplete?: (result: CompactionResult) => void;
 	onError?: (error: Error) => void;
 	/**
@@ -571,6 +585,20 @@ export interface CompactOptions {
 	 * skipped, so the switch does not land on a placeholder summary.
 	 */
 	readerModel?: Model;
+}
+
+/** Branch rewrite and storage durability are separate outcomes. */
+export interface ExtensionCompactResult {
+	compacted: boolean;
+	/** True only when the requested storage-sync barrier completed. */
+	durable: boolean;
+	entryId?: string;
+	summary?: string;
+	firstKeptEntryId?: string;
+	tokensBefore?: number;
+	tokensAfter?: number;
+	aborted?: boolean;
+	error?: string;
 }
 
 /**
@@ -913,6 +941,10 @@ export interface ExtensionContext {
 	getAsyncJobSnapshot(): AsyncJobSnapshot | null;
 	/** Compact the session context (interactive mode shows UI). */
 	compact(instructionsOrOptions?: string | CompactOptions): Promise<void>;
+	/** Compact and report whether the requested history rewrite committed, failed or was cancelled. */
+	compactWithResult(instructionsOrOptions?: string | CompactOptions): Promise<ExtensionCompactResult>;
+	/** Measure this journal branch for a target reader using its effective prompt budget, not provider usage. */
+	measureModelAdmission(model: Model): ModelAdmission;
 	/** Whether UI is available (false in print/RPC mode) */
 	hasUI: boolean;
 	/** Current working directory */
@@ -2415,8 +2447,10 @@ export interface ExtensionAPI {
 	/** Get available slash commands in the current session. */
 	getCommands(): SlashCommandInfo[];
 
+	/** Whether this runtime honors the synchronous model commit guard. */
+	readonly supportsModelCommitGuard?: true;
 	/** Set the current model. Returns false if no API key available. */
-	setModel(model: Model): Promise<boolean>;
+	setModel(model: Model, options?: SetModelOptions): Promise<boolean>;
 
 	/** Get current thinking level. */
 	getThinkingLevel(): ThinkingLevel | undefined;
@@ -2667,7 +2701,19 @@ export type GetCommandsHandler = () => SlashCommandInfo[];
 
 export type SetActiveToolsHandler = (toolNames: string[]) => Promise<void>;
 
-export type SetModelHandler = (model: Model) => Promise<boolean>;
+/** Local estimate for the target reader; an unknown window has no admitted budget. */
+export interface ModelAdmission {
+	tokens: number;
+	limitTokens: number;
+	fits: boolean;
+}
+
+export interface SetModelOptions {
+	/** Throw to refuse the switch after metadata refresh, before `model_change` is recorded. */
+	beforeCommit?: (effectiveModel: Model) => void;
+}
+
+export type SetModelHandler = (model: Model, options?: SetModelOptions) => Promise<boolean>;
 
 export type GetThinkingLevelHandler = () => ThinkingLevel | undefined;
 
@@ -2731,6 +2777,8 @@ export interface ExtensionContextActions {
 	keybindings?: KeybindingsManager;
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
+	compactWithResult?: ExtensionContext["compactWithResult"];
+	measureModelAdmission?: ExtensionContext["measureModelAdmission"];
 	getSystemPrompt: () => string[];
 	/** Optional host authority; the exposed context method throws when this is unavailable. */
 	awaitJournalPersistence?: () => Promise<JournalPersistenceReceipt | undefined>;
@@ -2752,6 +2800,7 @@ export interface ExtensionCommandContextActions {
 	branch: (entryId: string) => Promise<{ cancelled: boolean }>;
 	navigateTree: (targetId: string, options?: NavigateTreeOptions) => Promise<{ cancelled: boolean }>;
 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
+	compactWithResult?: ExtensionContext["compactWithResult"];
 	switchSession: (sessionPath: string) => Promise<{ cancelled: boolean }>;
 	reload: () => Promise<void>;
 }

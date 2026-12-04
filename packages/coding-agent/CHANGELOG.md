@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extension compaction reports whether a rewrite was appended and synced. An optional foreground callback can guard a model swap against the refreshed target's prompt budget before queued input is released. Extensions can restrict summarization to the active provider and cap the retained tail per call.
+
 ### Fixed
 
 - Auto-Compact no longer runs threshold compaction (pre-prompt, mid-turn or after a turn) while the active model holds its conversation natively (Antigravity CLI). There only the window guard bounds the omp branch near the model's window, so `compaction.enabled: true` can stay on for other models.

@@ -53,7 +53,7 @@ import {
 	getExtensionUISelectOptionLabel,
 	timedOutAskDialogResult,
 } from "../../extensibility/extensions";
-import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
+import { runExtensionCompact, runExtensionCompactWithResult, runExtensionSetModel } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
@@ -3334,14 +3334,7 @@ export class AcpAgent implements Agent {
 				getAllTools: () => record.session.getAllToolInfos(),
 				setActiveTools: toolNames => record.session.setActiveToolsByName(toolNames),
 				getCommands: () => getSessionSlashCommands(record.session),
-				setModel: async model => {
-					const apiKey = await record.session.modelRegistry.getApiKey(model);
-					if (!apiKey) {
-						return false;
-					}
-					await record.session.setModel(model);
-					return true;
-				},
+				setModel: (model, options) => runExtensionSetModel(record.session, model, options),
 				getThinkingLevel: () => record.session.thinkingLevel,
 				setThinkingLevel: level => record.session.setThinkingLevel(level),
 				getServiceTiers: () => record.session.serviceTierByFamily,
@@ -3366,6 +3359,8 @@ export class AcpAgent implements Agent {
 				scheduleTreeNavigation: (targetId, options) => record.session.scheduleTreeNavigation(targetId, options),
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
+				compactWithResult: instructionsOrOptions => runExtensionCompactWithResult(record.session, instructionsOrOptions),
+				measureModelAdmission: model => record.session.measureModelAdmission(model),
 			},
 			{
 				getContextUsage: () => record.session.getContextUsage(),
@@ -3393,6 +3388,7 @@ export class AcpAgent implements Agent {
 					await record.session.reload();
 				},
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
+				compactWithResult: instructionsOrOptions => runExtensionCompactWithResult(record.session, instructionsOrOptions),
 			},
 			uiContext,
 			"rpc",

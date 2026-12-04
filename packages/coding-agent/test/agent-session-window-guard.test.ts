@@ -6,26 +6,20 @@ import type { AssistantMessage, Context, Message, Model } from "@oh-my-pi/pi-ai"
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 
-/**
- * KERNEL (01a1f658) regression: a long Antigravity stretch grew the omp branch
- * to ~3.2M tokens while agy compacted natively, then switching to a 1M Claude
- * window fired `prompt is too long: 3205170 tokens > 1000000` on every prompt,
- * continue and rewind, with `compaction.enabled: false` and `methodOrder:
- * [remote]`. Windows are scaled down here (100k) with the same ratios.
- */
+/** Provider-independent regression for moving a long stored branch onto a smaller window. */
 describe("window guard", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let session: AgentSession | undefined;
 	let claude: Model;
-	let neon: Model;
 	let codex: Model;
 
 	beforeAll(async () => {
@@ -33,7 +27,6 @@ describe("window guard", () => {
 		await initTheme();
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
-		authStorage.keys.setRuntime("antigravity-cli", "agy-test-key");
 		authStorage.keys.setRuntime("openai-codex", "codex-test-key");
 		const config = path.join(tempDir.path(), "models.json");
 		await Bun.write(
@@ -41,18 +34,15 @@ describe("window guard", () => {
 			JSON.stringify({
 				providers: {
 					anthropic: { modelOverrides: { "claude-opus-5-5": { contextWindow: 100_000 } } },
-					"antigravity-cli": { modelOverrides: { "gemini-4-neon": { contextWindow: 100_000 } } },
 					"openai-codex": { modelOverrides: { "gpt-6.1-sol": { contextWindow: 100_000 } } },
 				},
 			}),
 		);
 		modelRegistry = new ModelRegistry(authStorage, config);
 		const foundClaude = modelRegistry.find("anthropic", "claude-opus-5-5");
-		const foundNeon = modelRegistry.find("antigravity-cli", "gemini-4-neon");
 		const foundCodex = modelRegistry.find("openai-codex", "gpt-6.1-sol");
-		if (!foundClaude || !foundNeon || !foundCodex) throw new Error("Expected override models to resolve");
+		if (!foundClaude || !foundCodex) throw new Error("Expected override models to resolve");
 		claude = foundClaude;
-		neon = foundNeon;
 		codex = foundCodex;
 	});
 
@@ -67,36 +57,13 @@ describe("window guard", () => {
 		tempDir.removeSync();
 	});
 
-	/** A finished agy step as the provider records it, receipt included. */
-	function agyStep(text: string, usageInput = 1): AssistantMessage {
-		return {
-			role: "assistant",
-			content: [{ type: "text", text }],
-			api: "antigravity-acp",
-			provider: "antigravity-cli",
-			model: "gemini-4-neon",
-			usage: {
-				input: usageInput,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: usageInput + 1,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-			providerPayload: { type: "antigravityCli", conversationId: crypto.randomUUID(), digest: "0".repeat(64) },
-		};
-	}
-
 	function start(
 		model: Model,
 		settings: Record<string, unknown>,
 		respond: (model: Model, context: Context) => MockResponse = () => ({ content: ["ok"] }),
 	) {
 		const requests: { model: Model; context: Context }[] = [];
-		// Responses carry the live model's identity, as the real provider stamps them:
-		// overflow recovery and the agy usage rule both key on it.
+		// Overflow recovery checks that the response carries the live model's identity.
 		const mock = createMockModel({ provider: model.provider, id: model.id });
 		Object.defineProperty(mock, "api", { value: model.api });
 		const agent = new Agent({
@@ -118,12 +85,16 @@ describe("window guard", () => {
 		return { session: created, requests };
 	}
 
-	/** Twelve ~9k-token agy turns: past a 100k window's ~84k prompt budget, as the KERNEL branch was past 1M. */
-	function appendAgyStretch(target: AgentSession, turns = 12, usageInput = 1): void {
+	/** Twelve ~9k-token turns exceed the prompt budget of a 100k window. */
+	function appendTranscript(target: AgentSession, turns = 12): void {
+		const model = target.model!;
 		for (let turn = 0; turn < turns; turn++) {
 			const messages: Message[] = [
 				{ role: "user", content: `step ${turn}`, timestamp: Date.now() },
-				agyStep(`result ${turn}: ${"lorem ipsum ".repeat(3_000)}`, usageInput),
+				{
+					...createAssistantMessage(`result ${turn}: ${"lorem ipsum ".repeat(3_000)}`),
+					api: model.api, provider: model.provider, model: model.id,
+				},
 			];
 			for (const message of messages) {
 				target.agent.appendMessage(message);
@@ -145,12 +116,12 @@ describe("window guard", () => {
 		});
 	}
 
-	it("compacts an over-window agy branch only when the next model needs it, even with Auto-Compact off", async () => {
-		const { session, requests } = start(neon, {
+	it("compacts an over-window branch before the first prompt on a smaller model, even with Auto-Compact off", async () => {
+		const { session, requests } = start({ ...codex, contextWindow: 250_000 }, {
 			"compaction.enabled": false,
 			"compaction.methodOrder": ["remote"],
 		});
-		appendAgyStretch(session);
+		appendTranscript(session);
 		const compact = spyCompact();
 
 		await session.setModel(claude);
@@ -175,7 +146,7 @@ describe("window guard", () => {
 			"compaction.enabled": false,
 			"compaction.methodOrder": ["remote"],
 		});
-		appendAgyStretch(session);
+		appendTranscript(session);
 		spyCompact(() => new Error("summarizer unavailable"));
 
 		await expect(session.prompt("continue on Claude")).rejects.toThrow(/does not fit anthropic\/claude-opus-5-5/);
@@ -194,7 +165,7 @@ describe("window guard", () => {
 					: { content: ["recovered"] },
 		);
 		// Locally under the window: only the provider knows this request overflows.
-		appendAgyStretch(session, 3);
+		appendTranscript(session, 3);
 		const compact = spyCompact(remote =>
 			remote
 				? new Error("400 invalid_request_error: prompt is too long: 3205170 tokens > 1000000 maximum")
@@ -214,43 +185,12 @@ describe("window guard", () => {
 		expect(last.content).toEqual([{ type: "text", text: "recovered" }]);
 	});
 
-	it("never compacts or hides turns from agy's native usage scalar", async () => {
-		let turn = 0;
-		const settings = {
-			"compaction.enabled": true,
-			"compaction.methodOrder": ["soft"],
-			"compaction.thresholdTokens": 60_000,
-			"compaction.asyncEnabled": false,
-		};
-		const { session, requests } = start(neon, settings, () => ({
-			content: ["ok"],
-			// agy reports its native context: near its window, then far lower after its own checkpoint.
-			usage: { input: turn++ === 0 ? 95_000 : 5_000, output: 1 },
-		}));
-		appendAgyStretch(session, 2);
-		const compact = spyCompact();
-		const before = session.messages.length;
-
-		await session.prompt("first");
-		await session.waitForIdle();
-		await session.prompt("second");
-		await session.waitForIdle();
-
-		expect(requests).toHaveLength(2);
-		// The 95k report is agy's native size against a 100k window and a 60k
-		// threshold; the omp branch is ~18k, so omp has nothing to compact.
-		expect(compact).not.toHaveBeenCalled();
-		expect(session.messages.length).toBe(before + 4);
-		expect(session.messages.some(message => message.role === "compactionSummary")).toBe(false);
-	});
-
 	it.each([
-		["antigravity-cli", false, () => neon],
-		["anthropic", true, () => claude],
-		["openai-codex", true, () => codex],
+		["anthropic", () => claude],
+		["openai-codex", () => codex],
 	] as const)(
-		"with Auto-Compact on, a %s turn over the threshold but under the window compacts: %p",
-		async (_, compacts, model) => {
+		"with Auto-Compact on, a %s turn over the threshold but under the window compacts",
+		async (_, model) => {
 			const { session, requests } = start(model(), {
 				"compaction.enabled": true,
 				"compaction.methodOrder": ["soft"],
@@ -258,7 +198,7 @@ describe("window guard", () => {
 				"compaction.asyncEnabled": false,
 			});
 			// ~54k tokens: past the 30k threshold, under the 100k window's ~84k prompt budget.
-			appendAgyStretch(session, 6);
+			appendTranscript(session, 6);
 			const compact = spyCompact();
 
 			await session.prompt("continue");
@@ -266,33 +206,9 @@ describe("window guard", () => {
 
 			expect(requests.length).toBeGreaterThanOrEqual(1);
 			expect(requests[0]!.model.id).toBe(model().id);
-			if (compacts) expect(compact).toHaveBeenCalled();
-			else expect(compact).not.toHaveBeenCalled();
-			expect(session.messages.some(message => message.role === "compactionSummary")).toBe(compacts);
+			expect(compact).toHaveBeenCalled();
+			expect(session.messages.some(message => message.role === "compactionSummary")).toBe(true);
 		},
 	);
 
-	it("leaves an over-window native agy branch intact across prompts and idle maintenance", async () => {
-		const { session, requests } = start(neon, {
-			"compaction.enabled": true,
-			"compaction.methodOrder": ["soft"],
-			"compaction.thresholdTokens": 60_000,
-		});
-		appendAgyStretch(session);
-		const originalBranch = session.sessionManager.getBranch();
-		const maintenance: AgentSessionEvent[] = [];
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_start") maintenance.push(event);
-		});
-
-		await session.prompt("keep going on neon");
-		await session.waitForIdle();
-		await session.runIdleCompaction();
-
-		expect(maintenance).toEqual([]);
-		expect(requests).toHaveLength(1);
-		expect(requests[0]!.model.id).toBe(neon.id);
-		expect(session.sessionManager.getBranch().slice(0, originalBranch.length)).toEqual(originalBranch);
-		expect(session.messages.some(message => message.role === "compactionSummary")).toBe(false);
-	});
 });

@@ -6,7 +6,7 @@
  * union so the same adapter can be reused by print-mode, rpc-mode, and the executor.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
-import type { CompactOptions } from "./types";
+import type { CompactOptions, ExtensionCompactResult, SetModelOptions } from "./types";
 
 interface CompactableSession {
 	compact(instructions?: string, options?: CompactOptions): Promise<unknown>;
@@ -16,15 +16,22 @@ export async function runExtensionCompact(
 	session: CompactableSession,
 	instructionsOrOptions: string | CompactOptions | undefined,
 ): Promise<void> {
-	const instructions = typeof instructionsOrOptions === "string" ? instructionsOrOptions : undefined;
-	const options =
-		instructionsOrOptions && typeof instructionsOrOptions === "object" ? instructionsOrOptions : undefined;
-	await session.compact(instructions, options);
+	if (typeof instructionsOrOptions === "string") await session.compact(instructionsOrOptions);
+	else await session.compact(undefined, instructionsOrOptions);
+}
+
+export function runExtensionCompactWithResult(
+	session: { compactWithResult(instructions?: string, options?: CompactOptions): Promise<ExtensionCompactResult> },
+	instructionsOrOptions: string | CompactOptions | undefined,
+): Promise<ExtensionCompactResult> {
+	return typeof instructionsOrOptions === "string"
+		? session.compactWithResult(instructionsOrOptions)
+		: session.compactWithResult(undefined, instructionsOrOptions);
 }
 
 interface SetModelCapableSession {
 	modelRegistry: { getApiKey(model: Model): Promise<string | undefined> };
-	setModel(model: Model): Promise<unknown>;
+	setModel(model: Model, role?: string, options?: SetModelOptions): Promise<unknown>;
 }
 
 /**
@@ -32,9 +39,13 @@ interface SetModelCapableSession {
  *
  * Returns false when no API key is available for the requested model.
  */
-export async function runExtensionSetModel(session: SetModelCapableSession, model: Model): Promise<boolean> {
+export async function runExtensionSetModel(
+	session: SetModelCapableSession,
+	model: Model,
+	options?: SetModelOptions,
+): Promise<boolean> {
 	const key = await session.modelRegistry.getApiKey(model);
 	if (!key) return false;
-	await session.setModel(model);
+	await session.setModel(model, undefined, options);
 	return true;
 }

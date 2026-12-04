@@ -45,6 +45,7 @@ import {
 	toReasoningEffort,
 } from "@oh-my-pi/pi-tui/thinking";
 import type { EditModeSetting } from "../edit/settings";
+import type { SetModelOptions } from "../extensibility/extensions/types";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle, RoleModelCycleResult } from "./agent-session-types";
 import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
@@ -438,24 +439,31 @@ export class ModelControls {
 	async setModel(
 		model: Model,
 		role: string = "default",
-		options?: {
-			selector?: string;
-			thinkingLevel?: ThinkingLevel;
-			persist?: boolean;
-		},
+		options?: SetModelOptions & { selector?: string; thinkingLevel?: ThinkingLevel; persist?: boolean },
 	): Promise<{ switched: boolean }> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
 
-		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
-
-		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
+		const refreshed = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
+		const beforeCommit = options?.beforeCommit;
+		const targetModel = beforeCommit
+			? this.#host.modelRegistry.fitContextWindow(refreshed, this.#host.settings)
+			: refreshed;
+		const modelKey = formatModelStringWithRouting(targetModel);
+		if (beforeCommit) {
+			// The guard and journal commit share one synchronous boundary. Neither
+			// authorization/metadata refresh nor provider-state reconciliation may
+			// yield between the branch check and the model_change append.
+			beforeCommit(targetModel);
+			this.#host.sessionManager.appendModelChange(modelKey, role, false, "explicit");
+		}
+		this.#host.modelRegistry.clearSuppressedSelector(modelKey);
 		this.#host.clearActiveRetryFallback();
 		clearModelFallback(this.#host.sessionManager);
 		await this.#host.setModelWithProviderSessionReset(targetModel);
-		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role, false, "explicit");
+		if (!beforeCommit) this.#host.sessionManager.appendModelChange(modelKey, role, false, "explicit");
 		if (options?.persist) {
 			this.#host.settings.setModelRole(
 				role,

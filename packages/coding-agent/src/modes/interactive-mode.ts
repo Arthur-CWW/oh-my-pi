@@ -115,6 +115,7 @@ import type {
 } from "../extensibility/extensions";
 import type {
 	CompactOptions,
+	ExtensionCompactResult,
 	ExtensionLiveSession,
 	ExtensionLiveStartOptions,
 	ExtensionSessionModes,
@@ -9998,6 +9999,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		isAuto?: boolean,
 	): Promise<CompactionOutcome> {
 		return this.#commandController.executeCompaction(customInstructionsOrOptions, isAuto);
+	}
+
+	executeCompactionWithResult(
+		customInstructionsOrOptions?: string | CompactOptions,
+		isAuto?: boolean,
+	): Promise<ExtensionCompactResult> {
+		return this.#commandController.executeCompactionWithResult(customInstructionsOrOptions, isAuto);
 	}
 
 	openInBrowser(urlOrPath: string): void {

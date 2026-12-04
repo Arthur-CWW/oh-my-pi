@@ -3631,6 +3631,30 @@ export class SessionManager {
 		});
 	}
 
+	/** Require an already materialized, writable journal without changing persistence modes. */
+	assertCompactionCanPersist(): void {
+		this.#assertLifecycleMutationAllowed();
+		this.#requireDurablePersistence();
+		if (!this.#persist || this.#released || !(this.#storage instanceof FileSessionStorage) || !this.isSessionConfirmedOnDisk()) {
+			throw new Error("Durable compaction requires a session persisted to durable storage with file sync support");
+		}
+	}
+
+	/** Flush and sync the file journal containing this checkpoint, not merely to the OS page cache. */
+	async syncCompaction(entryId: string): Promise<void> {
+		const sessionId = this.#sessionId;
+		await this.flush();
+		this.assertCompactionCanPersist();
+		const receipt = this.#currentJournalReceipt();
+		if (
+			!receipt || sessionId !== this.#sessionId || !this.#sessionFile ||
+			!(this.#storage instanceof FileSessionStorage) || this.getEntry(entryId)?.type !== "compaction"
+		) {
+			throw new Error("Cannot sync an unattested compaction checkpoint");
+		}
+		this.#storage.syncJournal(this.#sessionFile, receipt.stamp);
+	}
+
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
 		this.#assertLifecycleMutationAllowed();

@@ -27,6 +27,7 @@ import type {
 	SendUserMessageHandler,
 	TerminalInputHandler,
 } from "../../extensibility/extensions";
+import { runExtensionCompact, runExtensionSetModel } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
@@ -285,12 +286,7 @@ export class ExtensionUiController {
 			getActiveTools: () => this.ctx.session.getEnabledToolNames(),
 			getAllTools: () => this.ctx.session.getAllToolInfos(),
 			setActiveTools: toolNames => this.ctx.session.setActiveToolsByName(toolNames),
-			setModel: async model => {
-				const key = await this.ctx.session.modelRegistry.getApiKey(model);
-				if (!key) return false;
-				await this.ctx.session.setModel(model);
-				return true;
-			},
+			setModel: (model, options) => runExtensionSetModel(this.ctx.session, model, options),
 			getThinkingLevel: () => this.ctx.session.thinkingLevel,
 			setThinkingLevel: level => this.ctx.session.setThinkingLevel(level),
 			getServiceTiers: () => this.ctx.session.serviceTierByFamily,
@@ -312,7 +308,9 @@ export class ExtensionUiController {
 			sessionModes: this.ctx.sessionModes,
 			keybindings: this.ctx.keybindings,
 			getContextUsage: () => this.ctx.session.getContextUsage(),
-			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
+			compact: instructionsOrOptions => runExtensionCompact(this.ctx.session, instructionsOrOptions),
+			compactWithResult: instructionsOrOptions => this.ctx.executeCompactionWithResult(instructionsOrOptions, false),
+			measureModelAdmission: model => this.ctx.session.measureModelAdmission(model),
 			getSystemPrompt: () => this.ctx.session.systemPrompt,
 			awaitJournalPersistence: () => this.ctx.session.awaitJournalPersistence(),
 			distress: this.ctx.session.distress,
@@ -394,6 +392,7 @@ export class ExtensionUiController {
 				return { cancelled: false };
 			},
 			compact: async instructionsOrOptions => this.#handleInteractiveCompact(instructionsOrOptions),
+			compactWithResult: instructionsOrOptions => this.ctx.executeCompactionWithResult(instructionsOrOptions, false),
 			switchSession: async sessionPath => {
 				await this.ctx.prepareSessionSwitch();
 				this.clearHookWidgets();
@@ -514,12 +513,7 @@ export class ExtensionUiController {
 			getActiveTools: () => this.ctx.session.getEnabledToolNames(),
 			getAllTools: () => this.ctx.session.getAllToolInfos(),
 			setActiveTools: toolNames => this.ctx.session.setActiveToolsByName(toolNames),
-			setModel: async model => {
-				const key = await this.ctx.session.modelRegistry.getApiKey(model);
-				if (!key) return false;
-				await this.ctx.session.setModel(model);
-				return true;
-			},
+			setModel: (model, options) => runExtensionSetModel(this.ctx.session, model, options),
 			getThinkingLevel: () => this.ctx.session.thinkingLevel,
 			setThinkingLevel: (level, persist) => this.ctx.session.setThinkingLevel(level, persist),
 			getServiceTiers: () => this.ctx.session.serviceTierByFamily,
@@ -541,7 +535,9 @@ export class ExtensionUiController {
 			sessionModes: this.ctx.sessionModes,
 			keybindings: this.ctx.keybindings,
 			getContextUsage: () => this.ctx.session.getContextUsage(),
-			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
+			compact: instructionsOrOptions => runExtensionCompact(this.ctx.session, instructionsOrOptions),
+			compactWithResult: instructionsOrOptions => this.ctx.executeCompactionWithResult(instructionsOrOptions, false),
+			measureModelAdmission: model => this.ctx.session.measureModelAdmission(model),
 			getSystemPrompt: () => this.ctx.session.systemPrompt,
 			awaitJournalPersistence: () => this.ctx.session.awaitJournalPersistence(),
 			distress: this.ctx.session.distress,
@@ -620,6 +616,7 @@ export class ExtensionUiController {
 				return { cancelled: false };
 			},
 			compact: async instructionsOrOptions => this.#handleInteractiveCompact(instructionsOrOptions),
+			compactWithResult: instructionsOrOptions => this.ctx.executeCompactionWithResult(instructionsOrOptions, false),
 			switchSession: async sessionPath => {
 				await this.ctx.prepareSessionSwitch();
 				this.clearHookWidgets();
@@ -664,7 +661,8 @@ export class ExtensionUiController {
 						...runner!.createContext(),
 						ui: uiContext,
 						hasUI: true,
-						compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
+						compact: instructionsOrOptions => runExtensionCompact(this.ctx.session, instructionsOrOptions),
+						compactWithResult: instructionsOrOptions => this.ctx.executeCompactionWithResult(instructionsOrOptions, false),
 					});
 				} catch (err) {
 					this.showToolError(registeredTool.definition.name, err instanceof Error ? err.message : String(err));
@@ -1763,13 +1761,6 @@ export class ExtensionUiController {
 	}
 	async #handleInteractiveCompact(instructionsOrOptions: string | CompactOptions | undefined): Promise<void> {
 		await this.ctx.executeCompaction(instructionsOrOptions, false);
-	}
-
-	async #compactSession(instructionsOrOptions: string | CompactOptions | undefined): Promise<void> {
-		const instructions = typeof instructionsOrOptions === "string" ? instructionsOrOptions : undefined;
-		const options =
-			instructionsOrOptions && typeof instructionsOrOptions === "object" ? instructionsOrOptions : undefined;
-		await this.ctx.session.compact(instructions, options);
 	}
 
 	async #updateSessionName(name: string): Promise<void> {

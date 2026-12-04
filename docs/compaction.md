@@ -79,6 +79,12 @@ Compaction/context maintenance can run in seven ways:
 6. **Idle maintenance**: `runIdleCompaction()` can invoke the same auto-maintenance path with reason `"idle"`.
 7. **Window guard**: before a prompt, before every `agent.continue()` (retry, compaction retry, tree navigation) and at mid-turn tool boundaries, whatever `compaction.enabled` says (see below).
 
+### Durable extension checkpoints
+
+`ctx.compactWithResult({ mode: "soft", durable: true })` distinguishes an appended compaction from a synced checkpoint, a failure, or a cancellation. Durable compaction requires a materialized file-backed journal in durable mode. `sourceProviderOnly` restricts summarization candidates to the active model's provider; `readerModel` excludes incompatible native replay and `keepRecentTokens` caps the retained tail for this call.
+
+For a model swap, `beforeFlush` runs after the checkpoint and its directory entry are synced and before native or terminal input is released. Pass a synchronous `beforeCommit` guard to `pi.setModel()` when `pi.supportsModelCommitGuard` is true. `ctx.measureModelAdmission(effectiveModel)` checks how the target reads the checkpoint against its prompt budget, independently of the source provider's old usage. Throwing from the guard leaves the original model selected and the durable checkpoint in place.
+
 ### Window guard
 
 A branch larger than the active model's prompt budget (`promptBudgetTokens`) cannot be sent as is, so compaction is a precondition of the request, not threshold policy. The guard measures omp's own stored-branch estimate; provider usage is never consulted.

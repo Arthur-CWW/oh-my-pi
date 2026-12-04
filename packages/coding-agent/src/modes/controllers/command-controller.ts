@@ -31,7 +31,7 @@ import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-exe
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
 import { shareSession } from "../../export/share";
-import type { CompactOptions } from "../../extensibility/extensions/types";
+import type { CompactOptions, ExtensionCompactResult } from "../../extensibility/extensions/types";
 import {
 	diffMentalModelContent,
 	type HindsightClientApi,
@@ -2263,6 +2263,25 @@ export class CommandController {
 		mode?: CompactMode,
 		readerModel?: Model,
 	): Promise<CompactionOutcome> {
+		const result = await this.#executeCompaction(customInstructionsOrOptions, isAuto, beforeFlush, mode, readerModel);
+		return result.aborted ? "cancelled" : result.compacted && !result.error ? "ok" : "failed";
+	}
+
+	executeCompactionWithResult(
+		customInstructionsOrOptions?: string | CompactOptions,
+		isAuto = false,
+	): Promise<ExtensionCompactResult> {
+		return this.#executeCompaction(customInstructionsOrOptions, isAuto, undefined, undefined, undefined, true);
+	}
+
+	async #executeCompaction(
+		customInstructionsOrOptions: string | CompactOptions | undefined,
+		isAuto: boolean,
+		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
+		mode?: CompactMode,
+		readerModel?: Model,
+		withResult = false,
+	): Promise<ExtensionCompactResult> {
 		const instructions = typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
 		const baseOptions = typeof customInstructionsOrOptions === "object" ? customInstructionsOrOptions : undefined;
 		const effectiveMode = mode ?? baseOptions?.mode;
@@ -2272,9 +2291,10 @@ export class CommandController {
 				: undefined;
 		const session = this.ctx.session;
 		const background = effectiveMode !== undefined && findCompactMode(effectiveMode)?.background === true;
-		if (session.isBackgroundCompacting || (background && session.isCompacting)) {
-			this.ctx.showWarning("Context compaction is already in progress");
-			return "failed";
+		if (session.isBackgroundCompacting || ((withResult || background) && session.isCompacting)) {
+			const error = "Context compaction is already in progress";
+			this.ctx.showWarning(error);
+			return { compacted: false, durable: false, error };
 		}
 		const sessionId = background ? this.ctx.sessionManager.getSessionId() : undefined;
 		const inView = () =>
@@ -2313,10 +2333,28 @@ export class CommandController {
 		}
 		this.ctx.ui.requestRender();
 
-		let outcome: CompactionOutcome = "ok";
+		let result: ExtensionCompactResult | undefined;
+		let fenceFailure: { error: unknown } | undefined;
+		const onBeforeFlush = options?.beforeFlush;
+		if (withResult && options && onBeforeFlush) {
+			options.beforeFlush = async settled => {
+				try {
+					await onBeforeFlush(settled);
+				} catch (error) {
+					// Native input stays fenced until this callback returns. Then
+					// rebuild the committed branch and release the TUI queue before
+					// propagating the original (possibly typed) switch refusal.
+					fenceFailure = { error };
+				}
+			};
+		}
 		try {
 			try {
-				await session.compact(instructions, options);
+				if (withResult) result = await session.compactWithResult(instructions, options);
+				else {
+					await session.compact(instructions, options);
+					result = { compacted: true, durable: false };
+				}
 			} finally {
 				if (background) {
 					this.ctx.backgroundCompaction.stop();
@@ -2326,7 +2364,7 @@ export class CommandController {
 					this.ctx.statusContainer.removeChild(loader);
 				}
 			}
-			if (inView()) {
+			if (result.compacted && inView()) {
 				this.ctx.rebuildChatFromMessages({ reuseSettledComponents: true });
 				this.ctx.statusLine.invalidate();
 				if (background) this.ctx.showStatus("Compaction complete");
@@ -2335,20 +2373,22 @@ export class CommandController {
 				this.ctx.ui.requestRender(true, { clearScrollback: true });
 			}
 		} catch (error) {
-			if (error instanceof CompactionCancelledError) {
-				outcome = "cancelled";
-				if (inView()) this.ctx.showError("Compaction cancelled");
-			} else {
-				outcome = "failed";
-				const message = error instanceof Error ? error.message : String(error);
-				logger.error("Compaction failed", { error: message });
-				if (inView()) this.ctx.showError(`Compaction failed: ${message}`);
-			}
+			result = {
+				...(result ?? { compacted: false, durable: false, aborted: error instanceof CompactionCancelledError }),
+				error: error instanceof Error ? error.message : String(error),
+			};
+		}
+		if (result.aborted) {
+			if (inView()) this.ctx.showError("Compaction cancelled");
+		} else if (result.error) {
+			logger.error("Compaction failed", { error: result.error });
+			if (inView()) this.ctx.showError(`Compaction failed: ${result.error}`);
 		}
 		// A plan approval may switch models before queued input can dispatch.
-		if (beforeFlush) await beforeFlush(outcome);
+		if (beforeFlush) await beforeFlush(result.aborted ? "cancelled" : result.compacted && !result.error ? "ok" : "failed");
 		if (!background) await this.ctx.flushCompactionQueue({ willRetry: false });
-		return outcome;
+		if (fenceFailure) throw fenceFailure.error;
+		return result;
 	}
 }
 

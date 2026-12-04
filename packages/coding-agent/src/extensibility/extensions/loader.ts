@@ -56,6 +56,7 @@ import type {
 	ProviderConfig,
 	RegisteredCommand,
 	ShortcutConflict,
+	SetModelOptions,
 	SourceInfo,
 	TodoBackendDefinition,
 	ToolDefinition,
@@ -436,8 +437,12 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		return this.runtime.getCommands();
 	}
 
-	setModel(model: Model): Promise<boolean> {
-		return this.runtime.setModel(model);
+	get supportsModelCommitGuard(): true {
+		return true;
+	}
+
+	setModel(model: Model, options?: SetModelOptions): Promise<boolean> {
+		return this.runtime.setModel(model, options);
 	}
 
 	getThinkingLevel(): ThinkingLevel | undefined {
