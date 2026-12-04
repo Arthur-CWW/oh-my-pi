@@ -263,6 +263,14 @@ import {
 	type PromptSnapshot,
 } from "./session/preserve-prompt";
 import {
+	logPromptPrefixRequest,
+	newestCompactionEntryId,
+	prefixReplayApplies,
+	promptPrefixReplayDecision,
+	promptSourceHashes,
+	type PromptPrefixReplayDecision,
+} from "./session/prompt-prefix-replay";
+import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
 	installRetryFallbackRole,
@@ -457,6 +465,7 @@ import {
 	cfgTierOpenai,
 	systemPromptTemplatePatterns,
 	cfgPreservePrompt,
+	cfgReplayPromptPrefixOnResume,
 } from "./session/settings";
 import { cfgInterruptMode } from "./modes/settings";
 import { cfgFollowUpMode } from "./modes/settings";
@@ -2382,6 +2391,99 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			: providerPromptCacheKey !== undefined
 				? "fork"
 				: undefined;
+	/**
+	 * Prefix a plain resume replays for a prefix-bound model: the rendered
+	 * prefix the last live request actually sent, still current under the
+	 * branch's newest compaction. Without `--preserve-prompt` a resume used to
+	 * rebuild the prefix from today's disk (an edited AGENTS.md, a new rule, a
+	 * changed tool schema), which missed the provider cache from the first byte
+	 * and made the provider drop the transcript's signed thinking blocks.
+	 *
+	 * A caller that explicitly chooses the prompt layers or tool set asked for
+	 * another shape, so its render wins and nothing is replayed. A model or
+	 * thinking override is not such a choice: the recorded prefix is still the
+	 * one to send, and each request rechecks the model before replaying (see
+	 * `resumedPrefixFor`).
+	 */
+	const prefixShapeOverridden =
+		options.systemPrompt !== undefined ||
+		options.systemPromptTemplate !== undefined ||
+		options.customSystemPrompt !== undefined ||
+		options.appendSystemPrompt !== undefined ||
+		options.toolNames !== undefined ||
+		options.customTools !== undefined ||
+		options.mcpTools !== undefined;
+	const resumedPrefixCandidate =
+		preservePrompt || cfgReplayPromptPrefixOnResume.get(settings) !== true ? undefined : sourceInit?.promptSnapshot;
+	let resumedPrefix =
+		resumedPrefixCandidate?.providerPrefix !== undefined &&
+		Array.isArray(resumedPrefixCandidate.toolSchemas) &&
+		!prefixShapeOverridden &&
+		sessionManager.getEntries().some(entry => entry.type === "message" && entry.message.role === "assistant")
+			? resumedPrefixCandidate
+			: undefined;
+	/** Session the replayed prefix belongs to; a switch to another transcript ends the replay. */
+	const resumedPrefixSessionId = sessionManager.getSessionId();
+	/**
+	 * Cached compaction-eligibility decision. The branch only grows, so a length
+	 * change is the only thing that can alter it; recomputing per request would
+	 * re-walk a journal of thousands of entries for an answer that did not move.
+	 */
+	let replayDecision: PromptPrefixReplayDecision | undefined;
+	let replayDecisionBranchLength = -1;
+	const resumeReplayDecision = (): PromptPrefixReplayDecision => {
+		if (!resumedPrefix) return { accepted: false, reason: "no-snapshot" };
+		const branch = sessionManager.getBranch();
+		if (replayDecision === undefined || branch.length !== replayDecisionBranchLength) {
+			replayDecision = promptPrefixReplayDecision(resumedPrefix, branch);
+			replayDecisionBranchLength = branch.length;
+		}
+		return replayDecision;
+	};
+	if (!preservePrompt && cfgReplayPromptPrefixOnResume.get(settings) === true) {
+		// One line at startup, so a later cache miss is attributable: either the
+		// prefix was replayed, or this names the input that stopped it.
+		const decision = resumeReplayDecision();
+		logger.info("resume prompt prefix replay", {
+			session: resumedPrefixSessionId,
+			replayed: resumedPrefix !== undefined && decision.accepted,
+			decision: decision.rule ?? decision.reason,
+			decidedBy: decision.entryId,
+			hasSnapshot: sourceInit?.promptSnapshot !== undefined,
+			hasProviderPrefix: sourceInit?.promptSnapshot?.providerPrefix !== undefined,
+			hasToolSchemas: Array.isArray(sourceInit?.promptSnapshot?.toolSchemas),
+			prefixShapeOverridden,
+			hasReply: sessionManager
+				.getEntries()
+				.some(entry => entry.type === "message" && entry.message.role === "assistant"),
+		});
+	}
+	/**
+	 * The persisted prefix this request should replay, or undefined to send the
+	 * live render. Rechecked per request rather than once at startup: a model
+	 * switch to one that does not bind signed thinking to the prefix, a
+	 * different payload API, or a compaction that rewrote the conversation all
+	 * end the replay, and the request then renders current state.
+	 */
+	const resumedPrefixFor = (requestModel: Model | undefined): PromptSnapshot | undefined => {
+		if (!resumedPrefix || !prefixReplayApplies(resumedPrefix, requestModel)) return undefined;
+		const decision = resumeReplayDecision();
+		if (!decision.accepted) {
+			// A compaction after the capture rewrites the conversation, so the
+			// recorded prefix is no longer what the provider holds and current
+			// state wins. Any other refusal is a startup-diagnosed input problem.
+			if (decision.reason === "compaction-after-snapshot" || decision.reason === "compaction-after-capture") {
+				logger.info("resume prefix replay ended at compaction; the next request renders current state", {
+					session: sessionManager.getSessionId(),
+					decidedBy: decision.entryId,
+					rule: decision.rule ?? decision.reason,
+				});
+				resumedPrefix = undefined;
+			}
+			return undefined;
+		}
+		return resumedPrefix;
+	};
 	// Startup model *selection* only needs to know whether auth is configured for
 	// a candidate's provider — never the resolved key bytes. Use the synchronous,
 	// side-effect-free probe (`hasConfiguredAuth`): it refreshes no OAuth tokens,
@@ -5254,6 +5356,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (requestSessionId !== sessionManager.getSessionId()) {
 				requestSessionId = sessionManager.getSessionId();
 				sourceSnapshot = preservePrompt ? sessionManager.getSessionInit()?.promptSnapshot : undefined;
+				// A transcript switched in later replays nothing: its own recorded
+				// prefix belongs to a process that is not this one.
+				if (sessionManager.getSessionId() !== resumedPrefixSessionId) resumedPrefix = undefined;
 				if (
 					preservePrompt &&
 					!sourceSnapshot?.providerPrefix &&
@@ -5266,19 +5371,28 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				preservedTools = undefined;
 				dateCwdReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
 				seededPreservedReminder = false;
-				reminderEnvironment = sourceSnapshot?.reminderEnvironment ?? sourceSnapshot?.environment;
-				reminderState = sourceSnapshot?.dateCwdReminders;
+				const switcherPrefix = resumedPrefixFor(transformModel);
+				reminderEnvironment =
+					sourceSnapshot?.reminderEnvironment ??
+					sourceSnapshot?.environment ??
+					switcherPrefix?.reminderEnvironment ??
+					switcherPrefix?.environment;
+				reminderState = sourceSnapshot?.dateCwdReminders ?? switcherPrefix?.dateCwdReminders;
 				if (preservePrompt) agent.promptCacheKey = sourceSnapshot?.promptCacheKey;
 			}
 			reminderEnvironment ??= promptEnvironment(sessionManager.getCwd(), formatLocalCalendarDate());
 			const transformed = await prepareProviderContext(context, transformModel);
-			if (sourceSnapshot && !seededPreservedReminder) {
-				if (sourceSnapshot.dateCwdReminders) {
-					dateCwdReminder.restore(transformed.messages, sourceSnapshot.dateCwdReminders);
-				} else if (sourceSnapshot.initialReminder) {
-					dateCwdReminder.restoreFirstUserReminder(transformed.messages, sourceSnapshot.initialReminder);
-				} else {
-					const reminder = sourceSnapshot.reminderEnvironment ?? sourceSnapshot.environment;
+			// The replayed prefix carries the reminders the transcript already
+			// answers; restore their state instead of anchoring new ones, so the
+			// message bytes before the new turn stay identical too.
+			const replayed = sourceSnapshot ?? resumedPrefixFor(transformModel);
+			if (replayed && !seededPreservedReminder) {
+				if (replayed.dateCwdReminders) {
+					dateCwdReminder.restore(transformed.messages, replayed.dateCwdReminders);
+				} else if (replayed.initialReminder) {
+					dateCwdReminder.restoreFirstUserReminder(transformed.messages, replayed.initialReminder);
+				} else if (replayed.reminderEnvironment ?? replayed.environment) {
+					const reminder = replayed.reminderEnvironment ?? replayed.environment;
 					dateCwdReminder.transform(transformed, reminder.date, reminder.cwd);
 				}
 				seededPreservedReminder = true;
@@ -5466,27 +5580,39 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			deadline: options.deadline,
 			transformContext,
 			transformProviderContext,
-			prepareRequestContext: (context, _requestModel, executionContext, request) => {
-				if (sourceSnapshot) {
-					if (sourceSnapshot.dialect !== request.dialect) {
+			prepareRequestContext: (context, requestModel, executionContext, request) => {
+				const replayed = sourceSnapshot ?? resumedPrefixFor(requestModel);
+				if (replayed && replayed.dialect !== request.dialect) {
+					// A moved session has no compatible prefix to preserve; a plain
+					// resume just renders current state instead of failing the turn.
+					if (preservePrompt) {
 						throw new Error(
 							"Cannot preserve prompt across incompatible tool-calling dialects; resume on the source dialect or start without --preserve-prompt.",
 						);
 					}
-					if (request.dialect && sourceSnapshot.inbandToolSchemas) {
+					logger.info("resume prefix replay ended: tool-calling dialect changed", {
+						session: sessionManager.getSessionId(),
+						captured: replayed.dialect,
+						current: request.dialect,
+					});
+					resumedPrefix = undefined;
+				} else if (replayed) {
+					if (preservePrompt && request.dialect && replayed.inbandToolSchemas) {
 						context = {
 							...context,
 							messages: encodeInbandToolHistory(
 								request.nativeMessages,
 								request.dialect,
-								sourceSnapshot.inbandToolSchemas,
+								replayed.inbandToolSchemas,
 							),
 						};
-						request.inbandTools = sourceSnapshot.inbandToolSchemas;
+						request.inbandTools = replayed.inbandToolSchemas;
 					}
-					preservedTools ??= preservedExecutionTools(sourceSnapshot, name => session.getToolForEvalBridge(name));
-					executionContext.tools = preservedTools;
-					context = preservedRequestPrefix(context, sourceSnapshot);
+					if (preservePrompt) {
+						preservedTools ??= preservedExecutionTools(replayed, name => session.getToolForEvalBridge(name));
+						executionContext.tools = preservedTools;
+					}
+					context = preservedRequestPrefix(context, replayed);
 				}
 				pendingRequestPreparation = request;
 				pendingExecutionTools = executionContext.tools;
@@ -5508,7 +5634,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					session.reportCostCapRefusal(refusal);
 					return Promise.reject(new CostCapError(refusal));
 				}
-				if (sourceSnapshot) context = preservedRequestPrefix(context, sourceSnapshot);
+				// The persisted prefix, not today's render: a resume replays the
+				// bytes the provider already cached (see `resumedPrefixFor`).
+				const replaySnapshot = sourceSnapshot ?? resumedPrefixFor(streamModel);
+				if (replaySnapshot) context = preservedRequestPrefix(context, replaySnapshot);
 				if (notifyFirstChatDispatch) {
 					const cb = notifyFirstChatDispatch;
 					notifyFirstChatDispatch = undefined;
@@ -5552,9 +5681,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						: undefined,
 					dialect: pendingRequestPreparation?.dialect,
 					activeToolNames: sourceSnapshot?.activeToolNames ?? pendingExecutionTools?.map(tool => tool.name),
+					// The conversation this prefix belongs to: a later compaction
+					// makes it stale, and the next resume renders current state.
+					compactionThroughEntryId: newestCompactionEntryId(sessionManager.getBranch()),
+					sourceHashes: promptSourceHashes(session.systemPromptSources),
 				};
 				const dispatchedSessionId = sessionManager.getSessionId();
-				let wirePrefix = sourceSnapshot?.providerPrefix;
+				let wirePrefix = replaySnapshot?.providerPrefix;
 				const merged: SimpleStreamOptions = {
 					...streamOptions,
 					promptCacheKey: streamOptions?.promptCacheKey ?? session?.getPromptCacheKeyForModel(streamModel),
@@ -5566,15 +5699,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					onPayload: async (payload, payloadModel, signal, metadata) => {
 						const replaced = await (streamOptions?.onPayload ?? onPayload)(payload, payloadModel, signal, metadata);
 						let effective = replaced === undefined ? payload : replaced;
-						if (wirePrefix && preservePrompt) {
+						if (wirePrefix && replaySnapshot) {
 							effective = applyProviderPromptPrefix(effective, wirePrefix, streamModel.api);
 						}
 						wirePrefix = captureProviderPromptPrefix(effective, streamModel.api);
 						if (requestSnapshot && wirePrefix && dispatchedSessionId === sessionManager.getSessionId()) {
-							const promptSnapshot = { ...requestSnapshot, providerPrefix: wirePrefix };
+							// A replayed prefix keeps its own capture: persisting the live
+							// render beside it would make the next resume diff against
+							// values the provider never saw and hide what was announced.
+							const promptSnapshot =
+								preservePrompt || !replaySnapshot
+									? { ...requestSnapshot, providerPrefix: wirePrefix }
+									: { ...replaySnapshot, providerPrefix: wirePrefix };
 							sessionManager.appendPromptSnapshot(promptSnapshot, `${streamModel.provider}/${streamModel.id}`);
 							if (preservePrompt) sourceSnapshot = promptSnapshot;
 						}
+						logPromptPrefixRequest(streamModel, wirePrefix, replaySnapshot?.providerPrefix);
 						return effective;
 					},
 				};
@@ -5920,6 +6060,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			settings,
 			requestPreparedShutdown: options.requestPreparedShutdown,
 			preservePrompt,
+			// Notices compare the live files and tools against the prefix this
+			// process replays, so the model learns what changed without a rewrite.
+			prefixReplayOnResume: !preservePrompt && prefixReplayApplies(resumedPrefix, model),
 			additionalExtensionPaths: options.additionalExtensionPaths,
 			extensionRoots: buildSessionExtensionRoots,
 			preparedExtensions: extensionsResult.preparedExtensions,

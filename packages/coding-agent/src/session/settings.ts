@@ -42,6 +42,26 @@ export const cfgPreservePrompt = register({
 	default: false,
 });
 
+/**
+ * Replay the persisted rendered request prefix when resuming a session on a
+ * model that binds signed thinking to it, instead of rebuilding that prefix
+ * from today's disk state. Changes made while the session ran are delivered as
+ * an appended system notice; the prefix is re-rendered at the next compaction.
+ */
+export const cfgReplayPromptPrefixOnResume = register({
+	id: "session.replayPromptPrefixOnResume",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Startup & Updates",
+		label: "Replay Prompt Prefix on Resume",
+		description:
+			"Resume with the request prefix (system prompt, context files and rules, tool schemas) the session last sent, so the provider cache still hits. Edits made while the session ran arrive as an appended system notice; the next compaction re-renders the prefix from current state. Turn off to always rebuild the prefix from disk.",
+	},
+});
+
+
 /** Scope of the resume picker's current-folder list. */
 export const cfgSessionWorktreeScope = register({
 	id: "session.worktreeScope",

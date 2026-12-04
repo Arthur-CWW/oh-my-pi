@@ -4,6 +4,12 @@
 {{else}}
 {{#if preserved}}Destination execution availability changed.{{#if added}} Implementations now available: {{added}}.{{/if}}{{#if removed}} Implementations no longer available: {{removed}}.{{/if}} The source system prompt and ordered tool schemas are preserved for cache affinity. A preserved schema is not a claim of destination availability: missing or incompatible tools fail explicitly. Newly available tools are not automatically added to the preserved schema roster.
 {{else}}Tool availability changed.{{#if added}} Now available: {{added}}.{{/if}}{{#if removed}} No longer available: {{removed}}.{{/if}} This lists only what changed; any tool not named here is unaffected. Your current tool schema is authoritative for the full set.{{/if}}
+{{#if changed}}
+Tool schemas changed since the preserved prefix was captured: {{changed}}. The request still declares the earlier schema for cache affinity, so the current implementation -- not the schema in your context -- is authoritative: re-read a changed tool's current signature before relying on an argument it no longer accepts.
+{{/if}}
+{{#if changedSources}}
+Instruction sources changed since the preserved prefix was captured: {{changedSources}}. The preserved prefix carries their earlier text; the appended lines below are current where they differ.
+{{/if}}
 {{#if environment}}
 [environment changed] OS={{environment.platform}} arch={{environment.arch}} host={{environment.host}} cwd={{environment.cwd}} date={{environment.date}}.
 Current environment updates below supersede the source's environment descriptions. Retaining the original prompt cannot truly retract earlier instructions; do not treat removed tools/services/skills as executable authority.

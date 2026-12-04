@@ -198,6 +198,12 @@ export interface AgentSessionConfig {
 	requestPreparedShutdown?: () => void;
 	preservePrompt?: boolean;
 	/**
+	 * This session resumed with a replayed request prefix instead of a fresh
+	 * render: hidden notices compare current files/tools against the replayed
+	 * snapshot so the model learns what changed without rewriting the prefix.
+	 */
+	prefixReplayOnResume?: boolean;
+	/**
 	 * Live extension-root policy inherited from the owning session. Subagents use
 	 * this provider so explicit roots, discovery mode, configured roots, and
 	 * provenance survive recursive task discovery.

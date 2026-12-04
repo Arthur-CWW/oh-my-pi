@@ -6,6 +6,7 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai";
 import { isDeepStrictEqual } from "node:util";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import type { DateCwdReminderSnapshot } from "./date-cwd-reminder";
+import type { PromptSnapshotSource } from "./prompt-prefix-replay";
 import { isRecord as record } from "@oh-my-pi/pi-utils";
 
 /** Only prompt-bearing fields: credentials, request IDs and sampling options are never persisted. */
@@ -101,6 +102,15 @@ export interface PromptSnapshot {
 	evalPreludeNames?: string[];
 	inbandToolSchemas?: Tool[];
 	dialect?: Dialect;
+	/**
+	 * Newest compaction entry on the branch when this prefix was captured. A
+	 * later compaction rewrites the conversation, so the recorded prefix is no
+	 * longer what the provider holds and a resumed process re-renders instead
+	 * of replaying it.
+	 */
+	compactionThroughEntryId?: string;
+	/** Instruction files, rules and skills the rendered prompt carried, by identity hash. */
+	sourceHashes?: PromptSnapshotSource[];
 }
 
 export function promptEnvironment(cwd: string, date: string): PromptSnapshot["environment"] {

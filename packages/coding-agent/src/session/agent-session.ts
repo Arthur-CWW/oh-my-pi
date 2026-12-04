@@ -1084,6 +1084,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly sessionManager: SessionManager;
 	readonly settings: Settings;
 	readonly preservePrompt: boolean;
+	/** This session replayed its persisted request prefix on resume; notices compare against it. */
+	readonly prefixReplayOnResume: boolean;
 	/** Session-start policy, independent of the selected project memory backend. */
 	readonly memoryEnabled: boolean;
 	#costGate: CostGateApi;
@@ -2322,6 +2324,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
 		this.preservePrompt = config.preservePrompt === true;
+		this.prefixReplayOnResume = config.prefixReplayOnResume === true;
 		this.#skillDescriptions = config.skillDescriptions ?? new SkillDescriptionCatalog();
 		this.#mcpNamespaces = config.mcpNamespaces;
 		this.memoryEnabled = config.memoryEnabled ?? true;
@@ -2890,6 +2893,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			model: () => this.model,
 			preservePrompt: () => this.preservePrompt,
+			prefixReplay: () => this.preservePrompt || this.prefixReplayOnResume,
 			memoryBackendSession: () => this,
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),

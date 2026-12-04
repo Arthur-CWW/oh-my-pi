@@ -581,6 +581,48 @@ An absent effective snapshot fails with this prerequisite instead of silently
 rendering a destination replacement. Default continuation without the option is
 unchanged.
 
+##### Resume reuses the persisted prefix
+
+A plain resume (`omp --resume`, `createAgentSession` with an existing session
+manager) also replays that recorded prefix, without `--preserve-prompt`, when all
+of the following hold:
+
+- the session has a `promptSnapshot` with an effective provider prefix from an
+  earlier request, and at least one assistant reply;
+- the request model binds signed thinking to the request prefix
+  (`thinking.prefixBinding`, i.e. Anthropic/Bedrock reasoning models), so a rebuilt
+  prefix also costs the provider's `prefix_binding_mismatch` handling;
+- the recorded prefix is still current: a new capture records the branch's newest
+  compaction (`promptSnapshot.compactionThroughEntryId`) and any later compaction
+  ends replay; a capture from an older build carries no anchor, and then the
+  snapshot's own position on the branch decides — a session that compacted *before*
+  the capture is fine (that capture describes the compacted conversation), while a
+  compaction *after* it rewrites the conversation and refuses replay. When neither
+  anchor nor position can be established, replay is refused with a named reason;
+- the caller did not choose the prompt layers or tool set for this run
+  (`systemPrompt`, `systemPromptTemplate`, `customSystemPrompt`,
+  `appendSystemPrompt`, `toolNames`, `customTools`, `mcpTools`). A model or
+  thinking override is not such a choice.
+
+This is what keeps a restart from rewriting a long conversation from the first
+byte: the system prompt, context files/rules and tool schemas go out exactly as
+the provider already cached them, so only the new turn is written. What changed on
+disk while the session ran is delivered as the hidden `tool-roster-notice` with
+the next user prompt: changed instruction sources by name (from per-source render
+hashes), changed prompt lines (line-level, never a whole-block rewrite), tool
+schemas that changed by name, and added/removed implementations.
+
+`session.replayPromptPrefixOnResume` (default `true`) turns this off, and
+`/compact` — or any other compaction — re-renders the prefix from current state on
+the next request, which is where a cache rewrite happens anyway. The snapshot is
+re-captured with every sent request, so the recorded prefix always describes the
+bytes in use. Each request logs its actual prefix hash, whether it replayed, and
+which prefix components changed; a replayed request that still goes out with
+different bytes warns (`replayed prompt prefix changed before send`). Together
+these attribute a cache miss to a named component change, a compaction, or
+eviction instead of leaving it unexplained.
+
+
 ##### Bootstrapping an older source runtime
 
 The passive example

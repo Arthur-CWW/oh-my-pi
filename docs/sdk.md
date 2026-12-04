@@ -415,6 +415,12 @@ Use these when you want partial control without recreating internal discovery lo
   tools do not silently replace the source schema roster. See
   [prompt-preserving continuation](./session.md#prompt-preserving-continuation)
   for the source-baseline prerequisite, environment notices, and stale-instruction risk.
+- A plain resume replays the same recorded prefix automatically for a prefix-bound
+  model (setting `session.replayPromptPrefixOnResume`, default on), provided the
+  branch has not compacted since capture and this call does not itself choose the
+  prompt layers or tool set. Edits made while the session ran arrive as the hidden
+  tool-roster notice; compaction re-renders from current state. See
+  [resume reuses the persisted prefix](./session.md#resume-reuses-the-persisted-prefix).
 - `systemPromptTemplate`, `customSystemPrompt`, `appendSystemPrompt`, and
   `systemPrompt` control different prompt layers. See
   [System prompt customization](./system-prompt-customization.md) for their

@@ -82,7 +82,8 @@ import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
-import { promptEnvironment, type PromptSnapshot } from "./preserve-prompt";
+import { promptEnvironment, snapshotTools, type PromptSnapshot } from "./preserve-prompt";
+import { changedPromptLines, diffPromptPrefix, promptSourceHashes } from "./prompt-prefix-replay";
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-tui/chrome/local-date";
 
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
@@ -118,6 +119,8 @@ export interface SessionToolsHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	preservePrompt?(): boolean;
+	/** Whether requests replay a persisted prefix (cross-host preservation or a resume). */
+	prefixReplay?(): boolean;
 	/** Session-local extension roots (explicit + mode + configured) for post-startup reloads. */
 	effectiveExtensionRoots(): EffectiveExtensionRoots;
 	modelRegistry: ModelRegistry;
@@ -355,6 +358,10 @@ export function promptDigestOfEntry(entry: SessionEntry): string | undefined | n
 interface ToolRosterNoticeDetails {
 	added: string[];
 	removed: string[];
+	/** Names whose live description or parameter schema differs from the replayed prefix. */
+	changed?: string[];
+	/** Instruction files/rules/skills that appeared, disappeared or changed since the captured prefix. */
+	changedSources?: string[];
 	environment?: PromptSnapshot["environment"];
 	environmentPrompt?: string[];
 }
@@ -2065,12 +2072,17 @@ export class SessionTools {
 	#buildPendingToolRosterNotice(
 		pending: { added: Set<string>; removed: Set<string> } | undefined,
 	): CustomMessage<ToolRosterNoticeDetails> | undefined {
-		const snapshot = this.#host.preservePrompt?.()
+		// The rendered prefix a resumed or preserved session is replaying: notices
+		// compare live files and tools against it, because the wire still carries
+		// its bytes.
+		const snapshot = this.#host.prefixReplay?.()
 			? this.#host.sessionManager.getSessionInit()?.promptSnapshot
 			: undefined;
 		const environment = snapshot
 			? promptEnvironment(this.#host.sessionManager.getCwd(), formatLocalCalendarDate())
 			: undefined;
+		// What the transcript already reconciled: the captured environment, then
+		// every later notice's own report, newest last.
 		let knownEnvironment = snapshot?.environment;
 		let knownPrompt = snapshot?.environmentPrompt;
 		for (const message of this.#host.agent.state.messages) {
@@ -2089,33 +2101,59 @@ export class SessionTools {
 				knownPrompt = details.environmentPrompt;
 			}
 		}
+		// The live surface as the next request would declare it, resolved exactly
+		// like the capture that produced the snapshot's execution schemas. A
+		// resumed session that replays the old prefix must still tell the model
+		// which implementations and instruction files changed under it.
+		const diff = snapshot
+			? diffPromptPrefix(snapshot, {
+					systemPrompt: this.#baseSystemPrompt,
+					tools: snapshotTools(this.getEnabledToolNames().flatMap(name => this.getToolForEvalBridge(name) ?? [])),
+					sources: promptSourceHashes(this.#systemPromptSources),
+				})
+			: undefined;
+		// Lines are compared with what this transcript already reconciled, not
+		// with the capture: a later notice supersedes the capture's text, and
+		// repeating an earlier delta would re-send tokens the model already has.
+		const lines = changedPromptLines(knownPrompt, this.#baseSystemPrompt);
+		const changedSources = [
+			...(diff?.sources.added ?? []),
+			...(diff?.sources.removed ?? []),
+			...(diff?.sources.changed ?? []),
+		];
 		const environmentChanged =
 			environment !== undefined &&
 			(JSON.stringify(environment) !== JSON.stringify(knownEnvironment) ||
 				JSON.stringify(this.#baseSystemPrompt) !== JSON.stringify(knownPrompt));
-		if (!pending && !environmentChanged) return undefined;
-		const added = [...(pending?.added ?? [])];
-		const removed = [...(pending?.removed ?? [])];
-		// Line-level diff: a whole-block diff re-sends every large prompt block (tens of thousands of
-		// tokens) when one line in it (cwd, host, date) differs, defeating the preserved cache prefix.
-		const lineSet = (blocks: readonly string[] | undefined) =>
-			new Set((blocks ?? []).flatMap(block => block.split("\n")).filter(line => line.trim().length > 0));
-		const knownLines = lineSet(knownPrompt);
-		const currentLines = lineSet(this.#baseSystemPrompt);
-		const removedLines = [...knownLines].filter(line => !currentLines.has(line));
-		const addedLines = [...currentLines].filter(line => !knownLines.has(line));
+		const added = [...new Set([...(pending?.added ?? []), ...(diff?.tools.added ?? [])])];
+		const removed = [...new Set([...(pending?.removed ?? []), ...(diff?.tools.removed ?? [])])];
+		const changed = diff?.tools.changed ?? [];
+		const changedTools = changed.length + removed.length > 0 || added.length > 0;
+		if (!pending && !environmentChanged && !changedTools && changedSources.length === 0) return undefined;
+		// Line-level diff: a whole-block diff re-sends every large prompt block
+		// when one line (cwd, date, an added rule) differs, which defeats the
+		// preserved cache prefix the notice exists to protect.
 		return {
 			role: "custom",
 			customType: TOOL_ROSTER_NOTICE_MESSAGE_TYPE,
 			content: prompt.render(toolRosterNoticePrompt, {
 				added: added.length > 0 ? added.join(", ") : undefined,
 				removed: removed.length > 0 ? removed.join(", ") : undefined,
+				changed: changed.length > 0 ? changed.join(", ") : undefined,
+				changedSources: changedSources.length > 0 ? changedSources.join(", ") : undefined,
 				preserved: snapshot !== undefined,
 				environment: environmentChanged ? environment : undefined,
-				removedLines: environmentChanged && removedLines.length > 0 ? removedLines.join("\n") : undefined,
-				addedLines: environmentChanged && addedLines.length > 0 ? addedLines.join("\n") : undefined,
+				removedLines: environmentChanged && lines.removedLines.length > 0 ? lines.removedLines.join("\n") : undefined,
+				addedLines: environmentChanged && lines.addedLines.length > 0 ? lines.addedLines.join("\n") : undefined,
 			}),
-			details: { added, removed, environment, environmentPrompt: snapshot ? this.#baseSystemPrompt : undefined },
+			details: {
+				added,
+				removed,
+				changed,
+				changedSources,
+				environment,
+				environmentPrompt: snapshot ? this.#baseSystemPrompt : undefined,
+			},
 			attribution: "agent",
 			display: false,
 			timestamp: Date.now(),
@@ -2135,7 +2173,7 @@ export class SessionTools {
 	 */
 	takeEvalPreludeNotice(): CustomMessage<EvalPreludeNoticeDetails> | undefined {
 		const base = this.#baseSystemPrompt.join("\n\n");
-		const snapshot = this.#host.preservePrompt?.()
+		const snapshot = this.#host.prefixReplay?.()
 			? this.#host.sessionManager.getSessionInit()?.promptSnapshot
 			: undefined;
 		const known = new Map(
