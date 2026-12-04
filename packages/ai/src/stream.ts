@@ -36,7 +36,6 @@ import { ProviderHttpError } from "./error";
 import { assertProviderEnabled } from "./registry/oauth";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
-import { reachesOfficialEndpoint } from "./providers/anthropic-state";
 import type { AnthropicOptions } from "./providers/anthropic";
 import type { AntigravityCliOptions } from "./providers/antigravity-cli";
 import type { AppleFoundationModelsOptions } from "./providers/apple-foundation-models";
@@ -92,7 +91,7 @@ import type {
 import { getHeaderCaseInsensitive, resolveCacheRetention } from "./utils";
 import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
-import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
+import { healLeakedThinking } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withTransportFetch } from "./utils/transport-fetch";
@@ -104,15 +103,6 @@ function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 			(isVertexExpressOpenAIUrl(model.baseUrl) || isVertexRawPredictUrl(model.baseUrl))) ||
 			(model.api === "anthropic-messages" && isVertexRawPredictUrl(model.baseUrl)))
 	);
-}
-
-/**
- * Apply live leaked-thinking healing unless the request reaches the model's official endpoint
- * ({@link reachesOfficialEndpoint}): official Anthropic / OpenAI / Codex endpoints return structured
- * thinking blocks and never leak reasoning idioms into the visible text channel.
- */
-function healLeakedThinking(model: Model<Api>, inner: AssistantMessageEventStream): AssistantMessageEventStream {
-	return reachesOfficialEndpoint(model) ? inner : wrapLeakedThinkingStream(inner);
 }
 
 type ProviderInFlightLease = {
@@ -687,8 +677,8 @@ function withProviderInFlightLimit<
 ): AssistantMessageEventStream {
 	// Leaked-thinking healing folds in here — the one shared provider-dispatch
 	// chokepoint — so the loop guard (which wraps this) sees healed events and all
-	// provider exits are covered by one wrap. Official first-party providers are
-	// exempt (see `healLeakedThinking`); healing is otherwise idempotent.
+	// provider exits are covered by one wrap. Official first-party endpoints and
+	// Antigravity ACP are exempt (see `healLeakedThinking`); healing is otherwise idempotent.
 	const limit = resolveProviderInFlightLimit(model.provider, options);
 	if (limit === undefined) {
 		options?.beforeDispatch?.();

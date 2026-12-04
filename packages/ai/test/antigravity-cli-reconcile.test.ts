@@ -11,6 +11,7 @@ import {
 	transcriptFingerprint,
 	type TurnPlan,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import type {
 	AntigravityCliPayload,
 	AssistantMessage,
@@ -18,6 +19,9 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { healLeakedThinking } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
 function user(text: string): UserMessage {
 	return { role: "user", content: text, timestamp: 0 };
@@ -77,6 +81,28 @@ function ledgerFor(messages: Message[], pendingToolCallId?: string): Ledger {
 }
 
 describe("planTurn", () => {
+	it("resumes a parked ACP tool after visible markup passes through the shared stream", async () => {
+		const model = getBundledModel<"antigravity-acp">("antigravity-cli", "gemini-4-neon");
+		const inner = new AssistantMessageEventStream();
+		const writer = new StepWriter(model, inner);
+		const published = healLeakedThinking(model, inner);
+		const prompt = user("Read the operating rules.");
+		const id = "agy_read";
+		writer.thinking("Read the guidance first.");
+		writer.text("<think>Literal markup in the visible channel.</think>");
+		writer.toolCall({ type: "toolCall", id, name: "read", arguments: { path: "skill://operating-rules" } });
+		const ledger = ledgerFor([prompt, writer.output], id);
+		writer.finish("toolUse", { type: "antigravityCli", conversationId: "conv-a", digest: ledger.digest });
+
+		const reply = await published.result();
+		const result = toolResult(id, "Follow the operating rules.");
+		expect(planTurn([prompt, reply, result], ledger)).toEqual({ kind: "resume", toolResult: result, input: [] });
+		expect(planTurn([user("A different request"), reply, result], ledger)).toMatchObject({
+			kind: "fresh",
+			reason: "live-receipt-mismatch",
+		});
+	});
+
 	it("returns the held tool call's result to agy and steers with input sent after it", () => {
 		const seen = [user("read a.txt"), assistant("reading", ["call-1"])];
 		const result = toolResult("call-1", "file body");

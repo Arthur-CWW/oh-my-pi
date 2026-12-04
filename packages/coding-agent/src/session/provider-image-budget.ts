@@ -243,7 +243,9 @@ function clampImages(context: Context, state: ImageBudgetState): Context {
  * on behalf of a model output.
  */
 export function clampProviderContextImages(context: Context, model: Model): Context {
-	if (!model.input.includes("image")) return context;
+	// ACP retains its own history and sends only the continuation suffix when live.
+	// A whole-history cap would drop already-sent images from its receipt prefix.
+	if (model.api === "antigravity-acp" || !model.input.includes("image")) return context;
 	const metadataWire = sendsComputerScreenshotMetadata(model);
 	const totalImages = countImages(context, metadataWire);
 	const remainingDrops = totalImages - providerImageBudget(model);

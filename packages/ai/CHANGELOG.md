@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Preserve Antigravity ACP's live tool continuation when a new image arrives or the model emits reasoning-like text. Do not evict previously sent images with a whole-history count cap or reclassify the native stream's blocks after writing its receipt.
 - Keep cancelled Antigravity CLI prompt ledgers in session totals without charging a later prompt. Cancellation acknowledgements without a ledger are recorded as unreported, never estimated as billable tokens.
 - Show Antigravity CLI context occupancy separately from billed token totals in the footer. Keep measurements received while setting the active model, but publish them only after ACP acknowledges configuration. Until the active conversation reports its size, show only the context window; local estimates and prompt ledgers are not live occupancy.
 - Parse the tab-separated `/usage` output from agy 1.5.19 and 1.5.20. Report unknown output as unparsed and upstream HTTP 500s as unavailable, never as missing or unlimited quota.

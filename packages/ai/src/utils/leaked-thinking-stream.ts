@@ -33,11 +33,13 @@
 
 import { ThinkingInbandScanner } from "../dialect/thinking";
 import type { InbandScanEvent } from "../dialect/types";
+import { reachesOfficialEndpoint } from "../providers/anthropic-state";
 import { isAnthropicServerToolHistoryBlock } from "../providers/anthropic-wire";
 import type {
 	AnthropicServerToolContent,
 	AssistantMessage,
 	ImageContent,
+	Model,
 	TextContent,
 	ThinkingContent,
 	ToolCall,
@@ -50,6 +52,14 @@ import {
 	setStreamingPartialJson,
 } from "./block-symbols";
 import { AssistantMessageEventStream } from "./event-stream";
+
+/** Official first-party endpoints and Antigravity ACP already return structured thinking blocks. */
+export function healLeakedThinking(model: Model, inner: AssistantMessageEventStream): AssistantMessageEventStream {
+	// ACP receipts fingerprint the native blocks before publication. Reclassifying
+	// visible text here could make the same assistant step fail its own receipt.
+	if (model.api === "antigravity-acp" || reachesOfficialEndpoint(model)) return inner;
+	return wrapLeakedThinkingStream(inner);
+}
 
 type StreamingToolCall = ToolCall & StreamingPartialJsonCarrier;
 
