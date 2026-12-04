@@ -667,8 +667,19 @@ function sanitizeTerminalTitlePart(value: string | undefined): string | undefine
 	return sanitized || undefined;
 }
 
+let modelFallbackTitle: string | undefined;
+
+/** Publication-only warning: never rename a saved session to disguise its model. */
+export function setTerminalTitleModelFallback(status: string | undefined): void {
+	const next = sanitizeTerminalTitlePart(status);
+	if (next === modelFallbackTitle) return;
+	modelFallbackTitle = next;
+	emitTerminalTitle();
+}
+
 function prefixPublishedTerminalTitle(title: string): string {
-	return SESSION_AUTO_TAB_NAME ? `${SESSION_AUTO_TAB_NAME}: ${title}` : title;
+	const warned = modelFallbackTitle ? `[${modelFallbackTitle}] ${title}` : title;
+	return SESSION_AUTO_TAB_NAME ? `${SESSION_AUTO_TAB_NAME}: ${warned}` : warned;
 }
 
 function getFallbackTerminalTitle(cwd: string | undefined): string | undefined {
@@ -1174,6 +1185,7 @@ export function disposeTerminalTitleState(): void {
 	sessionSource = undefined;
 	reportTernSession();
 	terminalTitleRuntime.disposed = true;
+	modelFallbackTitle = undefined;
 	terminalTitleRuntime.unwatchNative?.();
 	terminalTitleRuntime.unwatchNative = undefined;
 	// `popTerminalTitle()` hands the terminal back to the shell, so the runtime no

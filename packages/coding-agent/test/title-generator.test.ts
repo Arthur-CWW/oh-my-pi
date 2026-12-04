@@ -14,6 +14,7 @@ import {
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
 	setTerminalTitle,
+	setTerminalTitleModelFallback,
 	setTerminalTitlePullRequest,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
@@ -1025,6 +1026,21 @@ describe("terminal title runtime", () => {
 		else Reflect.deleteProperty(process.stdout, "isTTY");
 		setTerminalHeadless(prevHeadless);
 		vi.useRealTimers();
+	});
+
+	it("keeps fallback provenance loud across renames, extensions, and run-state titles without renaming the session", () => {
+		setSessionTerminalTitle("ANIME (neon): Jimeng");
+		setTerminalTitleModelFallback("FALLBACK serving openai-codex/gpt-6.1-sol");
+		expect(emittedTitles().at(-1)).toContain("[FALLBACK serving openai-codex/gpt-6.1-sol]");
+		setExtensionTerminalTitle("Extension progress");
+		expect(emittedTitles().at(-1)).toContain("[FALLBACK serving openai-codex/gpt-6.1-sol]");
+		setTerminalTitleState("working");
+		expect(emittedTitles().at(-1)).toContain("[FALLBACK serving openai-codex/gpt-6.1-sol]");
+		setSessionTerminalTitle("Retitled work");
+		expect(emittedTitles().at(-1)).toContain("[FALLBACK serving openai-codex/gpt-6.1-sol]");
+		setTerminalTitleModelFallback(undefined);
+		expect(emittedTitles().at(-1)).not.toContain("FALLBACK");
+		expect(emittedTitles().at(-1)).toContain("Retitled work");
 	});
 
 	it("keeps an extension override verbatim across a run-state change (spinner never clobbers it)", () => {

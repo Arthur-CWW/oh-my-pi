@@ -773,6 +773,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#promptCacheWakeAt: number | undefined;
 	#hookStatuses: Map<string, string> = new Map();
 	#sortedHookStatuses: readonly string[] = [];
+	#modelFallbackStatus: string | undefined;
 	#subagentCount: number = 0;
 	#runningSubagentIds = new Set<string>();
 	#subagentTreeCost = 0;
@@ -1316,6 +1317,13 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	/** Set the callback that presents pool-wide saved-reset expiry warnings, or clear it with `undefined`. */
 	setResetExpiryNoticeHandler(handler: ((notice: string) => void) | undefined): void {
 		this.#onResetExpiryNotice = handler;
+	}
+
+	/** Safety-critical routing warning; independent of optional hook-status settings. */
+	setModelFallbackStatus(text: string | undefined): void {
+		if (text === this.#modelFallbackStatus) return;
+		this.#modelFallbackStatus = text;
+		this.#invalidateStatusLineRenderCache();
 	}
 
 	setHookStatus(key: string, text: string | undefined): void {
@@ -3909,6 +3917,11 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				facts.push(describeSeg(`hook-${index}`, props, { spans: [span(text)] }, dim));
 			});
 		}
+		if (this.#modelFallbackStatus) {
+			facts.unshift(describeSeg("model-fallback", {
+				role: "omp.composer.fact", priority: PINNED_NATIVE_PRIORITY,
+			}, { spans: [span(sanitizeStatusText(this.#modelFallbackStatus))] }, dim));
+		}
 
 		const pct = ctx.contextPercent;
 		const window = ctx.contextWindow;
@@ -4067,6 +4080,11 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			const view = describeSegment(id, ctx);
 			if (view) push(id, "right", statusSegmentPriority("right", index, rightSegments.length), view);
 		});
+		if (this.#modelFallbackStatus) {
+			push("model-fallback", "left", PINNED_NATIVE_PRIORITY, {
+				spans: [span(sanitizeStatusText(this.#modelFallbackStatus))],
+			});
+		}
 		const bar = node(
 			"status",
 			{ role: "omp.status", transparent: effectiveSettings.transparent === true },
@@ -4099,6 +4117,9 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				if (this.#standaloneGap) lines.push("");
 				lines.push(content);
 			}
+		}
+		if (this.#modelFallbackStatus) {
+			lines.push(truncateToWidth(sanitizeHookStatusText(this.#modelFallbackStatus), width));
 		}
 		const showHooks = this.#settings.showHookStatus ?? true;
 		if (showHooks && this.#sortedHookStatuses.length > 0) {

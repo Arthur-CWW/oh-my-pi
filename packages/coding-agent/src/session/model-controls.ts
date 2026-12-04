@@ -18,6 +18,7 @@ import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/model
 import { logger } from "@oh-my-pi/pi-utils";
 import { classifyDifficulty } from "../auto-thinking/classifier";
 import type { ModelRegistry } from "../config/model-registry";
+import { clearModelFallback } from "./model-fallback-observability";
 import {
 	filterAvailableModelsByEnabledPatterns,
 	findScopedModelIndex,
@@ -452,6 +453,7 @@ export class ModelControls {
 
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
+		clearModelFallback(this.#host.sessionManager);
 		await this.#host.setModelWithProviderSessionReset(targetModel);
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role, false, "explicit");
 		if (options?.persist) {
@@ -498,6 +500,7 @@ export class ModelControls {
 
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
+		if (selection === "explicit") clearModelFallback(this.#host.sessionManager);
 		await this.#host.setModelWithProviderSessionReset(targetModel, selection);
 		// Identity, not object equality: the agent's resolver and metadata rebinds swap in refitted rows of the
 		// same model. Only a different model means another selection replaced this one during reconciliation.
@@ -630,6 +633,7 @@ export class ModelControls {
 		// Apply model
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(next.model));
 		this.#host.clearActiveRetryFallback();
+		clearModelFallback(this.#host.sessionManager);
 		await this.#host.setModelWithProviderSessionReset(next.model);
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(next.model));
 		this.#host.sessionManager.recordModelUsage(`${next.model.provider}/${next.model.id}`, this.#host.settings.getStorage());
@@ -661,6 +665,7 @@ export class ModelControls {
 
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(nextModel));
 		this.#host.clearActiveRetryFallback();
+		clearModelFallback(this.#host.sessionManager);
 		await this.#host.setModelWithProviderSessionReset(nextModel);
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(nextModel));
 		this.#host.sessionManager.recordModelUsage(`${nextModel.provider}/${nextModel.id}`, this.#host.settings.getStorage());

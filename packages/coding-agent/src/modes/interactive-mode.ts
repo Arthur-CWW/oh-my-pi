@@ -283,6 +283,7 @@ import {
 	setProgramStatusSupported,
 	settleStartupRun,
 } from "../utils/run-status";
+import { modelFallbackStatus } from "../session/model-fallback-observability";
 import {
 	disposeTerminalTitleState,
 	initTerminalTitleState,
@@ -292,6 +293,7 @@ import {
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
 	setTerminalTitlePullRequest,
+	setTerminalTitleModelFallback,
 	setTerminalTitleSpinnerInterval,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleStateEnabled,
@@ -2957,6 +2959,25 @@ export class InteractiveMode implements InteractiveModeContext {
 			cwd: () => this.sessionManager.getCwd(),
 		});
 		setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
+		const syncModelFallback = () => {
+			const model = this.session.model;
+			const status = modelFallbackStatus(
+				this.sessionManager,
+				model ? formatModelStringWithRouting(model) : undefined,
+			);
+			this.statusLine.setModelFallbackStatus(status);
+			setTerminalTitleModelFallback(status);
+			this.ui.requestRender();
+		};
+		syncModelFallback();
+		this.#eventBusUnsubscribers.push(this.session.subscribe(event => {
+			if (
+				event.type === "retry_fallback_applied" ||
+				event.type === "retry_fallback_succeeded" ||
+				event.type === "model_changed" ||
+				event.type === "agent_end"
+			) syncModelFallback();
+		}));
 		// Seeds the border, the status-line `vim` segment, and the cursor shape in one call.
 		// Deliberately here rather than beside #applyVimMode in the constructor: that runs before
 		// #focusController exists, which updateEditorBorderColor dereferences.
@@ -2984,6 +3005,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			}),
 			// Fork and branch adopt a new session file without retitling.
 			this.session.registerSessionChangeCallback(() => {
+				syncModelFallback();
 				reportTernSession();
 				void this.#syncSessionPinned();
 			}),

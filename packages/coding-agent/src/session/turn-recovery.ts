@@ -1,3 +1,4 @@
+import { observeModelFallbackServing, recordModelFallback } from "./model-fallback-observability";
 import {
 	type Agent,
 	AgentBusyError,
@@ -645,6 +646,13 @@ export class TurnRecovery {
 				},
 				sessionId: this.#host.sessionManager.getSessionId(),
 			};
+			if (message.provider === model.provider && message.model === model.id) {
+				observeModelFallbackServing(
+					this.#host.sessionManager,
+					formatModelStringWithRouting(model),
+					this.#fallbackRouted,
+				);
+			}
 		}
 		// Independent of the retry saga below: a usage-aware fallback is applied
 		// before a request without ever incrementing `#retryAttempt`, and it still
@@ -2367,6 +2375,11 @@ export class TurnRecovery {
 			return false;
 		}
 		this.#host.sessionManager.appendModelChange(candidateSelector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		recordModelFallback(this.#host.sessionManager, {
+			from: currentSelector,
+			to: candidateSelector,
+			reason: options?.reason,
+		});
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
 		this.#host.setThinkingLevel(nextThinkingLevel);
 		if (!this.#activeRetryFallback) {
@@ -2681,6 +2694,11 @@ export class TurnRecovery {
 		this.#markFallbackRouted();
 		await this.#host.setModelWithProviderSessionReset(baseModel);
 		this.#host.sessionManager.appendModelChange(baseSelector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		recordModelFallback(this.#host.sessionManager, {
+			from: currentSelector,
+			to: baseSelector,
+			reason: "Request rejected by the Fast tier. Retrying on the Standard tier.",
+		});
 		this.#host.settings.getStorage()?.recordModelUsage(baseSelector);
 		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
 		await this.#host.emitSessionEvent({

@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
+import { recordModelFallback } from "./session/model-fallback-observability";
 import { ChangeJournal } from "./commit/selective/journal";
 import { createCommitPrelude } from "./commit/selective/prelude-definition";
 import { cfgDisasmBackend } from "./disasm/active";
@@ -3894,7 +3895,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				model = selectedModel;
 				initialRetryFallback =
 					retryFallback && usageFallbackTriggered ? { ...retryFallback, pinned: true } : retryFallback;
-				modelFallbackMessage = undefined;
+				modelFallbackMessage = authFallbackUsed
+					? `Fallback: ${formatModelStringWithRouting(primary.model)} -> ${formatModelStringWithRouting(selectedModel)} (primary credentials unavailable)`
+					: undefined;
 				if (selectedExplicitThinkingLevel) {
 					restoredSessionThinkingLevel = selectedThinkingLevel;
 				}
@@ -6181,6 +6184,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			autoTitle: options.autoTitle === true && !isSubagentSession,
 		});
 		hasSession = true;
+		const startupRestoreFallback = sessionModelStrings.length > 0 && restoredSessionModelIndex !== 0;
+		if (model && (modelFallbackMessage || initialRetryFallback || startupRestoreFallback)) {
+			const from =
+				sessionModelStrings[0] ??
+				initialRetryFallback?.originalSelector ??
+				deferredModelPatterns[0] ??
+				String(defaultRoleValue);
+			recordModelFallback(sessionManager, {
+				from,
+				to: formatModelStringWithRouting(model),
+				reason: modelFallbackMessage ?? (startupRestoreFallback
+					? "Startup could not restore the preferred saved model"
+					: "Startup selected a configured retry fallback"),
+			});
+		}
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();
 		credentialNoticeSession = session;
