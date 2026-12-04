@@ -153,4 +153,80 @@ describe("persistent JavaScript package environments", () => {
 			restoreSettingsTestState(settingsState);
 		}
 	});
+
+	it("installs a named local package and imports it through the real eval runtime", async () => {
+		using workspace = TempDir.createSync("@omp-js-package-installed-");
+		const settingsState = beginSettingsTest();
+		setAgentDir(workspace.join("agent"));
+		try {
+			const source = workspace.join("source");
+			await fs.mkdir(source);
+			await Bun.write(path.join(source, "package.json"), JSON.stringify({
+				name: "@omp/eval-install-proof", version: "1.0.0", type: "module", exports: "./index.js",
+			}));
+			await Bun.write(path.join(source, "index.js"), "export function answer() { return 6 * 7; }\n");
+			const sessionId = `js-package-installed:${crypto.randomUUID()}`;
+			const session = makeSession(workspace.path(), sessionId);
+			const result = await executeJs('var installed = await import("@omp/eval-install-proof"); installed.answer();', {
+				...executorOptions(session, sessionId), packages: [`@omp/eval-install-proof@file:${source}`],
+			});
+			expect(result.exitCode).toBe(0);
+			expect(result.output).toContain("Bun reconciled");
+			expect(result.output.trim().split("\n").at(-1)).toBe("42");
+		} finally {
+			await disposeAllVmContexts();
+			restoreSettingsTestState(settingsState);
+		}
+	});
+
+	it("refuses a successfully installed package with a missing entrypoint without restarting eval", async () => {
+		using workspace = TempDir.createSync("@omp-js-package-unresolvable-");
+		const settingsState = beginSettingsTest();
+		setAgentDir(workspace.join("agent"));
+		try {
+			const source = workspace.join("source");
+			await fs.mkdir(source);
+			await Bun.write(path.join(source, "package.json"), JSON.stringify({
+				name: "@omp/eval-broken-entry", version: "1.0.0", exports: "./missing.js",
+			}));
+			const sessionId = `js-package-unresolvable:${crypto.randomUUID()}`;
+			const session = makeSession(workspace.path(), sessionId);
+			const options = executorOptions(session, sessionId);
+			await executeJs("var retainedBeforeInstall = 73;", options);
+			const result = await executeJs("throw new Error('cell must not run');", {
+				...options, packages: [`@omp/eval-broken-entry@file:${source}`],
+			});
+			expect(result.exitCode).toBe(1);
+			expect(result.output).toContain("Bun add exited successfully");
+			expect(result.output).toContain("could not be verified as resolvable");
+			expect(result.output).not.toContain("Bun reconciled");
+			const retained = await executeJs("retainedBeforeInstall;", options);
+			expect(retained.exitCode).toBe(0);
+			expect(retained.output.trim()).toBe("73");
+		} finally {
+			await disposeAllVmContexts();
+			restoreSettingsTestState(settingsState);
+		}
+	});
+
+	it("clearly refuses an unnamed source requirement instead of claiming reconciliation", async () => {
+		using workspace = TempDir.createSync("@omp-js-package-unnamed-");
+		const settingsState = beginSettingsTest();
+		setAgentDir(workspace.join("agent"));
+		try {
+			const sessionId = `js-package-unnamed:${crypto.randomUUID()}`;
+			const session = makeSession(workspace.path(), sessionId);
+			const result = await executeJs("1;", {
+				...executorOptions(session, sessionId), packages: [`file:${workspace.path()}`],
+			});
+			expect(result.exitCode).toBe(1);
+			expect(result.output).toContain("Cannot verify eval package requirement");
+			expect(result.output).toContain("name@file:/path");
+			expect(result.output).not.toContain("Bun reconciled");
+		} finally {
+			await disposeAllVmContexts();
+			restoreSettingsTestState(settingsState);
+		}
+	});
+
 });

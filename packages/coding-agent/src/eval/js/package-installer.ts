@@ -3,7 +3,6 @@ import * as path from "node:path";
 import { getAgentDir, isEnoent, ptree, withFileLock, writeRuntimeManifest } from "@oh-my-pi/pi-utils";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { trackDownload } from "../../downloads/activity";
-import { resolveExecutablePath } from "../../subprocess/worker-client";
 import { normalizePackageRequirements } from "../package-requirements";
 
 /** Filesystem target used for explicit JavaScript eval dependencies. */
@@ -108,6 +107,21 @@ async function currentDependencies(root: string): Promise<string> {
 	}
 }
 
+/** Only named requirements have an unambiguous import to verify after Bun installs. */
+function requestedPackageNames(packages: readonly string[]): string[] {
+	return packages.map(requirement => {
+		const match = /^(@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*|[a-z0-9][a-z0-9._-]*)(?:@.+)?$/i.exec(requirement);
+		if (!match) {
+			throw new ToolError(
+				`Cannot verify eval package requirement ${JSON.stringify(requirement)}. ` +
+					"Use a package name with an optional version, tag, or named source (name@file:/path or alias@npm:package@version), " +
+					"or prepare it explicitly outside eval. No package installation was attempted; any retained JS worker was left unchanged.",
+			);
+		}
+		return match[1];
+	});
+}
+
 function installFailure(
 	environment: JsPackageEnvironment,
 	stdout: string,
@@ -135,6 +149,15 @@ export async function installJsPackages(options: InstallJsPackagesOptions): Prom
 	const environment = resolveJsPackageEnvironment(options.cwd, mode);
 	const packages = normalizePackageRequirements(options.packages);
 	if (packages.length === 0) return { environment };
+	const packageNames = requestedPackageNames(packages);
+	const bun = Bun.which("bun");
+	if (!bun) {
+		throw new ToolError(
+			"Eval package installation requires a standalone Bun executable on PATH. " +
+				"Install Bun through the host's supported package manager or prepare dependencies outside eval. " +
+				"No package installation was attempted; any retained JS worker was left unchanged.",
+		);
+	}
 
 	const lockPath = mode === "managed" ? `${environment.root}.install` : projectLockPath(environment.root);
 	options.signal?.throwIfAborted();
@@ -146,10 +169,8 @@ export async function installJsPackages(options: InstallJsPackagesOptions): Prom
 			if (mode === "managed") await ensureManagedManifest(environment, options.autoProvision, options.signal);
 			const tracker = trackDownload("npm packages", { detail: packages.join(" ") });
 			const result = await ptree
-				.exec([resolveExecutablePath(), "add", "--cwd", environment.root, "--ignore-scripts", ...packages], {
-					// In a compiled distribution the resolved executable is omp.
-					// BUN_BE_BUN re-enters Bun's real package-manager
-					// CLI instead of recursively dispatching omp's command parser.
+				.exec([bun, "add", "--cwd", environment.root, "--ignore-scripts", ...packages], {
+					// Do not re-enter a compiled omp executable as a package manager.
 					env: { ...Bun.env, BUN_BE_BUN: "1" },
 					signal: options.signal,
 					allowNonZero: true,
@@ -166,6 +187,31 @@ export async function installJsPackages(options: InstallJsPackagesOptions): Prom
 					bunError?.slice("error:".length).trim() || `bun add exited ${result.exitCode ?? "abnormally"}`,
 				);
 				throw installFailure(environment, result.stdout, result.stderr, result.exitCode);
+			}
+			// A successful package-manager exit alone does not prove eval can resolve the request.
+			// Use a fresh Bun process: the host resolver may cache an earlier missing package.
+			try {
+				const expected = JSON.stringify(packageNames);
+				const verification = await ptree.exec([
+					bun, "--eval",
+					`for (const name of ${expected}) Bun.resolveSync(name, ${JSON.stringify(environment.root)}); console.log(${JSON.stringify(expected)});`,
+				], {
+					env: { ...Bun.env, BUN_BE_BUN: "1" },
+					signal: options.signal,
+					allowNonZero: true,
+					stderr: "full",
+				});
+				if (!verification.ok || verification.stdout.trim() !== expected) {
+					throw new ToolError(
+						`Bun add exited successfully, but requested packages ${packages.join(", ")} could not be verified as resolvable from the ${environment.description}. ` +
+							"Any existing retained JS worker was not restarted. " +
+							"Lifecycle scripts are disabled; prepare packages requiring native builds/postinstall explicitly outside eval.\n" +
+							([verification.stdout.trimEnd(), verification.stderr.trimEnd()].filter(Boolean).join("\n") || "The Bun resolver produced no confirmation."),
+					);
+				}
+			} catch (error) {
+				tracker.fail(error);
+				throw error;
 			}
 			tracker.done();
 			options.signal?.throwIfAborted();
