@@ -289,4 +289,32 @@ describe("Reconciler", () => {
 		});
 		expect(reconciler.fallbackCount).toBe(1);
 	});
+
+	it("leaves main unwalked in a keepMain frame, keeping the overlays and rows it contributed", () => {
+		let described = 0;
+		const block = new (class extends Described {
+			override describe(): NativeNode | null {
+				described++;
+				return super.describe();
+			}
+		})();
+		block.current = node("col", undefined, [
+			node("overlay", { modal: true }, [node("text", { text: "pinned" })], "sheet"),
+		]);
+		const painted = new Painted();
+		const field = new Described();
+		field.current = node("text", { text: "" });
+		const reconciler = new Reconciler("s:t");
+		const doc = new TspDocument("s:t");
+		const regions = { main: [block, painted], dock: [field], layer: [] };
+		apply(doc, 1, reconciler.reconcile(regions, cx));
+		const walked = described;
+		field.current = node("text", { text: "a" });
+		apply(doc, 2, reconciler.reconcile(regions, cx, true));
+		expect(described).toBe(walked);
+		expect(reconciler.fallbackCount).toBe(1);
+		expect(doc.snapshot()).toEqual(fullDocument(regions));
+		expect(reconciler.mountedUnder([field], regions.dock)).toBe(true);
+		expect(reconciler.mountedUnder([field, block], regions.dock)).toBe(false);
+	});
 });

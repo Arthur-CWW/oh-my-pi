@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { type LogEvent, registerLogSink } from "@oh-my-pi/pi-utils/logger";
+import { Editor } from "@oh-my-pi/pi-tui/components/editor";
 import { card, md, node } from "@oh-my-pi/pi-tui/native/describe";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
 import { nativeComponentId } from "@oh-my-pi/pi-tui/native/reconcile";
@@ -7,6 +8,7 @@ import { settleNative } from "@oh-my-pi/pi-tui/native/settle";
 import { isNativeRendering, onNativeRenderingChange } from "@oh-my-pi/pi-tui/native/state";
 import { type Component, Container } from "@oh-my-pi/pi-tui/tui";
 import type { TspOp } from "@oh-my-pi/pi-wire";
+import { defaultEditorTheme } from "../test-themes";
 import { ManualScheduler, TspHarness, TspTestTerminal } from "./tsp-harness";
 
 class Probe implements Component {
@@ -168,6 +170,48 @@ describe("native backend", () => {
 			p: { status: "done", collapsed: false },
 			c: [{ id: `${id}.0`, k: "md", p: { text: "done." } }],
 		});
+	});
+
+	it("walks only the dock for typing and caret edits in a docked editor; any other render walks the transcript", async () => {
+		const block = new Probe(md("hello"));
+		let described = 0;
+		const transcript: Component = {
+			render: () => [],
+			describe: () => {
+				described++;
+				return block.current;
+			},
+		};
+		const editor = new Editor(defaultEditorTheme);
+		const provider = {
+			renderFrame: () => ({ viewport: [] }),
+			acknowledgeHistory: () => {},
+			describeSurface: () => ({ main: [transcript], dock: [editor] }),
+		};
+		harness = await TspHarness.start(tui => {
+			tui.setFrameProvider(provider);
+			tui.setFocus(editor);
+		});
+		const h = harness;
+		const walked = described;
+		for (const key of ["h", "i", "\x7f", "o"]) {
+			h.terminal.send(key);
+			h.flush();
+		}
+		expect(h.find(n => n.k === "editor")?.p).toMatchObject({ text: "ho" });
+		expect(described).toBe(walked);
+		// Home as the terminal applies it to its own caret: a TSP edit that only moves it.
+		const field = h.find(n => n.k === "editor")!;
+		h.event({ ev: "edit", sf: h.terminal.surface!, id: field.id, from: 0, to: 0, text: "", cursor: 0, len: 2 });
+		expect(editor.getCursor()).toEqual({ line: 0, col: 0 });
+		expect(h.find(n => n.k === "editor")?.p).toMatchObject({ text: "ho", cursor: 0 });
+		expect(described).toBe(walked);
+
+		block.current = md("changed");
+		await h.render();
+		expect(described).toBe(walked + 1);
+		expect(h.find(n => n.k === "md")?.p).toEqual({ text: "changed" });
+		expect(h.errors).toEqual([]);
 	});
 
 	it("adopts its surface after a stop/start cycle instead of re-adding the transcript", async () => {

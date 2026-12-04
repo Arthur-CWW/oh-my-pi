@@ -854,6 +854,8 @@ export class Editor implements Component, Focusable {
 
 	// Character jump mode
 	#jumpMode: "forward" | "backward" | null = null;
+	/** The input just handled only typed, deleted or moved the caret in this editor (see {@link takeSelfContainedInput}). */
+	#selfContainedInput = false;
 
 	/** Vim-style modal editing (opt-in, see the `tui.vimMode` setting). `null` when disabled, in
 	 *  which case every code path below behaves exactly as it did before the mode existed. */
@@ -2045,11 +2047,19 @@ export class Editor implements Component, Focusable {
 		return typed.slice(typed.lastIndexOf("/") + 1);
 	}
 
+	/** See {@link Component.takeSelfContainedInput}: typing, deletion or a caret move inside this editor. */
+	takeSelfContainedInput(): boolean {
+		const selfContained = this.#selfContainedInput;
+		this.#selfContainedInput = false;
+		return selfContained;
+	}
+
 	handleInput(data: string): void {
 		// Iterative, not recursive: the bytes trailing a completed bracketed
 		// paste (which may themselves contain further pastes) loop back here,
 		// so a fragmented paste stream can never grow the call stack.
 		let next: string | undefined = data;
+		let selfContained = data.length > 0;
 		while (next !== undefined && next.length > 0) {
 			const session = this.#vimSession;
 			const revision = this.#textRevision;
@@ -2058,7 +2068,9 @@ export class Editor implements Component, Focusable {
 			// A line-array copy is pointer-sized per line; the edit diff below skips unchanged lines whole.
 			const linesBefore =
 				session !== null && session.tracked && !session.replace ? this.#state.lines.slice() : undefined;
+			this.#selfContainedInput = false;
 			next = this.#handleInputChunk(next);
+			selfContained &&= this.#selfContainedInput;
 			// A bare cursor move inside one Insert/Replace session splits it, like Vim's arrow keys.
 			if (
 				session !== null &&
@@ -2078,6 +2090,7 @@ export class Editor implements Component, Focusable {
 				this.#trackVimSessionEdit(session, linesBefore);
 			}
 		}
+		this.#selfContainedInput = selfContained;
 	}
 
 	/**
@@ -2172,6 +2185,7 @@ export class Editor implements Component, Focusable {
 		// \r/\n) keep the full path: those bytes carry key semantics.
 		if (canonical === undefined && data.length > 1 && isPlainTextRun(data)) {
 			this.#insertCharacter(data);
+			this.#selfContainedInput = true;
 			return;
 		}
 
@@ -2502,12 +2516,15 @@ export class Editor implements Component, Focusable {
 		// Backspace (including Shift+Backspace)
 		else if (kb.matchesCanonical(canonical, "tui.editor.deleteCharBackward") || matchesKey(data, "shift+backspace")) {
 			this.#handleBackspace();
+			this.#selfContainedInput = true;
 		}
 		// Line navigation shortcuts (Home/End keys)
 		else if (kb.matchesCanonical(canonical, "tui.editor.cursorLineStart")) {
 			this.#moveToLineStart();
+			this.#selfContainedInput = true;
 		} else if (kb.matchesCanonical(canonical, "tui.editor.cursorLineEnd")) {
 			this.#moveToLineEnd();
+			this.#selfContainedInput = true;
 		}
 		// Page navigation (PageUp/PageDown): page the editor viewport only. On a
 		// short draft this is a no-op — it never steps prompt history (that stays
@@ -2521,6 +2538,7 @@ export class Editor implements Component, Focusable {
 		// Forward delete (Fn+Backspace or Delete key, including Shift+Delete)
 		else if (kb.matchesCanonical(canonical, "tui.editor.deleteCharForward") || matchesKey(data, "shift+delete")) {
 			this.#handleForwardDelete();
+			this.#selfContainedInput = true;
 		}
 		// Word navigation (Option/Alt + Arrow or Ctrl + Arrow)
 		else if (kb.matchesCanonical(canonical, "tui.editor.cursorWordLeft")) {
@@ -2563,9 +2581,11 @@ export class Editor implements Component, Focusable {
 			// Right walks over the ghost prediction or word completion as if it were typed: no trailing space.
 			if (this.#acceptPrediction() || this.#acceptWordCompletion({ space: false })) return;
 			this.#moveCursor(0, 1);
+			this.#selfContainedInput = true;
 		} else if (kb.matchesCanonical(canonical, "tui.editor.cursorLeft")) {
 			// Left
 			this.#moveCursor(0, -1);
+			this.#selfContainedInput = true;
 		}
 		// Shift+Space - insert regular space (Kitty protocol sends escape sequence)
 		else if (matchesKey(data, "shift+space")) {
@@ -2582,6 +2602,7 @@ export class Editor implements Component, Focusable {
 			const printableText = extractPrintableText(data);
 			if (printableText) {
 				this.#insertCharacter(printableText);
+				this.#selfContainedInput = true;
 			}
 		}
 	}
@@ -3564,6 +3585,8 @@ export class Editor implements Component, Focusable {
 	handleNativeEvent(event: NativeUiEvent): void {
 		if (event.type === "edit") this.applyHostEdit(event);
 		else if (event.type === "undo") this.#applyUndo();
+		else return;
+		this.#selfContainedInput = true;
 	}
 
 	/**

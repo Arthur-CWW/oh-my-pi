@@ -152,6 +152,20 @@ interface CompEntry {
 type Entry = NodeEntry | CompEntry;
 
 /**
+ * Whether `entries` were built from exactly `children`, slot for slot, so a
+ * rebuild would yield equal entries. A hoisted overlay leaves no slot, so a
+ * list holding one never matches and is rebuilt (re-offering the portal).
+ */
+function sameSlots(children: readonly NativeChild[], entries: readonly Entry[]): boolean {
+	if (children.length !== entries.length) return false;
+	for (let i = 0; i < entries.length; i++) {
+		const entry = entries[i]!;
+		if ((entry.comp === undefined ? entry.node : entry.comp) !== children[i]) return false;
+	}
+	return true;
+}
+
+/**
  * What a component's walk met, in walk order: nested component boundaries
  * (with their document position) and hoisted overlays. Replaying it for an
  * unchanged component reproduces the walk's visits and overlay order.
@@ -232,6 +246,8 @@ export class Reconciler {
 	#framePortals: NodeEntry[] = [];
 	#prevPortals: NodeEntry[] = [];
 	#regions: Record<RegionId, readonly Entry[]> | null = null;
+	/** Hoisted overlays and `rows` fallbacks the last walk of `main` produced, replayed by a frame that keeps it. */
+	#mainWalk: { readonly portals: readonly NodeEntry[]; readonly rows: number } = { portals: [], rows: 0 };
 	#rows = 0;
 	#gone = new Set<string>();
 	/** Live-only regions to re-add after the surface was closed and adopted. */
@@ -251,8 +267,13 @@ export class Reconciler {
 		return this.#rows;
 	}
 
-	/** Diff the regions against the previous frame; the first call adds everything. */
-	reconcile(regions: NativeRegions, cx: DescribeContext): TspOp[] {
+	/**
+	 * Diff the regions against the previous frame; the first call adds everything.
+	 * `keepMain`: only components outside `main` changed since the last frame
+	 * (see {@link mountedUnder}), so `main` stays as last reconciled without a
+	 * walk; `regions.main` is ignored.
+	 */
+	reconcile(regions: NativeRegions, cx: DescribeContext, keepMain = false): TspOp[] {
 		this.#cx = cx;
 		this.#frame++;
 		this.#ops = [];
@@ -272,11 +293,28 @@ export class Reconciler {
 		this.#readd = [];
 		const next = {} as Record<RegionId, readonly Entry[]>;
 		for (const region of REGION_IDS) {
+			if (region === "main" && keepMain && this.#regions !== null) {
+				this.#framePortals.push(...this.#mainWalk.portals);
+				this.#rows += this.#mainWalk.rows;
+				next.main = prev.main;
+				continue;
+			}
 			const hoist = region !== "layer";
 			const walk: Walk = { owner: this.#regionOwners[region], inner: null, settled: false, hoist };
-			const entries = this.#entries(regions[region], "", walk.owner, hoist, walk);
+			const portalsBefore = this.#framePortals.length;
+			const rowsBefore = this.#rows;
+			const input = regions[region];
+			// The same children in the same slots (the transcript while only the
+			// composer changes) yield the same entries: skip reallocating one per
+			// block. Compared item by item, as a container may mutate its array.
+			const entries = sameSlots(input, prev[region])
+				? prev[region]
+				: this.#entries(input, "", walk.owner, hoist, walk);
 			this.#diffChildren(region, prev[region], entries, null, walk);
 			next[region] = entries;
+			if (region === "main") {
+				this.#mainWalk = { portals: this.#framePortals.slice(portalsBefore), rows: this.#rows - rowsBefore };
+			}
 		}
 		// Hoisted overlays sit before the overlay stack in `layer`.
 		const layerFirst = next.layer.length > 0 ? next.layer[0]!.id : null;
@@ -388,6 +426,22 @@ export class Reconciler {
 		const node = state.node ?? (state.weak?.deref() as NativeNode | readonly string[] | undefined);
 		// A settled `rows` fallback is held by its lines; its node is kept beside them.
 		return Array.isArray(node) ? (state.rowsNode ?? undefined) : (node as NativeNode | undefined);
+	}
+
+	/**
+	 * Whether every component is mounted (as of the last frame) inside one of
+	 * `roots`, the top-level children of a region. False for anything unmounted
+	 * or parked; a component under a hoisted overlay has no container chain
+	 * back to its root, so it never matches.
+	 */
+	mountedUnder(components: Iterable<Component>, roots: readonly NativeChild[]): boolean {
+		for (const component of components) {
+			let state = this.#states.get(component);
+			if (!state || state.parked) return false;
+			while (state.container) state = state.container;
+			if (!roots.includes(state.comp)) return false;
+		}
+		return true;
 	}
 
 	/** Stop referencing ids the terminal dropped (`gone`). */
@@ -525,6 +579,22 @@ export class Reconciler {
 		tailBefore: string | null,
 		walk: Walk,
 	): void {
+		// Typing normally changes a leaf, not the transcript's child order (an
+		// unchanged region hands back last frame's entries). Keep visiting
+		// component boundaries, but avoid rebuilding reorder indexes and an LIS
+		// for an unchanged sequence on every keystroke.
+		if (
+			oldEntries === newEntries ||
+			(oldEntries.length === newEntries.length && newEntries.every((entry, i) => entry.id === oldEntries[i]!.id))
+		) {
+			for (let i = 0; i < newEntries.length; i++) {
+				const entry = newEntries[i]!;
+				const next = newEntries[i + 1]?.id ?? tailBefore;
+				if (entry.comp !== undefined) this.#visitChild(entry.comp, parent, next, next, walk);
+				else this.#diffNode(oldEntries[i] as NodeEntry, entry, parent, next, walk);
+			}
+			return;
+		}
 		const oldIndex = new Map<string, number>();
 		if (oldEntries.length > 0) {
 			const keep = new Set<string>();
@@ -1055,6 +1125,10 @@ export class Reconciler {
 	/** Send the settle hint once, then keep only what targeted updates need. */
 	#finish(state: CompState, node: NativeNode, settled: boolean): void {
 		if (!settled) return;
+		// A settled, reference-identical description already has its recovery
+		// metadata. Rebuilding it allocates entries, prop keys and WeakRefs for
+		// every historical node even when only the composer changed.
+		if (state.settleSent && state.weak?.deref() === this.#identity(state, node)) return;
 		state.settled = true;
 		if (!state.settleSent) {
 			state.settleSent = true;

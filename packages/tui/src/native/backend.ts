@@ -87,6 +87,8 @@ export interface NativeHost {
 		sheet: (overlay: Component) => boolean,
 	): void;
 	requestRender(): void;
+	/** A self-contained change of `component` (`TUI.requestComponentRender`). */
+	requestComponentRender(component: Component): void;
 	/** The terminal switched appearance. */
 	appearanceChanged(dark: boolean): void;
 	/** Reduce Motion toggled. */
@@ -355,6 +357,8 @@ export class NativeBackend {
 	#blobQueries: BlobQuery[] = [];
 	/** The next pass with new blobs asks the terminal which it holds (a fresh connection). */
 	#askHeld = true;
+	/** The inline description the last walked frame reconciled; a frame scoped to `dock` reuses it. */
+	#inlineSurface: NativeSurface | null = null;
 	/** Bumped when the connection resets or stops, so blob cache writes finishing later are dropped. */
 	#blobEpoch = 0;
 	#unbindMotion: (() => void) | undefined;
@@ -397,6 +401,7 @@ export class NativeBackend {
 	start(): void {
 		if (this.#live) return;
 		this.#live = true;
+		this.#inlineSurface = null;
 		this.#useNerdSymbols(true);
 		this.#watchMotion();
 		this.#open(this.#inline);
@@ -436,6 +441,7 @@ export class NativeBackend {
 	stop(keep = true): void {
 		if (!this.#live) return;
 		this.#live = false;
+		this.#inlineSurface = null;
 		if (this.#screen) this.#close(this.#screen, false);
 		this.#screen = null;
 		this.#close(this.#inline, keep);
@@ -462,6 +468,7 @@ export class NativeBackend {
 		this.#hello = hello;
 		this.#applyHello(hello);
 		this.#live = true;
+		this.#inlineSurface = null;
 		this.#useNerdSymbols(true);
 		this.#resetBlobs();
 		this.#watchMotion();
@@ -512,8 +519,15 @@ export class NativeBackend {
 		this.#host.requestRender();
 	}
 
-	/** Reconcile and send a frame, unless the target surface is out of credits. */
-	render(): void {
+	/**
+	 * Reconcile and send a frame, unless the target surface is out of credits.
+	 * `scope`: every change since the last frame was a self-contained change of
+	 * these components (`TUI.requestComponentRender`). When all of them sit in
+	 * `dock`, the frame reuses the last inline description and leaves `main`
+	 * (the transcript) unwalked, so a keystroke costs the composer, not the
+	 * session's length.
+	 */
+	render(scope?: ReadonlySet<Component>): void {
 		if (!this.#live) return;
 		const overlays = this.#host.overlays();
 		let fullscreen = -1;
@@ -530,6 +544,8 @@ export class NativeBackend {
 		let main: readonly NativeChild[];
 		let dock: readonly NativeChild[];
 		let layer: NativeChild[];
+		let described: NativeSurface | null = null;
+		let keepMain = false;
 		if (fullscreen >= 0) {
 			const component = overlays[fullscreen]!.component;
 			const page = component.describeScreen?.(this.#cx);
@@ -541,6 +557,7 @@ export class NativeBackend {
 				this.#open(this.#screen);
 			}
 			surface = this.#screen;
+			this.#inlineSurface = null;
 			main = page?.main ?? [component];
 			dock = page?.dock ?? [];
 			layer = overlays.slice(fullscreen + 1).map(overlay => this.#overlayNode(overlay));
@@ -550,7 +567,9 @@ export class NativeBackend {
 				this.#screen = null;
 			}
 			surface = this.#inline;
-			const described = this.#host.describeSurface(this.#cx);
+			const last = this.#inlineSurface;
+			keepMain = scope !== undefined && last !== null && surface.reconciler.mountedUnder(scope, last.dock);
+			described = keepMain && last !== null ? last : this.#host.describeSurface(this.#cx);
 			main = described.main;
 			dock = described.dock;
 			layer = overlays.map(overlay => this.#overlayNode(overlay));
@@ -562,7 +581,8 @@ export class NativeBackend {
 			return;
 		}
 		surface.dirty = false;
-		const ops = surface.reconciler.reconcile({ main, dock, layer }, this.#cx);
+		const ops = surface.reconciler.reconcile({ main, dock, layer }, this.#cx, keepMain);
+		if (described) this.#inlineSurface = described;
 		const focused = this.#host.focused();
 		const focus = focused ? surface.reconciler.focusTarget(focused) : null;
 		if (focus !== surface.focus) {
@@ -976,8 +996,11 @@ export class NativeBackend {
 				ui = { type: "send", key: target.keypath, text: event.text };
 				break;
 		}
+		target.component.takeSelfContainedInput?.();
 		target.component.handleNativeEvent(ui);
-		this.#host.requestRender();
+		// A selection edit or caret move in a docked field repaints like typing.
+		if (target.component.takeSelfContainedInput?.() === true) this.#host.requestComponentRender(target.component);
+		else this.#host.requestRender();
 	}
 
 	/**

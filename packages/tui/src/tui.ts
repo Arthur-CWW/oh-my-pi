@@ -341,6 +341,14 @@ export interface Component {
 	handleInput?(data: string): void;
 
 	/**
+	 * Asked right after {@link handleInput} or {@link handleNativeEvent}: true
+	 * when that input changed only this component's own state (typing or a caret
+	 * move in a text field), so it repaints as {@link TUI.requestComponentRender}
+	 * instead of an ordinary render. Reading it clears it.
+	 */
+	takeSelfContainedInput?(): boolean;
+
+	/**
 	 * If true, component receives key release events (Kitty protocol).
 	 * Default is false - release events are filtered out.
 	 */
@@ -967,6 +975,13 @@ export class TUI extends Container {
 	/** Global callback for debug key (Shift+Ctrl+D). Called before input is forwarded to focused component. */
 	onDebug?: () => void;
 	#renderRequested = false;
+	/**
+	 * Components whose self-contained changes ({@link requestComponentRender})
+	 * are all the next native frame has to show; undefined once any other
+	 * render was requested. A frame scoped to the dock (typing in the composer,
+	 * a spinner) leaves the native transcript unwalked.
+	 */
+	#renderScope: Set<Component> | undefined;
 	#renderTimer: RenderTimer | undefined;
 	#outputDrainWait: { unsubscribe?: () => void } | undefined;
 	#renderSession = 0;
@@ -1916,6 +1931,7 @@ export class TUI extends Container {
 			focused: () => this.#focusedComponent,
 			focusFromPointer: (owners, field, sheet) => this.#focusFromPointer(owners, field, sheet),
 			requestRender: () => this.requestRender(),
+			requestComponentRender: component => this.requestComponentRender(component),
 			appearanceChanged: () => {
 				this.terminal.refreshAppearance?.();
 			},
@@ -2838,6 +2854,7 @@ export class TUI extends Container {
 
 	requestRender(force = false, options?: RenderRequestOptions): void {
 		if (this.#stopped) return;
+		this.#renderScope = undefined;
 		if (force) {
 			this.#prepareForcedRender(options?.clearScrollback === true);
 			this.#renderRequested = true;
@@ -2885,12 +2902,14 @@ export class TUI extends Container {
 
 	/**
 	 * Schedule a render on behalf of `component` after a self-contained change
-	 * (spinner frame, blink). Frames always compose the bounded viewport from
-	 * scratch — retired blocks no longer render — so a scoped request is simply
-	 * an ordinary render.
+	 * (spinner frame, blink, typing). Row frames always compose the bounded
+	 * viewport from scratch — retired blocks no longer render — so there a
+	 * scoped request is simply an ordinary render; a native frame whose
+	 * requests were all scoped to dock components skips the transcript.
 	 */
-	requestComponentRender(_component: Component): void {
+	requestComponentRender(component: Component): void {
 		if (this.#stopped) return;
+		this.#renderScope?.add(component);
 		this.#requestOrdinaryRender();
 	}
 
@@ -2929,6 +2948,7 @@ export class TUI extends Container {
 		return true;
 	}
 	#prepareForcedRender(clearScrollback: boolean): void {
+		this.#renderScope = undefined;
 		if (clearScrollback && !this.#clearScrollbackOnNextRender) {
 			this.#frameProvider?.beginHistoryReplay?.();
 		}
@@ -3164,8 +3184,10 @@ export class TUI extends Container {
 			if (isKeyRelease(data) && !target.wantsKeyRelease) {
 				return;
 			}
+			target.takeSelfContainedInput?.();
 			target.handleInput(data);
-			this.requestRender();
+			if (target.takeSelfContainedInput?.() === true) this.requestComponentRender(target);
+			else this.requestRender();
 		}
 	}
 
@@ -4112,8 +4134,11 @@ export class TUI extends Container {
 	/** Render one frame: alt-screen modal, provider plan, or children fallback. */
 	#doRender(): void {
 		if (this.#stopped) return;
+		const scope = this.#renderScope;
+		// Only native frames read the scope: row frames start each one unscoped.
+		this.#renderScope = this.#nativeLive ? new Set() : undefined;
 		if (this.#nativeLive) {
-			this.#native!.render();
+			this.#native!.render(scope !== undefined && scope.size > 0 ? scope : undefined);
 			return;
 		}
 		// Awaiting the TSP hello: its resolution (or the hold timeout) repaints.
