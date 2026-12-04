@@ -57,16 +57,21 @@ function pop(): void {
 // Select once: the normal phase hot path performs no diagnostic branch, clock
 // read, allocation or I/O. Diagnostic mode retains a parallel stack of starts.
 const diagnosticStarts: number[] = [];
+const detailEnabled = process.env.OMP_DIAG_DETAIL === "1";
 function pushDiagnosed(label: string): void {
 	push(label);
-	diagnosticStarts.push(diagnosticEnter(`omp.${label}`));
+	diagnosticStarts.push(
+		detailEnabled || (label !== "ui.transcript-presentation" && label !== "ui.tool-describe")
+			? diagnosticEnter(`omp.${label}`)
+			: -1,
+	);
 }
 
 function popDiagnosed(): void {
 	const label = stack[stack.length - 1];
 	if (label === undefined) return;
 	const start = diagnosticStarts.pop()!;
-	diagnosticExit(`omp.${label}`, start);
+	if (start !== -1) diagnosticExit(`omp.${label}`, start);
 	pop();
 }
 

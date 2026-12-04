@@ -14,6 +14,7 @@
  * Replaces the old SessionObserverOverlayComponent (ctrl+s observer).
  */
 import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
+import { diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import { toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type {
@@ -1662,8 +1663,13 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	}
 
 	#onDataChange(): void {
-		this.#refreshRows();
-		this.#requestRender();
+		const diagnosticStart = diagnosticEnter("omp.hub.update");
+		try {
+			this.#refreshRows();
+			this.#requestRender();
+		} finally {
+			diagnosticExit("omp.hub.update", diagnosticStart);
+		}
 	}
 
 	/** A parked or killed agent with no live session and an unknown id, seen while the saved-agent scan runs, is one the scan found. */

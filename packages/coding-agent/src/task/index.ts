@@ -25,6 +25,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { Settings } from "../config/settings";
@@ -58,6 +59,7 @@ import { renderStepsBrief } from "./steps";
 import { renderResult, renderCall as renderTaskCall } from "@oh-my-pi/pi-tui/tools/task";
 import { repairTaskParams } from "@oh-my-pi/pi-tui/tools/task-repair-args";
 import {
+	type EffectiveSubagentPolicy,
 	invalidModelSelectorReason,
 	normalizeModelSelector,
 	renderSubagentUserPrompt,
@@ -1094,15 +1096,21 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const resolvedAgents = normalizedSpawnParams.map(spawn => spawn.agent ?? defaultAgent);
 		// Resolve every item before choosing an execution path. No executor or
 		// job manager may observe a batch unless every effective policy is valid.
-		const preflights = await Promise.all(
-			normalizedSpawnParams.map(async spawn => {
-				try {
-					return { policy: await this.#resolveSpawnPreflight(spawn) };
-				} catch (error) {
-					return { error: error instanceof StructuredSubagentError ? error.message : String(error) };
-				}
-			}),
-		);
+		const policyStart = diagnosticEnter("omp.task.admission.policy");
+		let preflights: ({ policy: EffectiveSubagentPolicy; error?: never } | { error: string; policy?: never })[];
+		try {
+			preflights = await Promise.all(
+				normalizedSpawnParams.map(async spawn => {
+					try {
+						return { policy: await this.#resolveSpawnPreflight(spawn) };
+					} catch (error) {
+						return { error: error instanceof StructuredSubagentError ? error.message : String(error) };
+					}
+				}),
+			);
+		} finally {
+			diagnosticExit("omp.task.admission.policy", policyStart);
+		}
 		const preflightFailures = preflights
 			.map((preflight, index) => ("error" in preflight ? { index, error: preflight.error } : undefined))
 			.filter((failure): failure is { index: number; error: string } => failure !== undefined);

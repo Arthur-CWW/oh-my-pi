@@ -71,6 +71,7 @@ import {
 	toolIntentLabel,
 } from "@oh-my-pi/pi-wire";
 import { isInsideTerminalMultiplexer } from "@oh-my-pi/pi-tui/terminal-capabilities";
+import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import {
 	$env,
 	adjustHsv,
@@ -5068,10 +5069,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#agentRegistrySubscriptionTarget !== registry) {
 			this.#agentRegistryUnsubscribe?.();
 			this.#agentRegistrySubscriptionTarget = registry;
-			this.#agentRegistryUnsubscribe = registry.onChange(() => {
-				// Restoring a roster emits one event per agent. Rebuild the badge and
-				// lists once per burst through the observer scheduler.
-				this.#scheduleObserverUiSync();
+			this.#agentRegistryUnsubscribe = registry.onChange(event => {
+				const diagnosticData = diagnosticEnabled
+					? { agent: event.ref.id, source: "registry", event: event.type }
+					: undefined;
+				const diagnosticStart = diagnosticEnter("omp.ui.child-status", diagnosticData);
+				try {
+					// Restoring a roster emits one event per agent. Rebuild the badge and
+					// lists once per burst through the observer scheduler.
+					this.#scheduleObserverUiSync();
+				} finally {
+					diagnosticExit("omp.ui.child-status", diagnosticStart, diagnosticData);
+				}
 			});
 		}
 		const agentIds = getRunningSubagentBadgeAgentIds(registry);
@@ -5462,17 +5471,22 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#flushObserverUiSync(): void {
-		const badgeChanged = this.syncRunningSubagentBadge({ requestRender: false });
-		// Observer changes never touch the todo phases or their persisted
-		// visibility: a finished subagent's description is not a `todo done`, so
-		// only the pending-todo highlight reads them. Repaint the HUD and
-		// transcript todo cards when the active descriptions change, even if the
-		// HUD is hidden; re-syncing HUD state here would re-arm the auto-clear timer.
-		const descriptionsChanged = this.#getActiveSubagentDescriptions().join("\n") !== this.#todoHudSubagentKey;
-		if (descriptionsChanged) this.#renderTodoList();
-		const hudChanged = this.#renderSubagentList();
-		const trayChanged = this.#trayShown() && this.#tray.refresh();
-		if (badgeChanged || descriptionsChanged || hudChanged || trayChanged) this.ui.requestRender();
+		const diagnosticStart = diagnosticEnter("omp.ui.child-status");
+		try {
+			const badgeChanged = this.syncRunningSubagentBadge({ requestRender: false });
+			// Observer changes never touch the todo phases or their persisted
+			// visibility: a finished subagent's description is not a `todo done`, so
+			// only the pending-todo highlight reads them. Repaint the HUD and
+			// transcript todo cards when the active descriptions change, even if the
+			// HUD is hidden; re-syncing HUD state here would re-arm the auto-clear timer.
+			const descriptionsChanged = this.#getActiveSubagentDescriptions().join("\n") !== this.#todoHudSubagentKey;
+			if (descriptionsChanged) this.#renderTodoList();
+			const hudChanged = this.#renderSubagentList();
+			const trayChanged = this.#trayShown() && this.#tray.refresh();
+			if (badgeChanged || descriptionsChanged || hudChanged || trayChanged) this.ui.requestRender();
+		} finally {
+			diagnosticExit("omp.ui.child-status", diagnosticStart);
+		}
 	}
 
 	#cancelObserverUiSyncTimer(): void {

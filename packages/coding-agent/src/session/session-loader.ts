@@ -1,3 +1,4 @@
+import { diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as fs from "node:fs/promises";
@@ -531,6 +532,19 @@ export async function loadSessionFile(
 	filePath: string,
 	storage: SessionStorage = new FileSessionStorage(),
 	options: LoadSessionOptions = {},
+): Promise<SessionLoadResult> {
+	const started = diagnosticEnter("omp.task.replay");
+	try {
+		return await loadSessionFileUntraced(filePath, storage, options);
+	} finally {
+		diagnosticExit("omp.task.replay", started);
+	}
+}
+
+async function loadSessionFileUntraced(
+	filePath: string,
+	storage: SessionStorage,
+	options: LoadSessionOptions,
 ): Promise<SessionLoadResult> {
 	try {
 		if (hasNativeFileSessionReader(storage)) {

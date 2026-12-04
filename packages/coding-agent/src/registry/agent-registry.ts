@@ -10,6 +10,7 @@
  */
 
 import { logger } from "@oh-my-pi/pi-utils";
+import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
@@ -304,34 +305,40 @@ export class AgentRegistry implements AgentRegistryApi {
 	}
 
 	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean {
-		const ref = this.#refs.get(id);
-		if (!ref) return this.#rejectStatusUpdate(id, status, "missing-ref");
-		if (!this.#matchesExpected(ref, expected)) {
-			return this.#rejectStatusUpdate(id, status, "session-ownership-changed");
+		const diagnosticData = diagnosticEnabled ? { agent: id, source: "registry", status } : undefined;
+		const diagnosticStart = diagnosticEnter("omp.hub.update", diagnosticData);
+		try {
+			const ref = this.#refs.get(id);
+			if (!ref) return this.#rejectStatusUpdate(id, status, "missing-ref");
+			if (!this.#matchesExpected(ref, expected)) {
+				return this.#rejectStatusUpdate(id, status, "session-ownership-changed");
+			}
+			// `aborted` is terminal for its generation: delayed progress/revival work
+			// from the killed ref must never transition it back to a live status. A
+			// deliberate revival goes through `reopen`, which mints a new ref.
+			if (ref.status === "aborted") {
+				return status === "aborted" || this.#rejectStatusUpdate(id, status, "aborted-is-terminal");
+			}
+			if (ref.status === status) return true;
+			const leftRunning = ref.status === "running";
+			ref.status = status;
+			// Activity describes current work; it is meaningless once the agent
+			// leaves `running`, so drop it to avoid showing stale work in rosters.
+			if (status !== "running") ref.activity = undefined;
+			ref.lastActivity = Date.now();
+			if (status === "running") {
+				// Milestones are run-scoped. A ref reused by a follow-up or wake
+				// turn must not carry the previous run's response/acceptance into
+				// the new run, or a later yield-less turn would look accepted.
+				ref.lifecycle = undefined;
+			} else if (leftRunning) {
+				ref.lifecycle = { ...ref.lifecycle, terminalAt: ref.lastActivity };
+			}
+			this.#emit({ type: "status_changed", ref });
+			return true;
+		} finally {
+			diagnosticExit("omp.hub.update", diagnosticStart, diagnosticData);
 		}
-		// `aborted` is terminal for its generation: delayed progress/revival work
-		// from the killed ref must never transition it back to a live status. A
-		// deliberate revival goes through `reopen`, which mints a new ref.
-		if (ref.status === "aborted") {
-			return status === "aborted" || this.#rejectStatusUpdate(id, status, "aborted-is-terminal");
-		}
-		if (ref.status === status) return true;
-		const leftRunning = ref.status === "running";
-		ref.status = status;
-		// Activity describes current work; it is meaningless once the agent
-		// leaves `running`, so drop it to avoid showing stale work in rosters.
-		if (status !== "running") ref.activity = undefined;
-		ref.lastActivity = Date.now();
-		if (status === "running") {
-			// Milestones are run-scoped. A ref reused by a follow-up or wake
-			// turn must not carry the previous run's response/acceptance into
-			// the new run, or a later yield-less turn would look accepted.
-			ref.lifecycle = undefined;
-		} else if (leftRunning) {
-			ref.lifecycle = { ...ref.lifecycle, terminalAt: ref.lastActivity };
-		}
-		this.#emit({ type: "status_changed", ref });
-		return true;
 	}
 
 	/**

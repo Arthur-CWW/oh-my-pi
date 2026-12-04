@@ -63,16 +63,16 @@ function append(
 }
 
 /** Synchronous breadcrumb before work starts, not a queued logger event. */
-export function diagnosticEnter(name: string): number {
+export function diagnosticEnter(name: string, data?: Readonly<Record<string, DiagnosticValue>>): number {
 	if (!diagnosticEnabled) return 0;
 	const start = performance.now();
-	append("enter", name);
+	append("enter", name, undefined, data);
 	return start;
 }
 
-export function diagnosticExit(name: string, start: number): void {
+export function diagnosticExit(name: string, start: number, data?: Readonly<Record<string, DiagnosticValue>>): void {
 	if (!diagnosticEnabled) return;
-	append("exit", name, performance.now() - start);
+	append("exit", name, performance.now() - start, data);
 }
 
 /** Callers gate data construction/hashing with diagnosticEnabled. Never pass payload or credential bytes. */

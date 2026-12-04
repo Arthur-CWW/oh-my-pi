@@ -6,6 +6,7 @@
  * progress tracking.
  */
 
+import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
@@ -4643,7 +4644,7 @@ export async function replayRevivedAgentStart(session: AgentSession): Promise<vo
  * function's `arguments` reachable from its arrow closures, so any extra parameter would be pinned.
  */
 function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
-	return async expectedAgentRef => {
+	const revive: AgentReviver = async expectedAgentRef => {
 		const { id } = capture.spec.prompt;
 		const reopened = await SessionManager.open(capture.sessionFile, undefined, undefined, {
 			suppressBreadcrumb: true,
@@ -4743,6 +4744,15 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		AgentRegistry.global().syncSessionStatus(id, revived);
 		attachIrcWakeTurnMonitor(revived, capture.wake);
 		return revived;
+	};
+	return async expectedAgentRef => {
+		const data = diagnosticEnabled ? { agent: capture.agentName } : undefined;
+		const started = diagnosticEnter("omp.task.revive", data);
+		try {
+			return await revive(expectedAgentRef);
+		} finally {
+			diagnosticExit("omp.task.revive", started, data);
+		}
 	};
 }
 

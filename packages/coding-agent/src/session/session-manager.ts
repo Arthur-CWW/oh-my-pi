@@ -1,4 +1,5 @@
 import type { Settings } from "../config/settings";
+import { diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -4777,10 +4778,15 @@ export class SessionManager {
 	 * the full-history display transcript, from the current leaf path.
 	 */
 	buildSessionContext(options?: BuildSessionContextOptions): SessionContext {
-		return buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
-			resolveFrameData: data => this.resolveFrameData(data),
-			...options,
-		});
+		const started = diagnosticEnter("omp.task.rebuild");
+		try {
+			return buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
+				resolveFrameData: data => this.resolveFrameData(data),
+				...options,
+			});
+		} finally {
+			diagnosticExit("omp.task.rebuild", started);
+		}
 	}
 
 	/** Prompt blocks for a snapcompact archive, budgeted and resolved as {@link buildSessionContext} attaches them. */
@@ -5245,6 +5251,20 @@ export class SessionManager {
 		sessionDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
 		options?: { initialCwd?: string; parentSession?: string; suppressBreadcrumb?: boolean; throwIfMissing?: boolean },
+	): Promise<SessionManager> {
+		const started = diagnosticEnter("omp.task.open");
+		try {
+			return await SessionManager.#openSession(filePath, sessionDir, storage, options);
+		} finally {
+			diagnosticExit("omp.task.open", started);
+		}
+	}
+
+	static async #openSession(
+		filePath: string,
+		sessionDir: string | undefined,
+		storage: SessionStorage,
+		options: { initialCwd?: string; parentSession?: string; suppressBreadcrumb?: boolean; throwIfMissing?: boolean } | undefined,
 	): Promise<SessionManager> {
 		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
 		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;

@@ -1,3 +1,4 @@
+import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -274,6 +275,16 @@ export function createPersistedSubagentReviverFactory(
  * worker that will home it) and claim `expectedRef` for it.
  */
 export async function revivePersistedSubagent(spec: PersistedReviveSpec, expectedRef: AgentRef): Promise<AgentSession> {
+	const data = diagnosticEnabled ? { agent: spec.displayName } : undefined;
+	const started = diagnosticEnter("omp.task.revive", data);
+	try {
+		return await revivePersistedSubagentUntraced(spec, expectedRef);
+	} finally {
+		diagnosticExit("omp.task.revive", started, data);
+	}
+}
+
+async function revivePersistedSubagentUntraced(spec: PersistedReviveSpec, expectedRef: AgentRef): Promise<AgentSession> {
 	const ref = { id: spec.id, displayName: spec.displayName, parentId: spec.parentId };
 	const { sessionFile, taskDepth } = spec;
 	const registry = AgentRegistry.global();

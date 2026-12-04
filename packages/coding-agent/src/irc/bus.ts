@@ -11,6 +11,7 @@
 
 import { readIrcSenderLinks, type IrcDeliveryReceipt, type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { CustomMessage } from "../session/messages";
@@ -286,94 +287,105 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
-		const ref = this.#registry.get(message.to);
-		const mesh = ref || options.localOnly ? undefined : agentMesh();
-		const peer = mesh && parsePeerAddress(message.to);
-		if (mesh && peer && peer.pid !== process.pid) {
-			// Another omp instance in this project: the mesh forwards it, and the
-			// recipient's own bus decides how it lands.
-			return mesh.send(peer, message.from, message.body, message.progress);
-		}
-		if (!ref) {
-			return {
-				to: message.to,
-				outcome: "failed",
-				error: `Unknown agent "${message.to}" — check the subagent roster or read history:// for known peers.`,
-			};
-		}
-		// Advisor refs are observability-only transcripts, never messageable peers.
-		if (ref.kind === "advisor") {
-			return {
-				to: message.to,
-				outcome: "failed",
-				error: `Agent "${message.to}" is a read-only advisor transcript and cannot be messaged.`,
-			};
-		}
-
-		// A `parked` or killed (`aborted`) recipient always needs the lifecycle to
-		// revive it from its transcript — this is read from *this* bus's registry,
-		// so it holds for any registry. The mid-park / adopted checks below query
-		// the lifecycle's own state, which only describes the registry it manages:
-		// consult them only when the lifecycle owns this bus's registry, otherwise
-		// a custom-registry bus (fallen back to the global manager) would gate a
-		// live recipient on unrelated global park state. Main/non-adopted live
-		// peers skip the gate, and pending waiters still win without a session.
-		const lifecycle = this.#lifecycle();
-		const lifecycleOwnsRegistry = lifecycle.manages(this.#registry);
-		const needsLifecycleGate =
-			ref.status === "parked" ||
-			ref.status === "aborted" ||
-			(lifecycleOwnsRegistry && (lifecycle.isParking(message.to) || lifecycle.has(message.to)));
-
-		const priorSession = ref.session;
-		let revived = false;
-		if (needsLifecycleGate) {
-			try {
-				const liveSession = await lifecycle.ensureLive(message.to);
-				// Revival = we did not keep the same live instance (parked start, or
-				// park completed and a fresh session was rebuilt).
-				revived = !priorSession || liveSession !== priorSession;
-			} catch (error) {
-				// Not revivable / released / revive failed. Do not buffer: a permanent
-				// failure must not inflate unread counts or pretend delivery is pending.
+		const diagnosticData = diagnosticEnabled ? { agent: message.to } : undefined;
+		const admissionStart = diagnosticEnter("omp.bus.admit", diagnosticData);
+		try {
+			const ref = this.#registry.get(message.to);
+			const mesh = ref || options.localOnly ? undefined : agentMesh();
+			const peer = mesh && parsePeerAddress(message.to);
+			if (mesh && peer && peer.pid !== process.pid) {
+				// Another omp instance in this project: the mesh forwards it, and the
+				// recipient's own bus decides how it lands.
+				return await mesh.send(peer, message.from, message.body, message.progress);
+			}
+			if (!ref) {
 				return {
 					to: message.to,
 					outcome: "failed",
-					error: error instanceof Error ? error.message : String(error),
+					error: `Unknown agent "${message.to}" — check the subagent roster or read history:// for known peers.`,
 				};
 			}
-		}
+			// Advisor refs are observability-only transcripts, never messageable peers.
+			if (ref.kind === "advisor") {
+				return {
+					to: message.to,
+					outcome: "failed",
+					error: `Agent "${message.to}" is a read-only advisor transcript and cannot be messaged.`,
+				};
+			}
 
-		// A pending bus wait from the recipient consumes the message directly
-		// and never hits the inbox; the `wait` tool hands it to its own session,
-		// which injects it as a user turn.
-		const waiter = this.#takeMatchingWaiter(message);
-		if (waiter) {
-			waiter.resolve(message);
-			this.#relayToMainUi(message);
-			return { to: message.to, outcome: revived ? "revived" : "injected" };
-		}
+			// A `parked` or killed (`aborted`) recipient always needs the lifecycle to
+			// revive it from its transcript — this is read from *this* bus's registry,
+			// so it holds for any registry. The mid-park / adopted checks below query
+			// the lifecycle's own state, which only describes the registry it manages:
+			// consult them only when the lifecycle owns this bus's registry, otherwise
+			// a custom-registry bus (fallen back to the global manager) would gate a
+			// live recipient on unrelated global park state. Main/non-adopted live
+			// peers skip the gate, and pending waiters still win without a session.
+			const lifecycle = this.#lifecycle();
+			const lifecycleOwnsRegistry = lifecycle.manages(this.#registry);
+			const needsLifecycleGate =
+				ref.status === "parked" ||
+				ref.status === "aborted" ||
+				(lifecycleOwnsRegistry && (lifecycle.isParking(message.to) || lifecycle.has(message.to)));
 
-		const session = this.#registry.get(message.to)?.session;
-		if (!session) {
-			return { to: message.to, outcome: "failed", error: `Agent "${message.to}" has no live session.` };
-		}
+			const priorSession = ref.session;
+			let revived = false;
+			if (needsLifecycleGate) {
+				try {
+					const liveSession = await lifecycle.ensureLive(message.to);
+					// Revival = we did not keep the same live instance (parked start, or
+					// park completed and a fresh session was rebuilt).
+					revived = !priorSession || liveSession !== priorSession;
+				} catch (error) {
+					// Not revivable / released / revive failed. Do not buffer: a permanent
+					// failure must not inflate unread counts or pretend delivery is pending.
+					return {
+						to: message.to,
+						outcome: "failed",
+						error: error instanceof Error ? error.message : String(error),
+					};
+				}
+			}
 
-		try {
-			const delivery = await session.deliverIrcMessage(message);
-			this.#relayToMainUi(message);
-			return { to: message.to, outcome: revived ? "revived" : delivery };
-		} catch (error) {
-			// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
-			// the message so a later `wait`/`inbox` from the recipient can still
-			// pick it up. The receipt stays "failed" — the recipient has not
-			// seen it.
-			this.#enqueue(message);
-			return {
-				to: message.to,
-				outcome: "failed",
-				error: error instanceof Error ? error.message : String(error),
-			};
+			const injectionStart = diagnosticEnter("omp.bus.inject", diagnosticData);
+			try {
+				// A pending bus wait from the recipient consumes the message directly
+				// and never hits the inbox; the `wait` tool hands it to its own session,
+				// which injects it as a user turn.
+				const waiter = this.#takeMatchingWaiter(message);
+				if (waiter) {
+					waiter.resolve(message);
+					this.#relayToMainUi(message);
+					return { to: message.to, outcome: revived ? "revived" : "injected" };
+				}
+
+				const session = this.#registry.get(message.to)?.session;
+				if (!session) {
+					return { to: message.to, outcome: "failed", error: `Agent "${message.to}" has no live session.` };
+				}
+
+				try {
+					const delivery = await session.deliverIrcMessage(message);
+					this.#relayToMainUi(message);
+					return { to: message.to, outcome: revived ? "revived" : delivery };
+				} catch (error) {
+					// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
+					// the message so a later `wait`/`inbox` from the recipient can still
+					// pick it up. The receipt stays "failed" — the recipient has not
+					// seen it.
+					this.#enqueue(message);
+					return {
+						to: message.to,
+						outcome: "failed",
+						error: error instanceof Error ? error.message : String(error),
+					};
+				}
+			} finally {
+				diagnosticExit("omp.bus.inject", injectionStart, diagnosticData);
+			}
+		} finally {
+			diagnosticExit("omp.bus.admit", admissionStart, diagnosticData);
 		}
 	}
 

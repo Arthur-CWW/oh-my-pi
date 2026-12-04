@@ -2,6 +2,7 @@
  * Agent loop that works with AgentMessage throughout.
  * Transforms to Message[] only at the LLM call boundary.
  */
+import { diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import {
 	type AssistantMessage,
@@ -2036,6 +2037,19 @@ function openLiveSteering(
 }
 
 async function prepareProviderCall(
+	context: AgentContext,
+	config: AgentLoopConfig,
+	signal: AbortSignal | undefined,
+): Promise<PreparedProviderCall> {
+	const started = diagnosticEnter("omp.task.provider.prepare");
+	try {
+		return await prepareProviderCallUntraced(context, config, signal);
+	} finally {
+		diagnosticExit("omp.task.provider.prepare", started);
+	}
+}
+
+async function prepareProviderCallUntraced(
 	context: AgentContext,
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,

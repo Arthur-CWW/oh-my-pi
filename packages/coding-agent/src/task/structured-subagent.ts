@@ -8,6 +8,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
 import { $env, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -512,17 +513,30 @@ function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRo
 export async function resolveEffectiveSubagentPolicy(
 	request: StructuredSubagentRequest,
 ): Promise<EffectiveSubagentPolicy> {
-	// A per-call model is approved against the operator settings behind any overlay, so reload those too.
-	await request.session.settings.reloadFromDisk({
-		includeParents: request.perCallModel !== undefined,
-	});
+	const diagnosticData = diagnosticEnabled ? { agent: request.agent ?? null } : undefined;
+	const settingsStart = diagnosticEnter("omp.task.admission.settings", diagnosticData);
+	try {
+		// A per-call model is approved against the operator settings behind any overlay, so reload those too.
+		await request.session.settings.reloadFromDisk({
+			includeParents: request.perCallModel !== undefined,
+		});
+	} finally {
+		diagnosticExit("omp.task.admission.settings", settingsStart, diagnosticData);
+	}
 	const spawnPolicy = resolveSpawnPolicy(request.session.getSessionSpawns());
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
 	const planMode = request.session.getPlanModeState?.()?.enabled === true;
 	assertPlanControlsAllowed(request, planMode);
 	assertDepthAndSpawnAllowed(request, agentName);
 
-	const discovery = await discoverAgentsShared(request.session.cwd, request.session.effectiveExtensionRoots?.());
+	const discoveryData = diagnosticEnabled ? { agent: agentName } : undefined;
+	const discoveryStart = diagnosticEnter("omp.task.admission.discovery", discoveryData);
+	let discovery: DiscoveryResult;
+	try {
+		discovery = await discoverAgentsShared(request.session.cwd, request.session.effectiveExtensionRoots?.());
+	} finally {
+		diagnosticExit("omp.task.admission.discovery", discoveryStart, discoveryData);
+	}
 	const sessionAgents = request.session.getSessionAgents?.() ?? [];
 	const agents = [...discovery.agents, ...sessionAgents];
 	const agent = getAgent(agents, agentName);
@@ -1009,7 +1023,14 @@ function describeSalvagedWork(result: SingleResult): string {
  * lease or child dispatch; callers keep responsibility for their result text.
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
-	const resolvedPolicy = await resolveEffectiveSubagentPolicy(request);
+	const diagnosticData = diagnosticEnabled ? { agent: request.agent ?? null } : undefined;
+	const policyStart = diagnosticEnter("omp.task.admission.policy", diagnosticData);
+	let resolvedPolicy: EffectiveSubagentPolicy;
+	try {
+		resolvedPolicy = await resolveEffectiveSubagentPolicy(request);
+	} finally {
+		diagnosticExit("omp.task.admission.policy", policyStart, diagnosticData);
+	}
 	const id = await reserveStructuredSubagentId(request.session, {
 		...request.identity,
 		label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),

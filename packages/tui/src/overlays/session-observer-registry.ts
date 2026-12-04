@@ -1,3 +1,4 @@
+import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import type { AgentProgress, AgentSource } from "../tools/task";
 
 /** EventBus channel for aggregated subagent progress */
@@ -213,39 +214,47 @@ export class SessionObserverRegistry {
 					TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 					dedupe(data => {
 						const payload = data as SubagentLifecyclePayload;
-						const status = STATUS_MAP[payload.status];
-						if (!status) return;
+						const diagnosticData = diagnosticEnabled
+							? { agent: payload.id, source: "observer", status: payload.status }
+							: undefined;
+						const diagnosticStart = diagnosticEnter("omp.hub.update", diagnosticData);
+						try {
+							const status = STATUS_MAP[payload.status];
+							if (!status) return;
 
-						const sortOrder = this.#ensureSortOrder(payload.id);
-						this.#ensureParentSortOrder(payload.parentToolCallId, sortOrder);
-						const existing = this.#sessions.get(payload.id);
-						if (existing) {
-							existing.status = status;
-							existing.lastUpdate = Date.now();
-							existing.index = payload.index;
-							existing.parentToolCallId = payload.parentToolCallId ?? existing.parentToolCallId;
-							existing.detached = payload.detached ?? existing.detached;
-							if (payload.description) existing.description = payload.description;
-							if (payload.sessionFile) existing.sessionFile = payload.sessionFile;
-							// A kept-alive or parked agent's next turn restarts its clock; the prior turn's
-							// snapshot must not be aged across the idle gap before the new turn's first frame.
-							if (payload.status === "started") existing.progressAt = undefined;
-						} else {
-							this.#sessions.set(payload.id, {
-								id: payload.id,
-								kind: "subagent",
-								label: payload.description ?? `Subagent #${payload.index}`,
-								agent: payload.agent,
-								description: payload.description,
-								status,
-								sessionFile: payload.sessionFile,
-								parentToolCallId: payload.parentToolCallId,
-								detached: payload.detached,
-								index: payload.index,
-								lastUpdate: Date.now(),
-							});
+							const sortOrder = this.#ensureSortOrder(payload.id);
+							this.#ensureParentSortOrder(payload.parentToolCallId, sortOrder);
+							const existing = this.#sessions.get(payload.id);
+							if (existing) {
+								existing.status = status;
+								existing.lastUpdate = Date.now();
+								existing.index = payload.index;
+								existing.parentToolCallId = payload.parentToolCallId ?? existing.parentToolCallId;
+								existing.detached = payload.detached ?? existing.detached;
+								if (payload.description) existing.description = payload.description;
+								if (payload.sessionFile) existing.sessionFile = payload.sessionFile;
+								// A kept-alive or parked agent's next turn restarts its clock; the prior turn's
+								// snapshot must not be aged across the idle gap before the new turn's first frame.
+								if (payload.status === "started") existing.progressAt = undefined;
+							} else {
+								this.#sessions.set(payload.id, {
+									id: payload.id,
+									kind: "subagent",
+									label: payload.description ?? `Subagent #${payload.index}`,
+									agent: payload.agent,
+									description: payload.description,
+									status,
+									sessionFile: payload.sessionFile,
+									parentToolCallId: payload.parentToolCallId,
+									detached: payload.detached,
+									index: payload.index,
+									lastUpdate: Date.now(),
+								});
+							}
+							this.#notifyListeners("lifecycle");
+						} finally {
+							diagnosticExit("omp.hub.update", diagnosticStart, diagnosticData);
 						}
-						this.#notifyListeners("lifecycle");
 					}),
 				),
 			);

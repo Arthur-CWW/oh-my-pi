@@ -12,6 +12,7 @@
  *
  * Modes use this class and add their own I/O layer on top.
  */
+import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 
 import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -1620,10 +1621,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const assertion = this.#powerAssertion;
 		this.#powerAssertion = undefined;
 		if (!assertion) return;
+		const data = diagnosticEnabled ? { agent: this.#agentId ?? null, operation: "release" } : undefined;
+		const started = diagnosticEnter("omp.power.assert", data);
+		let errorCode: string | number | null = null;
 		try {
 			assertion.stop();
 		} catch (error) {
+			const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+			errorCode = typeof code === "string" || typeof code === "number" ? code : "unknown";
 			logger.warn("Failed to release power assertion", { error: String(error) });
+		} finally {
+			diagnosticExit("omp.power.assert", started, diagnosticEnabled ? { ...data, errorCode } : undefined);
 		}
 	}
 
