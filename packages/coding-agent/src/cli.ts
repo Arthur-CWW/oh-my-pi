@@ -39,6 +39,7 @@ import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
 import {
+	AGY_CONVERSATION_STORE_WORKER_ARG,
 	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_REMOTE_ARG,
 	COMPUTER_SERVE_ARG,
@@ -161,6 +162,8 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestMnemopiEmbedWorker } = await import("./mnemopi/embed-client");
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
 	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
+	const { smokeTestAgyConversationStoreWorker } =
+		await import("@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
 	const { isolateDaemonForSmokeTest, smokeTestDaemon } = await import("./daemon/client");
@@ -172,6 +175,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestSpotlightWorker();
 		await smokeTestStatsActivityWorker();
 		await smokeTestTranscriptIndexWorker();
+		await smokeTestAgyConversationStoreWorker();
 
 		const statsServer = await startServer(0);
 		try {
@@ -323,6 +327,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./session/transcript-index-worker");
+		return true;
+	}
+	if (arg === AGY_CONVERSATION_STORE_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store-worker");
 		return true;
 	}
 	if (arg === PERSISTENCE_FLUSH_WORKER_ARG) {

@@ -10,6 +10,10 @@ import {
 	forkConversation,
 	readConversationCheckpoint,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
+import {
+	forkConversationOffThread,
+	readConversationCheckpointOffThread,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store-client";
 
 const digest = "a".repeat(64);
 const cleanup: (() => Promise<void>)[] = [];
@@ -132,9 +136,16 @@ describe("agy conversation checkpoints", () => {
 		const state = await store();
 		const checkpoint = readConversationCheckpoint(state.dir, state.id, digest);
 		const legacyHash = createHash("sha256");
-		for (const [table, end] of [["steps", checkpoint.steps], ["parent_references", checkpoint.steps], ["gen_metadata", checkpoint.generations], ["executor_metadata", checkpoint.executions]] as const) {
+		for (const [table, end] of [
+			["steps", checkpoint.steps],
+			["parent_references", checkpoint.steps],
+			["gen_metadata", checkpoint.generations],
+			["executor_metadata", checkpoint.executions],
+		] as const) {
 			legacyHash.update(table);
-			for (const row of state.db.query<Record<string, unknown>, [number]>(`SELECT * FROM ${table} WHERE idx < ? ORDER BY idx`).iterate(end)) {
+			for (const row of state.db
+				.query<Record<string, unknown>, [number]>(`SELECT * FROM ${table} WHERE idx < ? ORDER BY idx`)
+				.iterate(end)) {
 				for (const key of Object.keys(row).sort()) {
 					legacyHash.update(JSON.stringify(key));
 					const value = row[key];
@@ -158,5 +169,63 @@ describe("agy conversation checkpoints", () => {
 		const state = await store();
 		state.db.run("UPDATE trajectory_meta SET cascade_id = ?", [crypto.randomUUID()]);
 		expect(() => readConversationCheckpoint(state.dir, state.id, digest)).toThrow("identity mismatch");
+	});
+});
+
+describe("agy conversation store worker", () => {
+	it("records and forks the same checkpoints as the in-thread store, with errors intact", async () => {
+		const state = await store();
+		const checkpoint = await readConversationCheckpointOffThread(state.dir, state.id, digest);
+		expect(checkpoint).toEqual({ steps: 2, generations: 1, executions: 1 });
+		state.db.run("INSERT INTO steps VALUES (2, 'user'), (3, 'answer 77')");
+		const forkId = await forkConversationOffThread(state.dir, state.id, checkpoint, digest);
+		const fork = new Database(conversationStorePath(state.dir, forkId), { readonly: true });
+		try {
+			expect(fork.query("SELECT data FROM steps ORDER BY idx").all()).toEqual([
+				{ data: "user" },
+				{ data: "answer 41" },
+			]);
+		} finally {
+			fork.close();
+		}
+		await deleteConversation(state.dir, forkId);
+		await expect(forkConversationOffThread(state.dir, state.id, checkpoint, "b".repeat(64))).rejects.toThrow(
+			"not recorded",
+		);
+		state.db.run("UPDATE steps SET data = 'tampered' WHERE idx = 1");
+		await expect(forkConversationOffThread(state.dir, state.id, checkpoint, digest)).rejects.toThrow("tables: steps");
+	});
+
+	it("keeps the host event loop running while a large history is fingerprinted", async () => {
+		const state = await store();
+		// Long agy sessions retain tens of MB of protobuf step blobs; hashing them took ~250 ms per turn on the UI thread.
+		const blob = new Uint8Array(1024 * 1024).fill(7);
+		const insert = state.db.prepare("INSERT INTO steps VALUES (?, ?)");
+		state.db.transaction(() => {
+			for (let index = 2; index < 66; index++) insert.run(index, blob);
+		})();
+		// Count event-loop turns (no wall-clock timers): an in-thread fingerprint allows none until it returns.
+		let turns = 0;
+		let settled = false;
+		const spin = () => {
+			if (settled) return;
+			turns++;
+			setImmediate(spin);
+		};
+		const pending = readConversationCheckpointOffThread(state.dir, state.id, digest);
+		setImmediate(spin);
+		const checkpoint = await pending.finally(() => {
+			settled = true;
+		});
+		expect(checkpoint.steps).toBe(66);
+		expect(turns).toBeGreaterThan(1);
+		// The in-thread store records an identical fingerprint for the same transcript state.
+		readConversationCheckpoint(state.dir, state.id, digest);
+		const records = readFileSync(`${state.file}.checkpoints`, "utf8")
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line));
+		expect(records).toHaveLength(2);
+		expect(records[0]).toEqual(records[1]);
 	});
 });

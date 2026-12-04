@@ -32,12 +32,8 @@ import { acquireAgyAccountPermit } from "./account-queue";
 import agentDefinition from "./agent.md" with { type: "text" };
 import skillsAgentDefinition from "./skills-agent.md" with { type: "text" };
 import { resolveAgyBinary } from "./binary";
-import {
-	conversationStorePath,
-	deleteConversation,
-	forkConversation,
-	readConversationCheckpoint,
-} from "./conversation-store";
+import { conversationStorePath, deleteConversation } from "./conversation-store";
+import { forkConversationOffThread, readConversationCheckpointOffThread } from "./conversation-store-client";
 import { agyCredentialEnv } from "./credentials";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
@@ -316,7 +312,7 @@ export class AgyHost implements ProviderSessionState {
 			} else if (plan.kind === "restore") {
 				let forkId: string | undefined;
 				try {
-					forkId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
+					forkId = await forkConversationOffThread(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
 				} catch (error) {
 					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript", { error: String(error) });
 				}
@@ -633,7 +629,7 @@ export class AgyHost implements ProviderSessionState {
 			.then(
 				response => {
 					this.#turns.delete(turn);
-					this.#turnEnded(turn, response);
+					return this.#turnEnded(turn, response);
 				},
 				error => {
 					this.#turns.delete(turn);
@@ -853,7 +849,7 @@ export class AgyHost implements ProviderSessionState {
 		this.#cancelTurn().then(fail, fail);
 	}
 
-	#turnEnded(turn: Turn, response: PromptResponse): void {
+	async #turnEnded(turn: Turn, response: PromptResponse): Promise<void> {
 		if (this.#turn !== turn || turn.cancelling) return;
 		this.#turn = undefined;
 		const step = this.#step;
@@ -880,10 +876,13 @@ export class AgyHost implements ProviderSessionState {
 		let checkpoint: AntigravityCliCheckpoint | undefined;
 		if (response.stopReason === "end_turn") {
 			try {
-				checkpoint = readConversationCheckpoint(this.#geminiDir, turn.conversationId, digest);
+				// Whole-history fingerprinting runs on a worker so long sessions never stall the host's UI.
+				checkpoint = await readConversationCheckpointOffThread(this.#geminiDir, turn.conversationId, digest);
 			} catch {
 				logger.debug("Antigravity CLI has no durable turn checkpoint; live continuation remains available");
 			}
+			// An abort or close while the checkpoint was read already settled this step.
+			if (this.#step !== step || step.controller.signal.aborted) return;
 		}
 		writer.finish(response.stopReason === "max_tokens" ? "length" : "stop", {
 			type: "antigravityCli",
