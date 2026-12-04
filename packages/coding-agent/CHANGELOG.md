@@ -497,6 +497,7 @@
 
 ### Added
 
+- Interactive main-session extensions can request `ctx.restart({ force?: boolean })`: atomic busy refusal or new-work closure, acknowledged scheduling, and graceful replacement through the selected OMP profile while retaining the durable session, cwd, environment and terminal.
 - Maintained host capability `ExtensionAPI.supportsToolCallExecutionReplacement` and deferred `tool_call.execute` replacement, preserving the original native tool's dynamic approval and provider safety gates, postflight, and `tool_result` handling. Replacement callbacks run once instead of native execution; input revisions are ignored for replacements. Prepared model dispatches explicitly opt into opaque single-use tokens, fail closed when admission is full or state is missing, and release abandoned state on errors, completion, and agent teardown. Advisor/capture/programmatic paths retain wrapper-owned gating; legacy hooks fail closed.
 - Extensions can intercept automatic turn recovery and safely schedule complete tool-result replacement branches with optional same-model continuation, preserving the original conversation history.
 - Browser and computer Eval helpers can explicitly target a Mac over SSH, with background-owned browser pages, a private GUI-session computer satellite, Mac-local foreground confirmation, and bounded `computer.context()` snapshots.
