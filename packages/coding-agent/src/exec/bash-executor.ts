@@ -37,6 +37,7 @@ import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
+import { applyShellEnvironment } from "./shell-environment";
 
 import {
 	cfgBashDirenv,
@@ -281,16 +282,16 @@ export async function applyDirenvPreflight(
 	const direnvDiff =
 		opts.direnvSetting === "off" ? null : await loadDirenvEnv(cwd, { timeoutMs: loadTimeoutMs, signal: opts.signal });
 	if (!direnvDiff) {
-		return { command: withPrefix(command), env: opts.callerEnv };
+		return { command: withPrefix(command), env: applyShellEnvironment(command, cwd, opts.callerEnv) };
 	}
 	// The caller's explicit env still wins over direnv-provided values.
-	const mergedEnv = { ...direnvDiff.set, ...opts.callerEnv };
+	const mergedEnv = applyShellEnvironment(command, cwd, { ...direnvDiff.set, ...opts.callerEnv }, direnvDiff.unset) ?? {};
 	// direnv can also *remove* inherited variables (a `.envrc` doing
 	// `unset AWS_PROFILE`). An env overlay can only add/override, so prepend a
 	// real `unset` for those — unless the caller re-supplied the same var
 	// explicitly, in which case the caller wins.
 	const direnvUnsets = direnvDiff.unset.filter(
-		name => !(opts.callerEnv && name in opts.callerEnv) && SAFE_ENV_NAME.test(name),
+		name => !(name in mergedEnv) && SAFE_ENV_NAME.test(name),
 	);
 	const unsetPrefix = direnvUnsets.length > 0 ? `unset -v ${direnvUnsets.join(" ")}; ` : "";
 	return { command: `${unsetPrefix}${withPrefix(command)}`, env: mergedEnv };

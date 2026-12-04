@@ -24,6 +24,7 @@ import { isUrlPath } from "../internal-urls/url-filesystem";
 import type { ToolSession } from "../tools";
 import { isSharedBrowserUnit } from "../tools/browser/shared-daemon";
 import { resolveToCwd } from "../tools/path-utils";
+import { applyShellEnvironment } from "../exec/shell-environment";
 import { cfgLaunchEnabled, cfgLaunchPersist } from "../tools/settings";
 
 /** Unit kind of every named service. */
@@ -342,18 +343,18 @@ export async function startService(
 	if (params.notify) compileNotifyPattern(params.notify);
 	const scope = await sessionScope(session);
 	const shell = session.settings.getShellConfig();
-	// The service is a shell process: the bash tool's shell, with omp's utilities and the mounts
-	// its script makes. A URL directory is entered by that shell; the process starts on the host.
+	// The service is a shell process: URL directories are entered by the shell.
 	const urlCwd = params.cwd !== undefined && isUrlPath(params.cwd) ? params.cwd : undefined;
 	const source = params.seed ? await writeServiceSeed(scope, params.name, params.seed) : undefined;
+	const cwd = serviceDirectory(urlCwd === undefined ? params.cwd : undefined, session.cwd);
 	const proc: ProcSpec = {
 		...shellProcessCommand({
 			command: `${shell.prefix ? `${shell.prefix} ` : ""}${params.command}`,
 			source,
 			cwd: urlCwd,
 		}),
-		env: { ...shell.env, ...params.env },
-		cwd: serviceDirectory(urlCwd === undefined ? params.cwd : undefined, session.cwd),
+		env: applyShellEnvironment(params.command, cwd, { ...shell.env, ...params.env }) ?? {},
+		cwd,
 		pty: params.pty ?? true,
 		ready: ready
 			? {

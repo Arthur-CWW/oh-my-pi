@@ -13,6 +13,7 @@ import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } 
 import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
+import { withShellEnvironment } from "../../exec/shell-environment";
 import {
 	approvalRestrictions,
 	denyError,
@@ -325,6 +326,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		let pendingAdditionalContext: string | undefined;
 		let effectiveParams = params;
 		let replacementExecute = loopEmittedToolCall?.execute;
+		let shellEnv = loopEmittedToolCall?.shellEnv;
 		const cancelPreflight = (): void => {
 			if (!loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
 		};
@@ -350,6 +352,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					throw new Error(reason);
 				}
 				replacementExecute = callResult?.execute;
+				shellEnv = callResult?.shellEnv;
 				if (isNonBlankContext(callResult?.additionalContext)) {
 					pendingAdditionalContext = callResult.additionalContext;
 				}
@@ -552,13 +555,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// trigger. `sdk.ts` wraps the whole tool registry with this class whenever
 			// a runner exists.
 			result = await this.runner.runScoped(() =>
-				withFileMutationSession(this.runner.sessionId, () => {
+				withFileMutationSession(this.runner.sessionId, () => withShellEnvironment(shellEnv, () => {
 					if (replacementExecute) {
 						signal?.throwIfAborted();
 						return replacementExecute() as Promise<AgentToolResult<TDetails, TParameters>>;
 					}
 					return this.tool.execute(toolCallId, effectiveParams, signal, onUpdate, context);
-				}),
+				})),
 			);
 		} catch (err) {
 			executionError = toError(err);

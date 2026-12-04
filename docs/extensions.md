@@ -895,6 +895,16 @@ pi.registerTool({
 and extension/custom tools; an approval-policy denial can short-circuit before
 `tool_call`, and blocked/denied calls do not execute or emit a normal post-execution result hook.
 
+Maintained hosts advertise `pi.supportsToolCallShellEnvironment === true`.
+A `tool_call` handler may return `shellEnv: ({ command, cwd, env }) => ({ PATH: ..., OMP_GH_MODEL: ... })`
+instead of rewriting `input.command`. This trusted synchronous overlay runs after
+direnv and remains execution-only: arguments, previews, history, traces and job
+labels keep the original command. Capture the current model in the handler;
+async-local scope carries it into background work and isolates concurrent sessions.
+The original native approval/provider-safety gates remain in force. Last defined
+hook wins across handlers. Legacy hooks reject the field, and extensions that
+require it must refuse unsupported hosts rather than silently execute unwrapped.
+
 Additional `ToolDefinition` fields include:
 
 - `hidden`, `defaultInactive`: opt out of automatic activation unless explicitly requested.

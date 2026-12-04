@@ -70,6 +70,9 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 				if (callResult?.execute !== undefined) {
 					throw new Error("Deferred tool execution replacement requires the ExtensionAPI native approval gate");
 				}
+				if (callResult?.shellEnv !== undefined) {
+					throw new Error("Execution-only shell environments require the ExtensionAPI native approval gate");
+				}
 				if (isNonBlankContext(callResult?.additionalContext)) {
 					pendingAdditionalContext = callResult.additionalContext;
 				}

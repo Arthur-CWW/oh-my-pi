@@ -21,6 +21,7 @@ import type { GoalModeState } from "../goals/state";
 import type { BranchSummaryEntry, CompactionEntry, SessionEntry } from "../session/session-entries";
 import type { CacheWarmingAction, CacheWarmingRentMethod } from "../session/cache-warmer";
 import type { TodoItem } from "@oh-my-pi/pi-tui/tools/todo";
+import type { ShellEnvironmentHook } from "../exec/shell-environment";
 
 // ============================================================================
 // Session Events
@@ -377,6 +378,13 @@ export interface ToolCallEventResult {
 	 */
 	input?: Record<string, unknown>;
 	/**
+	 * Trusted execution-only shell overlay, evaluated after direnv. Never serialized into
+	 * tool input, history, previews or job notices. Last defined hook wins; approval and
+	 * provider-safety gates still apply to the original native tool. ExtensionAPI only;
+	 * requires supportsToolCallShellEnvironment. Capture per-call model state in the hook.
+	 */
+	shellEnv?: ShellEnvironmentHook;
+	/**
 	 * Defer replacement execution until the original native tool's approval and provider-safety
 	 * gates pass. The handler itself must remain side-effect free. The callback replaces exactly
 	 * one native execution, not its preflight, postflight, or tool_result processing.
@@ -403,7 +411,7 @@ export interface ToolCallEventResult {
  * result short-circuits the caller, discarding everything collected so far.
  */
 export function accumulateToolCallResult(
-	aggregated: { input?: Record<string, unknown>; execute?: ToolCallEventResult["execute"]; additionalContext: string[] },
+	aggregated: { input?: Record<string, unknown>; execute?: ToolCallEventResult["execute"]; shellEnv?: ToolCallEventResult["shellEnv"]; additionalContext: string[] },
 	handlerResult: ToolCallEventResult,
 ): void {
 	if (isNonBlankContext(handlerResult.additionalContext)) {
@@ -415,6 +423,9 @@ export function accumulateToolCallResult(
 	if (handlerResult.execute !== undefined) {
 		aggregated.execute = handlerResult.execute;
 	}
+	if (handlerResult.shellEnv !== undefined) {
+		aggregated.shellEnv = handlerResult.shellEnv;
+	}
 }
 
 /**
@@ -423,16 +434,17 @@ export function accumulateToolCallResult(
  */
 export function buildAggregatedToolCallResult(
 	result: ToolCallEventResult | undefined,
-	aggregated: { input?: Record<string, unknown>; execute?: ToolCallEventResult["execute"]; additionalContext: string[] },
+	aggregated: { input?: Record<string, unknown>; execute?: ToolCallEventResult["execute"]; shellEnv?: ToolCallEventResult["shellEnv"]; additionalContext: string[] },
 ): ToolCallEventResult | undefined {
-	const { input, execute } = aggregated;
+	const { input, execute, shellEnv } = aggregated;
 	const additionalContext = joinAdditionalContext(aggregated.additionalContext);
-	if (additionalContext === undefined && input === undefined && execute === undefined) return result;
-	const { additionalContext: _dropped, input: _droppedInput, execute: _droppedExecute, ...controlResult } = result ?? {};
+	if (additionalContext === undefined && input === undefined && execute === undefined && shellEnv === undefined) return result;
+	const { additionalContext: _dropped, input: _droppedInput, execute: _droppedExecute, shellEnv: _droppedShellEnv, ...controlResult } = result ?? {};
 	return {
 		...controlResult,
 		...(input !== undefined ? { input } : {}),
 		...(execute !== undefined ? { execute } : {}),
+		...(shellEnv !== undefined ? { shellEnv } : {}),
 		...(additionalContext !== undefined ? { additionalContext } : {}),
 	};
 }

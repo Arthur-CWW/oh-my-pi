@@ -2060,6 +2060,8 @@ export type ShortcutConflict =
 export interface ExtensionAPI {
 	/** Deferred tool_call execution replacement is supported after the original native approval gate. */
 	readonly supportsToolCallExecutionReplacement: true;
+	/** tool_call.shellEnv scopes execution-only overlays after direnv, without changing tool input. */
+	readonly supportsToolCallShellEnvironment: true;
 	// =========================================================================
 	// Module Access
 	// =========================================================================
