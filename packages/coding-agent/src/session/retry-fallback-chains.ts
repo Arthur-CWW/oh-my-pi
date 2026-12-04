@@ -1,7 +1,7 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
-import { cfgModelRoles } from "../config/model-settings";
+import { cfgDisabledProviders, cfgModelRoles } from "../config/model-settings";
 import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-tui/thinking";
 import {
 	resolveConfiguredModelPatterns,
+	resolveModelOverride,
 	resolveModelRoleValue,
 	resolveRoutedModelSelector,
 	revisionSpellingKey,
@@ -194,8 +195,8 @@ export function getRetryFallbackChains(settings: Settings): RetryFallbackChains 
 
 /**
  * A dynamic role pinned to one model selector with its own fallback chain.
- * Subagents own one under `subagent:<id>`; `session_init` persists it so cold
- * revival restores the same routing the spawn installed.
+ * Subagents own one under `subagent:<id>`. The persisted primary is restoration
+ * data; its chain snapshot is history, never authority over live retry policy.
  */
 export interface RetryFallbackRole {
 	/** Selector the role is assigned (the chain's primary). */
@@ -236,6 +237,32 @@ export function installRetryFallbackRole(
 		if (key !== role) fallbackChains[key] = existingChains[key];
 	}
 	cfgRetryFallbackChains.override(settings, fallbackChains);
+}
+
+/**
+ * Reinstalls a persisted child's primary without reviving its historical chain.
+ * The semantic spawn role owns policy, not another role sharing its primary.
+ * Keep an explicit empty chain installed so unrelated roles cannot capture it.
+ */
+export function reconcilePersistedRetryFallbackRole(
+	settings: Settings,
+	liveSettings: Settings,
+	modelRegistry: ModelRegistry,
+	role: string,
+	persisted: Pick<RetryFallbackRole, "primary">,
+	modelRole: string | undefined,
+): void {
+	const configuredChains = cfgRetryFallbackChains.get(liveSettings);
+	const chain = (modelRole !== undefined ? configuredChains?.[modelRole] : undefined)
+		?? configuredChains?.default
+		?? [];
+	// Match spawn's filtering, including selectors not resolved until discovery.
+	const disabledProviders = new Set(cfgDisabledProviders.get(liveSettings));
+	const liveChain = chain.filter(entry => {
+		const resolved = resolveModelOverride([entry], modelRegistry, liveSettings);
+		return !resolved.model || !disabledProviders.has(resolved.model.provider);
+	});
+	installRetryFallbackRole(settings, role, { primary: persisted.primary, chain: liveChain });
 }
 
 /**

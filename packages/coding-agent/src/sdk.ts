@@ -262,6 +262,7 @@ import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
 	installRetryFallbackRole,
+	reconcilePersistedRetryFallbackRole,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
@@ -2374,6 +2375,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			? [options.modelPattern.trim()]
 			: [];
 	const hasExplicitModel = options.model !== undefined || deferredModelPatterns.length > 0;
+	if (!hasExplicitModel && sourceInit?.retryFallback) {
+		const savedRole = sessionManager.getLastModelChangeRole();
+		const retryRole = savedRole?.startsWith("subagent:")
+			? savedRole
+			: `subagent:${options.agentId ?? options.parentTaskPrefix ?? sessionManager.getSessionId()}`;
+		reconcilePersistedRetryFallbackRole(
+			settings, settings, modelRegistry, retryRole, sourceInit.retryFallback, sourceInit.modelRole,
+		);
+	}
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");
 	let explicitDefaultProviders: Set<string> | undefined;

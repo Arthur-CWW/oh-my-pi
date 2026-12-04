@@ -28,7 +28,7 @@ import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" wit
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { CostGateApi } from "../session/cost-gate";
-import { installRetryFallbackRole } from "../session/retry-fallback-chains";
+import { reconcilePersistedRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
 import { subagentWorkerPool } from "../thread/subagent-worker";
@@ -419,11 +419,12 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			: undefined),
 		...compactionThresholdSettings(init.compactionThreshold),
 	});
-	// Restore the `subagent:<id>` fallback chain the spawn installed; the
-	// transcript alone cannot rebuild it (multi-model agent patterns and
-	// inherited role chains are resolved only at spawn).
+	// Keep the original primary, but retry policy belongs to the live owner.
 	if (init.retryFallback) {
-		installRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(ref.id), init.retryFallback);
+		reconcilePersistedRetryFallbackRole(
+			subagentSettings, spec.settings, spec.modelRegistry,
+			subagentRetryFallbackRole(ref.id), init.retryFallback, init.modelRole,
+		);
 	}
 	// Account pools are owner policy, like the extension roots below: take the
 	// live exact-name `task.agentAccountPools` entry, never a transcript copy.

@@ -506,6 +506,14 @@ inventory. Files without it revive every name in `tools` top-level. Anonymized e
 as a single block.
 `extractSessionInit()` and read-only `peekSessionInit()` expose this contract.
 
+`retryFallback.primary` retains the exact original selector (including routing and
+effort). Its `chain` is a historical spawn snapshot, not current policy. Cold
+subagent revival and ordinary SDK resume rebuild the dynamic retry role from the
+live `retry.fallbackChains[modelRole]`, then live `default`, then `[]`. Explicit
+empty arrays disable fallbacks; roles sharing the primary do not own this policy.
+Disabled-provider filtering matches spawn. This policy reconciliation does not
+change saved-model restoration or an explicit SDK model/model-pattern override.
+
 #### Prompt-preserving continuation
 
 Normal main-loop requests now extend the latest `session_init` with an optional
