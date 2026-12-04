@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { TempDir } from "../src/temp";
 
 const phases = new URL("../src/loop-phase.ts", import.meta.url).href;
@@ -18,6 +18,7 @@ interface Breadcrumb {
 	microtaskTurns?: number;
 	durMs?: number;
 	mainTick?: number;
+	presentationCalls?: number;
 }
 
 function events(file: string): Breadcrumb[] {
@@ -43,7 +44,7 @@ describe("opt-in synchronous breadcrumbs", () => {
 		const code = `
 			import { pushLoopPhase, popLoopPhase, currentLoopPhase } from ${JSON.stringify(phases)};
 			pushLoopPhase("test.coarse");
-			for (const label of ["ui.transcript-presentation", "ui.tool-describe"]) {
+			for (const label of ["ui.transcript-presentation", "ui.tool-describe", "ui.transcript-describe", "ui.tool-render"]) {
 				pushLoopPhase(label);
 				if (currentLoopPhase() !== label) throw new Error("lost attribution");
 				popLoopPhase();
@@ -55,12 +56,25 @@ describe("opt-in synchronous breadcrumbs", () => {
 			const file = root.join(detail ? "detail.jsonl" : "coarse.jsonl");
 			expect(await launch(code, true, file, detail).exited).toBe(0);
 			const recorded = events(file).filter(event => event.ev !== "heartbeat");
-			expect(recorded.map(event => [event.ev, event.name])).toEqual(detail ? [
-				["enter", "omp.test.coarse"],
-				["enter", "omp.ui.transcript-presentation"], ["exit", "omp.ui.transcript-presentation"],
-				["enter", "omp.ui.tool-describe"], ["exit", "omp.ui.tool-describe"],
-				["exit", "omp.test.coarse"],
-			] : [["enter", "omp.test.coarse"], ["exit", "omp.test.coarse"]]);
+			expect(recorded.map(event => [event.ev, event.name])).toEqual(
+				detail
+					? [
+							["enter", "omp.test.coarse"],
+							["enter", "omp.ui.transcript-presentation"],
+							["exit", "omp.ui.transcript-presentation"],
+							["enter", "omp.ui.tool-describe"],
+							["exit", "omp.ui.tool-describe"],
+							["enter", "omp.ui.transcript-describe"],
+							["exit", "omp.ui.transcript-describe"],
+							["enter", "omp.ui.tool-render"],
+							["exit", "omp.ui.tool-render"],
+							["exit", "omp.test.coarse"],
+						]
+					: [
+							["enter", "omp.test.coarse"],
+							["exit", "omp.test.coarse"],
+						],
+			);
 		}
 	});
 
@@ -164,6 +178,67 @@ describe("opt-in synchronous breadcrumbs", () => {
 		expect(batch?.messages).toBe(3);
 		expect(batch?.microtaskTurns).toBe(1);
 		expect(recorded.filter(event => event.ev === "enter" && event.name === "omp.microtask.probe")).toHaveLength(1);
+	});
+
+	it("keeps main and heartbeat on the same rotated file while the main thread is blocked", async () => {
+		// Real OS-thread timers are essential here; fake time cannot advance a
+		// worker while the parent JS thread is inside Atomics.wait.
+		using root = TempDir.createSync("@omp-diag-worker-rotation-");
+		const file = root.join("trace.jsonl");
+		const child = launch(
+			`
+			process.env.OMP_DIAG_MAX_BYTES = "1024";
+			// This fixture must set the flag before first module evaluation.
+			const { diagnosticEnter, diagnosticExit, diagnosticRecord } = await import(${JSON.stringify(diagnostics)});
+			diagnosticRecord("test.pad", { value: "x".repeat(800) });
+			const start = diagnosticEnter("test.rotate-block");
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2400);
+			diagnosticExit("test.rotate-block", start);
+			await Bun.sleep(1200);
+		`,
+			true,
+			file,
+		);
+		try {
+			expect(await child.exited).toBe(0);
+			const archived = events(`${file}.1`);
+			expect(archived.some(event => event.ev === "enter" && event.name === "test.rotate-block")).toBe(true);
+			expect(archived.some(event => event.ev === "exit" && event.name === "test.rotate-block")).toBe(false);
+			const recorded = readdirSync(root.path())
+				.filter(name => name.startsWith("trace.jsonl"))
+				.flatMap(name => events(root.join(name)));
+			expect(recorded.some(event => event.ev === "diag" && event.threadId > 0)).toBe(true);
+			expect(recorded.filter(event => event.ev === "exit" && event.name === "test.rotate-block")).toHaveLength(1);
+			const heartbeats = recorded.filter(event => event.ev === "heartbeat").sort((a, b) => a.ts.localeCompare(b.ts));
+			expect(heartbeats.filter(event => event.mainTick === 0).length).toBeGreaterThanOrEqual(2);
+			expect(heartbeats.at(-1)?.mainTick ?? 0).toBeGreaterThan(0);
+		} finally {
+			if (child.exitCode === null) {
+				child.kill("SIGKILL");
+				await child.exited;
+			}
+		}
+	});
+
+	it("counts per-entry calls without writing detail spans unless explicitly enabled", async () => {
+		using root = TempDir.createSync("@omp-diag-detail-");
+		const code = `
+			import { pushLoopPhase, popLoopPhase } from ${JSON.stringify(phases)};
+			pushLoopPhase("ui.native-frame");
+			for (let i = 0; i < 100; i++) { pushLoopPhase("ui.transcript-presentation"); popLoopPhase(); }
+			popLoopPhase();
+		`;
+		const coarseFile = root.join("coarse.jsonl");
+		expect(await launch(code, true, coarseFile).exited).toBe(0);
+		const coarse = events(coarseFile);
+		expect(coarse.some(event => event.name === "omp.ui.transcript-presentation")).toBe(false);
+		expect(coarse.find(event => event.name === "omp.detail-counts")?.presentationCalls).toBe(100);
+		expect(coarse.filter(event => event.ev === "enter" && event.name === "omp.ui.native-frame")).toHaveLength(1);
+		const detailFile = root.join("detail.jsonl");
+		expect(await launch(code, true, detailFile, true).exited).toBe(0);
+		expect(
+			events(detailFile).filter(event => event.ev === "enter" && event.name === "omp.ui.transcript-presentation"),
+		).toHaveLength(100);
 	});
 
 	it("records paired exits and durations without letting diagnostic failures escape", async () => {

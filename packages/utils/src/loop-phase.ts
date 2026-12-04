@@ -1,4 +1,10 @@
-import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "./diagnostics";
+import {
+	diagnosticDetailEnabled,
+	diagnosticEnabled,
+	diagnosticEnter,
+	diagnosticExit,
+	diagnosticRecord,
+} from "./diagnostics";
 
 /** A label and its exclusive in-window time, as named by {@link takeLoopPhaseAttribution}. */
 export interface LoopPhaseAttribution {
@@ -57,21 +63,45 @@ function pop(): void {
 // Select once: the normal phase hot path performs no diagnostic branch, clock
 // read, allocation or I/O. Diagnostic mode retains a parallel stack of starts.
 const diagnosticStarts: number[] = [];
-const detailEnabled = process.env.OMP_DIAG_DETAIL === "1";
+let presentationCalls = 0;
+let toolDescribeCalls = 0;
+let transcriptDescribeCalls = 0;
+let toolRenderCalls = 0;
 function pushDiagnosed(label: string): void {
 	push(label);
-	diagnosticStarts.push(
-		detailEnabled || (label !== "ui.transcript-presentation" && label !== "ui.tool-describe")
-			? diagnosticEnter(`omp.${label}`)
-			: -1,
-	);
+	let detail = true;
+	switch (label) {
+		case "ui.transcript-presentation":
+			presentationCalls++;
+			break;
+		case "ui.tool-describe":
+			toolDescribeCalls++;
+			break;
+		case "ui.transcript-describe":
+			transcriptDescribeCalls++;
+			break;
+		case "ui.tool-render":
+			toolRenderCalls++;
+			break;
+		default:
+			detail = false;
+	}
+	diagnosticStarts.push(detail && !diagnosticDetailEnabled ? -1 : diagnosticEnter(`omp.${label}`));
 }
 
 function popDiagnosed(): void {
 	const label = stack[stack.length - 1];
 	if (label === undefined) return;
 	const start = diagnosticStarts.pop()!;
-	if (start !== -1) diagnosticExit(`omp.${label}`, start);
+	if (label === "ui.native-frame") {
+		diagnosticRecord("omp.detail-counts", {
+			presentationCalls,
+			toolDescribeCalls,
+			transcriptDescribeCalls,
+			toolRenderCalls,
+		});
+	}
+	if (start >= 0) diagnosticExit(`omp.${label}`, start);
 	pop();
 }
 

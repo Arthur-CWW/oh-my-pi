@@ -59,7 +59,8 @@
 
 ### Added
 
-- Opt-in `OMP_DIAG=1` writes synchronous phase enter/exit breadcrumbs to `OMP_DIAG_FILE` (default: `<tmpdir>/omp-diag-<pid>.jsonl`). An independent worker appends one heartbeat per second with a `mainTick` counter: continuing heartbeats with a frozen counter and an unmatched enter identify a non-yielding main-thread operation. Diagnostics are best-effort, off by default, and never write payload or credential bytes. Use only for short incident captures: per-entry tracing can generate hundreds of megabytes within minutes and distort render timings; do not leave it enabled for routine operation.
+- Opt-in `OMP_DIAG=1` writes synchronous phase enter/exit breadcrumbs to `OMP_DIAG_FILE` (default: `<tmpdir>/omp-diag-<pid>.jsonl`). An independent worker appends one heartbeat per second with a `mainTick` counter: continuing heartbeats with a frozen counter and an unmatched enter identify a non-yielding main-thread operation. Diagnostics are best-effort, off by default, and never write payload or credential bytes. Per-entry detail is for short incident captures only: it can generate hundreds of megabytes within minutes and distort render timings.
+- `OMP_DIAG` now keeps per-entry spans off by default; set `OMP_DIAG_DETAIL=1` for them. Coarse frames include exact cumulative call counters without per-entry writes. The active trace rotates at `OMP_DIAG_MAX_BYTES` (default 32 MiB); numbered archives are retired oldest-first only when older than `OMP_DIAG_RETAIN_SECONDS` (default 3600) and archived bytes exceed `OMP_DIAG_RETAIN_BYTES` (default 2 GiB). Recent evidence can temporarily exceed that budget. Main and heartbeat share one locked FD/generation; rotation/retirement emit `ev:"diag", source:"omp"` notices, and failed reopening keeps the old descriptor.
 
 ## [18.20.1] - 2026-11-14
 

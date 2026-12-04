@@ -1,14 +1,16 @@
-import { openSync, writeSync } from "node:fs";
+import * as fs from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { isMainThread, threadId, Worker } from "node:worker_threads";
+import { createDiagnosticWriter, type DiagnosticWriter, type DiagnosticWriterOptions } from "./diagnostic-writer";
 
 /** Opt-in only: no file, worker, clock reads or event objects when disabled. */
 export const diagnosticEnabled = process.env.OMP_DIAG === "1";
+export const diagnosticDetailEnabled = diagnosticEnabled && process.env.OMP_DIAG_DETAIL === "1";
 const diagnosticFile = diagnosticEnabled
 	? process.env.OMP_DIAG_FILE || join(tmpdir(), `omp-diag-${process.pid}.jsonl`)
 	: undefined;
-let fd: number | undefined;
+let writer: DiagnosticWriter | undefined;
 let lastSpanExited: string | null = null;
 const subagentEnters = diagnosticEnabled ? new Map<string, number>() : undefined;
 let mainCounters: Int32Array | undefined;
@@ -17,32 +19,48 @@ let microtaskDepth = 0;
 type WebSocketBatch = { started: number; messages: number; microtaskTurn: number };
 const websocketBatches = diagnosticEnabled ? new Map<string, WebSocketBatch>() : undefined;
 
-// Inline source is intentional: a standalone compiled CLI has no adjacent TS
-// worker file. This worker uses only builtins and never imports the application.
-const heartbeatSource = `
-const { openSync, writeSync } = require("node:fs");
+function setting(name: string, fallback: number, minimum: number): number {
+	const value = Number(process.env[name] ?? fallback);
+	return Number.isSafeInteger(value) && value >= minimum ? value : fallback;
+}
+
+if (diagnosticFile) {
+	try {
+		const options: DiagnosticWriterOptions = {
+			file: diagnosticFile,
+			directory: dirname(diagnosticFile),
+			basename: basename(diagnosticFile),
+			maxBytes: setting("OMP_DIAG_MAX_BYTES", 32 * 1024 * 1024, 1024),
+			retainBytes: setting("OMP_DIAG_RETAIN_BYTES", 2 * 1024 * 1024 * 1024, 0),
+			retainMs: setting("OMP_DIAG_RETAIN_SECONDS", 3600, 0) * 1000,
+			pid: process.pid,
+		};
+		const control = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT));
+		control[1] = fs.openSync(diagnosticFile, "a", 0o600);
+		writer = createDiagnosticWriter(fs, control, options, threadId);
+		if (isMainThread) {
+			const mainTicks = new Int32Array(new SharedArrayBuffer(16));
+			mainCounters = mainTicks;
+			// A compiled standalone CLI has no adjacent worker module. The
+			// closure-free factory is shared verbatim, not duplicated logic.
+			const heartbeatSource = `
+const fs = require("node:fs");
 const { workerData, threadId, parentPort } = require("node:worker_threads");
-let fd;
-try { fd = openSync(workerData.file, "a", 0o600); } catch { process.exit(0); }
+const createWriter = (${createDiagnosticWriter.toString()});
+const writer = createWriter(fs, new Int32Array(workerData.control), workerData.options, threadId);
 const mainTicks = new Int32Array(workerData.mainTicks);
 function beat() {
-  try { writeSync(fd, JSON.stringify({ ts: new Date().toISOString(), pid: workerData.pid, threadId, ev: "heartbeat", name: "omp.heartbeat", mainTick: Atomics.load(mainTicks, 0), immediateTurn: Atomics.load(mainTicks, 1), microtaskTurn: Atomics.load(mainTicks, 2), microtaskDepth: Atomics.load(mainTicks, 3) }) + "\\n"); } catch {}
+  try { writer.append(JSON.stringify({ ts: new Date().toISOString(), pid: workerData.options.pid, threadId, ev: "heartbeat", name: "omp.heartbeat", mainTick: Atomics.load(mainTicks, 0), immediateTurn: Atomics.load(mainTicks, 1), microtaskTurn: Atomics.load(mainTicks, 2), microtaskDepth: Atomics.load(mainTicks, 3) }) + "\\n"); } catch {}
 }
 beat();
 setInterval(beat, 1000);
 // Wake a sampled immediate without depending on the main thread's timer queue.
 setInterval(() => parentPort.postMessage(null), 100);
 `;
-
-if (diagnosticFile) {
-	try {
-		fd = openSync(diagnosticFile, "a", 0o600);
-		if (isMainThread) {
-			const mainTicks = new Int32Array(new SharedArrayBuffer(16));
-			mainCounters = mainTicks;
 			const heartbeat = new Worker(heartbeatSource, {
 				eval: true,
-				workerData: { file: diagnosticFile, pid: process.pid, mainTicks: mainTicks.buffer },
+				trackUnmanagedFds: false,
+				workerData: { options, control: control.buffer, mainTicks: mainTicks.buffer },
 			});
 			heartbeat.on("error", () => {});
 			let lastTickAt = performance.now();
@@ -85,17 +103,17 @@ if (diagnosticFile) {
 }
 
 type DiagnosticValue = string | number | boolean | null;
+export type DiagnosticFields = Readonly<Record<string, DiagnosticValue>>;
 
 function append(
 	ev: "enter" | "exit" | "data" | "starvation" | "count",
 	name: string,
 	durMs?: number,
-	data?: Readonly<Record<string, DiagnosticValue>>,
+	data?: DiagnosticFields,
 ): void {
-	if (fd === undefined) return;
+	if (writer === undefined) return;
 	try {
-		writeSync(
-			fd,
+		writer.append(
 			`${JSON.stringify({ ts: new Date().toISOString(), ...data, pid: process.pid, threadId, ev, name, ...(durMs === undefined ? {} : { durMs }) })}\n`,
 		);
 	} catch {
@@ -104,7 +122,7 @@ function append(
 }
 
 /** Synchronous breadcrumb before work starts, not a queued logger event. */
-export function diagnosticEnter(name: string, data?: Readonly<Record<string, DiagnosticValue>>): number {
+export function diagnosticEnter(name: string, data?: DiagnosticFields): number {
 	if (!diagnosticEnabled) return 0;
 	if (name.startsWith("omp.subagent:")) subagentEnters!.set(name, (subagentEnters!.get(name) ?? 0) + 1);
 	const start = performance.now();
@@ -112,14 +130,14 @@ export function diagnosticEnter(name: string, data?: Readonly<Record<string, Dia
 	return start;
 }
 
-export function diagnosticExit(name: string, start: number, data?: Readonly<Record<string, DiagnosticValue>>): void {
+export function diagnosticExit(name: string, start: number, data?: DiagnosticFields): void {
 	if (!diagnosticEnabled) return;
 	lastSpanExited = name;
 	append("exit", name, performance.now() - start, data);
 }
 
 /** Callers gate data construction/hashing with diagnosticEnabled. Never pass payload or credential bytes. */
-export function diagnosticRecord(name: string, data: Readonly<Record<string, DiagnosticValue>>): void {
+export function diagnosticRecord(name: string, data: DiagnosticFields): void {
 	if (diagnosticEnabled) append("data", name, undefined, data);
 }
 

@@ -2933,7 +2933,16 @@ export class ExtensionRunner {
 		signal?: AbortSignal,
 		metadata?: ProviderRequestMetadata,
 	): Promise<BeforeProviderRequestEventResult> {
-		const diagnosticStart = diagnosticEnter("omp.before-provider-request-chain");
+		const diagnosticTags = diagnosticEnabled
+			? {
+					sessionId: this.sessionManager.getSessionId(),
+					agentId: this.agent.id,
+					agentName: this.agent.name,
+					agentPath: this.sessionManager.getSessionFile() ?? "",
+					model: model ? `${model.provider}/${model.id}` : "unknown",
+				}
+			: undefined;
+		const diagnosticStart = diagnosticEnter("omp.before-provider-request-chain", diagnosticTags);
 		try {
 			if (!this.hasHandlers("before_provider_request")) return payload;
 			const ctx = this.createContext(model);
@@ -2970,7 +2979,7 @@ export class ExtensionRunner {
 
 			return currentPayload;
 		} finally {
-			diagnosticExit("omp.before-provider-request-chain", diagnosticStart);
+			diagnosticExit("omp.before-provider-request-chain", diagnosticStart, diagnosticTags);
 		}
 	}
 
