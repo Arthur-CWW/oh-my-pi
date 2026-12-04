@@ -1131,8 +1131,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return true;
 	}
 
-	async dispose(options?: { timeoutMs?: number }): Promise<boolean> {
+	/** Close registration synchronously without cancelling work before the host acknowledges. */
+	beginDispose(): void {
 		this.#disposed = true;
+	}
+
+	async dispose(options?: { timeoutMs?: number }): Promise<boolean> {
+		this.beginDispose();
 		this.#clearEvictionTimers();
 		this.#cancelJobs(undefined, ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
 		const timeoutMs = Math.max(options?.timeoutMs ?? 3_000, 0);

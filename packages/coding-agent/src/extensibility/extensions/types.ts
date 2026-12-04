@@ -851,6 +851,8 @@ export interface ExtensionContext {
 	hasPendingMessages(): boolean;
 	/** Gracefully shutdown and exit. */
 	shutdown(): void;
+	/** Accept and schedule an interactive restart; refuses busy work unless forced. */
+	restart(options?: { force?: boolean }): Promise<void>;
 	/**
 	 * Answer the open interactive plan review as if the operator picked `choice` in it.
 	 * `refine` needs non-empty `input.feedback`, which is sent as the next planning prompt.
@@ -2591,6 +2593,7 @@ export interface ExtensionContextActions {
 	abort: () => void;
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;
+	restart?: (options?: { force?: boolean }) => Promise<void>;
 	resolvePlanReview?: (
 		reviewId: string,
 		choice: PlanReviewChoice,

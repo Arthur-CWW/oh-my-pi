@@ -1603,6 +1603,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#beginInFlight(): number {
+		if (this.#isDisposed) throw new Error("Session is closing; new turns are not accepted");
 		this.#promptInFlightCount++;
 		if (this.#promptInFlightCount === 1) {
 			this.#acquirePowerAssertion();
@@ -4019,9 +4020,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
+		if (this.#isDisposed) throw new Error("Session is closing; new submissions are not accepted");
 		this.#admittedSubmissionCount++;
 		try {
 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
+			if (this.#isDisposed) throw new Error("Session is closing; new submissions are not accepted");
 			return await this.#inLogContext(work);
 		} finally {
 			if (--this.#admittedSubmissionCount === 0) this.#scheduleRunCheck();
@@ -7080,6 +7083,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#isDisposed;
 	}
 
+	/** Atomically refuse busy process work or close its existing admission guards. */
+	acceptRestart(options?: { force?: boolean }): void {
+		if (this.#agentKind !== "main") throw new Error("Restart is only available to the main agent");
+		if (this.#isDisposed) throw new Error("Session is already closing");
+		const sessions = new Set<AgentSession>([this]);
+		for (const ref of AgentRegistry.global().list()) {
+			if (ref.session) sessions.add(ref.session);
+		}
+		if (!options?.force) {
+			for (const session of sessions) {
+				if (session.isBusyForSnapshot || session.hasAdmittedSubmission ||
+					session.agent.state.pendingToolCalls.size > 0 ||
+					(session.#asyncJobManager?.getRunningJobs().length ?? 0) > 0) {
+					throw new SessionBusyError("restart (use force to interrupt active work)");
+				}
+			}
+		}
+		// No await between the decision and closing every session/job admission gate.
+		for (const session of sessions) {
+			session.#isDisposed = true;
+			session.#ownedAsyncJobManager?.beginDispose();
+		}
+		for (const session of sessions) session.beginDispose();
+	}
+
 	markMovedFromEmptySessionFile(sessionFile: string): void {
 		this.#movedFromEmptySessionFile = path.resolve(sessionFile);
 	}
@@ -7110,6 +7138,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	beginDispose(): void {
 		this.#isDisposed = true;
+		this.#ownedAsyncJobManager?.beginDispose();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.#runActive) this.#closeRun();
 		this.#modelDiscoveryAbortController.abort();
@@ -10398,6 +10427,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// OMP-owned Chromium alive (#5643).
 				void this.dispose().finally(() => process.exit(0));
 			},
+			restart: async () => {
+				throw new Error("Restart is only available in interactive mode");
+			},
 			resolvePlanReview: () => false,
 			getPendingPlanReview: () => undefined,
 			openPlanReview: async () => false,
@@ -10801,6 +10833,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptGeneration?: number;
 		},
 	): Promise<boolean> {
+		if (this.#isDisposed) throw new Error("Session is closing; new messages are not accepted");
 		const attribution = options?.attribution ?? "user";
 		const timestamp = options?.timestamp;
 		const rawText = options?.rawText ?? text;
@@ -10835,6 +10868,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: normalizedImages?.length
 				? await this.#buildImageDescriptionNotice(normalizedImages)
 				: undefined;
+		if (this.#isDisposed) return false;
 		if (options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration) {
 			return false;
 		}
@@ -10856,6 +10890,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (mode === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
+			if (this.#isDisposed) return false;
 			const records: AgentMessage[] = [...prependMessages, ...attachmentSourceNotices];
 			if (imageDescriptionNotice) records.push(imageDescriptionNotice);
 			const userMessage: AgentMessage = { role: "user", content, attribution, timestamp: timestamp ?? Date.now() };
@@ -14159,6 +14194,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param options.onRecorded Receives the `bashExecution` message the run is recorded as, once it is persisted or queued; a throw is logged
 	 */
 	executeBash(command: string, onChunk?: (chunk: string) => void, options?: BashExecuteOptions): Promise<BashResult> {
+		if (this.#isDisposed) return Promise.reject(new Error("Session is closing; new commands are not accepted"));
 		return this.#bash.executeBash(command, onChunk, options);
 	}
 

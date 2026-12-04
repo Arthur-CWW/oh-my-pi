@@ -439,6 +439,7 @@ export interface InteractiveModeContext {
 	restart(): Promise<void>;
 	/** Request graceful shutdown at the next fully settled boundary, including background turns. */
 	requestShutdown(): void;
+	requestRestart(options?: { force?: boolean }): Promise<void>;
 	checkShutdownRequested(): Promise<void>;
 
 	// Extension UI integration

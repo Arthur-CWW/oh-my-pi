@@ -3,12 +3,12 @@
  * Handles TUI rendering and user interaction, delegating business logic to AgentSession.
  */
 import * as fs from "node:fs/promises";
+import { homedir } from "node:os";
 import * as path from "node:path";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { execReplace } from "@oh-my-pi/pi-natives";
 import type {
 	AutocompleteProvider,
 	Component,
@@ -193,7 +193,6 @@ import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { formatCoarseDuration } from "@oh-my-pi/pi-tui/chrome/format";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "@oh-my-pi/pi-tui/space-hold";
-import { resolveRestartCmd } from "../subprocess/worker-client";
 import { labelEchoesHandle } from "../task/label";
 import { agentTypeBadge, formatTaskId } from "@oh-my-pi/pi-tui/tools/task";
 import type { ModelRoleLookup } from "@oh-my-pi/pi-tui/overlays/model-browser";
@@ -1427,6 +1426,17 @@ type PlanPreModelState = {
 	identity?: string;
 	thinkingLevel?: ConfiguredThinkingLevel;
 };
+
+/** Resolve the mutable selected profile at execution time, never its old store target. */
+export function resolveRestartEntryCmd(): string[] {
+	return [path.join(process.env.HOME || homedir(), ".local/state/nix/profiles/omp/bin/omp")];
+}
+
+/** Replace this process with an explicit environment, never environment values in argv. */
+export function execRestart(cmd: string[]): void {
+	if (!process.execve) throw new Error("Process replacement is unavailable in this runtime");
+	process.execve(cmd[0]!, cmd, process.env);
+}
 
 export class InteractiveMode implements InteractiveModeContext {
 	#ownsStartedUi: boolean;
@@ -8644,6 +8654,31 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * exec. On Windows (no exec semantics) or on exec failure, falls back to
 	 * spawning the replacement and lingering only to forward its exit code.
 	 */
+	/** Resolve only once admission is closed and teardown is scheduled, not after exec. */
+	async requestRestart(options?: { force?: boolean }): Promise<void> {
+		try {
+			await fs.access(resolveRestartEntryCmd()[0]!, fs.constants.X_OK);
+		} catch (error) {
+			throw new Error("Selected OMP profile executable is unavailable", { cause: error });
+		}
+		if (!this.sessionManager.getSessionFile()) {
+			throw new Error("Restart is unavailable for nonpersistent sessions");
+		}
+		await this.sessionManager.ensureOnDisk();
+		if (!this.sessionManager.isSessionOnDisk()) {
+			throw new Error("Restart requires a durable session file");
+		}
+		if (this.#isShuttingDown) throw new Error("Session is already closing");
+		if (!options?.force && this.hasPendingSubmission()) {
+			throw new Error("Cannot restart while a submission is pending (use force to interrupt active work)");
+		}
+		this.session.acceptRestart(options);
+		// Leave a response-flush window for extension control transports before disposal.
+		setTimeout(() => {
+			void this.restart().catch(error => this.#handleTeardownError("restart", error));
+		}, 300);
+	}
+
 	async restart(): Promise<void> {
 		if (this.#isShuttingDown) return;
 		this.#beginClose();
@@ -8655,10 +8690,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		const sessionFile = this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined;
-		// Pass the profile explicitly: native exec does not inherit Bun's process.env updates.
+		// Preserve the active logical profile as well as the environment.
 		const activeProfile = getActiveProfile();
 		const cmd = [
-			...resolveRestartCmd(),
+			...resolveRestartEntryCmd(),
 			...restartArgv(
 				process.argv.slice(2),
 				sessionFile ? path.resolve(sessionFile) : undefined,
@@ -8670,18 +8705,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		await postmortem.drainStdout();
 		if (process.platform !== "win32") {
 			try {
-				const env: Record<string, string> = {};
-				for (const key in process.env) {
-					const value = process.env[key];
-					if (value !== undefined) env[key] = value;
-				}
-				execReplace(cmd[0], cmd, env, []); // never returns on success
+				execRestart(cmd); // never returns on success
 			} catch (err) {
 				process.stderr.write(`${chalk.red(`Restart exec failed: ${err instanceof Error ? err.message : err}`)}\n`);
 			}
 		}
 		try {
 			const child = Bun.spawn(cmd, {
+				cwd: process.cwd(),
+				env: process.env,
 				stdin: "inherit",
 				stdout: "inherit",
 				stderr: "inherit",
