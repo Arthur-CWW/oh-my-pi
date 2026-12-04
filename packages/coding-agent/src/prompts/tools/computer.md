@@ -25,6 +25,11 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 - `windows()` lists at most 48 matches. On macOS `window(id | {app})` searches every window; on Linux and Windows it searches the first 48.
   - On macOS without Screen Recording, other apps' window titles are empty: resolve by `app` or id and read `ax()`.
   - A failed `title` filter does not prove the window is absent.
+- Window inventories and handles include `state`: `onscreen | offscreen | hidden | minimized | otherSpace`, sampled at resolution (not a live property).
+  - macOS includes ordinary offscreen, hidden, minimized, and other-Space windows; listing or capturing never unhides, unminimizes, activates, or switches Spaces.
+  - Captures (`screenshot`, `zoom`, `observe`) return `capturedAt` (UTC ISO-8601), `state`, and `stale`.
+    Hidden/minimized captures fail explicitly rather than present old pixels as fresh.
+  - Never use `stale: true` pixels as current evidence; re-read inventory and obtain a fresh capture after an explicitly authorized state change.
 - `await computer.context({tern?: boolean})` is a cheap read-only worker-host snapshot:
   ISO timestamp, host platform/hostname, focused-window metadata, up to 48 windows,
   and the last 32 focus changes sampled only on context calls (not complete activity history).

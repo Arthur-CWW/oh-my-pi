@@ -50,7 +50,7 @@ export function describeWindowMiss(
 		const limit = matchedApp(name) ? WINDOWS_PER_MATCHED_APP : WINDOWS_PER_APP;
 		const entries = ordered
 			.slice(0, limit)
-			.map(window => `${window.id} ${JSON.stringify(truncate(window.title, MAX_TITLE_CHARS))}`);
+			.map(window => `${window.id} ${JSON.stringify(truncate(window.title, MAX_TITLE_CHARS))} [${window.state}]`);
 		if (ordered.length > limit) entries.push(`${ordered.length - limit} more`);
 		return `- ${name}: ${entries.join(", ")}`;
 	});
@@ -59,5 +59,5 @@ export function describeWindowMiss(
 		const count = omitted.reduce((sum, name) => sum + byApp.get(name)!.length, 0);
 		lines.push(`- ${omitted.length} more ${omitted.length === 1 ? "app" : "apps"} with ${count} windows`);
 	}
-	return `${note}Open windows by app (id "title"):\n${lines.join("\n")}`;
+	return `${note}Open windows by app (id "title" [state]):\n${lines.join("\n")}`;
 }

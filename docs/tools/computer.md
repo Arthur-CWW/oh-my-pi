@@ -92,6 +92,8 @@ The same surface is reachable as `computer.*` directly and as `desktop.*` inside
 
 A window facade exposes immutable `id`, `app`, `title`, optional `pid`, `bounds`, and `focused` fields.
 
+Window inventories, facades, and context window metadata additionally carry `state`: `onscreen | offscreen | hidden | minimized | otherSpace` (sampled at resolution). The macOS inventory includes ordinary offscreen, hidden, minimized, and other-Space windows without activating apps, unhiding, unminimizing, or changing Spaces. Miss hints annotate each window with `[state]`; a missing title match does not establish absence.
+
 ### Applications and display handles
 
 - `desktop.apps.list({ query?, runningOnly? })` returns `{ id, name, path, running, pid? }[]`.
@@ -104,8 +106,8 @@ macOS uses bundle/Launch Services identity, Windows includes registered/Start-me
 
 Both a selected window and `desktop` expose:
 
-- `screenshot({ silent? }) -> { path, width, height, coordinateWidth, coordinateHeight, screenLocked?, covered? }`
-- `zoom({ x, y, width, height }, { silent? }) -> { path, width, height, coordinateWidth, coordinateHeight, region, screenLocked?, covered? }`
+- `screenshot({ silent? }) -> { path, width, height, coordinateWidth, coordinateHeight, capturedAt, state, stale, screenLocked?, covered? }`
+- `zoom({ x, y, width, height }, { silent? }) -> { path, width, height, coordinateWidth, coordinateHeight, capturedAt, state, stale, region, screenLocked?, covered? }`
 - `click(x, y, { button?, count?, modifiers?, menu?, takeover? })`
 - `doubleClick(x, y, { button?, modifiers?, takeover? })`
 - `move(x, y, { takeover? })`: on macOS a background window move gives the app no hover and a takeover move's hover ends before it returns, so the first background window move of a session says so and names a takeover click as the way to press a control shown only on hover
@@ -127,6 +129,8 @@ While iPhone Mirroring shows a connection screen ("Connection Paused", "iPhone i
 On Windows, takeover typing (`type` on a window or element that runs in takeover) hands the foreground back only once the focused control's thread has read every typed key, waiting at most 5 s: keys still queued when the foreground moves on would go to the user's window instead. When it cannot see that (the wait ran out, the call was cancelled, the foreground left the target, the control's thread cannot be joined, or Windows refused the marker key), the call still succeeds and its output says the text was sent but not confirmed. When the text held a Return and the foreground left the target, the Return is taken to have moved it and nothing is reported. A read key is not a kept character: an app can still throw away keys it has read (Windows 11 Notepad with spell check on does), and nothing reads the field back.
 
 Screenshots are PNGs written under the OS temp directory. Native capture is resized to the effective capture caps before both saving and displaying; both Eval runtimes preserve the original-detail image bytes and metadata, so Eval does not perform a second resize or encode. Unless `silent: true`, each capture emits a status text block and an image block. Details record captured dimensions, original source dimensions, and target.
+
+`capturedAt` is a UTC ISO-8601 capture completion timestamp, `state` is the window state at capture, and `stale` is a boolean; `observe()` includes the same fields. Hidden/minimized captures fail clearly instead of presenting old frames as fresh. A stale image is not current evidence; obtain a fresh capture after any explicitly authorized visibility change. No implicit visibility or Space mutation is performed. Metadata is retained in silent results and remote SSH/satellite envelopes; remote transport rewrites only temporary paths, not capture metadata.
 
 Zoom requires a previous full capture of the same target. Its rectangle is in that full frame's pixels; a fresh native image is cropped before applying output caps. Zoom does not replace the stored click frame. `width`/`height` describe the returned image; `coordinateWidth`/`coordinateHeight` describe the unchanged full frame used for later input. Desktop zoom pins the originally captured display even if focus moves to another monitor. Window resizes and display-layout changes reject stale input/zoom with `InvalidCoordinateFrame`.
 

@@ -158,7 +158,17 @@ type InputOptions = { takeover?: boolean };
 type ScreenshotOptions = { silent?: boolean };
 type ScreenshotResult = Pick<
 	ComputerScreenshot,
-	"path" | "width" | "height" | "coordinateWidth" | "coordinateHeight" | "region" | "screenLocked" | "covered"
+	| "path"
+	| "width"
+	| "height"
+	| "coordinateWidth"
+	| "coordinateHeight"
+	| "region"
+	| "screenLocked"
+	| "covered"
+	| "capturedAt"
+	| "state"
+	| "stale"
 >;
 type MenuOptions = { menu?: string[] };
 type ClickOptions = InputOptions & MenuOptions & { button?: string; count?: number; modifiers?: string[] };
@@ -869,6 +879,9 @@ async function emitScreenshot(
 		height: frame.height,
 		coordinateWidth: frame.coordinateWidth,
 		coordinateHeight: frame.coordinateHeight,
+		capturedAt: frame.capturedAt,
+		state: frame.state,
+		stale: frame.stale,
 		...(frame.region ? { region: frame.region } : {}),
 	};
 	if (frame.screenLocked) result.screenLocked = true;
@@ -882,7 +895,7 @@ async function emitScreenshot(
 	});
 	if (!options?.silent) {
 		const dimensions = `${frame.width}×${frame.height}${scaled ? ` (scaled from ${frame.sourceWidth}×${frame.sourceHeight})` : ""}`;
-		const coordinates = `coordinateWidth=${frame.coordinateWidth} coordinateHeight=${frame.coordinateHeight}`;
+		const coordinates = `coordinateWidth=${frame.coordinateWidth} coordinateHeight=${frame.coordinateHeight}; capturedAt=${result.capturedAt}; state=${result.state}; stale=${result.stale}`;
 		const captured = frame.region
 			? `zoom ${frame.target} ${dimensions}; region=${JSON.stringify(frame.region)}; ${coordinates}; use the base full screenshot coordinates for input, not zoom pixels → ${destination}`
 			: `screenshot ${frame.target} ${dimensions}; ${coordinates} → ${destination}`;
@@ -1351,6 +1364,7 @@ class Win extends WindowAccess {
 	readonly pid?: number;
 	readonly bounds: { x: number; y: number; width: number; height: number };
 	readonly focused: boolean;
+	readonly state: DesktopWindow["state"];
 	readonly #session: NativeDesktopSession;
 	readonly #getContext: RunContextAccessor;
 
@@ -1363,6 +1377,7 @@ class Win extends WindowAccess {
 		this.pid = window.pid;
 		this.bounds = { x: window.x, y: window.y, width: window.width, height: window.height };
 		this.focused = window.focused;
+		this.state = window.state;
 	}
 
 	screenshot(options?: ScreenshotOptions): Promise<ScreenshotResult> {
@@ -2106,6 +2121,7 @@ export class ComputerWorkerCore {
 			width: 0,
 			height: 0,
 			focused: false,
+			state: "onscreen",
 		});
 		return {
 			context: async (options: ComputerContextOptions = {}): Promise<ComputerContextSnapshot> => {
@@ -2154,6 +2170,7 @@ export class ComputerWorkerCore {
 					width: 0,
 					height: 0,
 					focused: false,
+					state: "onscreen",
 				});
 				return {
 					id: selector,

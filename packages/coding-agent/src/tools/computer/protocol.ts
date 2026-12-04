@@ -1,5 +1,5 @@
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import type { CaptureRegion, DesktopCapabilities, DesktopScreenState } from "@oh-my-pi/pi-natives";
+import type { CaptureRegion, DesktopCapabilities, DesktopScreenState, DesktopWindow } from "@oh-my-pi/pi-natives";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import escapeAfterCallMessage from "../../prompts/tools/computer-escape-after-call.md" with { type: "text" };
 import escapeRefusedMessage from "../../prompts/tools/computer-escape-refused.md" with { type: "text" };
@@ -150,6 +150,10 @@ export interface ComputerScreenshot {
 	height: number;
 	coordinateWidth: number;
 	coordinateHeight: number;
+	/** UTC ISO-8601 capture completion time. */
+	capturedAt: string;
+	state: DesktopWindow["state"];
+	stale: boolean;
 	region?: CaptureRegion;
 	sourceWidth?: number;
 	sourceHeight?: number;

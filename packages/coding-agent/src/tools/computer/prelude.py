@@ -289,10 +289,10 @@ def _make_computer():
             return await _call([_step("display", (self.id,), {}), _step(method, args, kwargs)])
 
     class _Window(_InputTarget):
-        __slots__ = ("id", "app", "title", "pid", "bounds", "focused", "menu")
+        __slots__ = ("id", "app", "title", "pid", "bounds", "focused", "state", "menu")
 
         def __init__(self, snapshot):
-            for field in ("id", "app", "title", "pid", "bounds", "focused"):
+            for field in ("id", "app", "title", "pid", "bounds", "focused", "state"):
                 setattr(self, field, snapshot.get(field))
             self.menu = _Menu(self, "menu")
 

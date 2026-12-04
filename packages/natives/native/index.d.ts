@@ -1795,6 +1795,11 @@ export interface DesktopCapture {
    * frame. Windows also detects disconnected sessions and secure desktops.
    */
   screenLocked: boolean
+  /** UTC acquisition completion time, before image encoding. */
+  capturedAt: string
+  state: 'onscreen' | 'offscreen' | 'hidden' | 'minimized' | 'otherSpace'
+  /** Locked window captures can contain the last compositor frame. */
+  stale: boolean
   /**
    * The target window appeared fully covered around this frame, and its app
    * can stop drawing while covered (Chromium on Windows), so the frame may
@@ -2012,6 +2017,16 @@ export interface DesktopWindow {
   height: number
   /** Whether the window currently holds input focus. */
   focused: boolean
+  state: 'onscreen' | 'offscreen' | 'hidden' | 'minimized' | 'otherSpace'
+}
+
+/** Visibility is independent of whether a window can be captured without activation. */
+export declare enum DesktopWindowState {
+  Onscreen = 'onscreen',
+  Offscreen = 'offscreen',
+  Hidden = 'hidden',
+  Minimized = 'minimized',
+  OtherSpace = 'otherSpace'
 }
 
 /**

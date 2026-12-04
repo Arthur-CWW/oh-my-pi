@@ -115,6 +115,7 @@ const windowFixture: DesktopWindow = {
 	width: 40,
 	height: 20,
 	focused: true,
+	state: "onscreen",
 };
 
 const axNode: AxNode = {
@@ -178,6 +179,9 @@ class FakeNativeSession implements NativeDesktopSession {
 			height: 32,
 			coordinateWidth: 64,
 			coordinateHeight: 32,
+			capturedAt: new Date().toISOString(),
+			state: "onscreen",
+			stale: this.screenLocked && target !== "desktop" && !target.startsWith("display:"),
 			sourceWidth: this.sourceWidth,
 			sourceHeight: this.sourceHeight,
 			target,
@@ -796,6 +800,7 @@ describe("computer prelude", () => {
 			pid: 7,
 			bounds: { x: 1, y: 2, width: 3, height: 4 },
 			focused: true,
+			state: "onscreen",
 		};
 		const elementSnapshot = {
 			ref: "e1",
@@ -1066,6 +1071,7 @@ describe("computer prelude", () => {
 				title: "main.ts",
 				bounds: { x: 1, y: 2, width: 3, height: 4 },
 				focused: true,
+				state: "onscreen",
 			},
 			ax: "- button [ref=e1]",
 			ref: { ref: "e1", role: "button", nativeRole: "AXButton", enabled: true, focused: false, childCount: 0 },
@@ -1216,6 +1222,9 @@ describe("computer prelude", () => {
 					height: 64,
 					coordinateWidth: 64,
 					coordinateHeight: 32,
+					capturedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+					state: "onscreen",
+					stale: false,
 					region: { x: 8, y: 4, width: 16, height: 8 },
 				});
 			}
@@ -1238,8 +1247,8 @@ describe("computer prelude", () => {
 			});
 			expect(emitted).toContainEqual({
 				type: "text",
-				text: expect.stringContaining(
-					'region={"x":8,"y":4,"width":16,"height":8}; coordinateWidth=64 coordinateHeight=32; use the base full screenshot coordinates for input, not zoom pixels',
+				text: expect.stringMatching(
+					/region=\{"x":8,"y":4,"width":16,"height":8\}; coordinateWidth=64 coordinateHeight=32; capturedAt=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z; state=onscreen; stale=false; use the base full screenshot coordinates for input, not zoom pixels/,
 				),
 			});
 		} finally {
@@ -1266,7 +1275,7 @@ describe("computer prelude", () => {
 					"await computer.click(60, 30)",
 					"await win.click(60, 30)",
 					`run_zoom = await computer.run('const zoom = await desktop.zoom({ x: 8, y: 4, width: 16, height: 8 }, { silent: true }); await desktop.click(60, 30); return zoom;')`,
-					"print(json.dumps([desktop_zoom, window_zoom, run_zoom]))",
+					"print(json.dumps([desktop_zoom, window_zoom, run_zoom], indent=2))",
 				].join("\n"),
 				{
 					cwd: process.cwd(),
@@ -1276,6 +1285,7 @@ describe("computer prelude", () => {
 				},
 			);
 			expect(result.exitCode).toBe(0);
+			expect(result.truncated).toBe(false);
 			const zooms = JSON.parse(result.output.trim());
 			expect(zooms).toHaveLength(3);
 			for (const zoom of zooms) {
@@ -1284,6 +1294,9 @@ describe("computer prelude", () => {
 					height: 64,
 					coordinateWidth: 64,
 					coordinateHeight: 32,
+					capturedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+					state: "onscreen",
+					stale: false,
 					region: { x: 8, y: 4, width: 16, height: 8 },
 				});
 			}
@@ -1736,7 +1749,7 @@ describe("computer worker round trips", () => {
 		const images = result.payload.displays.filter(block => block.type === "image");
 		expect(texts).toHaveLength(1);
 		expect(texts[0]?.text).toMatch(
-			/^screenshot desktop 64×32; coordinateWidth=64 coordinateHeight=32 → .*omp-computer-.*\.png$/,
+			/^screenshot desktop 64×32; coordinateWidth=64 coordinateHeight=32; capturedAt=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z; state=onscreen; stale=false → .*omp-computer-.*\.png$/,
 		);
 		expect(images).toEqual([{ type: "image", data: "iVBORw==", mimeType: "image/png", detail: "original" }]);
 		expect(result.payload.screenshots).toHaveLength(1);
@@ -1758,7 +1771,7 @@ describe("computer worker round trips", () => {
 			expect.objectContaining({
 				type: "text",
 				text: expect.stringMatching(
-					/^screenshot desktop 64×32 \(scaled from 128×64\); coordinateWidth=64 coordinateHeight=32 → .*omp-computer-.*\.png$/,
+					/^screenshot desktop 64×32 \(scaled from 128×64\); coordinateWidth=64 coordinateHeight=32; capturedAt=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z; state=onscreen; stale=false → .*omp-computer-.*\.png$/,
 				),
 			}),
 		);
@@ -2276,8 +2289,8 @@ describe("computer worker round trips", () => {
 			});
 			expect(message.split("\n").slice(0, 3)).toEqual([
 				'no window matches {"app":"ORG.EXAMPLE.EDITOR","title":"report"}',
-				'Open windows by app (id "title"):',
-				'- TextEdit: 8 "notes.txt", 9 "draft.txt"',
+				'Open windows by app (id "title" [state]):',
+				'- TextEdit: 8 "notes.txt" [onscreen], 9 "draft.txt" [onscreen]',
 			]);
 			native.listApplications = async () => {
 				throw new Error("inventory unavailable");
@@ -2291,9 +2304,9 @@ describe("computer worker round trips", () => {
 			const lines = (await missMessage(desktopWindows, '{ app: "Calendar" }')).split("\n");
 			expect(lines).toContain('No open window belongs to an app matching "Calendar".');
 			expect(lines).toContain('computer.apps.open("Calendar") launches it by that exact name or ID.');
-			expect(lines).toContain('- Code: 42 "Editor", 43 ""');
-			expect(lines).toContain('- Finder: 7 "Downloads"');
-			expect(lines).toContain('- TextEdit: 8 "notes.txt", 9 "draft.txt"');
+			expect(lines).toContain('- Code: 42 "Editor" [onscreen], 43 "" [onscreen]');
+			expect(lines).toContain('- Finder: 7 "Downloads" [onscreen]');
+			expect(lines).toContain('- TextEdit: 8 "notes.txt" [onscreen], 9 "draft.txt" [onscreen]');
 		});
 
 		it("on macOS names apps.open as the call that also shows a running app's window and returns it", async () => {
@@ -2342,7 +2355,7 @@ describe("computer worker round trips", () => {
 				[windowFixture, blank("50"), blank("51"), blank("52"), { ...blank("53"), title: "Inbox" }],
 				'"404"',
 			);
-			expect(message.split("\n")).toContain('- Notes: 53 "Inbox", 50 "", 51 "", 1 more');
+			expect(message.split("\n")).toContain('- Notes: 53 "Inbox" [onscreen], 50 "" [onscreen], 51 "" [onscreen], 1 more');
 		});
 
 		it("bounds the listing on a desktop with many apps and long titles", async () => {
@@ -2613,6 +2626,7 @@ describe("computer worker round trips", () => {
 				pid: 123,
 				bounds: { x: 4, y: 5, width: 40, height: 20 },
 				focused: true,
+				state: "onscreen",
 			});
 		}
 

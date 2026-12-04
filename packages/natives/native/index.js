@@ -193,6 +193,13 @@ export const DesktopKeyboardReturn = {
 	FrontOnly: "frontOnly",
 	NotSent: "notSent",
 };
+export const DesktopWindowState = {
+	Onscreen: "onscreen",
+	Offscreen: "offscreen",
+	Hidden: "hidden",
+	Minimized: "minimized",
+	OtherSpace: "otherSpace",
+};
 export const DiffSide = {
 	Old: "Old",
 	New: "New",

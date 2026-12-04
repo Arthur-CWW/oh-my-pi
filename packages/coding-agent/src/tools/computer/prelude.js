@@ -54,7 +54,7 @@
 		}
 	};
 
-	const windowFields = ["id", "app", "title", "pid", "bounds", "focused"];
+	const windowFields = ["id", "app", "title", "pid", "bounds", "focused", "state"];
 	const windowValueMethods = [
 		"screenshot",
 		"zoom",

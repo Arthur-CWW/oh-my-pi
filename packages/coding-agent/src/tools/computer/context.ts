@@ -15,6 +15,7 @@ export interface ComputerContextWindow {
 	pid?: number;
 	bounds: { x: number; y: number; width: number; height: number };
 	focused: boolean;
+	state: DesktopWindow["state"];
 }
 
 export type ComputerContextJson =
@@ -57,6 +58,7 @@ function windowMetadata(window: DesktopWindow): ComputerContextWindow {
 		pid: window.pid,
 		bounds: { x: window.x, y: window.y, width: window.width, height: window.height },
 		focused: window.focused,
+		state: window.state,
 	};
 }
 
