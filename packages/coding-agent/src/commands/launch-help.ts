@@ -75,6 +75,9 @@ export const launchHelp = {
 				"With --preserve-prompt: PromptSnapshot JSON captured live on the source, used when the transcript has none",
 		}),
 		"session-dir": Flags.string({ description: "Directory for session storage and lookup" }),
+		"session-settings": Flags.string({
+			description: "Print saved model and thinking settings as JSON and exit (standalone: --session-settings FILE)",
+		}),
 		"no-session": Flags.boolean({ description: "Don't save session (ephemeral)" }),
 		"preserve-prompt": Flags.boolean({
 			description:

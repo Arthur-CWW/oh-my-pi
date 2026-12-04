@@ -463,6 +463,23 @@ let runningCommand: string | undefined;
 
 /** Run the CLI with the given argv (no `process.argv` prefix). */
 export async function runCli(argv: string[]): Promise<void> {
+	// Standalone read-only projection: do not initialize profiles, providers, or networking.
+	if (argv[0] === "--session-settings") {
+		try {
+			if (argv.length !== 2 || !argv[1]) {
+				throw new Error(`Usage: ${APP_NAME} --session-settings FILE (exactly one session file is required)`);
+			}
+			const { projectSessionSettings } = await import("./cli/session-settings");
+			const settings = await projectSessionSettings(argv[1]);
+			process.stdout.write(`${JSON.stringify(settings)}\n`);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			process.stderr.write(`Error: --session-settings: ${message}\n`);
+			process.exitCode = 1;
+		}
+		return;
+	}
+
 	// `omp zsh|bash|sh [args...]`: the whole argv belongs to the shell (`--help`,
 	// `--profile`, `-c` included), so it dispatches before profile bootstrap,
 	// prepaint, network setup and the command table.
