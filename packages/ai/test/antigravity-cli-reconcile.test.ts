@@ -294,6 +294,77 @@ describe("replayPrompt", () => {
 		}
 	});
 
+	it("keeps the opening assignment and newest tool turns in a shortened 45-turn fresh replay", () => {
+		const task = "OPENING TASK: reconcile grants without changing their ownership";
+		const fill = '🧭"\\\n\u0000'.repeat(500);
+		const messages: Message[] = [];
+		for (let index = 0; index < 45; index++) {
+			messages.push(
+				user(index === 0 ? task : `STEER-${index}`),
+				assistant(`CALL-${index}`, [`id-${index}`]),
+				toolResult(`id-${index}`, `RESULT-${index} ${fill}`),
+			);
+		}
+		expect(Buffer.byteLength(JSON.stringify(messages))).toBeGreaterThan(160_000);
+		const blocks = replayPrompt(messages, "/sessions/full.jsonl");
+		expect(Buffer.byteLength(JSON.stringify(blocks))).toBeLessThanOrEqual(160_000 - 1_024);
+		const taskIndex = blocks.findIndex(block => block.type === "text" && block.text === task);
+		const omittedIndex = blocks.findIndex(block => block.type === "text" && block.text.includes("Earlier middle turns"));
+		const latestIndex = blocks.findIndex(block => block.type === "text" && block.text === `RESULT-44 ${fill}`);
+		expect(taskIndex).toBeGreaterThan(0);
+		expect(omittedIndex).toBeGreaterThan(taskIndex);
+		expect(latestIndex).toBeGreaterThan(omittedIndex);
+		expect(blocks).toContainEqual({ type: "text", text: `RESULT-43 ${fill}` });
+		expect(blocks).not.toContainEqual({ type: "text", text: "STEER-1" });
+		expect(blocks.filter(block => block.type === "text" && block.text === task)).toHaveLength(1);
+	});
+
+	it("bounds a long opening assignment in serialized bytes, retaining its text over oversized images", () => {
+		const task = `OPENING TASK ${'🧭"\\\u0000'.repeat(10_000)} END OF HUGE ASSIGNMENT`;
+		const image = { type: "image" as const, data: "aW1h".repeat(8_000), mimeType: "image/png" };
+		const opening = { ...user(""), content: [image, { type: "text" as const, text: task }] };
+		const blocks = replayPrompt([
+			opening, assistant("older answer".repeat(20_000)), user("RECENT REQUEST"), assistant("RECENT ANSWER"), user("LIVE"),
+		]);
+		const head = blocks.slice(1, blocks.findIndex(block => block.type === "text" && block.text.includes("Earlier middle turns")));
+		expect(Buffer.byteLength(JSON.stringify(head))).toBeLessThanOrEqual(8_192 + 2);
+		const text = head.find(block => block.type === "text" && block.text.startsWith("OPENING TASK"));
+		expect(text?.type).toBe("text");
+		if (text?.type !== "text") throw new Error("Missing opening task text");
+		expect(task.startsWith(text.text)).toBe(true);
+		expect(text.text.isWellFormed()).toBe(true);
+		expect(JSON.stringify(head)).toContain("Opening task shortened");
+		expect(JSON.stringify(head)).not.toContain("END OF HUGE ASSIGNMENT");
+		expect(blocks).not.toContainEqual(image);
+		expect(blocks).toContainEqual({ type: "text", text: "RECENT ANSWER" });
+	});
+
+	it.each([1_500, 0])("fits the mandatory replay with %i bytes left for the opening task", spare => {
+		const limit = 160_000 - 1_024;
+		const sessionFile = "/sessions/full.jsonl";
+		const task = `OPENING TASK: ${"a".repeat(10_000)}`;
+		const summary = `<summary>${"s".repeat(90_000)}</summary>`;
+		const history = [user(task), assistant("x".repeat(170_000)), { ...user(summary), historyRewriteAt: 1 }];
+		const baseline = replayPrompt([...history, user("LIVE")], sessionFile, undefined, "restore");
+		// The budget charges a comma for every block, including the final block.
+		const mandatoryBytes = Buffer.byteLength(JSON.stringify(baseline)) + 1;
+		const live = `LIVE${"l".repeat(limit - mandatoryBytes - spare)}`;
+		const blocks = replayPrompt([...history, user(live)], sessionFile);
+		expect(Buffer.byteLength(JSON.stringify(blocks))).toBe(limit - 1);
+		expect(blocks).toContainEqual({ type: "text", text: summary });
+		expect(blocks.at(-1)).toEqual({ type: "text", text: live });
+		const excerpt = blocks.find(block => block.type === "text" && block.text.startsWith("OPENING TASK:"));
+		if (spare === 0) {
+			expect(excerpt).toBeUndefined();
+			expect(blocks).toEqual(replayPrompt([...history, user(live)], sessionFile, undefined, "restore"));
+		} else {
+			if (excerpt?.type !== "text") throw new Error("Missing opening task excerpt");
+			expect(task).toStartWith(excerpt.text);
+			expect(excerpt.text.length).toBeGreaterThan(1_000);
+			expect(excerpt.text.length).toBeLessThan(spare);
+		}
+	});
+
 	it("notifies when replay must be shortened, but not when it fits", () => {
 		const messages = [user("OLD"), assistant("x".repeat(170_000)), user("LIVE")];
 		let notices = 0;
@@ -320,7 +391,7 @@ describe("replayPrompt", () => {
 		]);
 		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 		expect(text).toContain("new request");
-		expect(text).not.toContain("OLD-GROUP");
+		expect(text).toContain("OLD-GROUP");
 		expect(text).not.toContain("OLD-STEER");
 		expect(text).not.toContain("OLD-RESULT");
 		expect(text).not.toContain('id="parallel-');
@@ -461,7 +532,7 @@ describe("replayPrompt", () => {
 			user("LIVE"),
 		]);
 		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
-		expect(text).not.toContain("OLD-INTERRUPTED");
+		expect(text).toContain("OLD-INTERRUPTED");
 		expect(text).not.toContain('id="abandoned"');
 		expect(text).toContain("RECENT-USER");
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "LIVE" });

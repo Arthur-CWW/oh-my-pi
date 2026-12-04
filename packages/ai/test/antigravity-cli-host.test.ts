@@ -274,6 +274,23 @@ async function parked(options: AgyHostOptions = {}) {
 	return { ...state, fake, prompt, output, messages: [...messages, first.writer.output], first };
 }
 
+async function seedStore(dir: string, id: string, body: string): Promise<Database> {
+	const store = conversationStorePath(dir, id);
+	await mkdir(path.dirname(store), { recursive: true });
+	const db = new Database(store);
+	cleanup.push(async () => {
+		db.close();
+	});
+	db.run("PRAGMA journal_mode = WAL");
+	for (const table of ["steps", "gen_metadata", "executor_metadata", "parent_references"]) {
+		db.run(`CREATE TABLE ${table} (idx INTEGER PRIMARY KEY, body TEXT)`);
+		db.run(`INSERT INTO ${table} VALUES (0, ?)`, [body]);
+	}
+	db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
+	db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [id, crypto.randomUUID()]);
+	return db;
+}
+
 function textOf(blocks: ContentBlock[]): string {
 	return blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 }
@@ -704,25 +721,105 @@ describe("AgyHost stateful steps", () => {
 		await next.done;
 	});
 
+	it("keeps 45 parked steps on ACP, then recovers a rotated credential without a false checkpoint", async () => {
+		const state = await fixture();
+		const task = "Implement receipts without replacing the legacy source";
+		const messages: Message[] = [user(task)];
+		let run = step(state.host, messages);
+		const fake = await state.started.next();
+		await fake.prompts.next();
+		// Simulate a readable store that has not committed the parked tool calls.
+		await seedStore(state.dir, fake.currentId, "stale native prefix");
+		let reply = fake.call();
+		for (let index = 0; index < 45; index++) {
+			await run.done;
+			const { output } = run.writer;
+			expect(output.stopReason).toBe("toolUse");
+			const payload = output.providerPayload;
+			if (payload?.type !== "antigravityCli") throw new Error("Missing Antigravity ledger payload");
+			expect(payload.checkpoint).toBeUndefined();
+			messages.push(output, result(output, `RESULT-${index} ${"x".repeat(4_000)}`));
+			if (index === 44) break;
+			run = step(state.host, messages);
+			await reply;
+			reply = fake.call();
+		}
+		expect(fake.promptHistory).toHaveLength(1);
+		expect(state.instances).toHaveLength(1);
+		const next = step(state.host, messages, {}, undefined, {
+			credentialVersion: "rotated",
+			sessionFile: "/sessions/full.jsonl",
+		});
+		const restarted = await state.started.next();
+		const { request, response } = await restarted.prompts.next();
+		expect(fake.closed).toBe(true);
+		expect(restarted.loads).toEqual([]);
+		expect(Buffer.byteLength(JSON.stringify(request.prompt))).toBeLessThanOrEqual(160_000 - 1_024);
+		expect(textOf(request.prompt)).toContain(task);
+		expect(textOf(request.prompt)).toContain(`RESULT-44 ${"x".repeat(4_000)}`);
+		expect(textOf(request.prompt)).toContain("Earlier middle turns");
+		restarted.text("Continued.");
+		response.resolve({ stopReason: "end_turn" });
+		await next.done;
+	});
+
+	it.each([true, false])("preserves the real task on shortened replay (checkpoint valid: %s)", async valid => {
+		const state = await fixture();
+		const task = "Initial task to preserve on either recovery path";
+		const first = step(state.host, [user(task)]);
+		const fake = await state.started.next();
+		const firstPrompt = await fake.prompts.next();
+		const sourceId = fake.currentId;
+		const db = await seedStore(state.dir, sourceId, task);
+		fake.text("I have the assignment.");
+		firstPrompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		if (!valid) db.run("UPDATE steps SET body = 'mismatched prefix'");
+
+		const old = new StepWriter(model, new AssistantMessageEventStream());
+		old.text("x".repeat(170_000));
+		const recent = new StepWriter(model, new AssistantMessageEventStream());
+		recent.text("NEWEST ANSWER");
+		const branch = step(state.host, [
+			user(task), first.writer.output, user("FIRST SUFFIX STEER"), old.output,
+			user("NEWEST QUESTION"), recent.output, user("LIVE INPUT"),
+		]);
+		const { request, response } = await fake.prompts.next();
+		const text = textOf(request.prompt);
+		expect(Buffer.byteLength(JSON.stringify(request.prompt))).toBeLessThanOrEqual(160_000 - 1_024);
+		expect(text).toContain("Earlier middle turns");
+		expect(text).not.toContain("FIRST SUFFIX STEER");
+		expect(text).toContain("NEWEST ANSWER");
+		expect(text).toEndWith("LIVE INPUT");
+		if (valid) {
+			const forkId = request.sessionId;
+			expect(forkId).not.toBe(sourceId);
+			expect(fake.loads).toEqual([forkId]);
+			expect(text).not.toContain(task);
+			const fork = new Database(conversationStorePath(state.dir, forkId), { readonly: true });
+			try {
+				expect(fork.query("SELECT body FROM steps").get()).toEqual({ body: task });
+			} finally {
+				fork.close();
+			}
+		} else {
+			expect(fake.loads).toEqual([]);
+			expect(fake.created).toHaveLength(2);
+			expect(text).toContain(task);
+			expect(text.indexOf(task)).toBeLessThan(text.indexOf("Earlier middle turns"));
+		}
+		fake.text("Recovered.");
+		response.resolve({ stopReason: "end_turn" });
+		await branch.done;
+	});
+
 	it("forks a matching completed checkpoint on rollback and leaves its source history intact", async () => {
 		const state = await fixture();
 		const first = step(state.host, [user("remember 41")]);
 		const fake = await state.started.next();
 		const firstPrompt = await fake.prompts.next();
 		const sourceId = fake.currentId;
-		const store = conversationStorePath(state.dir, sourceId);
-		await mkdir(path.dirname(store), { recursive: true });
-		const db = new Database(store);
-		cleanup.push(async () => {
-			db.close();
-		});
-		db.run("PRAGMA journal_mode = WAL");
-		for (const table of ["steps", "gen_metadata", "executor_metadata", "parent_references"]) {
-			db.run(`CREATE TABLE ${table} (idx INTEGER PRIMARY KEY, body TEXT)`);
-			db.run(`INSERT INTO ${table} VALUES (0, '41')`);
-		}
-		db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
-		db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [sourceId, crypto.randomUUID()]);
+		const db = await seedStore(state.dir, sourceId, "41");
 		fake.text("Remembered 41.");
 		firstPrompt.response.resolve({ stopReason: "end_turn" });
 		await first.done;

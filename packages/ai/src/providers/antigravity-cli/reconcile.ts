@@ -85,9 +85,15 @@ export function transcriptDigest(messages: readonly Message[]): string {
 
 // Stay below agy's per-message cap, including UTF-8, JSON escaping and ACP's envelope.
 const REPLAY_PROMPT_BYTES = 160_000 - 1_024;
+const REPLAY_TASK_BYTES = 8_192;
 
-/** Bound replay without trimming live input or its newest rewrite summary. */
-export function replayPrompt(replay: readonly Message[], sessionFile?: string, onShortened?: () => void): ContentBlock[] {
+/** Bound replay without losing the opening task, live input or newest rewrite summary. */
+export function replayPrompt(
+	replay: readonly Message[],
+	sessionFile?: string,
+	onShortened?: () => void,
+	scope: "fresh" | "restore" = "fresh",
+): ContentBlock[] {
 	let split = replay.length;
 	while (split > 0) {
 		const message = replay[split - 1]!;
@@ -117,8 +123,8 @@ export function replayPrompt(replay: readonly Message[], sessionFile?: string, o
 	const omission: ContentBlock = {
 		type: "text",
 		text:
-			"[Checkpoint replay shortened to fit the ACP prompt budget. " +
-			"Full conversation history, including omitted tool calls and results, remains in the session JSONL on disk" +
+			"[Checkpoint replay shortened to fit the ACP prompt budget. Earlier middle turns or tool details were omitted. " +
+			"Full history remains in the session JSONL on disk" +
 			(sessionFile ? `: ${JSON.stringify(sessionFile)}.` : "; locate it with the session/history tools.") +
 			" Read it if needed; do not repeat completed work.]",
 	};
@@ -165,6 +171,17 @@ export function replayPrompt(replay: readonly Message[], sessionFile?: string, o
 		}
 	}
 	assertReplayBudget(REPLAY_PROMPT_BYTES - remaining, sessionFile);
+	let head: ContentBlock[] = [];
+	// A restored native prefix already contains the assignment. On a fresh replay,
+	// an active opening task was already budgeted above; an older task uses spare bytes only.
+	const first = replay[0];
+	if (scope === "fresh" && activeIndex !== 0 && first?.role === "user" && first.historyRewriteAt === undefined) {
+		head = replayTask(first, Math.min(REPLAY_TASK_BYTES, remaining));
+		remaining -= blocksBytes(head);
+		const chunk = chunks[0]!;
+		chunk.blocks = replayBlocks(replay.slice(1, Math.min(chunk.end, split)));
+		sizes[0] = blocksBytes(chunk.blocks);
+	}
 	// Older compaction/branch summaries may still be useful when they fit.
 	for (let index = chunks.length - 1; index >= 0; index--) {
 		if (!retained.has(index) && chunks[index]!.summary && sizes[index]! <= remaining) {
@@ -180,6 +197,7 @@ export function replayPrompt(replay: readonly Message[], sessionFile?: string, o
 	}
 	return [
 		opening,
+		...head,
 		omission,
 		...chunks.flatMap((chunk, index) => (retained.has(index) ? chunk.blocks : [])),
 		closing,
@@ -242,6 +260,45 @@ function replayTurns(messages: readonly Message[]): { start: number; end: number
 /** Add one comma per block; together with two brackets this conservatively sizes the array. */
 function blocksBytes(blocks: readonly ContentBlock[]): number {
 	return blocks.reduce((size, block) => size + Buffer.byteLength(JSON.stringify(block), "utf8") + 1, 0);
+}
+
+/** Preserve the start of a large assignment without spending the recent-history budget on it. */
+function replayTask(task: UserMessage, budget: number): ContentBlock[] {
+	const start: ContentBlock = { type: "text", text: "<user>" };
+	const end: ContentBlock = { type: "text", text: "</user>" };
+	const envelopeBytes = blocksBytes([start, end]);
+	if (budget <= envelopeBytes) return [];
+	const input = inputBlocks(task);
+	if (blocksBytes(input) <= budget - envelopeBytes) return [start, ...input, end];
+	const shortened: ContentBlock = { type: "text", text: "[Opening task shortened; see the full session history.]" };
+	let remaining = budget - envelopeBytes - blocksBytes([shortened]);
+	if (remaining <= 0) return [];
+	const head: ContentBlock[] = [start];
+	for (const block of input) {
+		// Images are indivisible. Keep looking for task text if an attachment does not fit.
+		if (block.type === "image" && block.data.length > remaining) continue;
+		const size = blocksBytes([block]);
+		if (size <= remaining) {
+			head.push(block);
+			remaining -= size;
+			continue;
+		}
+		if (block.type !== "text") continue;
+		let lo = 0;
+		let hi = Math.min(block.text.length, remaining);
+		while (lo < hi) {
+			const mid = Math.ceil((lo + hi) / 2);
+			if (blocksBytes([{ type: "text", text: block.text.slice(0, mid) }]) <= remaining) lo = mid;
+			else hi = mid - 1;
+		}
+		// Do not split a UTF-16 surrogate pair.
+		if (/[\uD800-\uDBFF]/.test(block.text.charAt(lo - 1))) lo--;
+		if (lo > 0) head.push({ type: "text", text: block.text.slice(0, lo) });
+		break;
+	}
+	if (head.length === 1) return [];
+	head.push(shortened, end);
+	return head;
 }
 
 function replayBlocks(

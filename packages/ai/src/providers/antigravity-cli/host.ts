@@ -259,6 +259,7 @@ export class AgyHost implements ProviderSessionState {
 		step.interrupted.promise.catch(() => undefined);
 		this.#step = step;
 		const onAbort = () => {
+			logger.debug("Antigravity CLI request interrupted; closing ACP transport");
 			step.aborted = true;
 			this.#fail(new Error("Request was aborted"));
 		};
@@ -275,26 +276,36 @@ export class AgyHost implements ProviderSessionState {
 			let plan = planTurn(context.messages, this.#ledger);
 			// Effort is configured in place below, before releasing the parked tool.
 			// Only changes that invalidate the conversation/tool transport require replay.
+			const currentProcess = this.#process;
+			const currentConversation = this.#conversation;
+			const toolsChanged = currentProcess?.toolsKey !== toolsKey;
+			const cwdChanged = currentProcess?.cwd !== cwd;
+			const credentialsChanged = currentProcess?.credentialVersion !== options.credentialVersion;
+			const systemChanged = currentConversation?.systemKey !== systemKey;
+			const modelChanged = currentConversation?.model !== model.id;
 			const parkedTurnMoves =
-				this.#pending?.state !== "detached" &&
-				this.#pending !== undefined &&
-				(this.#process?.toolsKey !== toolsKey ||
-					this.#process.cwd !== cwd ||
-					this.#process.credentialVersion !== options.credentialVersion ||
-					this.#conversation?.systemKey !== systemKey ||
-					this.#conversation.model !== model.id);
+				this.#pending !== undefined && this.#pending.state !== "detached" &&
+				(toolsChanged || cwdChanged || credentialsChanged || systemChanged || modelChanged);
 			if (
 				plan.kind === "resume" &&
 				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending))
 			) {
 				plan = planTurn(context.messages, undefined);
 			}
-			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
-			if (
-				this.#process?.toolsKey !== toolsKey ||
-				this.#process.cwd !== cwd ||
-				this.#process.credentialVersion !== options.credentialVersion
-			) {
+			if (plan.kind !== "resume") {
+				if (this.#pending) {
+					logger.debug("Antigravity CLI abandoning parked tool continuation", {
+						parkedTurnMoves,
+						toolsChanged,
+						cwdChanged,
+						credentialsChanged,
+						systemChanged,
+						modelChanged,
+					});
+				}
+				await this.#setup(this.#abandonTurn());
+			}
+			if (!this.#process || toolsChanged || cwdChanged || credentialsChanged) {
 				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 			}
 			let loadId: string | undefined;
@@ -377,12 +388,18 @@ export class AgyHost implements ProviderSessionState {
 					}
 				}
 			} else {
-				const blocks = replayPrompt(plan.replay, options.sessionFile, () => {
-					writer.text(
-						"[Antigravity checkpoint replay omitted earlier conversation history to fit its 160 KB budget. " +
-						"Full history remains in the session JSONL; compact the OMP session to preserve context.]\n\n",
-					);
-				});
+				const blocks = replayPrompt(
+					plan.replay,
+					options.sessionFile,
+					() => {
+						logger.debug("Antigravity CLI shortened checkpoint replay", { mode: plan.kind });
+						writer.text(
+							"[Antigravity checkpoint replay omitted earlier conversation history to fit its 160 KB budget. " +
+							"Full history remains in the session JSONL; compact the OMP session to preserve context.]\n\n",
+						);
+					},
+					plan.kind,
+				);
 				if (blocks.length === 0) throw new Error("Antigravity CLI has nothing new to send for this request");
 				this.#prompt(blocks);
 			}
@@ -738,6 +755,9 @@ export class AgyHost implements ProviderSessionState {
 		this.#turn.hadToolCall = true;
 		this.#recordUsage(step);
 		const digest = transcriptDigest([...step.messages, step.writer.output]);
+		// ACP is still awaiting the MCP response and may not have committed these
+		// steps to SQLite. A durable checkpoint here could bind a stale native
+		// prefix to a digest that claims the tool call is already in that prefix.
 		step.writer.finish("toolUse", { type: "antigravityCli", conversationId, digest });
 		this.#ledger = { count: step.messages.length + 1, digest, pendingToolCallId: id };
 		step.done.resolve();
