@@ -1,3 +1,4 @@
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import * as url from "node:url";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { BracketedPasteHandler } from "../bracketed-paste";
@@ -997,6 +998,15 @@ export class CustomEditor extends Editor {
 
 	/** Catch the typed word up with the caret first: its leaving the word (or a blur) re-describes the typo marks. */
 	override describe(cx: DescribeContext): NativeNode {
+		pushLoopPhase("ui.editor-describe");
+		try {
+			return this.#describeEditor(cx);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#describeEditor(cx: DescribeContext): NativeNode {
 		const caret = this.getCursor();
 		if (this.#typing.update(this.textRevision, this.getLines(), caret.line, caret.col, this.focused)) {
 			this.invalidate();
@@ -1770,6 +1780,15 @@ export class CustomEditor extends Editor {
 	}
 
 	override handleInput(data: string): void {
+		pushLoopPhase("ui.editor-input");
+		try {
+			this.#handleEditorInput(data);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#handleEditorInput(data: string): void {
 		// Serialize behind any in-flight async paste so a trailing Enter / follow-up key can't
 		// submit before the clipboard image reaches `pendingImages` (Codex PR #3602 review).
 		if (this.#pasteInFlight > 0) {

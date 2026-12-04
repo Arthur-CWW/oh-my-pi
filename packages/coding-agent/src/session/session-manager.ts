@@ -1,4 +1,5 @@
 import type { Settings } from "../config/settings";
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { PromptSnapshot } from "./preserve-prompt";
@@ -2074,7 +2075,12 @@ export class SessionManager {
 	}
 
 	#lineFor(entry: FileEntry): string {
-		return `${stringifyJson(this.#persistenceBuffer ? entry : prepareEntryForPersistence(entry, this.#blobs)) ?? "null"}\n`;
+		pushLoopPhase("session.serialize");
+		try {
+			return `${stringifyJson(this.#persistenceBuffer ? entry : prepareEntryForPersistence(entry, this.#blobs)) ?? "null"}\n`;
+		} finally {
+			popLoopPhase();
+		}
 	}
 	/** The pending suffix may extend only the exact previously attested inherited journal. */
 	#journalAppendStamp(entry: SessionEntry): string | undefined {
@@ -2493,6 +2499,15 @@ export class SessionManager {
 	}
 
 	#appendToSessionFile(entry: SessionEntry): void {
+		pushLoopPhase("session.append");
+		try {
+			this.#persistEntry(entry);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#persistEntry(entry: SessionEntry): void {
 		if (this.#released || !this.#persist || !this.#sessionFile) return;
 		if (this.#atomicEntryBatch) {
 			this.#fileIsCurrent = false;

@@ -1377,6 +1377,15 @@ export class TranscriptContainer extends Container {
 	 * Returns the same array while the entries are unchanged.
 	 */
 	nativeBlocks(cx: DescribeContext): readonly Component[] {
+		pushLoopPhase("ui.transcript-native-blocks");
+		try {
+			return this.#collectNativeBlocks(cx);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#collectNativeBlocks(cx: DescribeContext): readonly Component[] {
 		this.#syncEntries();
 		const children = this.children;
 		// Copies only once some block has trailers; `owners[i]` is the block whose compactness `flat[i]` takes.
@@ -1445,6 +1454,15 @@ export class TranscriptContainer extends Container {
 	 * to the frame path.
 	 */
 	override render(width: number): readonly string[] {
+		pushLoopPhase("ui.transcript-render");
+		try {
+			return this.#renderTranscript(width);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#renderTranscript(width: number): readonly string[] {
 		this.#syncEntries();
 		const components: Component[] = [];
 		const blocks: (readonly string[])[] = [];

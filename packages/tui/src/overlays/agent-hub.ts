@@ -13,6 +13,7 @@
  *
  * Replaces the old SessionObserverOverlayComponent (ctrl+s observer).
  */
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type {
@@ -614,6 +615,15 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	}
 
 	override render(width: number): readonly string[] {
+		pushLoopPhase("ui.subagent-hub-render");
+		try {
+			return this.#renderHub(width);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#renderHub(width: number): readonly string[] {
 		const termHeight = this.#ui.terminal?.rows || process.stdout.rows || 40;
 		const frame = (
 			this.#section === "activity"
@@ -753,6 +763,15 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	}
 
 	override describe(cx: DescribeContext): NativeNode {
+		pushLoopPhase("ui.subagent-hub-describe");
+		try {
+			return this.#describeHub(cx);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#describeHub(cx: DescribeContext): NativeNode {
 		const usePicker = cx.supports("picker");
 		const nativeTree = cx.supports("tree");
 		const meter = cx.supports("meter");

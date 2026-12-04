@@ -1,3 +1,4 @@
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -1333,6 +1334,17 @@ export class EventController {
 	}
 
 	async #handleMessageStart(event: Extract<AgentSessionEvent, { type: "message_start" }>): Promise<void> {
+		// Only the synchronous prefix belongs to this event; never hold a
+		// process-global phase across an await in the handler below.
+		pushLoopPhase("ui.message-start");
+		try {
+			return this.#startMessage(event);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	async #startMessage(event: Extract<AgentSessionEvent, { type: "message_start" }>): Promise<void> {
 		this.#ensureWorkingLoaderWhileStreaming();
 		if (event.message.role === "hookMessage" || event.message.role === "custom") {
 			if (event.message.role === "custom" && !this.ctx.initialChatRendered && !this.ctx.viewSession.isStreaming) {
@@ -1479,6 +1491,15 @@ export class EventController {
 	}
 
 	async #handleIrcMessage(event: Extract<AgentSessionEvent, { type: "irc_message" }>): Promise<void> {
+		pushLoopPhase("ui.custom-message-append");
+		try {
+			this.#appendIrcMessage(event);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#appendIrcMessage(event: Extract<AgentSessionEvent, { type: "irc_message" }>): void {
 		if (!event.message.display) return;
 		const signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
 		if (this.#renderedCustomMessages.has(signature)) {

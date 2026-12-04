@@ -44,6 +44,7 @@ import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-ag
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { currentLoopPhase, resetLoopPhaseWindow, takeLoopPhaseAttribution } from "@oh-my-pi/pi-utils/loop-phase";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 describe("ExtensionRunner", () => {
@@ -105,6 +106,44 @@ describe("ExtensionRunner", () => {
 			errors: result.errors.filter(error => isTestScoped(error.path)),
 		};
 	};
+
+	it("attributes a provider hook's synchronous prefix without labeling its async continuation", async () => {
+		fs.writeFileSync(
+			path.join(extensionsDir, "phase.ts"),
+			'export default function(pi) { pi.on("before_provider_request", () => {}); }',
+		);
+		const loaded = await loadTestExtensions();
+		expect(loaded.errors).toEqual([]);
+		const extension = loaded.extensions[0]!;
+		let now = 0;
+		const gate = Promise.withResolvers<void>();
+		let entered = false;
+		let continuationPhase: string | undefined;
+		extension.handlers.set("before_provider_request", [
+			async () => {
+				expect(currentLoopPhase()).toBe("extension.before-provider-request");
+				now += 500;
+				entered = true;
+				await gate.promise;
+				continuationPhase = currentLoopPhase();
+				return undefined;
+			},
+		]);
+		const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, tempDir.path(), sessionManager, modelRegistry);
+		resetLoopPhaseWindow(0, () => now);
+		try {
+			const pending = runner.emitBeforeProviderRequest({ kept: true }, "agent");
+			while (!entered) await Promise.resolve();
+			expect(currentLoopPhase()).toBeUndefined();
+			expect(takeLoopPhaseAttribution(now)).toEqual({ label: "extension.before-provider-request", ms: 500 });
+			gate.resolve();
+			expect(await pending).toEqual({ kept: true });
+			expect(continuationPhase).toBeUndefined();
+		} finally {
+			gate.resolve();
+			resetLoopPhaseWindow();
+		}
+	});
 
 	it("reflects SessionManager.moveTo() changes instead of the constructor-time snapshot (/move)", async () => {
 		const dirA = tempDir.join("dirA");

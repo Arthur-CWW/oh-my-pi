@@ -1,6 +1,8 @@
 /**
  * Extension runner - executes extensions and manages their lifecycle.
  */
+import { diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { selectIdleCompactionDecision } from "../../session/idle-compaction-policy";
 import {
@@ -2287,12 +2289,21 @@ export class ExtensionRunner {
 								handlerSignal,
 								event.type === "tool_call" || SESSION_BEFORE_EVENTS[event.type] === true ? budget : undefined,
 							);
-							result = await this.#toolRegistrationScope.run(registrationScope, () =>
-								handler(
-									event.type === "before_subagent_spawn" ? { ...event, signal: handlerSignal } : event,
-									handlerContext,
-								),
-							);
+							result = await this.#toolRegistrationScope.run(registrationScope, () => {
+								// The existing callback returns the promise without awaiting it:
+								// only the handler's synchronous prefix is attributed.
+								pushLoopPhase(
+									event.type === "before_provider_request" ? "extension.before-provider-request" : "extension.handler",
+								);
+								try {
+									return handler(
+										event.type === "before_subagent_spawn" ? { ...event, signal: handlerSignal } : event,
+										handlerContext,
+									);
+								} finally {
+									popLoopPhase();
+								}
+							});
 						} catch (error) {
 							handlerFailure = { error };
 						} finally {
@@ -2914,40 +2925,45 @@ export class ExtensionRunner {
 		signal?: AbortSignal,
 		metadata?: ProviderRequestMetadata,
 	): Promise<BeforeProviderRequestEventResult> {
-		if (!this.hasHandlers("before_provider_request")) return payload;
-		const ctx = this.createContext(model);
-		let currentPayload = payload;
+		const diagnosticStart = diagnosticEnter("omp.before-provider-request-chain");
+		try {
+			if (!this.hasHandlers("before_provider_request")) return payload;
+			const ctx = this.createContext(model);
+			let currentPayload = payload;
 
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("before_provider_request");
-			if (!handlers || handlers.length === 0) continue;
+			for (const ext of this.extensions) {
+				const handlers = ext.handlers.get("before_provider_request");
+				if (!handlers || handlers.length === 0) continue;
 
-			for (const handler of handlers) {
-				const event: BeforeProviderRequestEvent = {
-					type: "before_provider_request",
-					purpose,
-					payload: currentPayload,
-					...(metadata?.preparationId ? { preparationId: metadata.preparationId } : {}),
-					...(metadata?.inputContext ? { inputContext: metadata.inputContext } : {}),
-					thinkingLevel: metadata?.thinkingLevel,
-					...(metadata?.authIdentity ? { authIdentity: { ...metadata.authIdentity } } : {}),
-				};
-				const handlerResult = await this.#runHandlerWithTimeout(
-					handler,
-					event,
-					ctx,
-					ext,
-					extensionHandlerTimeoutMs,
-					undefined,
-					signal,
-				);
-				if (handlerResult !== undefined) {
-					currentPayload = handlerResult;
+				for (const handler of handlers) {
+					const event: BeforeProviderRequestEvent = {
+						type: "before_provider_request",
+						purpose,
+						payload: currentPayload,
+						...(metadata?.preparationId ? { preparationId: metadata.preparationId } : {}),
+						...(metadata?.inputContext ? { inputContext: metadata.inputContext } : {}),
+						thinkingLevel: metadata?.thinkingLevel,
+						...(metadata?.authIdentity ? { authIdentity: { ...metadata.authIdentity } } : {}),
+					};
+					const handlerResult = await this.#runHandlerWithTimeout(
+						handler,
+						event,
+						ctx,
+						ext,
+						extensionHandlerTimeoutMs,
+						undefined,
+						signal,
+					);
+					if (handlerResult !== undefined) {
+						currentPayload = handlerResult;
+					}
 				}
 			}
-		}
 
-		return currentPayload;
+			return currentPayload;
+		} finally {
+			diagnosticExit("omp.before-provider-request-chain", diagnosticStart);
+		}
 	}
 
 	/** Final-wire observers run fail-closed, each with its own immutable event. */

@@ -12,6 +12,7 @@
  * provider paint their composed children as a bounded viewport and never
  * touch history. See `docs/tui-core-renderer.md`.
  */
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import * as fs from "node:fs";
 import { performance } from "node:perf_hooks";
 import { getDebugLogPath } from "@oh-my-pi/pi-utils/dirs";
@@ -3054,6 +3055,15 @@ export class TUI extends Container {
 	}
 
 	#handleInput(data: string): void {
+		pushLoopPhase("ui.input");
+		try {
+			this.#dispatchInput(data);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#dispatchInput(data: string): void {
 		// Tern Surface Protocol events (acks, pointer actions, resize, theme)
 		// are terminal reports, never keystrokes.
 		if (data.startsWith(TSP_PREFIX)) {
@@ -4133,6 +4143,15 @@ export class TUI extends Container {
 
 	/** Render one frame: alt-screen modal, provider plan, or children fallback. */
 	#doRender(): void {
+		pushLoopPhase("ui.render");
+		try {
+			this.#renderFrame();
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#renderFrame(): void {
 		if (this.#stopped) return;
 		const scope = this.#renderScope;
 		// Only native frames read the scope: row frames start each one unscoped.

@@ -57,6 +57,10 @@
 
 - Added a profile-aware data directory for managed Antigravity CLI installations and isolated account state.
 
+### Added
+
+- Opt-in `OMP_DIAG=1` writes synchronous phase enter/exit breadcrumbs to `OMP_DIAG_FILE` (default: `<tmpdir>/omp-diag-<pid>.jsonl`). An independent worker appends one heartbeat per second with a `mainTick` counter: continuing heartbeats with a frozen counter and an unmatched enter identify a non-yielding main-thread operation. Diagnostics are best-effort, off by default, and never write payload or credential bytes. Use only for short incident captures: per-entry tracing can generate hundreds of megabytes within minutes and distort render timings; do not leave it enabled for routine operation.
+
 ## [18.20.1] - 2026-11-14
 
 ### Added

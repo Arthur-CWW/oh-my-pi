@@ -1,3 +1,4 @@
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { type KeyId, parseKey } from "./keys";
 
 /**
@@ -291,9 +292,14 @@ export class KeybindingsManager {
 	}
 
 	matches(data: string, keybinding: Keybinding): boolean {
-		const parsed = parseKey(data);
-		if (parsed === undefined) return false;
-		return this.matchesCanonical(canonicalKeyId(parsed), keybinding);
+		pushLoopPhase("ui.keybindings");
+		try {
+			const parsed = parseKey(data);
+			if (parsed === undefined) return false;
+			return this.matchesCanonical(canonicalKeyId(parsed), keybinding);
+		} finally {
+			popLoopPhase();
+		}
 	}
 
 	/**

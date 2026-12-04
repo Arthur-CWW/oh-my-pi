@@ -13,6 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -3845,8 +3846,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * shown, which is what lets its spec be written.
 	 */
 	getRunningJobWidgets(): JobWidgetEntry[] {
-		const manager = this.#asyncJobManager;
-		return manager ? runningJobWidgets(manager, this.#agentId) : [];
+		pushLoopPhase("ui.job-widgets");
+		try {
+			const manager = this.#asyncJobManager;
+			return manager ? runningJobWidgets(manager, this.#agentId) : [];
+		} finally {
+			popLoopPhase();
+		}
 	}
 
 	/**
@@ -3857,8 +3863,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * once its registry entry is gone.
 	 */
 	getAsyncJobTree(options?: { recentLimit?: number }): AsyncJobTree | null {
-		const manager = this.#asyncJobManager;
-		return manager ? asyncJobTree(manager, this.#agentId, options) : null;
+		pushLoopPhase("ui.job-tree");
+		try {
+			const manager = this.#asyncJobManager;
+			return manager ? asyncJobTree(manager, this.#agentId, options) : null;
+		} finally {
+			popLoopPhase();
+		}
 	}
 
 	/**

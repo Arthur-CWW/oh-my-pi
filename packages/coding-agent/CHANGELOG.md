@@ -509,6 +509,8 @@
 
 ### Changed
 
+- Loop-block warnings attribute synchronous custom-message append, job-widget/tree projection, journal serialization/persistence and extension-handler prefixes. Async waits are excluded; a loop that never yields still requires an external CPU profile.
+- `OMP_DIAG=1` also records Anthropic system/tool-prefix hashes and byte lengths, the final transport body hash/length and per-turn cache usage. These diagnostics do not change requests or persist/replay prefixes.
 - Idle compaction follows the provider cache expiry (Anthropic 1h: 54m; 5m: 4m30s; DeepSeek 72h: 71h54m), skips OpenAI/Codex and unknown TTLs, and supports a typed ephemeral `idle_compaction_decision` deferral. Retired `compaction.idleTimeoutSeconds`; remove it from existing configuration. Manual compaction is unchanged.
 
 ### Fixed

@@ -1,3 +1,4 @@
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 /**
  * Native (Tern Surface Protocol) backend: owns the surfaces a TSP terminal
  * shows, sends reconciled frames under credit-based flow control, uploads
@@ -528,6 +529,15 @@ export class NativeBackend {
 	 * session's length.
 	 */
 	render(scope?: ReadonlySet<Component>): void {
+		pushLoopPhase("ui.native-frame");
+		try {
+			this.#renderSurface(scope);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#renderSurface(scope?: ReadonlySet<Component>): void {
 		if (!this.#live) return;
 		const overlays = this.#host.overlays();
 		let fullscreen = -1;

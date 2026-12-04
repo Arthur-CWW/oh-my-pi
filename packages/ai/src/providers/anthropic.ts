@@ -1,3 +1,5 @@
+import { diagnosticEnabled, diagnosticRecord } from "@oh-my-pi/pi-utils/diagnostics";
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	anthropicApiVersionAcceptsSamplingParams,
@@ -2798,6 +2800,24 @@ const streamAnthropicOnce = (
 				// read; only the wire sees the thread shape, with its beta.
 				const threadRequest = threadTurn?.plan(params, sentBetaHeader);
 				const wireParams = threadRequest?.body ?? params;
+				if (diagnosticEnabled) {
+					try {
+						const system = JSON.stringify(params.system ?? null);
+						const tools = JSON.stringify(params.tools ?? null);
+						diagnosticRecord("omp.provider-prefix", {
+							provider: model.provider,
+							model: model.id,
+							preparationId,
+							systemBytes: Buffer.byteLength(system),
+							systemSha256: createHash("sha256").update(system).digest("hex"),
+							toolsBytes: Buffer.byteLength(tools),
+							toolsSha256: createHash("sha256").update(tools).digest("hex"),
+							messageCount: params.messages.length,
+						});
+					} catch {
+						// Fingerprinting must not change or prevent the outgoing request.
+					}
+				}
 				if (threadTurn && rawRequestDump) rawRequestDump.body = wireParams;
 				const requestHeaders = threadRequest
 					? {
@@ -2820,6 +2840,14 @@ const streamAnthropicOnce = (
 					maxRetries: 0,
 					...(requestHeaders ? { headers: requestHeaders } : {}),
 					onRequestSnapshot: async (body: string, headers: Readonly<Record<string, string>>, requestId: string, transport: Readonly<{ contentEncoding: "identity" | "gzip"; bodySha256: string; bodyBytes: number }>) => {
+						if (diagnosticEnabled) diagnosticRecord("omp.provider-wire", {
+							provider: model.provider,
+							model: model.id,
+							preparationId,
+							requestId,
+							bodySha256: transport.bodySha256,
+							bodyBytes: transport.bodyBytes,
+						});
 						const authIdentity = resolveRequestAuthIdentity(
 							{ defaultHeaders: { ...headers }, isOAuthToken: false, apiKey: null, maxRetries: 0 },
 							options,
@@ -3976,6 +4004,15 @@ const streamAnthropicOnce = (
 					providerSessionState.cacheControlOptionsUnsupported = true;
 				}
 			}
+			if (diagnosticEnabled) diagnosticRecord("omp.provider-usage", {
+				provider: sourceModel.provider,
+				model: sourceModel.id,
+				preparationId: output.requestPreparationId ?? "",
+				input: output.usage.input,
+				output: output.usage.output,
+				cacheRead: output.usage.cacheRead,
+				cacheWrite: output.usage.cacheWrite,
+			});
 			stream.push({
 				type: "done",
 				reason: output.stopReason,
@@ -5408,6 +5445,21 @@ export function shouldStripThinkingHistory(messages: readonly Message[]): boolea
 }
 
 function buildParams(
+	model: Model<"anthropic-messages">,
+	context: Context,
+	isOAuthToken: boolean,
+	options: AnthropicOptions | undefined,
+	buildOptions: AnthropicParamBuildOptions,
+): AnthropicBuiltParams {
+	pushLoopPhase("provider.assemble");
+	try {
+		return buildParamsUntraced(model, context, isOAuthToken, options, buildOptions);
+	} finally {
+		popLoopPhase();
+	}
+}
+
+function buildParamsUntraced(
 	model: Model<"anthropic-messages">,
 	context: Context,
 	isOAuthToken: boolean,

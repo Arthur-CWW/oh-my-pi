@@ -1,3 +1,4 @@
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 /**
  * Reconciler: turns successive component descriptions into minimal TSP ops.
  *
@@ -274,6 +275,15 @@ export class Reconciler {
 	 * walk; `regions.main` is ignored.
 	 */
 	reconcile(regions: NativeRegions, cx: DescribeContext, keepMain = false): TspOp[] {
+		pushLoopPhase("ui.native-reconcile");
+		try {
+			return this.#reconcileRegions(regions, cx, keepMain);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#reconcileRegions(regions: NativeRegions, cx: DescribeContext, keepMain: boolean): TspOp[] {
 		this.#cx = cx;
 		this.#frame++;
 		this.#ops = [];

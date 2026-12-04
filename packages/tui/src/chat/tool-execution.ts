@@ -1,3 +1,4 @@
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { RunTrace } from "@oh-my-pi/pi-natives";
 import {
 	INTENT_FIELD,
@@ -1367,6 +1368,15 @@ export class ToolExecutionComponent extends Container {
 	 * mounted so toggling it is one prop change; a presenter's answer applies on top.
 	 */
 	override describe(cx?: DescribeContext): NativeNode {
+		pushLoopPhase("ui.tool-describe");
+		try {
+			return this.#describeExecution(cx);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#describeExecution(cx?: DescribeContext): NativeNode {
 		if (this.#toolName === "wait" && this.#isBenignSkip()) return EMPTY_NODE;
 		const dataFirst = cx?.supports("tool") === true;
 		const host: NativeHostKinds = {
@@ -1800,6 +1810,15 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override render(width: number): readonly string[] {
+		pushLoopPhase("ui.tool-render");
+		try {
+			return this.#renderExecution(width);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#renderExecution(width: number): readonly string[] {
 		if (!this.#toolActivityVisible || this.#allocation === 0 || (this.#toolName === "wait" && this.#isBenignSkip())) {
 			return [];
 		}

@@ -478,6 +478,15 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	}
 
 	appendSync(line: string, onCommit?: SessionStorageCommitObserver, expectedStamp?: string): void {
+		pushLoopPhase("session.append-sync");
+		try {
+			this.#appendLineSync(line, onCommit, expectedStamp);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#appendLineSync(line: string, onCommit?: SessionStorageCommitObserver, expectedStamp?: string): void {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		// Write in-body so software crash after the call still sees the entry.

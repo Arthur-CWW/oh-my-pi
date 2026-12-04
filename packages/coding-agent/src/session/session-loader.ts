@@ -1,3 +1,4 @@
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -43,6 +44,15 @@ const STREAM_YIELD_ENTRIES = 8_192;
 /** Initial parse window after a malformed record; see the recovery note in visitEntriesFromFileStream. */
 const RECOVERY_PARSE_WINDOW = 64 * 1024;
 const BLOB_READ_CONCURRENCY = 8;
+
+function parseSessionChunk(input: Uint8Array) {
+	pushLoopPhase("session.parse-chunk");
+	try {
+		return Bun.JSONL.parseChunk(input);
+	} finally {
+		popLoopPhase();
+	}
+}
 
 /**
  * Complete optional accounting fields from persisted/imported assistant turns.
@@ -288,7 +298,7 @@ export async function visitEntriesFromFileStream(
 				if (cut !== -1) input = buffer.subarray(0, cut + 1);
 			}
 			const partial = input.length < buffer.length;
-			const { values, error, read, done } = Bun.JSONL.parseChunk(input);
+			const { values, error, read, done } = parseSessionChunk(input);
 			for (const value of values) {
 				if (recordsSeen >= maxRecords) {
 					stopped = true;

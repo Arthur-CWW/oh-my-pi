@@ -3,6 +3,7 @@
  * {@link setTranscriptPresenters}; each presentable block draws from its
  * {@link TranscriptPresentationState}.
  */
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import type { TspProps, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { type Component, Container, ownDescription } from "../tui";
 import { theme } from "../theme";
@@ -201,6 +202,15 @@ export class TranscriptPresentationState {
 
 	/** What the block draws now. */
 	get shown(): ResolvedPresentation {
+		pushLoopPhase("ui.transcript-presentation");
+		try {
+			return this.#resolveShown();
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#resolveShown(): ResolvedPresentation {
 		if (this.#expanded()) return FULL;
 		if (this.#stale) {
 			this.#stale = false;
@@ -620,6 +630,15 @@ export class PresentedBlock<T extends WrappedComponent = WrappedComponent>
 	}
 
 	override describe(cx: DescribeContext): NativeNode | null {
+		pushLoopPhase("ui.transcript-describe");
+		try {
+			return this.#describeBlock(cx);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#describeBlock(cx: DescribeContext): NativeNode | null {
 		const shown = this.#presentation.draw();
 		// An inner that draws as rows stays a child component, so the reconciler renders it as rows.
 		const inner = ownDescription(this.inner, cx) ?? super.describe(cx);

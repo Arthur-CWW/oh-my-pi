@@ -1,3 +1,4 @@
+import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { getComposerStyle } from "../components/composer/registry";
 import { Spacer } from "../components/spacer";
 import type { StatusLineComponent } from "../status-line/component";
@@ -372,6 +373,15 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 
 	/** Compose the bounded mutable viewport and the next ordered history append. */
 	renderFrame(viewport: ViewportSize): TerminalFramePlan {
+		pushLoopPhase("ui.composer-frame");
+		try {
+			return this.#composeFrame(viewport);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#composeFrame(viewport: ViewportSize): TerminalFramePlan {
 		if (!this.#started || this.#stopped) return { viewport: [] };
 		const width = Math.max(1, viewport.columns);
 		const rows = Math.max(0, viewport.rows);
@@ -529,6 +539,15 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 	 * retirement, resize replay and hover bands are ANSI concerns.
 	 */
 	describeSurface(cx: DescribeContext): NativeSurface {
+		pushLoopPhase("ui.composer-describe");
+		try {
+			return this.#describeSurface(cx);
+		} finally {
+			popLoopPhase();
+		}
+	}
+
+	#describeSurface(cx: DescribeContext): NativeSurface {
 		if (!this.#started || this.#stopped) return this.#nativeSurface;
 		const main: NativeChild[] = [...this.#header.children];
 		const dock: NativeChild[] = [];

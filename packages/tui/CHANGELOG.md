@@ -184,6 +184,10 @@
 
 - `Component.takeSelfContainedInput()`: a focused component reports that the input it just handled changed only its own state, so the TUI repaints it like `requestComponentRender()`.
 
+### Changed
+
+- Loop-block warnings attribute synchronous render, native reconciliation, transcript presentation, tool display, composer input and keybinding work to named phases without allocating timing closures per frame.
+
 ### Fixed
 
 - Typing in the native (TSP) composer no longer gets slower as the session grows: a frame whose only changes are typing, deleting or caret moves in the composer (keys, or the terminal's own caret and selection edits such as Home/End) or another docked component's self-contained repaint, such as its spinner, reconciles the dock alone instead of re-describing and diffing the whole transcript; full frames reuse unchanged region entries and skip rebuilding reorder indexes and settled-node recovery metadata for unchanged history.

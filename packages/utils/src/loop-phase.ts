@@ -1,3 +1,5 @@
+import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "./diagnostics";
+
 /** A label and its exclusive in-window time, as named by {@link takeLoopPhaseAttribution}. */
 export interface LoopPhaseAttribution {
 	readonly label: string;
@@ -41,16 +43,35 @@ function boundary(t: number): void {
 	segmentStart = t;
 }
 
-export function pushLoopPhase(label: string): void {
+function push(label: string): void {
 	if (windowStart !== Number.POSITIVE_INFINITY) boundary(clock());
 	stack.push(label);
 }
 
-export function popLoopPhase(): void {
+function pop(): void {
 	if (stack.length === 0) return;
 	if (windowStart !== Number.POSITIVE_INFINITY) boundary(clock());
 	stack.pop();
 }
+
+// Select once: the normal phase hot path performs no diagnostic branch, clock
+// read, allocation or I/O. Diagnostic mode retains a parallel stack of starts.
+const diagnosticStarts: number[] = [];
+function pushDiagnosed(label: string): void {
+	push(label);
+	diagnosticStarts.push(diagnosticEnter(`omp.${label}`));
+}
+
+function popDiagnosed(): void {
+	const label = stack[stack.length - 1];
+	if (label === undefined) return;
+	const start = diagnosticStarts.pop()!;
+	diagnosticExit(`omp.${label}`, start);
+	pop();
+}
+
+export const pushLoopPhase: (label: string) => void = diagnosticEnabled ? pushDiagnosed : push;
+export const popLoopPhase: () => void = diagnosticEnabled ? popDiagnosed : pop;
 
 export function currentLoopPhase(): string | undefined {
 	return stack[stack.length - 1];
