@@ -465,6 +465,13 @@ export interface ExtensionUIContext {
 	 */
 	pasteToEditor(text: string): void;
 
+	/**
+	 * Show a subagent's live transcript in the main view, as selecting it in the Agent Hub does
+	 * (a finished agent is loaded first; `"Main"` returns to the main session). Interactive mode only;
+	 * absent where the host has no agent view. Rejects when the agent cannot be viewed.
+	 */
+	focusAgent?(id: string): Promise<void>;
+
 	/** Get the current text from the core input editor. */
 	getEditorText(): string;
 
