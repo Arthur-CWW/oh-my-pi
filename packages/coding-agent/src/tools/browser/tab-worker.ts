@@ -2222,7 +2222,9 @@ export class WorkerCore {
 				const attach =
 					payload.mode === "attach" && payload.page.kind === "create"
 						? { nearTargetId: payload.page.nearTargetId }
-						: undefined;
+						: !this.#browser.targets().some(target => target.type() === "browser")
+							? {}
+							: undefined;
 				try {
 					this.#page = await createTrackedPage(
 						this.#browser,
@@ -2240,7 +2242,11 @@ export class WorkerCore {
 				}
 				this.#observeDialogs();
 				if (payload.mode === "headless") {
-					await applyStealthPatches(this.#browser, this.#page, { browserSession: null, override: null });
+					// A remote relay owns its background page but still drives the user's Chrome.
+					// It exposes page targets only and must not receive automation stealth patches.
+					if (!attach) {
+						await applyStealthPatches(this.#browser, this.#page, { browserSession: null, override: null });
+					}
 					if (payload.emulateViewport !== false) await applyViewport(this.#page, payload.viewport);
 				}
 				if (payload.dialogs) this.#applyDialogPolicy(payload.dialogs);

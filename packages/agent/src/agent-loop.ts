@@ -2075,6 +2075,7 @@ async function prepareProviderCall(
 		llmContext = await config.transformProviderContext(llmContext, model);
 	}
 
+	const nativeMessages = llmContext.messages;
 	let promptToolWireTools: Context["tools"];
 	if (ownedDialect && llmContext.tools && llmContext.tools.length > 0) {
 		promptToolWireTools = llmContext.tools;
@@ -2084,6 +2085,11 @@ async function prepareProviderCall(
 			messages: encodeInbandToolHistory(llmContext.messages, ownedDialect, promptToolWireTools),
 			tools: undefined,
 		};
+	}
+	if (config.prepareRequestContext) {
+		const request = { dialect: ownedDialect, inbandTools: promptToolWireTools, nativeMessages };
+		llmContext = config.prepareRequestContext(llmContext, model, context, request);
+		promptToolWireTools = request.inbandTools;
 	}
 	// After `transformProviderContext`, so the recorded definitions are exactly what the provider receives.
 	if (config.sentToolDefinitions) {

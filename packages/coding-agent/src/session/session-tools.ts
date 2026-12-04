@@ -81,6 +81,8 @@ import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import { promptEnvironment, type PromptSnapshot } from "./preserve-prompt";
+import { formatLocalCalendarDate } from "@oh-my-pi/pi-tui/chrome/local-date";
 
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
 import {
@@ -114,6 +116,7 @@ export interface SessionToolsHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	preservePrompt?(): boolean;
 	/** Session-local extension roots (explicit + mode + configured) for post-startup reloads. */
 	effectiveExtensionRoots(): EffectiveExtensionRoots;
 	modelRegistry: ModelRegistry;
@@ -348,6 +351,19 @@ export function promptDigestOfEntry(entry: SessionEntry): string | undefined | n
 interface ToolRosterNoticeDetails {
 	added: string[];
 	removed: string[];
+	environment?: PromptSnapshot["environment"];
+	environmentPrompt?: string[];
+}
+
+function isPreservedPromptEnvironment(value: unknown): value is PromptSnapshot["environment"] {
+	return (
+		isRecord(value) &&
+		typeof value.host === "string" &&
+		typeof value.platform === "string" &&
+		typeof value.arch === "string" &&
+		typeof value.cwd === "string" &&
+		typeof value.date === "string"
+	);
 }
 
 /**
@@ -1988,17 +2004,57 @@ export class SessionTools {
 	#buildPendingToolRosterNotice(
 		pending: { added: Set<string>; removed: Set<string> } | undefined,
 	): CustomMessage<ToolRosterNoticeDetails> | undefined {
-		if (!pending) return undefined;
-		const added = [...pending.added];
-		const removed = [...pending.removed];
+		const snapshot = this.#host.preservePrompt?.()
+			? this.#host.sessionManager.getSessionInit()?.promptSnapshot
+			: undefined;
+		const environment = snapshot
+			? promptEnvironment(this.#host.sessionManager.getCwd(), formatLocalCalendarDate())
+			: undefined;
+		let knownEnvironment = snapshot?.environment;
+		let knownPrompt = snapshot?.environmentPrompt;
+		for (const message of this.#host.agent.state.messages) {
+			if (
+				message.role !== "custom" ||
+				message.customType !== TOOL_ROSTER_NOTICE_MESSAGE_TYPE ||
+				!isRecord(message.details)
+			)
+				continue;
+			const details = message.details;
+			if (isPreservedPromptEnvironment(details.environment)) knownEnvironment = details.environment;
+			if (
+				Array.isArray(details.environmentPrompt) &&
+				details.environmentPrompt.every(block => typeof block === "string")
+			) {
+				knownPrompt = details.environmentPrompt;
+			}
+		}
+		const environmentChanged =
+			environment !== undefined &&
+			(JSON.stringify(environment) !== JSON.stringify(knownEnvironment) ||
+				JSON.stringify(this.#baseSystemPrompt) !== JSON.stringify(knownPrompt));
+		if (!pending && !environmentChanged) return undefined;
+		const added = [...(pending?.added ?? [])];
+		const removed = [...(pending?.removed ?? [])];
+		// Line-level diff: a whole-block diff re-sends every large prompt block (tens of thousands of
+		// tokens) when one line in it (cwd, host, date) differs, defeating the preserved cache prefix.
+		const lineSet = (blocks: readonly string[] | undefined) =>
+			new Set((blocks ?? []).flatMap(block => block.split("\n")).filter(line => line.trim().length > 0));
+		const knownLines = lineSet(knownPrompt);
+		const currentLines = lineSet(this.#baseSystemPrompt);
+		const removedLines = [...knownLines].filter(line => !currentLines.has(line));
+		const addedLines = [...currentLines].filter(line => !knownLines.has(line));
 		return {
 			role: "custom",
 			customType: TOOL_ROSTER_NOTICE_MESSAGE_TYPE,
 			content: prompt.render(toolRosterNoticePrompt, {
 				added: added.length > 0 ? added.join(", ") : undefined,
 				removed: removed.length > 0 ? removed.join(", ") : undefined,
+				preserved: snapshot !== undefined,
+				environment: environmentChanged ? environment : undefined,
+				removedLines: environmentChanged && removedLines.length > 0 ? removedLines.join("\n") : undefined,
+				addedLines: environmentChanged && addedLines.length > 0 ? addedLines.join("\n") : undefined,
 			}),
-			details: { added, removed },
+			details: { added, removed, environment, environmentPrompt: snapshot ? this.#baseSystemPrompt : undefined },
 			attribution: "agent",
 			display: false,
 			timestamp: Date.now(),
@@ -2018,7 +2074,12 @@ export class SessionTools {
 	 */
 	takeEvalPreludeNotice(): CustomMessage<EvalPreludeNoticeDetails> | undefined {
 		const base = this.#baseSystemPrompt.join("\n\n");
-		const known = new Map(this.#promptSurface.evalPreludes.map(definition => [definition.name, base]));
+		const snapshot = this.#host.preservePrompt?.()
+			? this.#host.sessionManager.getSessionInit()?.promptSnapshot
+			: undefined;
+		const known = new Map(
+			(snapshot?.evalPreludeNames ?? this.#promptSurface.evalPreludes.map(definition => definition.name)).map(name => [name, snapshot?.systemPrompt.join("\n\n") ?? base]),
+		);
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "custom" || message.customType !== EVAL_PRELUDE_NOTICE_MESSAGE_TYPE) continue;
 			const details = message.details;

@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import { validateAgentAccountPools } from "../config/account-pools";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -22,6 +23,8 @@ import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycl
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
+import type { SessionEntry } from "../session/session-entries";
+import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" with { type: "text" };
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { CostGateApi } from "../session/cost-gate";
@@ -58,6 +61,51 @@ import {
 } from "./model-approval";
 import { cfgTaskAgentAccountPools, cfgTaskMaxEffort } from "./settings";
 import type { AgentDefinition } from "./types";
+
+/**
+ * A session moved between hosts (`omp-session move`, Mac `/Users/<u>` ↔ Linux
+ * `/home/<u>`) keeps its subagents' recorded home-rooted cwds. Returns the path
+ * when it exists, else the same home-relative path under this host's home when
+ * that exists, else undefined (workspace genuinely gone).
+ */
+export async function relocateMovedHomePath(recorded: string): Promise<string | undefined> {
+	const exists = async (p: string) => {
+		try {
+			await fs.stat(p);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	if (await exists(recorded)) return recorded;
+	const match = /^\/(?:Users|home)\/[^/]+(\/.*)?$/.exec(recorded);
+	if (!match) return undefined;
+	const relocated = path.join(os.homedir(), match[1] ?? "");
+	return relocated !== recorded && (await exists(relocated)) ? relocated : undefined;
+}
+
+/** Missing/invalid age evidence is possibly warm: only a known >1h legacy request can refresh normally. */
+export function coldLegacySubagentCanRefresh(entries: readonly SessionEntry[], now: number): boolean {
+	let latest: number | undefined;
+	for (const entry of entries) {
+		if (
+			entry.type !== "message" &&
+			entry.type !== "model_usage" &&
+			entry.type !== "session_init" &&
+			!(entry.type === "custom" && entry.customType === "system-prompt-digest")
+		)
+			continue;
+		const timestamp = Date.parse(entry.timestamp);
+		if (!Number.isFinite(timestamp)) return false;
+		let observed = timestamp;
+		if (entry.type === "message" && typeof entry.message.timestamp === "number") {
+			if (!Number.isFinite(entry.message.timestamp)) return false;
+			observed = Math.max(observed, entry.message.timestamp);
+		}
+		latest = latest === undefined ? observed : Math.max(latest, observed);
+	}
+	return latest !== undefined && Number.isFinite(now) && now - latest > 60 * 60 * 1000;
+}
 
 /**
  * Ambient context the reviver needs at revive time. The top-level session is
@@ -107,6 +155,7 @@ export interface PersistedReviveSpec {
 	readonly modelRegistry: ModelRegistry;
 	readonly settings: Settings;
 	readonly enableLsp: boolean;
+	readonly preservePrompt: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
 }
@@ -164,7 +213,7 @@ export function createPersistedSubagentReviverFactory(
 ): PersistedSubagentReviverFactory {
 	const registry = AgentRegistry.global();
 	return async ref => {
-		const sessionFile = ref.sessionFile;
+		const sessionFile = ref.sessionFile && (await relocateMovedHomePath(ref.sessionFile));
 		if (!sessionFile) return undefined;
 		const peek = await SessionManager.peekSessionInit(sessionFile);
 		// No persisted contract (pre-session_init file) or the recorded workspace
@@ -178,11 +227,7 @@ export function createPersistedSubagentReviverFactory(
 		// restart + peer message revives the agent outside isolation, in the
 		// parent cwd, contradicting the delivery notice.
 		if (peek.init.isolated) return undefined;
-		try {
-			await fs.stat(peek.cwd);
-		} catch {
-			return undefined;
-		}
+		if (!(await relocateMovedHomePath(peek.cwd))) return undefined;
 		// taskDepth drives real capability gating (task-spawn allowance, memory
 		// startup, …); derive it from the persisted parent chain rather than
 		// assuming a fixed level.
@@ -214,6 +259,7 @@ export function createPersistedSubagentReviverFactory(
 				enableLsp: ctx.enableLsp,
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
+				preservePrompt: ctx.session.preservePrompt,
 			};
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
@@ -252,6 +298,15 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			`Cannot revive subagent "${ref.id}": session file "${sessionFile}" has no message history (truncated to header/session_init). The agent was not revived.`,
 		);
 	}
+	const missingSnapshot = spec.preservePrompt && !init.promptSnapshot?.providerPrefix;
+	const coldLegacyRefresh = missingSnapshot && coldLegacySubagentCanRefresh(entries, Date.now());
+	if (missingSnapshot && !coldLegacyRefresh) {
+		await reopened.close();
+		throw new Error(
+			`Cannot preserve warm or age-unknown legacy subagent "${ref.id}": no effective request/schema snapshot. Capture a verified source baseline before moving; names-only history cannot reconstruct the prefix.`,
+		);
+	}
+	const preservePrompt = spec.preservePrompt && !coldLegacyRefresh;
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
 	const parentSession = resolveParentSession();
@@ -414,6 +469,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,
 			settings: subagentSettings,
 			sessionManager: reopened,
+			preservePrompt,
 			agentId: ref.id,
 			agentDisplayName: ref.displayName,
 			// `agents` rule scoping keys on the durable definition name (see `persistedAgentName`).
@@ -445,7 +501,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			outputSchemaMode: init.outputSchemaMode,
 			restrictToolNames: restrictToolNames || undefined,
 			requireYieldTool: usesYield(init.outputSchema),
-			systemPrompt: () => [...init.systemPrompt],
+			systemPrompt: preservePrompt ? undefined : () => [...init.systemPrompt],
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: () => spec.root.effectiveExtensionRoots,
 			preloadedPreparedExtensions: spec.preparedExtensions,
@@ -528,5 +584,21 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		// dir), not the live root session's, matching the spawn callers (#11563).
 		artifactsDir: path.dirname(sessionFile),
 	});
+	if (coldLegacyRefresh) {
+		session.queueDeferredMessage({
+			role: "custom",
+			customType: "tool-roster-notice",
+			content: prompt.render(toolRosterNoticePrompt, { coldLegacy: true }),
+			details: { added: [], removed: [], coldLegacy: true },
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+		session.emitNotice(
+			"warning",
+			`Subagent "${ref.id}" has no effective prompt snapshot and is older than one hour: revived normally, not cache-preserved. Its next actual request will capture a fresh snapshot.`,
+			"preserve-prompt",
+		);
+	}
 	return session;
 }

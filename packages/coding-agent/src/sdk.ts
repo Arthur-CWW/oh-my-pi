@@ -8,6 +8,7 @@ import {
 	type AgentEvent,
 	type AgentMessage,
 	type AgentOptions,
+	type AgentRequestPreparation,
 	type AgentTelemetryConfig,
 	type AgentTool,
 	AppendOnlyContextManager,
@@ -31,7 +32,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import type { DiscoverAuthStorageOptions } from "@oh-my-pi/pi-ai/auth-broker/discover";
-import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
+import { type Dialect, encodeInbandToolHistory } from "@oh-my-pi/pi-ai/dialect";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
@@ -248,6 +249,16 @@ import {
 	dropUnreadableContextImages,
 } from "./session/provider-image-budget";
 import {
+	applyProviderPromptPrefix,
+	assertPreservedExecutionTool,
+	captureProviderPromptPrefix,
+	preservedExecutionTools,
+	preservedRequestPrefix,
+	promptEnvironment,
+	snapshotTools,
+	type PromptSnapshot,
+} from "./session/preserve-prompt";
+import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
 	installRetryFallbackRole,
@@ -436,6 +447,7 @@ import {
 	cfgTierGoogle,
 	cfgTierOpenai,
 	systemPromptTemplatePatterns,
+	cfgPreservePrompt,
 } from "./session/settings";
 import { cfgInterruptMode } from "./modes/settings";
 import { cfgFollowUpMode } from "./modes/settings";
@@ -631,6 +643,10 @@ function applyMCPEnvironment(result: { exaApiKeys: string[] }): void {
 
 // Types
 export interface CreateAgentSessionOptions {
+	/** Reuse the recorded effective system/tool prefix instead of re-rendering it on resume/fork/move. */
+	preservePrompt?: boolean;
+	/** Live-captured source PromptSnapshot JSON, appended to the transcript when preserving a session that has none. */
+	promptSnapshotFile?: string;
 	/** Working directory for project-local discovery. Default: getProjectDir() */
 	cwd?: string;
 	/** Additional workspace directories beyond cwd (multi-root), absolute or cwd-relative. */
@@ -2272,6 +2288,26 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		modelRegistry = accountPoolScope.registry(modelRegistry);
 		startupCleanup.defer(() => accountPoolScope.release());
 	}
+	const preservePrompt = options.preservePrompt ?? cfgPreservePrompt.get(settings);
+	const sourceInit = sessionManager.getSessionInit();
+	let sourceSnapshot = preservePrompt ? sourceInit?.promptSnapshot : undefined;
+	if (preservePrompt && !sourceSnapshot?.providerPrefix && options.promptSnapshotFile) {
+		const captured = (await Bun.file(options.promptSnapshotFile).json()) as PromptSnapshot;
+		if (!captured?.providerPrefix || !Array.isArray(captured.toolSchemas)) {
+			throw new Error(`--prompt-snapshot ${options.promptSnapshotFile} is not a captured provider request snapshot`);
+		}
+		sessionManager.appendPromptSnapshot(captured);
+		sourceSnapshot = captured;
+	}
+	if (
+		preservePrompt &&
+		sessionManager.getEntries().some(entry => entry.type === "message") &&
+		!sourceSnapshot?.providerPrefix
+	) {
+		throw new Error(
+			"--preserve-prompt requires an effective request schema snapshot. Run one ordinary request on the source host before moving; tool names alone cannot reconstruct exact schemas.",
+		);
+	}
 	const forkCacheShapeChanged =
 		options.model !== undefined ||
 		options.modelPattern !== undefined ||
@@ -2284,13 +2320,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		options.customTools !== undefined ||
 		options.mcpTools !== undefined;
 	const inheritedPromptCacheKey =
-		forkCacheShapeChanged || taskPromptCacheKey !== undefined
+		!preservePrompt && (forkCacheShapeChanged || taskPromptCacheKey !== undefined)
 			? undefined
 			: sessionManager.getHeader()?.providerPromptCacheKey;
 	const providerPromptCacheKey =
-		taskPromptCacheKey !== undefined && options.providerPromptCacheKeySource === "fork"
+		!preservePrompt && taskPromptCacheKey !== undefined && options.providerPromptCacheKeySource === "fork"
 			? undefined
-			: (options.providerPromptCacheKey ?? inheritedPromptCacheKey);
+			: (options.providerPromptCacheKey ?? sourceSnapshot?.promptCacheKey ?? inheritedPromptCacheKey);
 	const providerPromptCacheKeySource =
 		options.providerPromptCacheKey !== undefined
 			? (options.providerPromptCacheKeySource ?? "explicit")
@@ -2783,7 +2819,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getPromptCacheEntry: () => session?.promptCacheEntry,
 			hasWakeAfterTurn: () => session?.hasWakeAfterTurn() ?? false,
 			getToolByName: name => session?.getToolByName(name),
-			getToolForEvalBridge: name => session?.getToolForEvalBridge(name),
+			getToolForEvalBridge: name => {
+				const tool = session?.getToolForEvalBridge(name);
+				if (preservePrompt && sourceSnapshot) assertPreservedExecutionTool(sourceSnapshot, name, tool);
+				return tool;
+			},
 			getAdvertisedEvalToolNames: () => session?.getAdvertisedEvalToolNames() ?? [],
 			agentRegistry,
 			// The global lifecycle releases through AgentRegistry.global(); wiring it
@@ -4918,6 +4958,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			model => modelRegistry.getApiKey(model, providerSessionId),
 		);
 		disposeCallbacks.add(() => blobBroker.dispose());
+		let dateCwdReminder = new DateCwdReminderInjector();
+		let seededPreservedReminder = false;
+		let reminderEnvironment = sourceSnapshot?.reminderEnvironment ?? sourceSnapshot?.environment;
+		let reminderState = sourceSnapshot?.dateCwdReminders;
+		let requestSessionId = sessionManager.getSessionId();
 		// Always installed; the getter-backed options are snapshotted per request,
 		// so `snapcompact.*` changes apply on the next call (a no-op while both are off).
 		const snapcompactInline = new SnapcompactInlineTransformer(
@@ -4939,38 +4984,78 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// only when a provider fetches them, never held as pixels here.
 			blobBroker,
 		);
+		const prepareProviderContext = async (context: Context, transformModel: Model): Promise<Context> => {
+			let transformed = obfuscator ? obfuscateProviderContext(obfuscator, context) : context;
+			// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
+			transformed = capArchiveFrameBytes(transformed, transformModel);
+			transformed = await snapcompactInline.transform(transformed, transformModel);
+			transformed = clampProviderContextImages(transformed, transformModel);
+			transformed = await normalizeProviderContextImagesForModel(transformed, transformModel);
+			// After the model-specific normalizers: they carry better wording for the
+			// cases they own (STB WebP), so this stays the backstop for everything
+			// else, and it runs before the blob broker uploads any of these bytes.
+			transformed = await dropUnreadableContextImages(transformed, transformModel);
+			transformed = await blobBroker.decorateContext(transformed, transformModel);
+			// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
+			return clampProviderContextImageBytes(transformed, transformModel);
+		};
 		// One transform per conversation: the date/cwd reminder remembers what each
 		// conversation was sent, so the main loop and every advisor get their own.
-		// Only the main loop journals its reminders in the session.
+		// Keep per-request volatility out of the system prompt: the date/cwd
+		// reminder rides on the first user turn so open-weight providers keep
+		// their tool-schema prefix cache (#7404). Only the main loop journals
+		// its reminders in the session.
 		const createTransformProviderContext = (journal?: DateCwdReminderJournal) => {
-			const dateCwdReminder = new DateCwdReminderInjector(journal);
-			return async (context: Context, transformModel: Model): Promise<Context> => {
-				let transformed = obfuscator ? obfuscateProviderContext(obfuscator, context) : context;
-				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
-				transformed = capArchiveFrameBytes(transformed, transformModel);
-				transformed = await snapcompactInline.transform(transformed, transformModel);
-				transformed = clampProviderContextImages(transformed, transformModel);
-				transformed = await normalizeProviderContextImagesForModel(transformed, transformModel);
-				// After the model-specific normalizers: they carry better wording for the
-				// cases they own (STB WebP), so this stays the backstop for everything
-				// else, and it runs before the blob broker uploads any of these bytes.
-				transformed = await dropUnreadableContextImages(transformed, transformModel);
-				transformed = await blobBroker.decorateContext(transformed, transformModel);
-				// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
-				transformed = clampProviderContextImageBytes(transformed, transformModel);
-				// Keep per-request volatility out of the system prompt: the date/cwd
-				// reminder rides on the first user turn so open-weight providers keep
-				// their tool-schema prefix cache (#7404).
-				return dateCwdReminder.transform(
-					transformed,
+			const advisorReminder = new DateCwdReminderInjector(journal);
+			return async (context: Context, transformModel: Model): Promise<Context> =>
+				advisorReminder.transform(
+					await prepareProviderContext(context, transformModel),
 					formatLocalCalendarDate(),
 					normalizePromptPath(sessionManager.getCwd()),
 				);
-			};
 		};
-		const transformProviderContext = createTransformProviderContext(
-			createSessionDateCwdReminderJournal(sessionManager),
-		);
+		// The main loop's transform also seeds and records preserved-prompt reminder state.
+		const transformProviderContext = async (context: Context, transformModel: Model): Promise<Context> => {
+			if (requestSessionId !== sessionManager.getSessionId()) {
+				requestSessionId = sessionManager.getSessionId();
+				sourceSnapshot = preservePrompt ? sessionManager.getSessionInit()?.promptSnapshot : undefined;
+				if (
+					preservePrompt &&
+					!sourceSnapshot?.providerPrefix &&
+					sessionManager.getEntries().some(entry => entry.type === "message" && entry.message.role === "assistant")
+				) {
+					throw new Error(
+						"--preserve-prompt requires an effective request schema snapshot. Run one ordinary request on the source host before moving; tool names alone cannot reconstruct exact schemas.",
+					);
+				}
+				preservedTools = undefined;
+				dateCwdReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
+				seededPreservedReminder = false;
+				reminderEnvironment = sourceSnapshot?.reminderEnvironment ?? sourceSnapshot?.environment;
+				reminderState = sourceSnapshot?.dateCwdReminders;
+				if (preservePrompt) agent.promptCacheKey = sourceSnapshot?.promptCacheKey;
+			}
+			reminderEnvironment ??= promptEnvironment(sessionManager.getCwd(), formatLocalCalendarDate());
+			const transformed = await prepareProviderContext(context, transformModel);
+			if (sourceSnapshot && !seededPreservedReminder) {
+				if (sourceSnapshot.dateCwdReminders) {
+					dateCwdReminder.restore(transformed.messages, sourceSnapshot.dateCwdReminders);
+				} else if (sourceSnapshot.initialReminder) {
+					dateCwdReminder.restoreFirstUserReminder(transformed.messages, sourceSnapshot.initialReminder);
+				} else {
+					const reminder = sourceSnapshot.reminderEnvironment ?? sourceSnapshot.environment;
+					dateCwdReminder.transform(transformed, reminder.date, reminder.cwd);
+				}
+				seededPreservedReminder = true;
+			}
+			const reminded = dateCwdReminder.transform(
+				transformed,
+				formatLocalCalendarDate(),
+				normalizePromptPath(sessionManager.getCwd()),
+			);
+			reminderState = dateCwdReminder.snapshot(transformed.messages);
+			return reminded;
+		};
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
 			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
 		};
@@ -4985,6 +5070,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const initialTools = initialToolNames
 			.map(name => toolRegistry.get(name))
 			.filter((tool): tool is AgentTool => tool !== undefined);
+		let preservedTools: AgentTool[] | undefined;
+		let pendingRequestPreparation: AgentRequestPreparation | undefined;
+		let pendingExecutionTools: AgentTool[] | undefined;
+		if (preservePrompt && toolSession.toolCommands) {
+			toolSession.toolCommands.assertAvailable = (name, tool) => {
+				if (sourceSnapshot) assertPreservedExecutionTool(sourceSnapshot, name, tool);
+			};
+		}
 
 		// `model` is final here: deferred patterns, auth fallback, and extension
 		// role reclaim have all run, so a resolver can scope tiers to its family.
@@ -5128,6 +5221,32 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			deadline: options.deadline,
 			transformContext,
 			transformProviderContext,
+			prepareRequestContext: (context, _requestModel, executionContext, request) => {
+				if (sourceSnapshot) {
+					if (sourceSnapshot.dialect !== request.dialect) {
+						throw new Error(
+							"Cannot preserve prompt across incompatible tool-calling dialects; resume on the source dialect or start without --preserve-prompt.",
+						);
+					}
+					if (request.dialect && sourceSnapshot.inbandToolSchemas) {
+						context = {
+							...context,
+							messages: encodeInbandToolHistory(
+								request.nativeMessages,
+								request.dialect,
+								sourceSnapshot.inbandToolSchemas,
+							),
+						};
+						request.inbandTools = sourceSnapshot.inbandToolSchemas;
+					}
+					preservedTools ??= preservedExecutionTools(sourceSnapshot, name => session.getToolForEvalBridge(name));
+					executionContext.tools = preservedTools;
+					context = preservedRequestPrefix(context, sourceSnapshot);
+				}
+				pendingRequestPreparation = request;
+				pendingExecutionTools = executionContext.tools;
+				return context;
+			},
 			steeringMode: cfgSteeringMode.get(settings),
 			followUpMode: cfgFollowUpMode.get(settings),
 			interruptMode: cfgInterruptMode.get(settings),
@@ -5144,6 +5263,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					session.reportCostCapRefusal(refusal);
 					return Promise.reject(new CostCapError(refusal));
 				}
+				if (sourceSnapshot) context = preservedRequestPrefix(context, sourceSnapshot);
 				if (notifyFirstChatDispatch) {
 					const cb = notifyFirstChatDispatch;
 					notifyFirstChatDispatch = undefined;
@@ -5161,22 +5281,65 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					supportsExternalThinking(streamModel);
 				const fallbackCreditRedemption = session?.consumeActiveFallbackCreditRedemption(streamModel);
 				if (streamOptions?.promptCacheKey === undefined) session?.promoteTaskSiblingCandidate(streamModel);
+				// After request transforms and the dispatch gate, exactly once per actual main request.
+				const requestSnapshot: PromptSnapshot = {
+					systemPrompt: context.systemPrompt ?? [],
+					toolSchemas: context.tools ? snapshotTools(context.tools) : undefined,
+					executionToolSchemas:
+						sourceSnapshot?.executionToolSchemas ??
+						snapshotTools(
+							session.getEnabledToolNames().flatMap(name => {
+								const tool = session.getToolForEvalBridge(name);
+								return tool ? [tool] : [];
+							}),
+						),
+					environment: promptEnvironment(sessionManager.getCwd(), formatLocalCalendarDate()),
+					environmentPrompt: agent.state.systemPrompt,
+					promptCacheKey:
+						streamOptions?.promptCacheKey ?? session.getPromptCacheKeyForModel(streamModel) ?? agent.sessionId,
+					reminderEnvironment,
+					dateCwdReminders: reminderState,
+					evalPreludeNames:
+						sourceSnapshot?.evalPreludeNames ??
+						session.getAdvertisedEvalPreludes().map(definition => definition.name),
+					inbandToolSchemas: pendingRequestPreparation?.inbandTools
+						? snapshotTools(pendingRequestPreparation.inbandTools)
+						: undefined,
+					dialect: pendingRequestPreparation?.dialect,
+					activeToolNames: sourceSnapshot?.activeToolNames ?? pendingExecutionTools?.map(tool => tool.name),
+				};
+				const dispatchedSessionId = sessionManager.getSessionId();
+				let wirePrefix = sourceSnapshot?.providerPrefix;
 				const merged: SimpleStreamOptions = {
 					...streamOptions,
 					promptCacheKey: streamOptions?.promptCacheKey ?? session?.getPromptCacheKeyForModel(streamModel),
 					forceReasoningOff: externalThinking || streamOptions?.forceReasoningOff,
 					omitDemotedReasoning: session?.omitsDemotedReasoning(streamModel) || streamOptions?.omitDemotedReasoning,
+					onPayload: async (payload, payloadModel, signal) => {
+						const replaced = await (streamOptions?.onPayload ?? onPayload)(payload, payloadModel, signal);
+						let effective = replaced === undefined ? payload : replaced;
+						if (wirePrefix && preservePrompt) {
+							effective = applyProviderPromptPrefix(effective, wirePrefix, streamModel.api);
+						}
+						wirePrefix = captureProviderPromptPrefix(effective, streamModel.api);
+						if (requestSnapshot && wirePrefix && dispatchedSessionId === sessionManager.getSessionId()) {
+							const promptSnapshot = { ...requestSnapshot, providerPrefix: wirePrefix };
+							sessionManager.appendPromptSnapshot(promptSnapshot, `${streamModel.provider}/${streamModel.id}`);
+							if (preservePrompt) sourceSnapshot = promptSnapshot;
+						}
+						return effective;
+					},
 				};
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight
 				// slot: the prompt cache entry's lifetime starts there, not here.
-				const onPayload = merged.onPayload;
+				const dispatchOnPayload = merged.onPayload;
 				mainRequestProvider = streamModel.provider;
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
-					onPayload: (payload, payloadModel, signal) => {
+					onPayload: (...args) => {
 						session.markPromptCacheDispatched(context);
-						return onPayload?.(payload, payloadModel, signal);
+						return dispatchOnPayload?.(...args);
 					},
 				});
 				// A request that waited for a provider slot is checked again when it goes out.
@@ -5189,7 +5352,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// loop (side-channel, advisor, and maintenance requests use
 				// dedicated wrappers), so it owns the warmer. The replay omits the
 				// one-shot fallback-credit redemption.
-				session.startCacheWarming(streamModel, context, merged);
+				session.startCacheWarming(streamModel, context, {
+					...merged,
+					onPayload: async (payload, payloadModel, signal) => {
+						const replaced = await (streamOptions?.onPayload ?? onPayload)(payload, payloadModel, signal);
+						const effective = replaced === undefined ? payload : replaced;
+						return wirePrefix ? applyProviderPromptPrefix(effective, wirePrefix, streamModel.api) : effective;
+					},
+				});
 				return stream;
 			},
 			cursorExecHandlers,
@@ -5500,6 +5670,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			serviceTierByFamily: initialServiceTierByFamily,
 			sessionManager,
 			settings,
+			preservePrompt,
 			additionalExtensionPaths: options.additionalExtensionPaths,
 			extensionRoots: buildSessionExtensionRoots,
 			preparedExtensions: extensionsResult.preparedExtensions,

@@ -257,12 +257,15 @@ export function resolveBrowserKind(
 	}
 	if (app === "chromium") return chromiumKind(params, session);
 	if (app === "own") return ownBrowserKind(params, session, env);
+	// Remote host: the relay reaches the Mac user's own Chrome; without it, a configured
+	// local cdpUrl (e.g. a host's signed-out devtest browser) stays the bare default and the
+	// Mac's dedicated agent-chrome port is used only when no cdpUrl is set.
 	if (remoteHost) {
 		const relayKind =
 			app === "auto"
 				? null
 				: resolveRelayKind({ settingEnabled: cfgBrowserRelay.get(session.settings), url: relayUrl }, env);
-		return remoteKind(relayKind);
+		if (relayKind || !cfgBrowserCdpUrl.get(session.settings)?.trim()) return remoteKind(relayKind);
 	}
 	// Relay before cdpUrl among settings: enabling the opt-out-by-default relay
 	// is a deliberate mode selection, while cdpUrl is a standing fallback

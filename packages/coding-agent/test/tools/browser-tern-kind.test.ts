@@ -120,3 +120,22 @@ describe("resolveBrowserKind in a terminal another omp owns", () => {
 		).toBe("cmux");
 	});
 });
+
+describe("resolveBrowserKind with browser.remoteHost", () => {
+	const remote = { "browser.remoteHost": "mac", "browser.cdpUrl": "http://127.0.0.1:9310" };
+
+	it("keeps a configured local cdpUrl as the bare default and reaches the Mac relay only when asked", () => {
+		expect(resolveBrowserKind({ action: "open" }, session(remote), {})).toEqual({
+			kind: "connected",
+			cdpUrl: "http://127.0.0.1:9310",
+		});
+		const relayed = resolveBrowserKind({ action: "open", app: "relay" }, session(remote), {});
+		expect(relayed.kind).toBe("relay");
+		expect((relayed as { remote?: { host: string } }).remote?.host).toBe("mac");
+	});
+
+	it("uses the Mac agent-chrome port when no cdpUrl is configured", () => {
+		const kind = resolveBrowserKind({ action: "open" }, session({ "browser.remoteHost": "mac" }), {});
+		expect(kind).toMatchObject({ kind: "connected", remote: { host: "mac", port: 9222 } });
+	});
+});

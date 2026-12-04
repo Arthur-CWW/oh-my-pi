@@ -32,6 +32,13 @@ export type StreamFn = (
 	...args: Parameters<typeof streamSimple>
 ) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
 
+/** Mutable owned-tool state at the final provider-request boundary. No message copy is needed. */
+export interface AgentRequestPreparation {
+	dialect?: Dialect;
+	inbandTools?: Tool[];
+	nativeMessages: Message[];
+}
+
 /** Staged queue preparation; commit synchronously only while the batch is still owned. */
 export interface QueuedMessagePreparation {
 	/** Append context after the originals; undefined stops this attempt, retaining originals unless explicitly removed. */
@@ -272,6 +279,14 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * and provider send.
 	 */
 	transformProviderContext?: (context: Context, model: Model) => Context | Promise<Context>;
+
+	/** Final request boundary, after all prompt/tool transforms. Runs once per prepared request. */
+	prepareRequestContext?: (
+		context: Context,
+		model: Model,
+		executionContext: AgentContext,
+		request: AgentRequestPreparation,
+	) => Context;
 
 	/** Remembers sent tool definitions to fill {@link Context.inactiveTools}. */
 	sentToolDefinitions?: SentToolDefinitions;

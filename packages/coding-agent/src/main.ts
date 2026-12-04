@@ -201,6 +201,7 @@ import {
 	cfgSessionMaxCost,
 	cfgSessionWarnCost,
 	cfgSessionWorktreeScope,
+	cfgPreservePrompt,
 } from "./session/settings";
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder } from "./config/model-settings";
 import { cfgTaskAgentIdleTtlMs } from "./task/settings";
@@ -1533,6 +1534,8 @@ export async function buildSessionOptions(
 	if (sessionManager) {
 		options.sessionManager = sessionManager;
 	}
+	options.preservePrompt = parsed.preservePrompt ?? cfgPreservePrompt.get(activeSettings);
+	if (parsed.promptSnapshotFile) options.promptSnapshotFile = parsed.promptSnapshotFile;
 	if (parsed.providerSessionId) {
 		options.providerSessionId = parsed.providerSessionId;
 	}
@@ -1551,7 +1554,7 @@ export async function buildSessionOptions(
 			parsed.appendSystemPrompt !== undefined ||
 			parsed.tools !== undefined ||
 			parsed.noTools === true;
-		if (!forkCacheShapeChanged && header?.providerPromptCacheKey) {
+		if ((!forkCacheShapeChanged || options.preservePrompt) && header?.providerPromptCacheKey) {
 			options.providerPromptCacheKey = header.providerPromptCacheKey;
 			options.providerPromptCacheKeySource = "fork";
 		}

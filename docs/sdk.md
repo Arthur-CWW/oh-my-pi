@@ -383,6 +383,15 @@ Use these when you want partial control without recreating internal discovery lo
 - `additionalDirectories` adds absolute or cwd-relative workspace roots.
 - `providerSessionId` can reuse provider-side session identity while session
   persistence stays isolated; `providerPromptCacheKey` sets a separate cache key.
+- `preservePrompt: true` (CLI `--preserve-prompt`, setting `session.preservePrompt`)
+  consumes the latest actual `session_init.promptSnapshot` on resume/fork/move,
+  including cold-revived children. Normal requests capture snapshots regardless
+  of this option; consumption is opt-in. It retains the source system/tool prefix
+  and cache affinity even when destination discovery differs. Missing or incompatible
+  execution tools fail with `not available on <host> after move`; newly discovered
+  tools do not silently replace the source schema roster. See
+  [prompt-preserving continuation](./session.md#prompt-preserving-continuation)
+  for the source-baseline prerequisite, environment notices, and stale-instruction risk.
 - `systemPromptTemplate`, `customSystemPrompt`, `appendSystemPrompt`, and
   `systemPrompt` control different prompt layers. See
   [System prompt customization](./system-prompt-customization.md) for their

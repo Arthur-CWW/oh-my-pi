@@ -36,6 +36,12 @@ const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const EMPTY_STRING_RECORD: Record<string, string> = {};
 const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait"];
 
+export const cfgPreservePrompt = register({
+	id: "session.preservePrompt",
+	type: "boolean",
+	default: false,
+});
+
 /** Scope of the resume picker's current-folder list. */
 export const cfgSessionWorktreeScope = register({
 	id: "session.worktreeScope",

@@ -1,3 +1,20 @@
 <system-notice>
-Tool availability changed.{{#if added}} Now available: {{added}}.{{/if}}{{#if removed}} No longer available: {{removed}}.{{/if}} This lists only what changed; any tool not named here is unaffected. Your current tool schema is authoritative for the full set.
+{{#if coldLegacy}}
+[prompt preservation unavailable] This legacy subagent has no effective request/schema snapshot and its latest recorded request activity is older than one hour. It was revived normally with live tool implementations, not cache-preserved. The next actual request will capture a fresh session_init snapshot. Do not claim that historical tool schemas were reconstructed or that the old cache prefix was preserved.
+{{else}}
+{{#if preserved}}Destination execution availability changed.{{#if added}} Implementations now available: {{added}}.{{/if}}{{#if removed}} Implementations no longer available: {{removed}}.{{/if}} The source system prompt and ordered tool schemas are preserved for cache affinity. A preserved schema is not a claim of destination availability: missing or incompatible tools fail explicitly. Newly available tools are not automatically added to the preserved schema roster.
+{{else}}Tool availability changed.{{#if added}} Now available: {{added}}.{{/if}}{{#if removed}} No longer available: {{removed}}.{{/if}} This lists only what changed; any tool not named here is unaffected. Your current tool schema is authoritative for the full set.{{/if}}
+{{#if environment}}
+[environment changed] OS={{environment.platform}} arch={{environment.arch}} host={{environment.host}} cwd={{environment.cwd}} date={{environment.date}}.
+Current environment updates below supersede the source's environment descriptions. Retaining the original prompt cannot truly retract earlier instructions; do not treat removed tools/services/skills as executable authority.
+{{#if removedLines}}
+Source system-prompt lines no longer current:
+{{removedLines}}
+{{/if}}
+{{#if addedLines}}
+Current destination system-prompt lines (including AGENTS, skills and services where changed):
+{{addedLines}}
+{{/if}}
+{{/if}}
+{{/if}}
 </system-notice>

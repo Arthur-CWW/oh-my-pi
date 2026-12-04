@@ -19,6 +19,17 @@ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import dateCwdReminderTemplate from "../prompts/system/date-cwd-reminder.md" with { type: "text" };
 import type { SessionEntry } from "./session-entries";
 
+/** Request-boundary reminder state; indexes are accepted only when their message digest still matches. */
+export interface DateCwdReminderSnapshot {
+	currentReminder?: string;
+	injections: Array<{ index: number; digest: string; reminder: string }>;
+	controls: Array<{ index: number; digest: string; message: Message }>;
+}
+
+function messageDigest(message: Message): string {
+	return Bun.hash(JSON.stringify(message)).toString(16);
+}
+
 /** Renders the reminder text for the given local calendar date and cwd. */
 export function renderDateCwdReminder(date: string, cwd: string): string {
 	return prompt.render(dateCwdReminderTemplate, { date, cwd }).trim();
@@ -245,6 +256,77 @@ export class DateCwdReminderInjector {
 	constructor(journal?: DateCwdReminderJournal) {
 		this.#journal = journal;
 		this.#scope = journal?.scope?.();
+	}
+
+	/** Persist only injected controls, not a parallel copy of conversation history. */
+	snapshot(messages: Message[]): DateCwdReminderSnapshot {
+		const firstIndex = messages.findIndex(message => message.role === "user");
+		if (firstIndex === -1) return { injections: [], controls: [] };
+		const { keys } = this.#keysOf(messages);
+		const state = this.#states.get(keys[firstIndex]!);
+		if (!state) return { injections: [], controls: [] };
+		const indexes = new Map(keys.map((key, index) => [key, index]));
+		const injections: DateCwdReminderSnapshot["injections"] = [];
+		const controls: DateCwdReminderSnapshot["controls"] = [];
+		for (const [key, injection] of state.injections) {
+			const index = indexes.get(key);
+			if (index !== undefined) injections.push({ index, digest: messageDigest(messages[index]!), reminder: injection.reminder });
+		}
+		for (const { anchor, message } of state.controls) {
+			const index = indexes.get(anchor);
+			if (index !== undefined) controls.push({ index, digest: messageDigest(messages[index]!), message });
+		}
+		return { currentReminder: state.reminder, injections, controls };
+	}
+
+	/** Rehydrate controls only on unchanged history; compaction must never attach them to another turn. */
+	restore(messages: Message[], snapshot: DateCwdReminderSnapshot): void {
+		const firstIndex = messages.findIndex(message => message.role === "user");
+		if (firstIndex === -1) return;
+		const { keys, counts } = this.#keysOf(messages);
+		const state: RootState = {
+			conversation: keys[firstIndex]!,
+			reminder: snapshot.currentReminder,
+			injections: new Map(),
+			controls: [],
+			seen: new Set(keys),
+			counts,
+		};
+		for (const { index, digest, reminder } of snapshot.injections) {
+			const message = messages[index];
+			if (message?.role !== "user" || messageDigest(message) !== digest) continue;
+			state.injections.set(keys[index]!, { reminder, source: message, injected: injectReminder(message, reminder) });
+		}
+		for (const { index, digest, message } of snapshot.controls) {
+			const anchor = messages[index];
+			if (!anchor || messageDigest(anchor) !== digest) continue;
+			reminderControls.add(message);
+			state.controls.push({ anchor: keys[index]!, message });
+		}
+		// Every recorded injection failed its digest: the history changed, so start the root afresh.
+		if (snapshot.injections.length > 0 && state.injections.size === 0) return;
+		this.#activate(keys[firstIndex]!, state);
+	}
+
+	/** Legacy source capture: reuse the literal first-user prelude, never render a replacement. */
+	restoreFirstUserReminder(messages: Message[], reminder: string): void {
+		const firstIndex = messages.findIndex(message => message.role === "user");
+		if (firstIndex === -1) return;
+		const firstUser = messages[firstIndex] as UserMessage;
+		const { keys, counts } = this.#keysOf(messages);
+		const root = keys[firstIndex]!;
+		const state: RootState = {
+			conversation: root,
+			reminder,
+			injections: new Map(),
+			controls: [],
+			seen: new Set(keys),
+			counts,
+		};
+		if (!messageStartsWithReminder(firstUser, reminder)) {
+			state.injections.set(root, { reminder, source: firstUser, injected: injectReminder(firstUser, reminder) });
+		}
+		this.#activate(root, state);
 	}
 
 	/** Apply the current reminder while preserving all earlier injected bytes. */

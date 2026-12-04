@@ -70,8 +70,16 @@ export const launchHelp = {
 		}),
 		"from-claude": Flags.boolean({ description: "Import a Claude Code session into OMP" }),
 		"from-codex": Flags.boolean({ description: "Import a Codex session into OMP" }),
+		"prompt-snapshot": Flags.string({
+			description:
+				"With --preserve-prompt: PromptSnapshot JSON captured live on the source, used when the transcript has none",
+		}),
 		"session-dir": Flags.string({ description: "Directory for session storage and lookup" }),
 		"no-session": Flags.boolean({ description: "Don't save session (ephemeral)" }),
+		"preserve-prompt": Flags.boolean({
+			description:
+				"Reuse the recorded exact system/tool prefix on fork, resume or move (requires a source request snapshot)",
+		}),
 		models: Flags.string({ description: `Comma-separated model patterns for ${formatKeyHint("ctrl+p")} cycling` }),
 		"no-tools": Flags.boolean({ description: "Disable all built-in tools" }),
 		"no-judge": Flags.boolean({ description: "Restrict judge calls to the active model's provider" }),

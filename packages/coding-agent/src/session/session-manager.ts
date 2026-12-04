@@ -1,6 +1,7 @@
 import type { Settings } from "../config/settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { PromptSnapshot } from "./preserve-prompt";
 import type {
 	ImageContent,
 	Message,
@@ -3787,32 +3788,27 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	appendSessionInit(init: {
-		systemPrompt: string[];
-		task: string;
-		tools: string[];
-		mountedTools?: string[];
-		agent?: string;
-		modelRole?: string;
-		resolvedModel?: string;
-		perCallModel?: boolean;
-		perCallModelIdentity?: string;
-		perCallThinkingLevel?: ConfiguredThinkingLevel | null;
-		retryFallback?: RetryFallbackRole;
-		readOnly?: boolean;
-		outputSchema?: unknown;
-		outputSchemaMode?: StructuredSubagentSchemaMode;
-		restrictToolNames?: boolean;
-		spawns?: string;
-		readSummarize?: boolean;
-		advisor?: string;
-		compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
-		isolated?: boolean;
-		workPoolYieldItems?: WorkPoolYieldItem[];
-	}): string {
+	appendSessionInit(init: PersistedSessionInit): string {
 		const entry: SessionInitEntry = { type: "session_init", ...this.#freshEntryFields(), ...init };
 		this.#recordEntry(entry);
 		return entry.id;
+	}
+
+	/** Canonical request capture/backfill: extend session_init while retaining the complete revival contract. */
+	appendPromptSnapshot(promptSnapshot: PromptSnapshot, resolvedModel?: string): string | undefined {
+		if (!promptSnapshot.providerPrefix) {
+			throw new Error("Cannot persist prompt preservation snapshot without an actual provider request prefix");
+		}
+		const init = this.getSessionInit();
+		if (JSON.stringify(init?.promptSnapshot) === JSON.stringify(promptSnapshot)) return undefined;
+		return this.appendSessionInit({
+			...init,
+			systemPrompt: init?.systemPrompt ?? promptSnapshot.systemPrompt,
+			task: init?.task ?? "",
+			tools: init?.tools ?? promptSnapshot.executionToolSchemas.map(tool => tool.name),
+			resolvedModel: init?.resolvedModel ?? resolvedModel,
+			promptSnapshot,
+		});
 	}
 
 	appendCompaction<T = unknown>(
@@ -4153,6 +4149,11 @@ export class SessionManager {
 	/** {@link conversationTip} of the session at its active leaf. */
 	getConversationTip(): SessionEntry | undefined {
 		return conversationTip(this.#entries, this.#index.branchView());
+	}
+
+	/** Latest persisted request/revival contract without copying the complete transcript. */
+	getSessionInit(): PersistedSessionInit | null {
+		return extractSessionInit(this.#entries);
 	}
 
 	/**
@@ -4893,6 +4894,7 @@ export interface PersistedSessionInit {
 	compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
 	isolated?: boolean;
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	promptSnapshot?: SessionInitEntry["promptSnapshot"];
 }
 
 /**
@@ -4900,14 +4902,15 @@ export interface PersistedSessionInit {
  * null when the transcript carries none.
  */
 export function extractSessionInit(entries: readonly FileEntry[]): PersistedSessionInit | null {
-	let init: PersistedSessionInit | null = null;
-	for (const entry of entries) {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index]!;
 		if (entry.type !== "session_init") continue;
-		init = {
+		return {
 			systemPrompt: typeof entry.systemPrompt === "string" ? [entry.systemPrompt] : entry.systemPrompt,
 			task: entry.task,
 			tools: entry.tools,
 			mountedTools: entry.mountedTools,
+			promptSnapshot: entry.promptSnapshot,
 			agent: entry.agent,
 			modelRole: entry.modelRole,
 			resolvedModel: entry.resolvedModel,
@@ -4927,7 +4930,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			...(entry.workPoolYieldItems !== undefined ? { workPoolYieldItems: entry.workPoolYieldItems } : undefined),
 		};
 	}
-	return init;
+	return null;
 }
 
 /**

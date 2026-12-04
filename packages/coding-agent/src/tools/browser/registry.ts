@@ -342,6 +342,8 @@ async function openBrowserHandle(
 				"No local omp browser relay found. Open Chrome with the omp extension, or configure browser.relayUrl.",
 			);
 		const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
+		// Allow the SSH forward to bind before probing the remote relay.
+		if (kind.remote) await waitForCdp(cdpUrl, 10_000, opts.signal).catch(() => undefined);
 		// The omp extension's native host serves the relay while Chrome runs; nothing here starts it.
 		let outcome = await waitForRelayExtension(cdpUrl, opts.signal);
 		// A host from an older omp keeps serving across upgrades. Restart an incompatible one from the installed omp,

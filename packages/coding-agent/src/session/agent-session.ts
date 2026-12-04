@@ -527,7 +527,6 @@ import { classifyTitleDrift } from "./title-drift-classifier";
 import {
 	cleanupEmptyMoveSession,
 	copySessionArtifacts,
-	extractSessionInit,
 	type PersistedSessionInit,
 	type SessionManager,
 } from "./session-manager";
@@ -1072,6 +1071,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settings: Settings;
+	readonly preservePrompt: boolean;
 	/** Session-start policy, independent of the selected project memory backend. */
 	readonly memoryEnabled: boolean;
 	#costGate: CostGateApi;
@@ -2260,6 +2260,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.settings = config.settings;
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
+		this.preservePrompt = config.preservePrompt === true;
 		this.#skillDescriptions = config.skillDescriptions ?? new SkillDescriptionCatalog();
 		this.#mcpNamespaces = config.mcpNamespaces;
 		this.memoryEnabled = config.memoryEnabled ?? true;
@@ -2787,6 +2788,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queuedMessageCount: () => this.queuedMessageCount,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			model: () => this.model,
+			preservePrompt: () => this.preservePrompt,
 			memoryBackendSession: () => this,
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
@@ -6920,6 +6922,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#clearInheritedProviderPromptCacheKey(): void {
+		if (this.preservePrompt && this.sessionManager.getSessionInit()?.promptSnapshot) return;
 		const key = this.#inheritedProviderPromptCacheKey;
 		this.#inheritedProviderPromptCacheKey = undefined;
 		if (key !== undefined && this.agent.promptCacheKey === key) {
@@ -7855,11 +7858,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#recordModelCallSystemPrompt(prompt: string[]): void {
 		const sessionFile = this.sessionManager.getSessionFile();
-		let cached = this.#sessionInit;
-		if (!cached || cached.sessionFile !== sessionFile) {
-			cached = { sessionFile, init: extractSessionInit(this.sessionManager.getEntries()) };
-			this.#sessionInit = cached;
-		}
+		// Request-boundary capture can append a newer snapshot between base rebuilds.
+		const cached = { sessionFile, init: this.sessionManager.getSessionInit() };
+		this.#sessionInit = cached;
 		const { init } = cached;
 		if (!init) return;
 		const base = this.#tools.baseOfSystemPrompt(prompt);

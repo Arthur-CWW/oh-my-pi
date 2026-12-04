@@ -506,6 +506,137 @@ inventory. Files without it revive every name in `tools` top-level. Anonymized e
 as a single block.
 `extractSessionInit()` and read-only `peekSessionInit()` expose this contract.
 
+#### Prompt-preserving continuation
+
+Normal main-loop requests now extend the latest `session_init` with an optional
+`promptSnapshot`. Capture is always enabled; use is opt-in:
+
+```sh
+omp --resume /path/to/session.jsonl --preserve-prompt
+omp --fork /path/to/session.jsonl --preserve-prompt
+```
+
+The equivalent SDK option is `preservePrompt: true`; the persistent setting is
+`session.preservePrompt: true` (default `false`). A parent using this mode passes
+it to cold-revived children, which consume **their own** recorded snapshot, not
+their parent's prompt. `OMP_HOST`, when set, labels the destination in errors and
+environment notices; otherwise the OS hostname is used.
+
+`promptSnapshot` stores the effective `systemPrompt`, ordered `toolSchemas`,
+JSON-only `executionToolSchemas`, `promptCacheKey`, discovery/environment metadata,
+eval-prelude names, owned-tool dialect/schema information, and date/cwd reminder
+state. `providerPrefix` records the prompt-bearing provider payload fields after
+`before_provider_request` hooks, including provider-rendered system blocks and tool
+definitions. Credentials, live functions, request headers, and sampling options
+are not part of this snapshot. Capture occurs once per prepared/sent request, not
+per streamed token; maintenance/advisor requests and cache-warmer replays do not
+replace the main request snapshot.
+
+The outer `session_init.systemPrompt` keeps the existing base-prompt revival
+contract when already present; the nested `promptSnapshot.systemPrompt` is the
+effective transformed request. This prevents opt-out revival from replaying an
+old per-turn override and then running its extension hook a second time.
+
+Preservation reuses source system blocks (including request-time memory context),
+schema order, descriptions, and cache identity. Source schemas are not executable
+authority: compatible, currently enabled destination implementations run through
+the destination's normal validation and permission gates. Missing/incompatible
+implementations return `not available on <host> after move`. Newly discovered
+destination tools do not silently replace or expand the preserved wire roster.
+Changing provider request format or owned-tool dialect is rejected rather than
+pretending the prefix is still identical.
+
+Environment truth is appended **after copied history** through the existing hidden
+tool-roster/eval-prelude notices and date/cwd controls, not by rewriting the source
+prefix. An `[environment changed]` line reports OS, architecture, host, cwd and
+date; changed rendered discovery blocks report AGENTS, skills and services.
+Persisted date/cwd injections are restored only against matching history anchors,
+so compaction cannot attach old reminders to unrelated turns. Compaction may
+legitimately change the conversation prefix; preservation does not undo it.
+
+This is deliberately opt-in: retaining old system instructions cannot truly
+retract them. Tail updates describe current truth and take precedence for current
+environment facts, but are not a security boundary against stale system authority.
+Do not use this mode when the source instructions themselves must be removed.
+Destination payload hooks still run, but their prompt-bearing field changes are
+replaced by the saved source prefix; other request fields and history stay live.
+Provider-internal processing after the payload hook (for example mandatory
+transport/billing rewrites), cache expiry, credential/account affinity and provider
+policy can still prevent a cache hit. Byte-stable inputs do not guarantee one.
+
+Old `session_init.tools` arrays contain **names only**, not historical schemas or
+post-hook system blocks. Such sessions cannot truthfully be migrated exactly from
+names. Run one ordinary request on a source-host copy before opting in, and use
+that fresh outbound request as the comparison/cache-warming baseline. The snapshot
+is of that actual baseline, not a reconstruction of an older historical request.
+An absent effective snapshot fails with this prerequisite instead of silently
+rendering a destination replacement. Default continuation without the option is
+unchanged.
+
+##### Bootstrapping an older source runtime
+
+The passive example
+[`prompt-backfill.ts`](../packages/coding-agent/examples/extensions/prompt-backfill.ts)
+can run in an older source binary which exposes `before_provider_request`,
+`getAllTools()` and `getActiveTools()`. It registers no tools and changes no
+schemas or prompts. It selects one **main** Anthropic request by an explicit
+`provider/model`, a unique user marker, and the actual nonempty wire tool roster.
+Unsupported/native schemas or unmatched identities are refused, not inferred.
+Load it last among payload hooks; later hook mutations and provider-internal
+rewrites are not observable to an earlier passive hook.
+
+1. Prepare a **new transcript copy with a distinct session identity**. Keep the
+   source header's original timestamp and source cwd; do not mutate or externally
+   append to the running original. Keep the exact source binary and tool/provider
+   versions. A fresh process can still render different transient memory or
+   reminders, so its cache hit must be proved rather than assumed.
+2. Set the following variables, then run a single guard turn with the **original**
+   cache key (not the copy's new session id):
+
+   ```sh
+   export OMP_PROMPT_BACKFILL_OUTPUT=/private/path/source-prompt.json
+   export OMP_PROMPT_BACKFILL_MARKER=unique-backfill-marker
+   export OMP_PROMPT_BACKFILL_MODEL=anthropic/exact-source-model-id
+   "$SOURCE_OMP" --resume "$NEW_COPY" --prompt-cache-key "$ORIGINAL_CACHE_KEY" \
+     --extension "$CHECKOUT/packages/coding-agent/examples/extensions/prompt-backfill.ts" \
+     --mode json --print "$OMP_PROMPT_BACKFILL_MARKER Acknowledge briefly without tools."
+   ```
+
+   The output path must not exist; exclusive creation rejects symlinks and writes
+   mode `0600`. Only canonical prompt data is emitted: typed blocks, actual ordered
+   provider schemas/system, configured execution schemas and environment metadata.
+   No headers, credentials, sampling fields or conversation history are copied.
+   `initialReminder` retains the **literal actual first-user reminder**; its parsed
+   date/cwd are recorded separately. An absent reminder is recorded explicitly.
+3. Check the real guard response's `cacheRead` against the full expected prefix.
+   **Stop on a miss or unexpected source rendering**. Neither names-only history
+   nor a new header timestamp proves equivalence to the live original.
+4. In the feature-enabled core, append the verified candidate to that **new copy**
+   through the same canonical writer used by ordinary main requests:
+
+   ```ts
+   import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+   import type { PromptSnapshot } from "@oh-my-pi/pi-coding-agent/session/preserve-prompt";
+
+   const copy = await SessionManager.open(newCopyPath);
+   try {
+     const snapshot: PromptSnapshot = await Bun.file(candidatePath).json();
+     copy.appendPromptSnapshot(snapshot, exactSourceModel);
+   } finally {
+     await copy.close();
+   }
+   ```
+
+   `appendPromptSnapshot` preserves existing child task/agent/role/output-schema
+   metadata and extends `session_init`; it does not create a parallel backfill
+   entry or alter history.
+5. Fork/move the copy with `--preserve-prompt`, use the same provider/account/model,
+   and verify the first destination request's actual system/tool bytes and cache
+   read while the source cache is still warm. Environment truth belongs at the
+   copied history's tail. Do not reload or restart the original to install this
+   example, and do not claim a snapshot of a different process is automatically
+   identical to the live original.
+
 ### `mode_change`
 
 ```json

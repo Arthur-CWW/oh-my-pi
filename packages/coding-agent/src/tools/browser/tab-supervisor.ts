@@ -2426,7 +2426,10 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 	const safeDir = getPuppeteerDir();
 	const uploadDir = newUploadStagingDir();
 	const browserWSEndpoint = browser.wsEndpoint;
-	const remoteOwned = browser.kind.kind === "connected" && browser.kind.remote && !opts.target;
+	// A remote (SSH-tunnelled Mac) browser without an explicit target gets an OMP-owned background
+	// tab: the user's visible Mac tab is never adopted by default, relay included.
+	const remoteOwned =
+		(browser.kind.kind === "connected" || browser.kind.kind === "relay") && browser.kind.remote && !opts.target;
 	if (browser.kind.kind === "headless" || remoteOwned) {
 		return {
 			mode: "headless",

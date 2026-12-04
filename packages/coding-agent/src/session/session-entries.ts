@@ -13,6 +13,7 @@ import type { CompactionMethod } from "./compaction-methods";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
+import type { PromptSnapshot } from "./preserve-prompt";
 
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -356,6 +357,8 @@ export interface SessionInitEntry extends SessionEntryBase {
 	tools: string[];
 	/** Names in `tools` presented as tool commands instead of top-level tools (absent from older files). */
 	mountedTools?: string[];
+	/** Latest effective provider prefix, captured after request transforms. */
+	promptSnapshot?: PromptSnapshot;
 	/** Agent definition name (for example `scout` or `reviewer`). */
 	agent?: string;
 	/** Semantic model role declared by the agent, retained even after concrete model resolution. */

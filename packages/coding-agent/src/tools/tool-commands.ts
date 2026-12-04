@@ -135,6 +135,8 @@ export interface ToolCommandState {
 	readonly resolve?: (name: string) => Tool | undefined;
 	/** Optional execution-only decorator, such as the ACP permission gate. */
 	decorateExecution?(tool: Tool): Tool;
+	/** Opt-in source-schema guard, checked before lookup errors or argument parsing. */
+	assertAvailable?(name: string, tool: Tool | undefined): void;
 }
 
 /** Tool that hosts tool commands: mounted tools run as commands inside its shell. */
@@ -384,6 +386,7 @@ function shouldInlineToolCommand(
 
 function resolveRequiredToolCommand(state: ToolCommandState, name: string): Tool {
 	const inst = resolveToolCommand(state, name);
+	state.assertAvailable?.(name, inst);
 	if (!inst) {
 		throw new ToolError(
 			`No such tool command: ${name}. Mounted commands: ${[...state.mountedNames].join(", ")}. Active top-level tools are also dispatchable.`,

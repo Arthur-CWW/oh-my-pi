@@ -233,6 +233,9 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 	"--prompt-cache-key": (result, value) => {
 		result.providerPromptCacheKey = value;
 	},
+	"--prompt-snapshot": (result, value) => {
+		result.promptSnapshotFile = value;
+	},
 	"--session-dir": (result, value) => {
 		result.sessionDir = value;
 	},
@@ -357,6 +360,7 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
 	"--from-claude",
 	"--from-codex",
 	"--no-session",
+	"--preserve-prompt",
 	"--no-tools",
 	"--no-judge",
 	"--no-spotlight",
@@ -442,6 +446,7 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--continue": true,
 	"-c": true,
 	"--fork": true,
+	"--prompt-snapshot": true,
 	"--from-claude": true,
 	"--from-codex": true,
 	"--goal": true,
