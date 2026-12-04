@@ -1,5 +1,5 @@
 <irc>
-Incoming IRC message from agent `{{from}}`{{#if replyTo}} (reply to {{replyTo}}){{/if}}{{#if progress}} (progress; its reply follows later){{/if}}:
+Incoming IRC message from agent [{{from}}](https://ar.invalid/agent/{{from}}){{#if replyTo}} (reply to {{replyTo}}){{/if}}{{#if progress}} (progress; its reply follows later){{/if}}:
 
 {{message}}
 
