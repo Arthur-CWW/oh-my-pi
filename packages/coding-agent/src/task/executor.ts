@@ -137,6 +137,8 @@ import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
+import { resolveReviveModel } from "./revive-model";
+import { getExplicitReviveModel } from "./revive-model-provenance";
 import { bindTaskFactoryAuthority, createTaskFactoryAuthority, type TaskFactoryAuthority } from "./source-authority";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
@@ -500,6 +502,8 @@ export interface ExecutorOptions {
 	modelRole?: string;
 	/** False only when the frontend selected the parent's model through inheritance. */
 	modelSelectionExplicit?: boolean;
+	/** Model provenance, before role expansion; only spawn selections stay pinned. */
+	modelSelection?: { kind: "role" } | { kind: "spawn"; pattern: string | string[] };
 	/** Effective role provenance or extension routing note, surfaced as `resolvedModelRoute`. */
 	modelRoute?: string;
 	/**
@@ -4590,6 +4594,9 @@ interface WarmReviveCapture {
 	spec: SubagentSessionSpec;
 	/** A per-call worker never switches models; its warm revive keeps only the exact saved model. */
 	perCallModel: boolean;
+	modelSelection: { kind: "role" } | { kind: "spawn"; pattern: string | string[] };
+	agentModel: string | string[] | undefined;
+	parentActiveModelPattern: string | undefined;
 	/** Re-captured whenever the live session is disposed, so a revive restores its latest settings writes. */
 	settings: SubagentSettingsRecipe;
 	parentArtifactManager: ArtifactManagerApi | undefined;
@@ -4677,11 +4684,8 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		// dispatch and persisted revival do, never the spawn-time copy.
 		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(capture.settings.parent));
 		capture.spec.prompt.reviving = true;
-		// A session-local switch since spawn (a prewalk handoff) owns the model and effort: the
-		// transcript restores the effort, and the spawn selection only backs the model up when it is
-		// unavailable. The spawn's prewalk stays configured; the coordinator sees it was spent.
-		// A per-call worker never switches models, so its warm revive never prepends a session-local switch.
-		const sessionLocalModel = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange()?.model;
+		// Thinking changes do not own the model; only a session-local model switch does.
+		const sessionLocalModel = capture.perCallModel ? undefined : getExplicitReviveModel(reopened);
 		try {
 			try {
 				const options = await buildSubagentSessionOptions(
@@ -4691,30 +4695,45 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 					expectedAgentRef,
 					mcpFollower,
 				);
+				const selection = await resolveReviveModel({
+					settings: capture.settings.parent,
+					agentName: capture.agentName,
+					agentModel: capture.agentModel,
+					spawnPattern: capture.perCallModel && options.model
+						? formatModelStringWithRouting(options.model)
+						: capture.modelSelection.kind === "spawn" ? capture.modelSelection.pattern : undefined,
+					sessionLocalModel,
+					modelRegistry: options.modelRegistry!,
+					sessionId: id,
+					parentActiveModelPattern: capture.parentActiveModelPattern,
+				});
 				({ session: revived } = await createAgentSession({
 					...options,
-					...(sessionLocalModel
-						? {
-								model: undefined,
-								modelPattern: [
-									sessionLocalModel,
-									...(options.model
-										? [formatModelStringWithRouting(options.model)]
-										: options.modelPattern === undefined
-											? []
-											: [options.modelPattern].flat()),
-								],
-								modelPatternFallbackRole: undefined,
-								modelPatternDefaultFallbackChain: undefined,
-								thinkingLevel: undefined,
-							}
-						: undefined),
+					model: selection.model,
+					modelPattern: undefined,
+					modelPatternParentFallback: undefined,
+					modelPatternFallbackRole: undefined,
+					modelPatternDefaultFallbackChain: undefined,
+					// A later thinking change is session-local; otherwise the current role's
+					// explicit effort replaces the spawn-time initial effort.
+					thinkingLevel: !sessionLocalModel && capture.modelSelection.kind === "role" &&
+						reopened.getBranch().filter(entry => entry.type === "thinking_level_change").length <= 1 &&
+						selection.explicitThinkingLevel
+						? selection.thinkingLevel : undefined,
 					oauthAccountPools: Object.hasOwn(agentAccountPools, capture.agentName)
 						? agentAccountPools[capture.agentName]
 						: undefined,
 				}));
+				if (!sessionLocalModel) {
+					const lastModel = reopened.getBranch().findLast(entry => entry.type === "model_change");
+					const currentModel = formatModelStringWithRouting(selection.model);
+					if (lastModel?.type !== "model_change" || lastModel.model !== currentModel) {
+						reopened.appendModelChange(currentModel, lastModel?.type === "model_change" ? lastModel.role : undefined, false, "role");
+					}
+				}
 			} catch (error) {
 				mcpFollower?.dispose();
+				await reopened.close();
 				throw error;
 			}
 			mcpFollower?.bind(revived);
@@ -5560,6 +5579,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					sessionFile,
 					spec: sessionSpec,
 					perCallModel: perCallModelGrants !== undefined,
+					modelSelection: options.modelSelection ?? (modelOverride !== undefined
+						? { kind: "spawn", pattern: modelOverride }
+						: { kind: "role" }),
+					agentModel: agent.model,
+					parentActiveModelPattern: options.parentActiveModelPattern,
 					settings: captureSubagentSettings(settings, subagentSettings),
 					parentArtifactManager: options.parentArtifactManager,
 					keepTodo: prewalk !== undefined,
@@ -5613,6 +5637,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				mountedTools: session.getMountedToolCommandNames(),
 				agent: agent.name,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
+				modelSelection: options.modelSelection ?? (modelOverride !== undefined
+					? { kind: "spawn", pattern: modelOverride }
+					: { kind: "role" }),
 				resolvedModel: progress.resolvedModel,
 				modelSource: options.modelRoute,
 				...(perCallModelGrants

@@ -215,6 +215,8 @@ export interface EffectiveSubagentPolicy {
 	modelRole?: string;
 	/** Whether a source explicitly selected the model rather than inheriting the parent. */
 	modelSelectionExplicit: boolean;
+	/** Only a caller or spawn hook pins a selection across revival. */
+	modelSelection: { kind: "role" } | { kind: "spawn"; pattern: string | string[] };
 	/** Effective role provenance or an extension routing note. */
 	modelRoute?: string;
 	/** Exact-name `task.agentServiceTierOverrides` entry for this agent, applied after model resolution. */
@@ -642,6 +644,9 @@ export async function resolveEffectiveSubagentPolicy(
 		modelOverride,
 		modelRole,
 		modelSelectionExplicit,
+		modelSelection: request.model !== undefined
+			? { kind: "spawn", pattern: modelOverride }
+			: { kind: "role" },
 		modelRoute: modelRole
 			? `@${modelRole} (${request.session.settings.getModelRoleSourceDescription(modelRole)}): ${modelOverride.join(", ")}`
 			: modelSelectionExplicit
@@ -704,6 +709,7 @@ async function applySpawnHook(
 		...policy,
 		modelOverride: replacement,
 		modelSelectionExplicit: true,
+		modelSelection: { kind: "spawn", pattern: replacement },
 		modelRoute: spawnResult.note?.trim() || `extension: ${replacement.join(", ")}`,
 	};
 }
@@ -807,6 +813,7 @@ function buildExecutorOptions(
 		modelOverride: policy.modelOverride,
 		modelRole: policy.modelRole,
 		modelSelectionExplicit: policy.modelSelectionExplicit,
+		modelSelection: policy.modelSelection,
 		modelRoute: policy.modelRoute,
 		serviceTierOverride: policy.serviceTierOverride,
 		compactionThresholdOverride: policy.compactionThresholdOverride,
