@@ -369,6 +369,8 @@ export interface SessionInitEntry extends SessionEntryBase {
 	resolvedModel?: string;
 	/** Spawn-time role/override provenance. Historical origin, not the current serving model. */
 	modelSource?: string;
+	/** A launch selector is durable only when the caller explicitly pinned it. */
+	modelSelection?: { kind: "role" } | { kind: "spawn"; pattern: string | string[] };
 	/** The model came from a per-call `model`; cold revival re-checks it against the current operator grants. */
 	perCallModel?: boolean;
 	/** Exact canonical provider/id[@upstream] identity, without a thinking suffix; required for per-call revival. */

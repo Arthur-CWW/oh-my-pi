@@ -7,7 +7,7 @@ import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import { validateAgentAccountPools } from "../config/account-pools";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { assertModelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
-import type { ModelRegistry } from "../config/model-registry";
+import { isAuthenticated, kNoAuth, type ModelRegistry } from "../config/model-registry";
 import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
@@ -59,6 +59,8 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
+import { resolveReviveModel } from "./revive-model";
+import { getExplicitReviveModel } from "./revive-model-provenance";
 import { cfgTaskAgentAccountPools, cfgTaskMaxEffort } from "./settings";
 import type { AgentDefinition } from "./types";
 import { bindTaskFactoryAuthority, createTaskFactoryAuthority } from "./source-authority";
@@ -350,6 +352,12 @@ async function revivePersistedSubagentUntraced(spec: PersistedReviveSpec, expect
 					`Cannot revive subagent "${ref.id}": its per-call model ${init.perCallModelIdentity} is no longer available. A per-call worker revives only on its exact saved model.`,
 				);
 			}
+			const key = await spec.modelRegistry.getApiKey(perCallModel, reopened.getSessionId());
+			if (key !== kNoAuth && !isAuthenticated(key)) {
+				throw new PerCallModelError(
+					`Cannot revive subagent "${ref.id}": its per-call model ${init.perCallModelIdentity} has no working provider credentials; refusing to substitute another model.`,
+				);
+			}
 			// File definitions follow the live parent's discovery scope; a missing parent
 			// can use current root file discovery, never unrelated root-local pseudonyms.
 			const discoverySession = parentSession ?? spec.root;
@@ -455,18 +463,38 @@ async function revivePersistedSubagentUntraced(spec: PersistedReviveSpec, expect
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(spec.settings));
 	const oauthAccountPools =
 		init.agent && Object.hasOwn(agentAccountPools, init.agent) ? agentAccountPools[init.agent] : undefined;
-	// A role is launch provenance, not permission to retarget a recorded child
-	// when the owner's role configuration changes between turns.
-	const spawnModelPattern = init.resolvedModel;
-	// A session-local switch since spawn (a prewalk handoff) is the model the agent
-	// was working on; the spawn selection only backs it up when it is unavailable.
-	const sessionLocalModel = reopened.getSessionLocalModelChange()?.model;
-	// A per-call worker revives only onto its exact saved model: no role alias, no auth fallback.
-	const persistedModelPattern = init.perCallModel
-		? undefined
-		: sessionLocalModel
-			? [sessionLocalModel, ...(spawnModelPattern === undefined ? [] : [spawnModelPattern].flat())]
-			: spawnModelPattern;
+	// Old JSONL recorded a resolved model for display, not proof of an explicit
+	// pin. Resolve its role against live owner policy just like new role spawns.
+	let revivedModel: Awaited<ReturnType<typeof resolveReviveModel>> | undefined;
+	if (!init.perCallModel) {
+		try {
+			const discoverySession = parentSession ?? spec.root;
+			const configuredAgent = init.agent
+				? getAgent(
+						[
+							...(await discoverAgents(
+								discoverySession.sessionManager.getCwd(), undefined, discoverySession.effectiveExtensionRoots,
+							)).agents,
+							...(parentSession?.getSessionAgents() ?? []),
+						],
+						init.agent,
+					)
+				: undefined;
+			revivedModel = await resolveReviveModel({
+				settings: spec.settings,
+				agentName: init.agent ?? ref.displayName,
+				agentModel: configuredAgent?.model ?? (init.modelRole ? `@${init.modelRole}` : undefined),
+				spawnPattern: init.modelSelection?.kind === "spawn" ? init.modelSelection.pattern : undefined,
+				sessionLocalModel: getExplicitReviveModel(reopened),
+				modelRegistry: spec.modelRegistry,
+				sessionId: reopened.getSessionId(),
+				parentActiveModelPattern: parentSession?.model ? formatModelStringWithRouting(parentSession.model) : undefined,
+			});
+		} catch (error) {
+			await reopened.close();
+			throw error;
+		}
+	}
 	const artifactManager = spec.artifactManager;
 	if (artifactManager) reopened.adoptArtifactManager(artifactManager);
 	// A restricted persisted contract must not consult process-global MCP
@@ -491,8 +519,12 @@ async function revivePersistedSubagentUntraced(spec: PersistedReviveSpec, expect
 			subagentEventBus: spec.subagentEventBus,
 			modelRegistry: spec.modelRegistry,
 			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
-			...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
-			modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,
+			...(revivedModel ? {
+				model: revivedModel.model,
+				thinkingLevel: !getExplicitReviveModel(reopened) &&
+					reopened.getBranch().filter(entry => entry.type === "thinking_level_change").length <= 1 &&
+					revivedModel.explicitThinkingLevel ? revivedModel.thinkingLevel : undefined,
+			} : {}),
 			settings: subagentSettings,
 			sessionManager: reopened,
 			preservePrompt,
@@ -564,6 +596,14 @@ async function revivePersistedSubagentUntraced(spec: PersistedReviveSpec, expect
 		}, sessionFile);
 		await bindTaskFactoryAuthority(sessionOptions, authority, reopened);
 		({ session } = await createAgentSession(sessionOptions));
+		if (revivedModel?.model && !getExplicitReviveModel(reopened)) {
+			const model = formatModelStringWithRouting(revivedModel.model);
+			const previous = reopened.getBranch().findLast(entry => entry.type === "model_change");
+			if (previous?.type !== "model_change" || previous.model !== model) {
+				// This is a refreshed role selection, not a session-local pin.
+				reopened.appendModelChange(model, revivedModel.role ?? "default", false, "role");
+			}
+		}
 	} catch (error) {
 		mcpFollower?.dispose();
 		throw error;

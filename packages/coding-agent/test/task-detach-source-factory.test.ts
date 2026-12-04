@@ -61,6 +61,7 @@ describe.skipIf(!hasTmpfs || process.platform !== "linux")("task source factory 
 		setAgentDir(path.join(root, "agent"));
 		process.env.OMP_SESSION_DISTRESS_ROOT = path.join(root, "distress");
 		auth = await AuthStorage.create(path.join(root, "agent", "auth.db"));
+		auth.keys.setRuntime("anthropic", "test-key");
 		settings = Settings.isolated({
 			"memory.backend": "off",
 			"autolearn.enabled": false,
@@ -68,10 +69,10 @@ describe.skipIf(!hasTmpfs || process.platform !== "linux")("task source factory 
 			includeWorkspaceTree: false,
 		});
 		registry = new ModelRegistry(auth, path.join(root, "agent", "models.yml"), { settings });
-		const bundled = registry.getAvailable("all").find(candidate =>
-			candidate.provider === "local" && candidate.id === "falcon-h1-90m",
+		const bundled = registry.getAvailable().find(candidate =>
+			candidate.provider === "anthropic" && candidate.id === "claude-sonnet-4-5",
 		);
-		if (!bundled) throw new Error("Expected bundled keyless local tiny model");
+		if (!bundled) throw new Error("Expected bundled authenticated chat model");
 		model = bundled;
 	});
 

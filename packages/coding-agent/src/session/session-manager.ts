@@ -5616,6 +5616,7 @@ export interface PersistedSessionInit {
 	modelRole?: string;
 	resolvedModel?: string;
 	modelSource?: string;
+	modelSelection?: SessionInitEntry["modelSelection"];
 	perCallModel?: boolean;
 	perCallModelIdentity?: string;
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
@@ -5651,6 +5652,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			modelRole: entry.modelRole,
 			resolvedModel: entry.resolvedModel,
 			modelSource: entry.modelSource,
+			modelSelection: entry.modelSelection,
 			...(entry.perCallModel ? { perCallModel: true } : undefined),
 			perCallModelIdentity: entry.perCallModelIdentity,
 			perCallThinkingLevel: entry.perCallThinkingLevel,

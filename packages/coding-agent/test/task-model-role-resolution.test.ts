@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveAgentModelSelection, resolveModelOverrideWithAuthFallback } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -63,28 +64,44 @@ describe("task role resolution", () => {
 		});
 	});
 
-	test.each([undefined, "@slow (global: saved/config.yml): anthropic/claude-sonnet-4-5"])(
-		"real cold revival keeps its recorded model and launch attribution without re-expanding the owner's changed role (%s)",
-		async modelSource => {
+	test.each([
+		{ label: "legacy role", modelSource: undefined },
+		{ label: "legacy attribution", modelSource: "@slow (global: saved/config.yml): anthropic/claude-sonnet-4-5" },
+		{ label: "legacy override", override: "anthropic/claude-sonnet-4-5" },
+		{ label: "legacy local model", local: true },
+		{ label: "legacy thinking only", thinking: true },
+		{ label: "new spawn pin", pin: true },
+		{ label: "removed credentials", noAuth: true },
+	] as Array<{ label: string; modelSource?: string; override?: string; local?: boolean; thinking?: boolean; pin?: boolean; noAuth?: boolean }>)(
+		"cold revival resolves $label from JSONL",
+		async ({ modelSource, override, local, thinking, pin, noAuth }) => {
 			await sandbox(async root => {
 				const recorded = "anthropic/claude-sonnet-4-5";
 				const settings = Settings.isolated({
-					modelRoles: { slow: "anthropic/claude-haiku-4-5" },
+					modelRoles: { slow: "anthropic/claude-haiku-4-5:medium" },
+					...(override ? { "task.agentModelOverrides": { reviewer: override } } : {}),
 					"compaction.enabled": false,
 				});
 				const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
 				// No request is dispatched: these credentials only admit SDK construction.
-				authStorage.keys.setRuntime("anthropic", "request-preparation-only-never-sent");
+				if (!noAuth) authStorage.keys.setRuntime("anthropic", "request-preparation-only-never-sent");
 				const modelRegistry = new ModelRegistry(authStorage, path.join(root, "models.yml"), { settings });
 				const model = modelRegistry.find("anthropic", "claude-haiku-4-5");
 				if (!model) throw new Error("Missing bundled anthropic/claude-haiku-4-5");
 				const manager = SessionManager.create(root, path.join(root, "sessions"));
+				// These initial journal records and the absent modelSelection field are
+				// the pre-upgrade format, not a synthetic post-upgrade provenance marker.
+				manager.appendModelChange(recorded, "default");
+				manager.appendThinkingLevelChange("low");
 				manager.appendSessionInit({
 					systemPrompt: ["Keep the recorded child contract"], task: "Saved task",
 					tools: ["read"], restrictToolNames: true, readOnly: true, spawns: "",
-					modelRole: "slow", resolvedModel: recorded, ...(modelSource ? { modelSource } : {}),
+					agent: "reviewer", modelRole: "slow", resolvedModel: recorded, ...(modelSource ? { modelSource } : {}),
+					...(pin ? { modelSelection: { kind: "spawn" as const, pattern: recorded } } : {}),
 				});
 				manager.appendMessage({ role: "user", content: "Saved request", timestamp: Date.now() });
+				if (local) manager.appendModelChange(recorded, "temporary");
+				if (thinking) manager.appendThinkingLevelChange("high");
 				const sessionFile = manager.getSessionFile()!;
 				await manager.ensureOnDisk();
 				await manager.close();
@@ -110,8 +127,16 @@ describe("task role resolution", () => {
 					});
 					const revive = await factory(ref);
 					if (!revive) throw new Error("Recorded child unexpectedly became transcript-only");
+					if (noAuth) {
+						await expect(revive(ref)).rejects.toThrow("credentials");
+						return;
+					}
 					child = localSession(await revive(ref));
-					expect(`${child.model?.provider}/${child.model?.id}`).toBe(recorded);
+					expect(`${child.model?.provider}/${child.model?.id}`).toBe(
+						override || local || pin ? recorded : "anthropic/claude-haiku-4-5",
+					);
+					if (thinking) expect(child.configuredThinkingLevel()).toBe(Effort.High);
+					if (!thinking && !override && !local && !pin) expect(child.configuredThinkingLevel()).toBe(Effort.Medium);
 					const init = extractSessionInit(child.sessionManager.getEntries());
 					expect(init?.modelSource).toBe(modelSource);
 					expect(init?.modelRole).toBe("slow");
@@ -172,7 +197,7 @@ describe("task role resolution", () => {
 					parentActiveModelPattern: opus,
 					modelRegistry, authStorage, settings,
 					artifactsDir: root, enableLsp: false, enableMCP: false,
-					structured: false, preloadedExtensionPaths: [], noContextFiles: true,
+					preloadedExtensionPaths: [], noContextFiles: true,
 					skills: [], rules: [], maxRuntimeMs: 5000,
 				});
 				expect(result.exitCode).toBe(1);
@@ -222,7 +247,7 @@ describe("task role resolution", () => {
 					modelOverride: selection.patterns, modelRole: selection.role, modelSelectionExplicit: selection.explicit,
 					parentActiveModelPattern: sol, modelRegistry, authStorage, settings,
 					artifactsDir: root, enableLsp: false, enableMCP: false,
-					structured: false, preloadedExtensionPaths: [], noContextFiles: true,
+					preloadedExtensionPaths: [], noContextFiles: true,
 					skills: [], rules: [], maxRuntimeMs: 5000,
 				});
 				expect(result.exitCode).toBe(1);

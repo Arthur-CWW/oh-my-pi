@@ -228,7 +228,9 @@ interface ReviveOwnerOptions {
 
 function createFactory(cwd: string, eventBus?: EventBus, owner: ReviveOwnerOptions = {}) {
 	const authStorage = owner.authStorage ?? owner.modelRegistry?.authStorage ?? defaultAuthStorage;
-	const settings = owner.settings ?? Settings.isolated();
+	const settings = owner.settings ?? Settings.isolated({
+		modelRoles: { default: "anthropic/claude-sonnet-4-5", "review-fast": "anthropic/claude-haiku-4-5" },
+	});
 	const modelRegistry =
 		owner.modelRegistry ?? new ModelRegistry(authStorage, path.join(cwd, "models.yml"), { settings });
 	const parentSession = {
@@ -605,6 +607,7 @@ describe("persisted subagent revival", () => {
 			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
 		});
 		const settings = Settings.isolated({
+			modelRoles: { default: "anthropic/claude-sonnet-4-5" },
 			"task.agentAccountPools": {
 				scout: { anthropic: ["email:a@example.com|org:org-a"] },
 				other: { anthropic: [] },
@@ -639,6 +642,7 @@ describe("persisted subagent revival", () => {
 		({
 			authStorage: defaultAuthStorage,
 			awaitBackgroundRefresh: async () => {},
+			getApiKey: async () => "test-key",
 			getAvailable: () => models,
 			getAll: () => models,
 		}) as unknown as ModelRegistry;
@@ -698,7 +702,7 @@ describe("persisted subagent revival", () => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
 		const highOnly = perCallModelFixture("mock-high-only", [Effort.High]);
 		const disposed: boolean[] = [];
-		const settings = Settings.isolated({ "task.maxEffort": "low", modelRoles: { review: "mock/mock-high-only" } });
+		const settings = Settings.isolated({ "task.maxEffort": "low", modelRoles: { default: "mock/mock-high-only", review: "mock/mock-high-only" } });
 		let options: CreateAgentSessionOptions | undefined;
 		let sessionModel: typeof highOnly | undefined = highOnly;
 		const create = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async created => {
@@ -886,6 +890,7 @@ describe("persisted subagent revival", () => {
 			modelRegistry: {
 				authStorage: defaultAuthStorage,
 				awaitBackgroundRefresh,
+				getApiKey: async () => "test-key",
 				getDiscoverableProviders: () => [],
 				getAvailable: () => (warm ? [model] : []),
 				getAll: () => (warm ? [model] : []),
@@ -1350,7 +1355,7 @@ describe("persisted subagent revival", () => {
 		const cwd = makeTempDir("@pi-nested-advisor-revive-");
 		// What spawn persists for `@advisor:high` under a parent subagent whose advisor role is Sonnet.
 		const sessionFile = await createPersistedSession(cwd, undefined, undefined, "anthropic/claude-sonnet-4-5:high");
-		const rootSettings = Settings.isolated({ modelRoles: { advisor: "anthropic/claude-haiku-4-5" } });
+		const rootSettings = Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-4-5", advisor: "anthropic/claude-haiku-4-5" } });
 		let captured: Settings | undefined;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			captured = options?.settings;
@@ -1365,7 +1370,7 @@ describe("persisted subagent revival", () => {
 		expect(captured?.getModelRole("advisor")).toBe("anthropic/claude-sonnet-4-5:high");
 	});
 
-	it("retains the recorded concrete model instead of retargeting a revived custom role", async () => {
+	it("resolves a revived custom role from current owner settings", async () => {
 		const cwd = makeTempDir("@pi-custom-role-revive-");
 		const sessionFile = await createPersistedSession(cwd, false, "review-fast");
 		let capturedOptions: CreateAgentSessionOptions | undefined;
@@ -1379,8 +1384,7 @@ describe("persisted subagent revival", () => {
 		if (!reviver) throw new Error("Expected a persisted reviver");
 		await reviver(ref);
 
-		expect(capturedOptions?.modelPattern).toBe("anthropic/claude-sonnet-4-5");
-		expect(capturedOptions?.modelPatternParentFallback).toBe("anthropic/claude-sonnet-4-5");
+		expect(capturedOptions?.model?.id).toBe("claude-haiku-4-5");
 	});
 
 	it("restores compaction threshold behavior after parent settings change", async () => {
@@ -1389,6 +1393,7 @@ describe("persisted subagent revival", () => {
 			compactionThreshold: { thresholdPercent: 72, thresholdTokens: -1 },
 		});
 		const parentSettings = Settings.isolated({
+			modelRoles: { default: "anthropic/claude-sonnet-4-5" },
 			"compaction.thresholdPercent": 45,
 			"compaction.thresholdTokens": 120_000,
 		});
@@ -1413,7 +1418,7 @@ describe("persisted subagent revival", () => {
 		expect(shouldCompact(144_001, 200_000, revivedCompaction)).toBe(true);
 	});
 
-	it("pins the persisted concrete model when the default role is revived", async () => {
+	it("resolves the current default role when revived", async () => {
 		const cwd = makeTempDir("@pi-default-role-revive-");
 		const sessionFile = await createPersistedSession(cwd, false, "default");
 		let capturedOptions: CreateAgentSessionOptions | undefined;
@@ -1427,8 +1432,7 @@ describe("persisted subagent revival", () => {
 		if (!reviver) throw new Error("Expected a persisted reviver");
 		await reviver(ref);
 
-		expect(capturedOptions?.modelPattern).toBe("anthropic/claude-sonnet-4-5");
-		expect(capturedOptions?.modelPatternParentFallback).toBe("anthropic/claude-sonnet-4-5");
+		expect(capturedOptions?.model?.id).toBe("claude-sonnet-4-5");
 	});
 
 
@@ -1941,7 +1945,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 	}
 
 	const spawnResponses = (): MockResponse[] => [
-		{ content: [{ type: "toolCall", name: "yield", arguments: {} }] },
+		{ content: ["done"] },
 		{ content: ["done"] },
 	];
 
@@ -1962,7 +1966,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				hooks,
 				toolNames,
 			);
-			// The SDK registers a spawned child, which keeps it live after it yields.
+			// The SDK registers a spawned child, which keeps it live after its turn.
 			AgentRegistry.global().register({
 				id: "prompt-blocks",
 				displayName: "prompt-blocks",
@@ -1975,15 +1979,16 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		});
 		const result = await executorModule.runSubprocess({
 			cwd,
-			agent: { name: "task", description: "test", systemPrompt: "charter", source: "bundled" },
+			agent: { name: "task", description: "test", systemPrompt: "charter", source: "bundled", model: ["anthropic/claude-sonnet-4-5"] },
 			task: "do work",
 			index: 0,
 			id: "prompt-blocks",
 			settings: Settings.isolated(),
-			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
+			modelRegistry: new ModelRegistry(defaultAuthStorage, path.join(cwd, "models.yml")),
 			enableLsp: false,
 			artifactsDir: cwd,
 		});
+		if (result.exitCode !== 0) throw new Error(result.stderr);
 		expect(result.exitCode).toBe(0);
 		if (!spawned) throw new Error("Expected the spawn to create a session");
 		return spawned;
@@ -2281,12 +2286,12 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		});
 		const result = await executorModule.runSubprocess({
 			cwd,
-			agent: { name: "task", description: "test", systemPrompt: "charter", source: "bundled" },
+			agent: { name: "task", description: "test", systemPrompt: "charter", source: "bundled", model: ["anthropic/claude-sonnet-4-5"] },
 			task: "do work",
 			index: 0,
 			id: "prompt-blocks",
 			settings: Settings.isolated(),
-			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
+			modelRegistry: new ModelRegistry(defaultAuthStorage, path.join(cwd, "models.yml")),
 			enableLsp: false,
 			sessionFile: parentFile,
 			artifactsDir: childrenDir,
