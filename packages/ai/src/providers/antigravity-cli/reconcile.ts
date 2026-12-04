@@ -60,7 +60,8 @@ export type TurnPlan =
  * for a 160 KB replay on every prune or compaction.
  */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
-	const anchor = ledger ? liveAnchor(messages, ledger) : -1;
+	const digests = new DigestIndex(messages);
+	const anchor = ledger ? liveAnchor(messages, ledger, digests) : -1;
 	if (ledger && anchor !== -1) {
 		const tail = messages.slice(anchor + 1);
 		const first = tail[0];
@@ -75,11 +76,27 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 			return { kind: "resume", toolResult, input };
 		}
 	}
-	for (let index = messages.length - 1; index >= 0; index--) {
+	const checkpointIndices = new Set<number>();
+	let maxCheckpointIndex = -1;
+	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index];
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
-		if (payload?.type !== "antigravityCli" || !payload.checkpoint || !receiptHolds(messages, index, payload)) continue;
+		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
+		checkpointIndices.add(index);
+		maxCheckpointIndex = index;
+	}
+	if (checkpointIndices.size > 0) {
+		digests.preparePrefixes(checkpointIndices, maxCheckpointIndex);
+	}
+	for (let index = maxCheckpointIndex; index >= 0; index--) {
+		if (!checkpointIndices.has(index)) continue;
+		const message = messages[index];
+		if (message?.role !== "assistant") continue;
+		const payload = message.providerPayload;
+		if (payload?.type !== "antigravityCli" || !payload.checkpoint || !receiptHolds(messages, index, payload, digests)) {
+			continue;
+		}
 		return {
 			kind: "restore",
 			conversationId: payload.conversationId,
@@ -91,9 +108,56 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	return { kind: "fresh", replay: [...messages] };
 }
 
+/** Lazily caches rolling prefix digests and per-message digests so planTurn stays O(N) even across many invalidated checkpoints. */
+class DigestIndex {
+	readonly #messages: readonly Message[];
+	readonly #prefixDigests = new Map<number, string>();
+	readonly #messageDigests: (string | undefined)[];
+	#prefixPrepared = false;
+
+	constructor(messages: readonly Message[]) {
+		this.#messages = messages;
+		this.#messageDigests = new Array(messages.length);
+	}
+
+	preparePrefixes(indices: ReadonlySet<number>, limit: number): void {
+		if (this.#prefixPrepared || limit < 0) return;
+		this.#prefixPrepared = true;
+		const hash = createHash("sha256");
+		for (let i = 0; i <= limit; i++) {
+			const serialized = stableStringifyJson(messageContent(this.#messages[i]!));
+			hash.update(serialized);
+			hash.update("\n");
+			if (this.#messageDigests[i] === undefined) {
+				this.#messageDigests[i] = serializedDigest(serialized);
+			}
+			if (indices.has(i)) {
+				this.#prefixDigests.set(i, hash.copy().digest("hex"));
+			}
+		}
+	}
+
+	prefixDigest(index: number): string {
+		const cached = this.#prefixDigests.get(index);
+		if (cached !== undefined) return cached;
+		const digest = transcriptDigest(this.#messages.slice(0, index + 1));
+		this.#prefixDigests.set(index, digest);
+		return digest;
+	}
+
+	messageDigestAt(index: number): string {
+		let digest = this.#messageDigests[index];
+		if (digest === undefined) {
+			digest = messageDigest(this.#messages[index]!);
+			this.#messageDigests[index] = digest;
+		}
+		return digest;
+	}
+}
+
 /** Index of the assistant step the live conversation ended on, when something new follows it. */
-function liveAnchor(messages: readonly Message[], ledger: Ledger): number {
-	if (messages.length > ledger.count && transcriptDigest(messages.slice(0, ledger.count)) === ledger.digest) {
+function liveAnchor(messages: readonly Message[], ledger: Ledger, digests: DigestIndex): number {
+	if (messages.length > ledger.count && digests.prefixDigest(ledger.count - 1) === ledger.digest) {
 		return ledger.count - 1;
 	}
 	// The ledger's digest is the receipt its own step recorded on the assistant message.
@@ -102,11 +166,16 @@ function liveAnchor(messages: readonly Message[], ledger: Ledger): number {
 		if (message.role !== "assistant") continue;
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || payload.digest !== ledger.digest) continue;
-		const proven = receiptHolds(messages, index, {
-			digest: ledger.digest,
-			messageDigests: ledger.messageDigests,
-			messageCount: ledger.count,
-		});
+		const proven = receiptHolds(
+			messages,
+			index,
+			{
+				digest: ledger.digest,
+				messageDigests: ledger.messageDigests,
+				messageCount: ledger.count,
+			},
+			digests,
+		);
 		return proven ? index : -1;
 	}
 	return -1;
@@ -128,8 +197,9 @@ function receiptHolds(
 	messages: readonly Message[],
 	index: number,
 	receipt: { digest: string; messageDigests?: readonly string[]; messageCount?: number },
+	digests: DigestIndex,
 ): boolean {
-	if (transcriptDigest(messages.slice(0, index + 1)) === receipt.digest) return true;
+	if (digests.prefixDigest(index) === receipt.digest) return true;
 	const recorded = receipt.messageDigests;
 	if (!recorded?.length || recorded.length > (receipt.messageCount ?? 0)) return false;
 	const matchedCalls = new Set<string>();
@@ -137,7 +207,7 @@ function receiptHolds(
 	let position = recorded.length - 1;
 	for (let current = index; current >= 0; current--, position--) {
 		const message = messages[current]!;
-		if (position >= 0 && messageDigest(message) === recorded[position]) {
+		if (position >= 0 && digests.messageDigestAt(current) === recorded[position]) {
 			if (message.role === "assistant")
 				for (const part of message.content) if (part.type === "toolCall") matchedCalls.add(part.id);
 			continue;
@@ -158,7 +228,12 @@ function receiptHolds(
 
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
 export function transcriptDigest(messages: readonly Message[]): string {
-	return transcriptFingerprint(messages).digest;
+	const hash = createHash("sha256");
+	for (const message of messages) {
+		hash.update(stableStringifyJson(messageContent(message)));
+		hash.update("\n");
+	}
+	return hash.digest("hex");
 }
 
 /** {@link transcriptDigest} plus every message's {@link messageDigest}, from one serialization pass. */

@@ -672,3 +672,50 @@ describe("replayPrompt", () => {
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "LIVE" });
 	});
 });
+
+describe("planTurn linear checkpoint scan", () => {
+	it("scans hundreds of invalidated checkpoints in a single O(N) pass and still restores an earlier matching checkpoint", () => {
+		const messages: Message[] = [];
+		const payloadBody = "x".repeat(800);
+		// Build a 1,200-message transcript with 300 checkpoints where only checkpoint #5 matches.
+		let matchingIndex = -1;
+		let matchingDigest = "";
+		for (let i = 0; i < 300; i++) {
+			messages.push(user(`turn ${i} ${payloadBody}`));
+			const step = assistant(`reply ${i} ${payloadBody}`);
+			messages.push(step);
+			if (i === 5) {
+				matchingIndex = messages.length - 1;
+				matchingDigest = transcriptDigest(messages);
+				step.providerPayload = {
+					type: "antigravityCli",
+					conversationId: "conv-early",
+					digest: matchingDigest,
+					checkpoint: { steps: 10, generations: 5, executions: 1 },
+				};
+			} else {
+				step.providerPayload = {
+					type: "antigravityCli",
+					conversationId: "conv-stale",
+					digest: `invalidated-digest-${i}`,
+					checkpoint: { steps: i * 2, generations: i, executions: 1 },
+				};
+			}
+			messages.push(user(`follow ${i}`), assistant(`ack ${i}`));
+		}
+		messages.push(user("LIVE"));
+
+		const startedAt = performance.now();
+		const plan = planTurn(messages, undefined);
+		const elapsedMs = performance.now() - startedAt;
+
+		expect(plan.kind).toBe("restore");
+		if (plan.kind === "restore") {
+			expect(plan.conversationId).toBe("conv-early");
+			expect(plan.digest).toBe(matchingDigest);
+			expect(plan.replay.length).toBe(messages.length - matchingIndex - 1);
+		}
+		// Quadratic rescanning over 1,200 messages × 295 rejected checkpoints takes several seconds; O(N) is < 50ms.
+		expect(elapsedMs).toBeLessThan(1_000);
+	});
+});
