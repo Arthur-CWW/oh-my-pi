@@ -497,6 +497,7 @@
 
 ### Added
 
+- HTML-form asks publish `ask:pending` with ordered field labels and a validated remote-answer callback, and exactly one `ask:settled` on exit. Remote answers close rich/fallback dialogs without cancelling the turn and retain `answeredBy` attribution. Unsupported password/disabled forms require local input.
 - Native `ctx.distress` controls pause/quiescence, background-job reaping, tmpfs session persistence and asynchronous write-behind, with stable subagent admission/finish identities.
 - Native distress prepared model control resolves the configured profile's authorization, model metadata, prompt discovery and archive views in normal mode, then switches from RAM without auth reloads, filesystem prompt discovery or SQLite. Cold, stale, expired and oversized preparations fail closed; model-usage MRU records share native buffered write-behind and replay idempotently after storage returns.
 - Linux distress emergency shutdown exposes an eagerly prepared libc `_exit` capability after a fixed reply grace, deliberately bypassing persistence/log flushing and external-compute cleanup. Idle prepared shutdown closes native admission without worktree planning or teardown only after its final durable native state is clean; worktree cleanup remains manual. Ordinary close remains graceful; explicit force close alone may discard an unmirrored tail.

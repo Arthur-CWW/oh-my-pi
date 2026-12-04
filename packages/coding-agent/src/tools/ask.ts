@@ -40,6 +40,7 @@ import { theme } from "@oh-my-pi/pi-tui/theme";
 import type { AskToolDetails } from "@oh-my-pi/pi-tui/tools/ask";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import type {
 	ExtensionFormDialogResult,
 	ExtensionUIContext,
@@ -414,6 +415,117 @@ async function askFieldByField(
 }
 
 // =============================================================================
+// Remote answers
+// =============================================================================
+
+export const ASK_PENDING_EVENT = "ask:pending";
+export const ASK_SETTLED_EVENT = "ask:settled";
+
+/** One answer per published field, in order. Choice answers use the published display labels. */
+export interface RemoteAskAnswer {
+	answers: Array<{ selectedOptions: string[]; customInput?: string }>;
+	answeredBy: string;
+}
+
+export interface AskPendingEvent {
+	toolCallId: string;
+	questions: Array<{
+		id: string;
+		question: string;
+		options: string[];
+		multi: boolean;
+		/** Text fields take customInput; choice fields allow it only for the form's Other answer. */
+		kind: "text" | "choice";
+		customInput: boolean;
+		required: boolean;
+	}>;
+	/** Validates before settling. Invalid answers leave the dialog pending; stale answers throw. */
+	answer(answer: RemoteAskAnswer): void;
+}
+
+function remoteForm(form: HtmlForm, html: string) {
+	const fields = form.fields.filter(field => field.name);
+	const questions = fieldQuestions(form);
+	const options = fields.map(field => {
+		if (field.kind !== "choice") return [];
+		const enabled = field.options.flatMap((option, index) => (option.disabled ? [] : [index]));
+		const labels = disambiguateDisplayLabels(
+			enabled.map(index => spansText(field.options[index]!.label).replace(/\s+/g, " ").trim() || field.options[index]!.value),
+			[],
+		);
+		return enabled.map((index, row) => ({ index, label: labels[row]! }));
+	});
+	// The upstream field model has no disabled text/select/fieldset/optgroup state.
+	// Do not invent a second parser, accept an ignored disabled value, or transport secrets.
+	const document = parseHTML(html).document;
+	const root = document.querySelector("form") ?? document;
+	const unsupported = root.querySelector(
+		'input[type="password" i], input[disabled]:not([type="radio" i]):not([type="checkbox" i]), textarea[disabled], select[disabled], fieldset[disabled], optgroup[disabled]',
+	);
+	const names = fields.map(field => field.name);
+	const ambiguousNames = new Set([...names, ...form.hidden.map(([name]) => name)]).size !== names.length + form.hidden.length;
+	return {
+		questions: fields.map((field, index) => ({
+			id: field.name,
+			question: questions.get(field) ?? field.name,
+			options: options[index]!.map(option => option.label),
+			multi: field.kind === "choice" && field.multi,
+			kind: field.kind,
+			customInput: field.kind === "text" || field.other,
+			required: field.required,
+		})),
+		validate(answer: RemoteAskAnswer): { data: HtmlFormData; answeredBy: string } {
+			if (unsupported) throw new Error("This form contains password or unsupported disabled controls; answer it locally");
+			if (ambiguousNames) throw new Error("This form repeats a field name; answer it locally");
+			if (!isRecord(answer) || typeof answer.answeredBy !== "string" || !answer.answeredBy.trim()) {
+				throw new Error("A remote answer must name who answered");
+			}
+			if (!Array.isArray(answer.answers) || answer.answers.length !== fields.length) {
+				throw new Error(`Expected ${fields.length} answer(s), one per field`);
+			}
+			const data = defaultFormData(form);
+			fields.forEach((field, index) => {
+				const response = answer.answers[index];
+				if (!isRecord(response) || !Array.isArray(response.selectedOptions) ||
+					!response.selectedOptions.every(label => typeof label === "string") ||
+					(response.customInput !== undefined && typeof response.customInput !== "string")) {
+					throw new Error(`${field.name}: expected selectedOptions and optional customInput text`);
+				}
+				const selected = response.selectedOptions as string[];
+				const custom = response.customInput as string | undefined;
+				let value: HtmlFormData[string] | undefined;
+				if (field.kind === "text") {
+					if (selected.length) throw new Error(`${field.name}: takes text, not options`);
+					value = textValue(field, custom ?? "");
+				} else {
+					if (new Set(selected).size !== selected.length) throw new Error(`${field.name}: duplicate option`);
+					const checked = new Set<number>();
+					for (const label of selected) {
+						const option = options[index]!.find(option => option.label === label);
+						if (!option) throw new Error(`${field.name}: "${label}" is not one of its enabled options`);
+						checked.add(option.index);
+					}
+					if (custom !== undefined && !field.other) throw new Error(`${field.name}: does not allow custom text`);
+					if (custom?.trim() && field.options.some(option => option.disabled && option.value === custom.trim())) {
+						throw new Error(`${field.name}: custom text cannot select a disabled option`);
+					}
+					if (!field.multi && checked.size + (custom?.trim() ? 1 : 0) > 1) {
+						throw new Error(`${field.name}: takes a single answer`);
+					}
+					value = choiceValue(field, checked, custom);
+				}
+				const error = fieldError(field, value);
+				if (error) throw new Error(`${field.name}: ${error}`);
+				if (value === undefined) delete data[field.name];
+				else data[field.name] = value;
+			});
+			// Own the validated data: callers cannot mutate a queued remote answer after acceptance.
+			return { data, answeredBy: answer.answeredBy.trim() };
+		},
+	};
+}
+
+// =============================================================================
 // Tool Class
 // =============================================================================
 
@@ -501,7 +613,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: AskParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
@@ -535,6 +647,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 			};
 		}
 
+		const projection = remoteForm(form, html);
 		const extensionUi = context.ui;
 
 		// Determine timeout based on settings and plan mode
@@ -550,7 +663,11 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		};
 		if (steeringSignal?.aborted) onSteer();
 		else steeringSignal?.addEventListener("abort", onSteer, { once: true });
-		const dialogSignal = signal ? AbortSignal.any([signal, userSteering.signal]) : userSteering.signal;
+		const cancelled = signal ? AbortSignal.any([signal, userSteering.signal]) : userSteering.signal;
+		const remote = new AbortController();
+		const dialogSignal = AbortSignal.any([cancelled, remote.signal]);
+		let remoteAnswer: { data: HtmlFormData; answeredBy: string } | undefined;
+		let settled = false;
 		// What the user answered before a message closed the form; the model gets it with the interruption.
 		let given: ExtensionFormDialogResult | undefined;
 		const abortError = (): ToolAbortError => {
@@ -569,7 +686,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 			);
 		};
 		const cancelAsk = (): never => {
-			if (userSteering.signal.aborted) throw abortError();
+			if (cancelled.aborted) throw abortError();
 			context.abort();
 			throw new ToolAbortError("Ask tool was cancelled by the user");
 		};
@@ -584,55 +701,80 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 			vocalizer.speak(named.map(field => questions.get(field) ?? field.name).join("\n"));
 		}
 
+		const pending: AskPendingEvent = {
+			toolCallId,
+			questions: projection.questions,
+			answer: answer => {
+				if (settled || remoteAnswer || cancelled.aborted) throw new Error("This ask is no longer pending");
+				const validated = projection.validate(answer);
+				remoteAnswer = validated;
+				// This signal belongs only to the dialog, never the turn's cancellation controller.
+				remote.abort();
+			},
+		};
+
 		let answered: { data: HtmlFormData; notes?: OptionNote[]; timedOut?: boolean } | undefined;
 		try {
-			if (extensionUi.formDialog) {
-				const formDialog = extensionUi.formDialog.bind(extensionUi);
-				answered = await untilAborted(dialogSignal, () =>
-					formDialog(html, {
-						timeout,
-						signal: dialogSignal,
-						acceptImages: true,
-						onAbandon: partial => {
-							given = partial;
-						},
-					}),
-				);
-			} else {
-				answered = await askFieldByField(extensionUi, form, timeout, dialogSignal);
+			this.session.eventBus?.emit(ASK_PENDING_EVENT, pending);
+			try {
+				if (extensionUi.formDialog) {
+					const formDialog = extensionUi.formDialog.bind(extensionUi);
+					answered = await untilAborted(dialogSignal, () =>
+						formDialog(html, {
+							timeout,
+							signal: dialogSignal,
+							acceptImages: true,
+							onAbandon: partial => { given = partial; },
+						}),
+					);
+				} else {
+					answered = await askFieldByField(extensionUi, form, timeout, dialogSignal);
+				}
+			} catch (error) {
+				if (!remoteAnswer) {
+					if (error instanceof Error && error.name === "AbortError") throw abortError();
+					throw error;
+				}
 			}
-		} catch (error) {
-			if (error instanceof Error && error.name === "AbortError") throw abortError();
-			throw error;
-		}
-		if (!answered) return cancelAsk();
-		// A timeout submits what the form holds; with a required field still empty that is no answer, not data.
-		if (answered.timedOut && named.some(field => fieldError(field, answered.data[field.name!]) !== undefined)) {
-			return {
-				content: [{ type: "text", text: ASK_TIMED_OUT_UNANSWERED }],
-				details: { answers: [], timedOut: true },
-			};
-		}
+			settled = true;
+			if (remoteAnswer) answered = { data: remoteAnswer.data };
+			else if (cancelled.aborted) throw abortError();
+			if (!answered) return cancelAsk();
+			// A timeout with required fields still empty is no answer, not data.
+			const answerData = answered.data;
+			if (answered.timedOut && named.some(field => fieldError(field, answerData[field.name!]) !== undefined)) {
+				return {
+					content: [{ type: "text", text: ASK_TIMED_OUT_UNANSWERED }],
+					details: { answers: [], timedOut: true },
+				};
+			}
 
-		const notes = answered.notes?.length ? answered.notes : undefined;
-		// Each note numbers its markers from 1; shift them so `[Image #N]` indexes all result images.
-		const answerImages: ImageContent[] = [];
-		const resultNotes: OptionNote[] = [];
-		for (const { images, ...note } of notes ?? []) {
-			resultNotes.push({ ...note, text: shiftImageMarkers(note.text, answerImages.length, images?.length ?? 0) });
-			if (images) answerImages.push(...images);
+			const notes = answered.notes?.length ? answered.notes : undefined;
+			// Each note numbers its markers from 1; retain offsets across all result images.
+			const answerImages: ImageContent[] = [];
+			const resultNotes: OptionNote[] = [];
+			for (const { images, ...note } of notes ?? []) {
+				resultNotes.push({ ...note, text: shiftImageMarkers(note.text, answerImages.length, images?.length ?? 0) });
+				if (images) answerImages.push(...images);
+			}
+			const details: AskToolDetails = {
+				answers: formAnswers(form, answered.data),
+				...(notes ? { notes: resultNotes } : {}),
+				...(answered.timedOut ? { timedOut: true } : {}),
+				...(remoteAnswer ? { answeredBy: remoteAnswer.answeredBy } : {}),
+			};
+			const text = prompt.render(askResultTemplate, {
+				timedOut: answered.timedOut,
+				json: JSON.stringify(answered.data, null, 2),
+				notes: notes && resultNotes.map(note => ({ ...note, text: note.text.replace(/\s+/g, " ").trim() })),
+			});
+			const attribution = remoteAnswer ? `\n(answered remotely by ${remoteAnswer.answeredBy})` : "";
+			const imageBlocks = await this.#answerImageBlocks(answerImages, signal);
+			return { content: [{ type: "text", text: `${text}${attribution}` }, ...imageBlocks], details };
+		} finally {
+			settled = true;
+			steeringSignal?.removeEventListener("abort", onSteer);
+			this.session.eventBus?.emit(ASK_SETTLED_EVENT, { toolCallId });
 		}
-		const details: AskToolDetails = {
-			answers: formAnswers(form, answered.data),
-			...(notes ? { notes: resultNotes } : {}),
-			...(answered.timedOut ? { timedOut: true } : {}),
-		};
-		const text = prompt.render(askResultTemplate, {
-			timedOut: answered.timedOut,
-			json: JSON.stringify(answered.data, null, 2),
-			notes: notes && resultNotes.map(note => ({ ...note, text: note.text.replace(/\s+/g, " ").trim() })),
-		});
-		const imageBlocks = await this.#answerImageBlocks(answerImages, signal);
-		return { content: [{ type: "text", text }, ...imageBlocks], details };
 	}
 }

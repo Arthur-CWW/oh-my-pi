@@ -28,6 +28,8 @@ export interface AskToolDetails {
 	notes?: OptionNote[];
 	/** The deadline submitted the form's current values instead of the user. */
 	timedOut?: boolean;
+	/** Who answered through the session event bus rather than the dialog. */
+	answeredBy?: string;
 }
 
 // =============================================================================
