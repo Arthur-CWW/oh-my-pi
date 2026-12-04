@@ -1328,6 +1328,13 @@ export interface AntigravityCliPayload {
 	conversationId: string;
 	/** Structural digest of the transcript through this message. */
 	digest: string;
+	/**
+	 * On turn ends with a checkpoint: 64-bit structural digests of the last (at most 64)
+	 * messages through this one, proving a retained suffix after omp compaction or pruning.
+	 */
+	messageDigests?: string[];
+	/** Messages in the transcript `digest` covers; with `messageDigests` it proves full coverage. */
+	messageCount?: number;
 	/** Present on the step that ended agy's turn. */
 	checkpoint?: AntigravityCliCheckpoint;
 }

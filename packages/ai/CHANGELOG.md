@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Keep the live Antigravity conversation, or fork its recorded turn end, when omp compacts the branch head or prunes earlier tool output, instead of a lossy 160 KB replay. Every retained message is proven against per-message digests (the full list in memory for live turns; at most the last 64, plus the message count, on persisted checkpoints); only in-place pruned tool results of retained calls and the rewritten head before a new summary may differ. Any other edit, insertion or removal still reseeds.
 - Shortened Antigravity checkpoint replays now tell the model to re-read skills and reference instructions whose earlier results were omitted.
 - Record Antigravity CLI turn-end checkpoints and fork rewinds on a worker thread; fingerprinting a long conversation's history no longer blocks the interactive UI for hundreds of milliseconds per turn.
 - Report Gemini 4 Neon API-equivalent cost from Antigravity CLI's completed prompt usage, not from intermediate context estimates or subscription charges.

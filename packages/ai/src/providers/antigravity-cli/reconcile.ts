@@ -20,7 +20,16 @@ export interface Ledger {
 	count: number;
 	digest: string;
 	pendingToolCallId?: string;
+	/** {@link messageDigest} of each of the `count` messages; held in memory only. */
+	messageDigests: readonly string[];
 }
+
+/**
+ * Per-message fingerprints a persisted turn-end receipt carries, ending at its own
+ * step. Bounded so long transcripts never write O(n) data onto every turn end; a
+ * retained suffix longer than this cannot be proven and reseeds.
+ */
+export const RECEIPT_MESSAGE_DIGESTS = 64;
 
 /** New user-side input for agy. */
 export type InputMessage = UserMessage | DeveloperMessage;
@@ -36,14 +45,24 @@ export type TurnPlan =
 	  }
 	| { kind: "fresh"; replay: Message[] };
 
-/** Reuse only an exact visible prefix; otherwise fork a recorded turn end or reseed. */
+/**
+ * Continue the live conversation, else fork a recorded turn end, else reseed.
+ *
+ * The native conversation is anchored by the receipt agy's step wrote onto its
+ * own assistant message (`providerPayload`). An exact prefix digest always
+ * proves it. omp also rewrites earlier history in place, but only to project it
+ * more cheaply: a compaction or branch summary replaces the head, and pruning or
+ * shaking blanks tool output (`prunedAt`). A divergent history is a new branch,
+ * which drops every later assistant message and therefore its receipt. So a
+ * prefix whose only divergence is explained by such a marker, ending on the
+ * unedited receipt step, still names the native state, which holds strictly
+ * more than omp's rewritten view. Reseeding there would trade agy's full context
+ * for a 160 KB replay on every prune or compaction.
+ */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
-	if (
-		ledger &&
-		messages.length > ledger.count &&
-		transcriptDigest(messages.slice(0, ledger.count)) === ledger.digest
-	) {
-		const tail = messages.slice(ledger.count);
+	const anchor = ledger ? liveAnchor(messages, ledger) : -1;
+	if (ledger && anchor !== -1) {
+		const tail = messages.slice(anchor + 1);
 		const first = tail[0];
 		const toolResult =
 			ledger.pendingToolCallId !== undefined &&
@@ -60,8 +79,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		const message = messages[index];
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
-		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
-		if (transcriptDigest(messages.slice(0, index + 1)) !== payload.digest) continue;
+		if (payload?.type !== "antigravityCli" || !payload.checkpoint || !receiptHolds(messages, index, payload)) continue;
 		return {
 			kind: "restore",
 			conversationId: payload.conversationId,
@@ -73,14 +91,96 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	return { kind: "fresh", replay: [...messages] };
 }
 
+/** Index of the assistant step the live conversation ended on, when something new follows it. */
+function liveAnchor(messages: readonly Message[], ledger: Ledger): number {
+	if (messages.length > ledger.count && transcriptDigest(messages.slice(0, ledger.count)) === ledger.digest) {
+		return ledger.count - 1;
+	}
+	// The ledger's digest is the receipt its own step recorded on the assistant message.
+	for (let index = messages.length - 2; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role !== "assistant") continue;
+		const payload = message.providerPayload;
+		if (payload?.type !== "antigravityCli" || payload.digest !== ledger.digest) continue;
+		const proven = receiptHolds(messages, index, {
+			digest: ledger.digest,
+			messageDigests: ledger.messageDigests,
+			messageCount: ledger.count,
+		});
+		return proven ? index : -1;
+	}
+	return -1;
+}
+
+/**
+ * Whether `messages[index]`'s receipt still describes the native prefix (see {@link planTurn}).
+ *
+ * Without an exact prefix digest, the current prefix is aligned backwards from
+ * the receipt step against the recorded per-message digests. Every retained
+ * message must match its recorded digest, except a tool result blanked in place
+ * (`prunedAt`) whose call is in a matched assistant step. The walk may stop only
+ * at a compaction or branch summary that was not in the recorded transcript (the
+ * rewritten head), or at the transcript start with every recorded message used.
+ * Any other insertion, removal or edit, or a retained suffix longer than the
+ * recorded digests, is unproven and reseeds.
+ */
+function receiptHolds(
+	messages: readonly Message[],
+	index: number,
+	receipt: { digest: string; messageDigests?: readonly string[]; messageCount?: number },
+): boolean {
+	if (transcriptDigest(messages.slice(0, index + 1)) === receipt.digest) return true;
+	const recorded = receipt.messageDigests;
+	if (!recorded?.length || recorded.length > (receipt.messageCount ?? 0)) return false;
+	const matchedCalls = new Set<string>();
+	const prunedCalls: string[] = [];
+	let position = recorded.length - 1;
+	for (let current = index; current >= 0; current--, position--) {
+		const message = messages[current]!;
+		if (position >= 0 && messageDigest(message) === recorded[position]) {
+			if (message.role === "assistant")
+				for (const part of message.content) if (part.type === "toolCall") matchedCalls.add(part.id);
+			continue;
+		}
+		// The receipt's own step must be unedited.
+		if (current === index) return false;
+		if (message.role === "user" && message.historyRewriteAt !== undefined) {
+			return prunedCalls.every(id => matchedCalls.has(id));
+		}
+		if (position >= 0 && message.role === "toolResult" && message.prunedAt !== undefined) {
+			prunedCalls.push(message.toolCallId);
+			continue;
+		}
+		return false;
+	}
+	return position === -1 && recorded.length === receipt.messageCount && prunedCalls.every(id => matchedCalls.has(id));
+}
+
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
 export function transcriptDigest(messages: readonly Message[]): string {
+	return transcriptFingerprint(messages).digest;
+}
+
+/** {@link transcriptDigest} plus every message's {@link messageDigest}, from one serialization pass. */
+export function transcriptFingerprint(messages: readonly Message[]): { digest: string; messageDigests: string[] } {
 	const hash = createHash("sha256");
+	const messageDigests: string[] = [];
 	for (const message of messages) {
-		hash.update(stableStringifyJson(messageContent(message)));
+		const serialized = stableStringifyJson(messageContent(message));
+		hash.update(serialized);
 		hash.update("\n");
+		messageDigests.push(serializedDigest(serialized));
 	}
-	return hash.digest("hex");
+	return { digest: hash.digest("hex"), messageDigests };
+}
+
+/** 64-bit structural fingerprint of one message's model-visible content. */
+export function messageDigest(message: Message): string {
+	return serializedDigest(stableStringifyJson(messageContent(message)));
+}
+
+function serializedDigest(serialized: string): string {
+	return createHash("sha256").update(serialized).digest("hex").slice(0, 16);
 }
 
 // Stay below agy's per-message cap, including UTF-8, JSON escaping and ACP's envelope.

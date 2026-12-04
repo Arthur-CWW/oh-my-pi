@@ -41,9 +41,10 @@ import {
 	type Ledger,
 	lateToolResultPrompt,
 	planTurn,
+	RECEIPT_MESSAGE_DIGESTS,
 	replayPrompt,
 	toolResultImagesPrompt,
-	transcriptDigest,
+	transcriptFingerprint,
 } from "./reconcile";
 import type { StepWriter } from "./step-writer";
 import toolResultImageReferenceTemplate from "./tool-result-image-reference.md" with { type: "text" };
@@ -750,12 +751,12 @@ export class AgyHost implements ProviderSessionState {
 		step.writer.toolCall({ type: "toolCall", id, name, arguments: args });
 		this.#turn.hadToolCall = true;
 		this.#recordUsage(step);
-		const digest = transcriptDigest([...step.messages, step.writer.output]);
+		const { digest, messageDigests } = transcriptFingerprint([...step.messages, step.writer.output]);
 		// ACP is still awaiting the MCP response and may not have committed these
 		// steps to SQLite. A durable checkpoint here could bind a stale native
 		// prefix to a digest that claims the tool call is already in that prefix.
 		step.writer.finish("toolUse", { type: "antigravityCli", conversationId, digest });
-		this.#ledger = { count: step.messages.length + 1, digest, pendingToolCallId: id };
+		this.#ledger = { count: step.messages.length + 1, digest, pendingToolCallId: id, messageDigests };
 		step.done.resolve();
 		return result.promise;
 	}
@@ -872,7 +873,7 @@ export class AgyHost implements ProviderSessionState {
 			return;
 		}
 		this.#recordUsage(step, response.usage, turn.hadToolCall);
-		const digest = transcriptDigest([...step.messages, writer.output]);
+		const { digest, messageDigests } = transcriptFingerprint([...step.messages, writer.output]);
 		let checkpoint: AntigravityCliCheckpoint | undefined;
 		if (response.stopReason === "end_turn") {
 			try {
@@ -888,9 +889,16 @@ export class AgyHost implements ProviderSessionState {
 			type: "antigravityCli",
 			conversationId: turn.conversationId,
 			digest,
+			// Only a checkpoint can be restored, so only it carries (bounded) proof for a rewritten prefix.
+			...(checkpoint
+				? {
+						messageDigests: messageDigests.slice(-RECEIPT_MESSAGE_DIGESTS),
+						messageCount: messageDigests.length,
+					}
+				: {}),
 			checkpoint,
 		});
-		this.#ledger = { count: step.messages.length + 1, digest };
+		this.#ledger = { count: step.messages.length + 1, digest, messageDigests };
 		step.done.resolve();
 	}
 

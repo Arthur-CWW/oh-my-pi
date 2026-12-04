@@ -69,7 +69,7 @@ The LLM context is built for the model that reads it. When the active model cann
 
 ### Triggers
 
-Compaction/context maintenance can run in six ways:
+Compaction/context maintenance can run in seven ways:
 
 1. **Manual context compaction**: `/compact [instructions]` calls `AgentSession.compact(...)`.
 2. **Automatic overflow recovery**: after a same-model assistant error that matches context overflow.
@@ -77,6 +77,16 @@ Compaction/context maintenance can run in six ways:
 4. **Automatic threshold maintenance**: after a successful turn when context exceeds the resolved threshold.
 5. **Mid-turn threshold maintenance**: before the next provider request when a tool-loop turn crosses the threshold and `compaction.midTurnEnabled !== false`. Subagent sessions always run this check: `createSubagentSettings` pins `compaction.midTurnEnabled` on for the child because a whole assignment is one turn, so post-turn maintenance would only fire after the run already ended.
 6. **Idle maintenance**: `runIdleCompaction()` can invoke the same auto-maintenance path with reason `"idle"`.
+7. **Window guard**: before a prompt, before every `agent.continue()` (retry, compaction retry, tree navigation) and at mid-turn tool boundaries, whatever `compaction.enabled` says (see below).
+
+### Window guard
+
+A branch larger than the active model's prompt budget (`promptBudgetTokens`) cannot be sent as is, so compaction is a precondition of the request, not threshold policy. The guard measures omp's own stored-branch estimate; provider usage is never consulted.
+
+- Context promotion is tried first. Otherwise auto maintenance runs with `reason: "overflow"` and only methods that never send the whole branch in one request: configured `shake`, `snapcompact` and `soft`, with `soft` appended when absent. Server compaction and handoff are skipped because they would repeat the rejection. `soft` folds the summarized span through windows its summarizer accepts, so a branch several times the window converges (up to three passes).
+- Antigravity CLI models are never the summarizer here or in overflow recovery: their ACP prompt cap is 160 KB and their host serves the live session.
+- For a model whose requests carry the transcript, a branch that still does not fit refuses the prompt (`ContextWindowAdmissionError`) instead of sending a request that can only fail.
+- Antigravity CLI requests carry only new input (agy holds its conversation natively and replays at most 160 KB), so there the guard is best-effort portability maintenance: it compacts with another summarizer, never blocks the agy request, and after a failure retries only once the branch grows by a tenth of the window. This keeps a long agy stretch switchable to another provider. agy's reported usage measures its natively compacted conversation, so omp compaction decisions (window guard and threshold alike) ignore it: a usage scalar names no cut point.
 
 ### ACP notifications
 
@@ -131,7 +141,7 @@ The automatic paths are intentionally different:
    - Trigger: current-model assistant error is detected as context overflow and the error is not older than the latest compaction.
    - The failing assistant error message is removed from active agent state before retry.
    - Context promotion is tried first; if a configured larger model is available, the agent switches model and retries without compacting.
-   - If promotion is unavailable and compaction is enabled, automatic maintenance walks `compaction.methodOrder` with `reason: "overflow"` and `willRetry: true`; handoff is skipped because its request would reuse the overflowing input.
+   - If promotion is unavailable, automatic maintenance walks `compaction.methodOrder` with `reason: "overflow"` and `willRetry: true`, even when `compaction.enabled` is off: resending the same branch can only fail again. Handoff is skipped because its request would reuse the overflowing input, `soft` is appended as the last resort when the order omits it (a failed server compaction falls through to it), and a branch locally over the window uses the window guard's method order.
    - On success, `agent.continue()` is scheduled to retry the turn.
 
 - **Incomplete-output recovery**

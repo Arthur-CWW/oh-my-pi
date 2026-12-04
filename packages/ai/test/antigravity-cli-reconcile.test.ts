@@ -6,8 +6,11 @@ import {
 	lateToolResultPrompt,
 	planTurn,
 	replayPrompt,
+	RECEIPT_MESSAGE_DIGESTS,
 	toolResultImagesPrompt,
 	transcriptDigest,
+	transcriptFingerprint,
+	type TurnPlan,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type {
 	AntigravityCliPayload,
@@ -70,7 +73,8 @@ function recordedTurn(messages: Message[], conversationId: string): Message[] {
 }
 
 function ledgerFor(messages: Message[], pendingToolCallId?: string): Ledger {
-	return { count: messages.length, digest: transcriptDigest(messages), pendingToolCallId };
+	const { digest, messageDigests } = transcriptFingerprint(messages);
+	return { count: messages.length, digest, pendingToolCallId, messageDigests };
 }
 
 describe("planTurn", () => {
@@ -126,6 +130,134 @@ describe("planTurn", () => {
 		];
 
 		expect(planTurn(foreign, undefined)).toEqual({ kind: "fresh", replay: foreign });
+	});
+});
+
+/**
+ * omp rewrites earlier history in place (compaction summaries, pruned tool output)
+ * without changing what agy's native conversation holds. Those rewrites must keep
+ * the live or recorded native state; any edit, insertion or removal of a retained
+ * message must still reseed.
+ */
+describe("planTurn across omp view rewrites", () => {
+	/** Append `end` with the receipt agy's step stamps; a checkpoint carries the bounded per-message digests. */
+	function receipted(messages: Message[], end: AssistantMessage, checkpoint = false): Message[] {
+		const withEnd = [...messages, end];
+		const { digest, messageDigests } = transcriptFingerprint(withEnd);
+		end.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "conv-a",
+			digest,
+			...(checkpoint
+				? {
+						messageDigests: messageDigests.slice(-RECEIPT_MESSAGE_DIGESTS),
+						messageCount: messageDigests.length,
+						checkpoint: { steps: 4, generations: 2, executions: 1 },
+					}
+				: {}),
+		};
+		return withEnd;
+	}
+
+	const summary = (): UserMessage => ({ ...user("<summary>earlier work</summary>"), historyRewriteAt: 1 });
+	const restored = (seen: Message[], next: Message): TurnPlan => ({
+		kind: "restore",
+		conversationId: "conv-a",
+		digest: transcriptDigest(seen),
+		checkpoint: { steps: 4, generations: 2, executions: 1 },
+		replay: [next],
+	});
+
+	it("resumes the live conversation after a compaction replaced the head but kept the retained turns", () => {
+		const seen = receipted([user("one"), assistant("first"), user("two")], assistant("second"));
+		const next = user("three");
+
+		const plan = planTurn([summary(), user("two"), seen.at(-1)!, next], ledgerFor(seen));
+
+		expect(plan).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
+	});
+
+	it("returns a held tool result across a result pruned in place", () => {
+		const head = [user("read both"), assistant("a", ["call-1"]), toolResult("call-1", "long output")];
+		const seen = receipted(head, assistant("b", ["call-2"]));
+		const pruned = { ...toolResult("call-1", "[Superseded by a newer read of this file]"), prunedAt: 1 };
+		const held = toolResult("call-2", "b body");
+
+		const plan = planTurn([head[0]!, head[1]!, pruned, seen.at(-1)!, held], ledgerFor(seen, "call-2"));
+
+		expect(plan).toEqual({ kind: "resume", toolResult: held, input: [] });
+	});
+
+	it("reseeds when a retained message beside a compaction summary was edited", () => {
+		const seen = receipted([user("one"), assistant("first"), user("two")], assistant("second"), true);
+		const edited = [summary(), user("delete everything instead"), seen.at(-1)!, user("three")];
+
+		expect(planTurn(edited, ledgerFor(seen)).kind).toBe("fresh");
+		expect(planTurn(edited, undefined).kind).toBe("fresh");
+	});
+
+	it("reseeds when a message was inserted after a compaction summary", () => {
+		const seen = receipted([user("one"), assistant("first"), user("two")], assistant("second"));
+
+		const plan = planTurn([summary(), user("two"), user("injected"), seen.at(-1)!, user("three")], ledgerFor(seen));
+
+		expect(plan.kind).toBe("fresh");
+	});
+
+	it("reseeds when an unpruned message beside a pruned tool result was edited", () => {
+		const head = [user("read a.txt"), assistant("a", ["call-1"]), toolResult("call-1", "long output")];
+		const seen = receipted([...head, user("summarize it")], assistant("done"), true);
+		const pruned = { ...toolResult("call-1", "[Superseded by a newer read of this file]"), prunedAt: 1 };
+		const edited = [head[0]!, head[1]!, pruned, user("now delete it"), seen.at(-1)!, user("next")];
+
+		expect(planTurn(edited, ledgerFor(seen)).kind).toBe("fresh");
+		expect(planTurn(edited, undefined).kind).toBe("fresh");
+	});
+
+	it("reseeds when a pruned result answers a call no retained step made", () => {
+		const head = [user("read a.txt"), assistant("a", ["call-1"]), toolResult("call-1", "long output")];
+		const seen = receipted(head, assistant("done"));
+		const foreign = { ...toolResult("call-9", "[pruned]"), prunedAt: 1 };
+
+		expect(planTurn([head[0]!, head[1]!, foreign, seen.at(-1)!, user("next")], ledgerFor(seen)).kind).toBe("fresh");
+	});
+
+	it("does not trust a receipt whose own step was edited, even beside a rewrite marker", () => {
+		const seen = receipted([user("one"), assistant("first"), user("two")], assistant("second"));
+		const edited = { ...(seen.at(-1) as AssistantMessage), content: [{ type: "text" as const, text: "rewritten" }] };
+
+		expect(planTurn([summary(), user("two"), edited, user("three")], ledgerFor(seen)).kind).toBe("fresh");
+	});
+
+	it("does not trust a receipt when an earlier edit has no rewrite marker to explain it", () => {
+		const seen = receipted([user("one"), assistant("first"), user("two")], assistant("second"));
+		const edited = [user("one, edited"), assistant("first"), user("two"), seen.at(-1)!, user("three")];
+
+		expect(planTurn(edited, ledgerFor(seen)).kind).toBe("fresh");
+	});
+
+	it("restores a recorded turn end across compaction or pruning once the live process is gone", () => {
+		const seen = receipted([user("one"), assistant("first"), user("two")], assistant("second"), true);
+		const next = user("three");
+		expect(planTurn([summary(), user("two"), seen.at(-1)!, next], undefined)).toEqual(restored(seen, next));
+
+		const head = [user("read a.txt"), assistant("a", ["call-1"]), toolResult("call-1", "long output")];
+		const read = receipted(head, assistant("done"), true);
+		const pruned = { ...toolResult("call-1", "[pruned]"), prunedAt: 1 };
+		expect(planTurn([head[0]!, head[1]!, pruned, read.at(-1)!, next], undefined)).toEqual(restored(read, next));
+	});
+
+	it("persists bounded proof and reseeds a restore whose retained suffix outgrew it", () => {
+		const long: Message[] = [];
+		for (let turn = 0; turn < RECEIPT_MESSAGE_DIGESTS; turn++) long.push(user(`u${turn}`), assistant(`a${turn}`));
+		const seen = receipted(long, assistant("end"), true);
+		const payload = (seen.at(-1) as AssistantMessage).providerPayload;
+		expect(payload?.type === "antigravityCli" && payload.messageDigests?.length).toBe(RECEIPT_MESSAGE_DIGESTS);
+
+		// 128 retained messages exceed the persisted tail: unproven after a restart, proven live.
+		const retained = [summary(), ...seen.slice(1)];
+		expect(planTurn([...retained, user("next")], undefined).kind).toBe("fresh");
+		expect(planTurn([...retained, user("next")], ledgerFor(seen)).kind).toBe("resume");
 	});
 });
 

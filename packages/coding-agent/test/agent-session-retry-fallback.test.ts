@@ -7132,15 +7132,18 @@ describe("AgentSession retry fallback", () => {
 			content: [{ type: "text", text: "lorem ipsum ".repeat(5000) }],
 			timestamp: Date.now(),
 		});
-		await session.prompt("continue");
-		await session.waitForIdle();
-
 		const smallId = `${small.provider}/${small.id}`;
 		const largeId = `${large.provider}/${large.id}`;
 		if (disableModelFallback) {
-			expect(requestedModels).not.toContain(largeId);
+			// One message larger than the window cannot be compacted away; without
+			// promotion the window guard refuses rather than sending a doomed request.
+			await expect(session.prompt("continue")).rejects.toThrow(/does not fit openai\/gpt-4o-mini/);
+			await session.waitForIdle();
+			expect(requestedModels).toEqual([]);
 			expect(session.model?.id).toBe(small.id);
 		} else {
+			await session.prompt("continue");
+			await session.waitForIdle();
 			expect(requestedModels).toContain(largeId);
 			expect(requestedModels).not.toContain(smallId);
 		}

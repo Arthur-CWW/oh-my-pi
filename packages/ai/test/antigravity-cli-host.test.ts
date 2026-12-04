@@ -1339,3 +1339,141 @@ describe("AgyHost quota retry notices", () => {
 		expect(run.writer.output.usage.cost.total).toBe(0);
 	});
 });
+
+/**
+ * KERNEL forensics: a mid-turn `Operation aborted` kills the ACP process, and a
+ * later rewind, model switch or omp compaction changes the transcript the next
+ * step receives. Each must continue from agy's native state when it still
+ * matches, or fork the newest recorded turn end, never lose the interrupted work.
+ */
+describe("AgyHost across aborts, rewinds and omp rewrites", () => {
+	/** One completed turn whose native store and checkpoint are recorded. */
+	async function recorded() {
+		const state = await fixture();
+		const first = step(state.host, [user("remember 41")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		const sourceId = fake.currentId;
+		await seedStore(state.dir, sourceId, "41");
+		fake.text("Remembered 41.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const turnEnd = first.writer.output;
+		if (turnEnd.providerPayload?.type !== "antigravityCli" || !turnEnd.providerPayload.checkpoint) {
+			throw new Error("Expected a recorded turn end");
+		}
+		return { ...state, fake, sourceId, turnEnd, head: [user("remember 41"), turnEnd] };
+	}
+
+	it("restores the last turn end after a mid-stream abort and replays the interrupted turn", async () => {
+		const state = await recorded();
+		const abort = new AbortController();
+		const interrupted = step(state.host, [...state.head, user("count to ten")], {}, abort.signal);
+		await state.fake.prompts.next();
+		state.fake.text("one two\n");
+		abort.abort();
+		await expect(interrupted.done).rejects.toThrow("aborted");
+		expect(state.fake.closed).toBe(true);
+		// omp keeps the partial turn as aborted; the user then continues.
+		const partial: AssistantMessage = { ...interrupted.writer.output, stopReason: "aborted" };
+		expect(textOf(partial.content.flatMap(block => (block.type === "text" ? [block] : [])))).toContain("one two");
+
+		const resumed = step(state.host, [...state.head, user("count to ten"), partial, user("continue")]);
+		const restarted = await state.started.next();
+		const prompt = await restarted.prompts.next();
+		const forkId = state.host.conversationId!;
+		expect(forkId).not.toBe(state.sourceId);
+		expect(restarted.loads).toEqual([forkId]);
+		const replay = textOf(prompt.request.prompt);
+		expect(replay).toContain("count to ten");
+		expect(replay).toContain("one two");
+		expect(replay).not.toContain("Remembered 41.");
+		expect(prompt.request.prompt.at(-1)).toEqual({ type: "text", text: "continue" });
+		restarted.text("three four");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await resumed.done;
+	});
+
+	it("cancels a tool parked when the user aborted, then rewinds by forking the prior turn end", async () => {
+		const state = await recorded();
+		const reading = step(state.host, [...state.head, user("read a.txt")]);
+		await state.fake.prompts.next();
+		state.fake.text("Reading.");
+		const parkedCall = state.fake.call();
+		await reading.done;
+		// The abort lands while omp runs the tool: no agy step is active, so the call stays parked.
+		const rewind = step(state.host, [...state.head, user("never mind; what was the number?")]);
+		await state.fake.cancellations.next();
+		expect((await parkedCall).isError).toBe(true);
+		const prompt = await state.fake.prompts.next();
+		const forkId = state.host.conversationId!;
+		expect(forkId).not.toBe(state.sourceId);
+		expect(state.fake.loads).toEqual([forkId]);
+		expect(prompt.request.prompt).toEqual([{ type: "text", text: "never mind; what was the number?" }]);
+		state.fake.text("41");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await rewind.done;
+	});
+
+	it("continues the same turn when the aborted tool's result arrives with the next input", async () => {
+		const state = await parked();
+		const aborted = { ...result(state.first.writer.output, "Tool execution aborted by the user"), isError: true };
+		const next = step(state.host, [...state.messages, aborted, user("continue")]);
+		const prompt = await state.fake.prompts.next();
+		expect(prompt.request.prompt).toEqual([{ type: "text", text: "continue" }]);
+		expect(await state.output).toEqual({
+			content: [{ type: "text", text: "Tool execution aborted by the user" }],
+			isError: true,
+		});
+		expect(state.fake.created).toHaveLength(1);
+		state.fake.text("Continuing.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await next.done;
+	});
+
+	it("keeps the live conversation when omp compacts the branch head between turns", async () => {
+		const state = await recorded();
+		const second = step(state.host, [...state.head, user("now remember 77")]);
+		const secondPrompt = await state.fake.prompts.next();
+		state.fake.text("Remembered 77.");
+		secondPrompt.response.resolve({ stopReason: "end_turn" });
+		await second.done;
+		const compacted: Message[] = [
+			{ role: "user", content: "<summary>Remembered 41.</summary>", timestamp: 0, historyRewriteAt: 1 },
+			user("now remember 77"),
+			second.writer.output,
+			user("what are both numbers?"),
+		];
+
+		const third = step(state.host, compacted);
+		const prompt = await state.fake.prompts.next();
+		expect(prompt.request.prompt).toEqual([{ type: "text", text: "what are both numbers?" }]);
+		expect(state.fake.created).toHaveLength(1);
+		expect(state.fake.loads).toEqual([]);
+		state.fake.text("41 and 77.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await third.done;
+	});
+
+	it("rewinds across a Neon to Anthropic switch by forking the agy turn end and replaying the foreign turns", async () => {
+		const state = await recorded();
+		const claude: AssistantMessage = {
+			...state.turnEnd,
+			content: [{ type: "text", text: "Claude answered while agy was idle." }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-opus-5-5",
+			providerPayload: undefined,
+		};
+		const back = step(state.host, [...state.head, user("ask Claude"), claude, user("back on neon")]);
+		const prompt = await state.fake.prompts.next();
+		const forkId = state.host.conversationId!;
+		expect(forkId).not.toBe(state.sourceId);
+		expect(state.fake.loads).toEqual([forkId]);
+		expect(textOf(prompt.request.prompt)).toContain("Claude answered while agy was idle.");
+		expect(prompt.request.prompt.at(-1)).toEqual({ type: "text", text: "back on neon" });
+		state.fake.text("Back.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await back.done;
+	});
+});

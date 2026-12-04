@@ -532,6 +532,7 @@ import type { BranchSummaryEntry, NewSessionOptions, SessionEntry } from "./sess
 import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
 import {
 	COMPACTION_CHECK_NONE,
+	ContextWindowAdmissionError,
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
 	SessionMaintenance,
 	type SessionMaintenanceHost,
@@ -6038,6 +6039,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress || this.#taskDetachStopped) {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
+			// Retries, compaction retries and tree navigation resend the branch
+			// exactly as a prompt does, so they pass the same window guard.
+			try {
+				await this.#maintenance.enforceContextWindow([], true, { phase: "pre_turn" });
+			} catch (error) {
+				if (error instanceof ContextWindowAdmissionError) this.emitNotice("error", error.message, "compaction");
+				throw error;
+			}
+			if (signal.aborted || this.#isDisposed || this.#abortInProgress || this.#taskDetachStopped) {
+				return { status: "skipped", reason: "session-unavailable" };
+			}
 			for (;;) {
 				try {
 					if (!this.agent.state.isStreaming) onStart?.();
@@ -10889,9 +10901,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (maintenanceMessages !== messages && previewToolCommandMountNotice?.notice) {
 				maintenanceMessages.splice(toolCommandMountNoticeIndex, 0, previewToolCommandMountNotice.notice);
 			}
-			await logger.time("prompt:prePromptCompaction", () =>
-				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages),
-			);
+			try {
+				await logger.time("prompt:prePromptCompaction", () =>
+					this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages),
+				);
+			} catch (error) {
+				// The branch cannot fit the window even after compaction: refuse
+				// before dispatch instead of sending a request that can only 400.
+				if (error instanceof ContextWindowAdmissionError) throw new PromptPreflightError(error.message);
+				throw error;
+			}
 			if (this.#promptGeneration !== generation) {
 				return false;
 			}

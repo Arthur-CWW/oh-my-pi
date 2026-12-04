@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- A branch larger than the active model's window is compacted before any prompt, retry, compaction retry or tree-navigation continue is sent, even with `compaction.enabled: false` or a server-only `methodOrder`; folded `soft` summarization is the guaranteed last resort and a branch that still cannot fit is refused instead of looping on provider 400s (switching from a long Antigravity stretch to a smaller Claude window no longer traps the session).
+- Provider-proven context overflow always recovers: a failed server compaction falls through to folded `soft` summarization instead of a dead-end notice.
+- Long Antigravity CLI runs keep the omp branch within the model's window with a non-agy summarizer, without blocking agy requests; omp compaction decisions no longer read agy's native usage, which measures agy's own compacted conversation rather than the omp branch.
 - Exposed legal active top-level tools as native bash commands alongside mounted tools, retaining the shared argument validation and permission pipeline.
 - Fixed schema-derived CLI parsing for unions with both open scalar and finite enum arms, without weakening true finite enums.
 - Added operation-specific help for uniquely tagged schema unions with `<tool> <operation> --help`.
