@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
+import { Settings } from "../../src/config/settings";
 import type { CustomTool } from "../../src/extensibility/custom-tools/types";
 import { bindPreparedExtensions, importExtensionModule } from "../../src/extensibility/extensions/loader";
 import type { PreparedExtension } from "../../src/extensibility/extensions/types";
@@ -19,10 +20,12 @@ import {
 	integrationsThreadService,
 	toWorkerCustomTool,
 } from "../../src/thread/services/integrations";
+import { runtimeThreadService } from "../../src/thread/services/runtime";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import type { IntegrationsProbe } from "../fixtures/integrations-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
+import { beginSettingsTest, restoreSettingsTestState } from "../helpers/settings-test-state";
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
 
@@ -53,7 +56,7 @@ describe("integrations thread service", () => {
 	let registry: ModelRegistry;
 	let manager: MCPManager;
 	let frameLog: string;
-	let fixture: ServiceWorker<IntegrationsProbe>;
+	let fixture: ServiceWorker<IntegrationsProbe> | undefined;
 	let probe: IntegrationsProbe;
 
 	beforeEach(async () => {
@@ -76,14 +79,15 @@ describe("integrations thread service", () => {
 		MCPManager.setInstance(manager);
 		fixture = await startServiceWorker<IntegrationsProbe>(
 			new URL("../fixtures/integrations-worker.ts", import.meta.url),
-			[settingsThreadService, authService, integrationsThreadService],
+			[settingsThreadService, runtimeThreadService, authService, integrationsThreadService],
 		);
 		probe = fixture.probe;
 	});
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		await fixture.stop();
+		await fixture?.stop();
+		fixture = undefined;
 		MCPManager.resetForTests();
 		await manager.disconnectAll();
 		authStorage.close();
@@ -230,6 +234,20 @@ describe("integrations thread service", () => {
 		expect(await probe.bindExtensions([prepared], dir)).toEqual({ commands: ["thread-worker"], errors: [] });
 	}, 20_000);
 
+	it("refreshes a changed extension for new child bindings on the same worker", async () => {
+		const entry = path.join(dir, "changing-extension.ts");
+		fs.writeFileSync(entry, `export default pi => pi.registerCommand("before", { handler: async () => {} });`);
+		const prepared = await importExtensionModule(entry, dir);
+		expect(prepared.error).toBeNull();
+		const existing = await bindPreparedExtensions([prepared], dir);
+		expect(await probe.bindExtensions([prepared], dir)).toEqual({ commands: ["before"], errors: [] });
+		// Keep the parent's prepared value and the same worker: only the disk module changes.
+		fs.writeFileSync(entry, `export default pi => pi.registerCommand("after-update", { handler: async () => {} });`);
+		expect(await probe.bindExtensions([prepared], dir)).toEqual({ commands: ["after-update"], errors: [] });
+		expect(await probe.bindExtensions([prepared], dir)).toEqual({ commands: ["after-update"], errors: [] });
+		expect(existing.extensions.flatMap(extension => [...extension.commands.keys()])).toEqual(["before"]);
+	}, 20_000);
+
 	it("binds module-backed extensions in the worker and reports, once, an inline factory it cannot import", async () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const inline: PreparedExtension = {
@@ -254,3 +272,22 @@ describe("integrations thread service", () => {
 		expect(reports.map(([, context]) => context)).toEqual([{ extension: "<inline-0>", factory: "sdkInlineFactory" }]);
 	}, 20_000);
 });
+
+it("boots the integration worker when global settings own agent storage", async () => {
+	const state = beginSettingsTest();
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-integrations-storage-"));
+	let fixture: ServiceWorker<IntegrationsProbe> | undefined;
+	try {
+		const settings = await Settings.init({ cwd: dir, agentDir: dir });
+		expect(settings.getStorage()).not.toBeNull();
+		fixture = await startServiceWorker<IntegrationsProbe>(
+			new URL("../fixtures/integrations-worker.ts", import.meta.url),
+			[settingsThreadService, runtimeThreadService, authService, integrationsThreadService],
+		);
+		expect(fixture.probe).toBeDefined();
+	} finally {
+		await fixture?.stop();
+		restoreSettingsTestState(state);
+		removeSyncWithRetries(dir);
+	}
+}, 20_000);

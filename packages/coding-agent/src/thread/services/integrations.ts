@@ -24,6 +24,7 @@
  * Main-side values that are plain functions (no type to match a codec on) are converted by
  * {@link bridgeIntegrationOptions} before an `ExecutorOptions` object crosses a link.
  */
+import { stat } from "node:fs/promises";
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { CustomTool } from "../../extensibility/custom-tools/types";
@@ -219,8 +220,8 @@ interface WirePreparedExtension {
 	readonly loadable: boolean;
 }
 
-/** This thread's import of each extension module, by resolved path. */
-const extensionImports = new Map<string, Promise<PreparedExtension>>();
+/** This thread's latest import of each extension module and its disk revision. */
+const extensionImports = new Map<string, { revision: string; pending: Promise<PreparedExtension> }>();
 
 function isPreparedExtension(value: unknown): value is PreparedExtension {
 	if (typeof value !== "object" || value === null || Object.getPrototypeOf(value) !== Object.prototype) return false;
@@ -234,15 +235,17 @@ function isPreparedExtension(value: unknown): value is PreparedExtension {
 	);
 }
 
-/** A factory that imports `resolvedPath` in the calling thread on first use and runs its export. */
+/** New child bindings refresh changed modules; already-bound sessions retain their factory. */
 function threadLocalFactory(resolvedPath: string): ExtensionFactory {
 	return async api => {
-		let pending = extensionImports.get(resolvedPath);
-		if (!pending) {
-			pending = importExtensionModule(resolvedPath, resolvedPath);
-			extensionImports.set(resolvedPath, pending);
+		const info = await stat(resolvedPath, { bigint: true });
+		const revision = `${info.mtimeNs}:${info.size}`;
+		let cached = extensionImports.get(resolvedPath);
+		if (cached?.revision !== revision) {
+			cached = { revision, pending: importExtensionModule(resolvedPath, resolvedPath) };
+			extensionImports.set(resolvedPath, cached);
 		}
-		const prepared = await pending;
+		const prepared = await cached.pending;
 		if (!prepared.factory) throw new Error(prepared.error ?? `Extension ${resolvedPath} exports no factory`);
 		await prepared.factory(api);
 	};
