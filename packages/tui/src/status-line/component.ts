@@ -41,6 +41,7 @@ import {
 	detectCodexResetFireworks,
 } from "../overlays/codex-reset-fireworks";
 import { canReuseCachedPr, createPrCacheContext, isSamePrCacheContext, type PrCacheContext } from "./git-utils";
+import { GitStatusPolicy } from "./git-status-policy";
 import { summarizeUsageResetCredits } from "../overlays/usage-display";
 import { getPreset } from "./presets";
 import { describeSegment, renderSegment, type SegmentContext } from "./segments";
@@ -182,13 +183,6 @@ function promptCacheFactProps(status: PromptCacheStatus, nowMs: number): TspProp
 	};
 }
 
-/**
- * Freshness window for the git segment's working-tree counts. A whole-worktree
- * `git status` costs ~1 CPU-second on large repos and every open session polls
- * it, so edits surface within this window; HEAD moves refetch immediately via
- * {@link StatusLineComponent.invalidateGitCaches}.
- */
-const GIT_STATUS_TTL_MS = 10_000;
 const JJ_REFRESH_TTL_MS = 5000;
 const JJ_COMMAND_TIMEOUT_MS = 5_000;
 const WATCHER_FAILURE_POLL_TTL_MS = 5000;
@@ -821,12 +815,10 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#focusedAgentId: string | undefined;
 	#activeRepoCache: ActiveRepoCache | undefined;
 
-	// Git status caching (1s TTL)
+	// Git status caching with duration-proportional cooldown.
 	#cachedGitStatus: { staged: number; unstaged: number; untracked: number } | null = null;
 	#cachedGitStatusCwd: string | undefined = undefined;
-	#gitStatusLastFetch = 0;
-	#gitStatusGeneration = 0;
-	#gitStatusInFlightCwd: string | undefined = undefined;
+	#gitStatusPolicy = new GitStatusPolicy();
 	#cachedJjBranch: string | null = null;
 	#jjBranchLastFetch = 0;
 	#jjResolveSeq = 0;
@@ -1681,8 +1673,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		// A HEAD move (commit, checkout, reset) changes the dirty counts; keep the
 		// stale counts on screen but refetch on the next render. The generation
 		// bump stops an in-flight pre-move result from re-stamping freshness.
-		this.#gitStatusLastFetch = 0;
-		this.#gitStatusGeneration++;
+		this.#gitStatusPolicy.invalidate();
 		// jj label/status share the git segment's lifecycle: a HEAD move (e.g. a
 		// colocated `jj new`/bookmark move) must drop the throttled jj caches too,
 		// so the next render refetches.
@@ -1932,16 +1923,12 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			return this.#cachedJjStatus;
 		}
 
-		if (this.#gitStatusInFlightCwd !== undefined) {
+		const now = Date.now();
+		if (!this.#gitStatusPolicy.start(gitCwd, now)) {
+			if (!this.#gitStatusPolicy.inFlight) this.#noteVcsStaleAt(this.#gitStatusPolicy.nextRefreshAt);
 			return this.#cachedGitStatusCwd === gitCwd ? this.#cachedGitStatus : null;
 		}
-		if (this.#cachedGitStatusCwd === gitCwd && Date.now() - this.#gitStatusLastFetch < GIT_STATUS_TTL_MS) {
-			this.#noteVcsStaleAt(this.#gitStatusLastFetch + GIT_STATUS_TTL_MS);
-			return this.#cachedGitStatus;
-		}
-
-		this.#gitStatusInFlightCwd = gitCwd;
-		const generation = this.#gitStatusGeneration;
+		const startedAt = performance.now();
 
 		(async () => {
 			let nextStatus: { staged: number; unstaged: number; untracked: number } | null = null;
@@ -1950,18 +1937,19 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			} catch {
 				nextStatus = null;
 			} finally {
-				if (this.#gitStatusInFlightCwd === gitCwd) {
-					const prev = this.#cachedGitStatusCwd === gitCwd ? this.#cachedGitStatus : null;
+				const current = this.#gitStatusPolicy.complete(Date.now(), performance.now() - startedAt);
+				const prev = this.#cachedGitStatusCwd === gitCwd ? this.#cachedGitStatus : null;
+				// A HEAD/cwd move supersedes this result: do not poison the new cache.
+				if (current) {
 					this.#cachedGitStatus = nextStatus;
 					this.#cachedGitStatusCwd = gitCwd;
-					this.#gitStatusLastFetch = this.#gitStatusGeneration === generation ? Date.now() : 0;
-					this.#gitStatusInFlightCwd = undefined;
-					// A zeroed stamp (superseded generation) is already due: refetch next frame.
-					this.#noteVcsStaleAt(this.#gitStatusLastFetch + GIT_STATUS_TTL_MS);
-					if (!this.#disposed && JSON.stringify(prev) !== JSON.stringify(nextStatus)) {
-						this.#invalidateStatusLineRenderCache();
-						this.#onBranchChange?.();
-					}
+				}
+				this.#noteVcsStaleAt(this.#gitStatusPolicy.nextRefreshAt);
+				// Superseded work must wake the renderer even when counts are equal,
+				// otherwise the invalidation's render may have skipped the active call.
+				if (!this.#disposed && (!current || JSON.stringify(prev) !== JSON.stringify(nextStatus))) {
+					this.#invalidateStatusLineRenderCache();
+					this.#onBranchChange?.();
 				}
 			}
 		})();
@@ -1972,13 +1960,13 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	/**
 	 * Seed working-tree status from the status line this one replaces (the
 	 * startup bar), so the dirty counts stay on screen instead of blanking until
-	 * this instance's first fetch lands. Normal TTL refreshes follow.
+	 * this instance's first fetch lands. Measured cooldown follows the adoption.
 	 */
 	adoptGitStatus(source: StatusLineComponent): void {
 		if (this.#cachedGitStatusCwd === undefined && source.#cachedGitStatusCwd !== undefined) {
 			this.#cachedGitStatus = source.#cachedGitStatus;
 			this.#cachedGitStatusCwd = source.#cachedGitStatusCwd;
-			this.#gitStatusLastFetch = source.#gitStatusLastFetch;
+			this.#gitStatusPolicy.adopt(source.#gitStatusPolicy);
 		}
 		if (this.#jjStatusLastFetch === 0 && source.#jjStatusLastFetch !== 0) {
 			this.#cachedJjStatus = source.#cachedJjStatus;
