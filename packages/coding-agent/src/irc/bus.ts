@@ -287,7 +287,9 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
-		const diagnosticData = diagnosticEnabled ? { agent: message.to } : undefined;
+		const diagnosticData = diagnosticEnabled
+			? { agent: message.to, queueDepth: this.#mailboxes.get(message.to)?.length ?? 0, waiters: this.#waiters.get(message.to)?.length ?? 0 }
+			: undefined;
 		const admissionStart = diagnosticEnter("omp.bus.admit", diagnosticData);
 		try {
 			const ref = this.#registry.get(message.to);

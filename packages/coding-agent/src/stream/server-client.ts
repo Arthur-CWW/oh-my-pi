@@ -1,4 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
+import { diagnosticEnabled, diagnosticWebSocketMessage } from "@oh-my-pi/pi-utils/diagnostics";
 import {
 	STREAM_CLOSE_BAD_CHANNEL,
 	STREAM_CLOSE_FORBIDDEN,
@@ -107,18 +108,22 @@ export class StreamServerClient {
 			return;
 		}
 		this.#socket = socket;
+		const diagnosticHost = diagnosticEnabled ? new URL(this.#options.url).hostname : "";
 		socket.onopen = () => {
 			if (this.#socket !== socket || this.#closed) return;
 			socket.send(JSON.stringify({ t: "hello", proto: STREAM_PROTO, title: this.#title } satisfies StreamHostFrame));
 			for (const frame of this.#options.replay()) socket.send(JSON.stringify(frame));
 		};
-		socket.onmessage = event => {
+		const onMessage = (event: MessageEvent): void => {
 			if (this.#socket !== socket || this.#closed) return;
 			const frame = parseServerFrame(event.data);
 			if (!frame) return;
 			if (frame.t === "welcome") this.#attempt = 0;
 			this.#options.onFrame(frame);
 		};
+		socket.onmessage = diagnosticEnabled
+			? event => diagnosticWebSocketMessage("stream-server", diagnosticHost, () => onMessage(event))
+			: onMessage;
 		socket.onerror = () => {
 			// The close event owns retry and fatal-close handling.
 		};

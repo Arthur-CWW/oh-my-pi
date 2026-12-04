@@ -1,7 +1,7 @@
 /**
  * Extension runner - executes extensions and manages their lifecycle.
  */
-import { diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
+import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { selectIdleCompactionDecision } from "../../session/idle-compaction-policy";
@@ -2355,15 +2355,23 @@ export class ExtensionRunner {
 		return handlerResult as R | undefined;
 	}
 
+	#pendingEmits = 0;
+
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
-		const result = await this.#emitTo(this.extensions, event);
-		// Recorded once the broadcast ends: an extension added mid-broadcast is
-		// reached by the live iteration, one added later gets the replay.
-		if (event.type === "session_start") {
-			this.#sessionStartEvent = event;
-			if (this.#todoPending && !this.#todoClosed) this.#queueTodoBackendCall();
+		const diagnosticData = diagnosticEnabled ? { event: event.type, queueDepth: ++this.#pendingEmits } : undefined;
+		const started = diagnosticEnter("omp.pump.extension", diagnosticData);
+		try {
+			const result = await this.#emitTo(this.extensions, event);
+			// Recorded once broadcast ends; extensions added later get the replay.
+			if (event.type === "session_start") {
+				this.#sessionStartEvent = event;
+				if (this.#todoPending && !this.#todoClosed) this.#queueTodoBackendCall();
+			}
+			return result;
+		} finally {
+			diagnosticExit("omp.pump.extension", started, diagnosticData);
+			if (diagnosticEnabled) this.#pendingEmits--;
 		}
-		return result;
 	}
 
 	async #emitTo<TEvent extends RunnerEmitEvent>(

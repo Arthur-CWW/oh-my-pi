@@ -1,3 +1,4 @@
+import { diagnosticEnabled, diagnosticWebSocketMessage } from "@oh-my-pi/pi-utils/diagnostics";
 import type { IncomingMessage } from "node:http";
 import type { RawSseEvent } from "../types";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
@@ -317,7 +318,11 @@ export class ResponsesWebSocketConnection {
 					"closed",
 				);
 			};
-			socket.onmessage = event => this.#handleMessage(event.data);
+			const diagnosticHost = diagnosticEnabled ? new URL(this.#options.url).hostname : "";
+			socket.onmessage = diagnosticEnabled
+				? event =>
+						diagnosticWebSocketMessage("provider.responses", diagnosticHost, () => this.#handleMessage(event.data))
+				: event => this.#handleMessage(event.data);
 		} catch (error) {
 			this.#retire(
 				new ResponsesWebSocketTransportError(

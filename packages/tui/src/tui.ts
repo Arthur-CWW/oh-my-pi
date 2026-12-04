@@ -13,6 +13,7 @@
  * touch history. See `docs/tui-core-renderer.md`.
  */
 import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
+import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import * as fs from "node:fs";
 import { performance } from "node:perf_hooks";
 import { getDebugLogPath } from "@oh-my-pi/pi-utils/dirs";
@@ -2855,6 +2856,11 @@ export class TUI extends Container {
 
 	requestRender(force = false, options?: RenderRequestOptions): void {
 		if (this.#stopped) return;
+		const diagnosticData = diagnosticEnabled
+			? { queueDepth: Number(this.#renderRequested) + Number(!!this.#renderTimer), force }
+			: undefined;
+		const started = diagnosticEnter("omp.pump.render.schedule", diagnosticData);
+		try {
 		this.#renderScope = undefined;
 		if (force) {
 			this.#prepareForcedRender(options?.clearScrollback === true);
@@ -2880,6 +2886,9 @@ export class TUI extends Container {
 			return;
 		}
 		this.#requestOrdinaryRender();
+		} finally {
+			diagnosticExit("omp.pump.render.schedule", started, diagnosticData);
+		}
 	}
 
 	/** Run `callback` after `delayMs` on the render scheduler's clock, unless the TUI has stopped. */

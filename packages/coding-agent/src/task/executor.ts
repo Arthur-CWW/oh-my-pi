@@ -6,7 +6,7 @@
  * progress tracking.
  */
 
-import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
+import { diagnosticEnabled, diagnosticEnter, diagnosticExit, diagnosticQueueMicrotask } from "@oh-my-pi/pi-utils/diagnostics";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
@@ -1176,7 +1176,7 @@ export function followMCPTools(
 	const schedule = (): void => {
 		if (scheduled) return;
 		scheduled = true;
-		queueMicrotask(flush);
+		diagnosticQueueMicrotask("omp.pump.mcp-tools", flush, Number(pending));
 	};
 	const unsubscribe = mcpManager.addToolsChangedListener(() => {
 		pending = true;

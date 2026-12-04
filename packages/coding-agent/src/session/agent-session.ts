@@ -11806,6 +11806,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		this.#queuedMessageDrainScheduled = true;
+		const diagnosticData = diagnosticEnabled
+			? { queueDepth: this.agent.peekSteeringQueue().length + this.agent.peekFollowUpQueue().length }
+			: undefined;
+		const started = diagnosticEnter("omp.pump.inbox.schedule", diagnosticData);
+		try {
 		this.#scheduleAgentContinue({
 			source: "queued-message-drain",
 			shouldContinue: () => {
@@ -11824,6 +11829,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
 			},
 		});
+		} finally {
+			diagnosticExit("omp.pump.inbox.schedule", started, diagnosticData);
+		}
 	}
 
 	/**

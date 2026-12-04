@@ -1,4 +1,5 @@
 import { logger } from "@oh-my-pi/pi-utils";
+import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 
 /**
  * Methods are bound arrow fields: upstream Pi's `createEventBus()` returns
@@ -8,6 +9,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 export class EventBus {
 	readonly #listeners = new Map<string, Set<(data: unknown) => void>>();
 	readonly #presenceWatchers = new Map<string, Set<(present: boolean) => void>>();
+	#dispatchDepth = 0;
 
 	#notifyPresence(channel: string, present: boolean): void {
 		const watchers = this.#presenceWatchers.get(channel);
@@ -23,10 +25,16 @@ export class EventBus {
 
 	emit = (channel: string, data: unknown): void => {
 		const handlers = this.#listeners.get(channel);
-		if (handlers) {
-			for (const handler of handlers) {
-				handler(data);
-			}
+		if (!handlers?.size) return;
+		const diagnosticData = diagnosticEnabled
+			? { channel, queueDepth: handlers.size, dispatchDepth: ++this.#dispatchDepth }
+			: undefined;
+		const started = diagnosticEnter("omp.pump.bus", diagnosticData);
+		try {
+			for (const handler of handlers) handler(data);
+		} finally {
+			diagnosticExit("omp.pump.bus", started, diagnosticData);
+			if (diagnosticEnabled) this.#dispatchDepth--;
 		}
 	};
 
@@ -93,8 +101,14 @@ export function emitSubagentFrame(
 	channel: string,
 	payload: unknown,
 ): void {
-	eventBus?.emit(channel, payload);
-	if (subagentEventBus && subagentEventBus !== eventBus) {
-		subagentEventBus.emit(channel, payload);
+	const diagnosticData = diagnosticEnabled
+		? { channel, queueDepth: Number(!!eventBus) + Number(!!subagentEventBus && subagentEventBus !== eventBus) }
+		: undefined;
+	const started = diagnosticEnter("omp.pump.subagent", diagnosticData);
+	try {
+		eventBus?.emit(channel, payload);
+		if (subagentEventBus && subagentEventBus !== eventBus) subagentEventBus.emit(channel, payload);
+	} finally {
+		diagnosticExit("omp.pump.subagent", started, diagnosticData);
 	}
 }

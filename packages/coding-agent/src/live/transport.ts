@@ -4,6 +4,7 @@ import { CODEX_BASE_URL, getCodexAccountId, OPENAI_HEADERS } from "@oh-my-pi/pi-
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
 import { LiveWebRtcPeer } from "@oh-my-pi/pi-natives";
 import { toError } from "@oh-my-pi/pi-utils";
+import { diagnosticEnabled, diagnosticWebSocketMessage } from "@oh-my-pi/pi-utils/diagnostics";
 import type { ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
 import { generateCodexAttestation } from "./attestation";
@@ -424,6 +425,7 @@ export class LiveTransport {
 			proxy: getProxyForUrl(sideband.proxyScope, new URL(sideband.url)),
 		} satisfies Bun.WebSocketOptions;
 		const socket: Bun.WebSocket = Reflect.construct(WebSocket, [sideband.url, options]);
+		const diagnosticHost = diagnosticEnabled ? new URL(sideband.url).hostname : "";
 		socket.binaryType = "nodebuffer";
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		let opened = false;
@@ -457,13 +459,16 @@ export class LiveTransport {
 			this.#sideband = socket;
 			resolve();
 		};
-		socket.onmessage = event => {
+		const onMessage = (event: MessageEvent): void => {
 			if (typeof event.data !== "string") {
 				this.#reportFailure(`${this.#label} sideband returned an unexpected binary frame.`);
 				return;
 			}
 			this.#handleSidebandEvent(event.data);
 		};
+		socket.onmessage = diagnosticEnabled
+			? event => diagnosticWebSocketMessage("codex-live-sideband", diagnosticHost, () => onMessage(event))
+			: onMessage;
 		socket.onerror = event => {
 			const detail = event instanceof ErrorEvent && event.message ? `: ${event.message}` : "";
 			if (!opened) {

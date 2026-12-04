@@ -11,6 +11,7 @@
  */
 import { getProxyForUrl } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
+import { diagnosticEnabled, diagnosticWebSocketMessage } from "@oh-my-pi/pi-utils/diagnostics";
 import { open, sealSerialized } from "./crypto";
 import type { CollabFrame, EncodedFrame, RelayControlMessage } from "./protocol";
 import { packEnvelope, unpackEnvelope } from "./protocol";
@@ -676,6 +677,7 @@ export class CollabSocket {
 			proxy: getProxyForUrl("collab", new URL(url)),
 		} satisfies Bun.WebSocketOptions;
 		const ws: WebSocket = Reflect.construct(WebSocket, [url, options]);
+		const diagnosticHost = diagnosticEnabled ? new URL(url).hostname : "";
 		ws.binaryType = "arraybuffer";
 		this.#ws = ws;
 		ws.onopen = () => {
@@ -690,7 +692,7 @@ export class CollabSocket {
 			}
 			this.#commitOpen(ws);
 		};
-		ws.onmessage = (event: MessageEvent) => {
+		const onMessage = (event: MessageEvent): void => {
 			if (this.#ws !== ws) return;
 			this.#lastHeard = Date.now();
 			// The relay only talks to a host it accepted; commit before dispatching so
@@ -698,6 +700,9 @@ export class CollabSocket {
 			if (this.#provisional === ws) this.#commitOpen(ws);
 			this.#handleMessage(ws, event.data);
 		};
+		ws.onmessage = diagnosticEnabled
+			? event => diagnosticWebSocketMessage("collab-relay", diagnosticHost, () => onMessage(event))
+			: onMessage;
 		ws.addEventListener("pong", () => {
 			if (this.#ws === ws) this.#lastHeard = Date.now();
 		});
