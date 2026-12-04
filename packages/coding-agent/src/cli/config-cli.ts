@@ -8,6 +8,7 @@
 import { APP_NAME, getAgentDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { orderedSettings } from "../config/all-settings";
+import { cfgModelRoles } from "../config/model-settings";
 import { type AnySetting, lookup } from "../config/registry";
 import { Settings, settings } from "../config/settings";
 import { theme } from "@oh-my-pi/pi-tui/theme";
@@ -172,6 +173,11 @@ export async function runConfigCommand(cmd: ConfigCommandArgs): Promise<void> {
 	}
 	await Settings.init();
 
+	if (cmd.key?.startsWith("modelRoles.") && ["get", "set", "reset"].includes(cmd.action)) {
+		await handleModelRole(cmd);
+		return;
+	}
+
 	switch (cmd.action) {
 		case "list":
 			if (cmd.flags.scope === undefined) await handleList(cmd.flags);
@@ -192,6 +198,48 @@ export async function runConfigCommand(cmd: ConfigCommandArgs): Promise<void> {
 		case "init-xdg":
 			await initXdg();
 			break;
+	}
+}
+
+/** A role entry is a global-layer write, not replacement of the whole role map. */
+async function handleModelRole(cmd: ConfigCommandArgs): Promise<void> {
+	const key = cmd.key!;
+	const role = key.slice("modelRoles.".length);
+	if (!role || role.includes(".")) {
+		console.error(chalk.red(`Expected modelRoles.<role>, got: ${key}`));
+		process.exit(1);
+	}
+	try {
+		if (cmd.action === "set") {
+			if (!cmd.value?.trim()) throw new Error(`Usage: ${APP_NAME} config set ${key} <model>`);
+			// The registry stages this one entry and merges it into the file re-read under lock.
+			// Unlike setModelRole, it does not add a runtime override hiding project/overlay roles.
+			cfgModelRoles.setEntry(settings, role, cmd.value.trim());
+			await settings.flush();
+		} else if (cmd.action === "reset") {
+			cfgModelRoles.setEntry(settings, role, undefined);
+			await settings.flush();
+		}
+	} catch (err) {
+		console.error(chalk.red(String(err)));
+		process.exit(1);
+	}
+
+	const effectiveValue = settings.getModelRole(role);
+	const source = settings.getModelRoleProvenance(role);
+	const savedRoles = globalValue(cfgModelRoles);
+	const value = cmd.action === "set" && isRecord(savedRoles) ? savedRoles[role] : effectiveValue;
+	const shadow = shadowingSource(cfgModelRoles, source);
+	if (cmd.flags.json) {
+		console.log(JSON.stringify({ key, value, effectiveValue, source, ...shadow?.json }, null, 2));
+		return;
+	}
+	if (cmd.action === "get") {
+		console.log(`${formatValue(value)} ${chalk.dim(`(${source})`)}`);
+	} else {
+		const action = cmd.action === "set" ? "Set" : "Reset";
+		console.log(chalk.green(`${theme.status.success} ${action} ${key} = ${formatValue(value)}`));
+		if (shadow) console.log(chalk.yellow(`${theme.status.warning} ${shadow.message}`));
 	}
 }
 
@@ -366,8 +414,10 @@ function globalValue(setting: AnySetting): unknown {
 }
 
 /** Where the effective value comes from when it is not the global config (or the default), if anywhere. */
-function shadowingSource(setting: AnySetting): { json: Record<string, string>; message: string } | undefined {
-	const provenance = setting.provenance(settings);
+function shadowingSource(
+	setting: AnySetting,
+	provenance = setting.provenance(settings),
+): { json: Record<string, string>; message: string } | undefined {
 	switch (provenance) {
 		case "global":
 		case "default":
@@ -467,10 +517,16 @@ ${chalk.bold("Examples:")}
   ${APP_NAME} config set theme catppuccin-mocha
   ${APP_NAME} config set compaction.enabled false
   ${APP_NAME} config set defaultThinkingLevel medium
+  ${APP_NAME} config get modelRoles.slow --json
+  ${APP_NAME} config set modelRoles.slow provider/model
+  ${APP_NAME} config reset modelRoles.slow
   ${APP_NAME} config reset steeringMode
   ${APP_NAME} config list --json
   ${APP_NAME} config list --scope global --json
   ${APP_NAME} config init-xdg
+
+Role entries modelRoles.<role> edit only that global role; other roles/settings stay untouched.
+Setting modelRoles as a JSON record intentionally replaces the entire global role map.
 
 ${chalk.bold("Boolean Values:")}
   true, false, yes, no, on, off, 1, 0
