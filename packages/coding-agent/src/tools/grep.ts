@@ -114,6 +114,25 @@ const SEARCH_GREP_TIMEOUT_MS = 30_000;
 /** Budget for checking whether gitignored files would match a search that found nothing. */
 const GITIGNORE_PROBE_TIMEOUT_MS = 5_000;
 
+/** Preserve the failing root and incomplete-coverage contract across native failures. */
+export function grepSearchFailure(error: unknown, searchPath: string, completedRoots: number): ToolError | undefined {
+	if (!(error instanceof Error)) return undefined;
+	if (error.message.includes("Aborted: Timeout")) {
+		return new ToolError(
+			`Grep timed out after ${SEARCH_GREP_TIMEOUT_MS / 1000}s searching ${searchPath}; scan incomplete, NOT proof of absence. ` +
+				`${completedRoots} earlier root(s) completed; no results returned. Scope to a deeper directory or explicit files; narrowing the regex alone does not bound directory traversal.`,
+			{ code: "grep_timeout", path: searchPath, completedRoots, timeoutMs: SEARCH_GREP_TIMEOUT_MS },
+		);
+	}
+	if (error.message.startsWith("Native directory scan failed for ")) {
+		return new ToolError(
+			`${error.message}; scan incomplete, no results returned. Target accessible directories or read known files directly.`,
+			{ code: "directory_scan_failed", path: searchPath, completedRoots, cause: error.message },
+		);
+	}
+	return undefined;
+}
+
 /**
  * Parsed `paths` entry — a path (possibly archive-shaped) plus an optional
  * line-range selector peeled off the trailing `:N-M` (or `:N+K`, `:N,M`, …)
@@ -836,6 +855,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// Native sets `limitReached` for the per-file cap too; only the total cap
 				// stops the walk before every file has been surfaced.
 				let totalCapReached = false;
+				let activeSearchPath = searchPath;
+				let completedRoots = 0;
 				// Only a glob spelled without a directory prefix matches at any depth.
 				// The parsed base alone cannot distinguish `*.ts` from `./*.ts`.
 				try {
@@ -853,6 +874,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								}))
 							: (multiTargets ?? []);
 						for (const target of targets) {
+							activeSearchPath = target.basePath;
 							const targetResult = await grep(
 								{
 									pattern: normalizedPattern,
@@ -878,6 +900,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								},
 								undefined,
 							);
+							completedRoots++;
 							skippedOversizedCount += targetResult.skippedOversized ?? 0;
 							for (const binaryPath of targetResult.binaryMatches ?? []) {
 								const absolute = resolveSearchResultPath(target.basePath, binaryPath);
@@ -941,11 +964,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					if (err instanceof Error && /^regex(?: parse)? error/i.test(err.message)) {
 						throw new ToolError(err.message.replace(/^regex(?: parse)? error:?\s*/i, "Invalid regex: "));
 					}
-					if (err instanceof Error && err.message.includes("Aborted: Timeout")) {
-						throw new ToolError(
-							`Grep timed out after ${SEARCH_GREP_TIMEOUT_MS / 1000}s; narrow paths or pattern, or scope with \`glob\` first`,
-						);
-					}
+					const failure = grepSearchFailure(err, activeSearchPath, completedRoots);
+					if (failure) throw failure;
 					throw err;
 				}
 				// read and edit work on a notebook's cell projection, not its JSON: search

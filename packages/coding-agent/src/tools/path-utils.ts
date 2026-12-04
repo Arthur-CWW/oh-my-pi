@@ -768,6 +768,8 @@ export async function splitDelimitedPathEntry(
 		 * URL cannot select an extra file.
 		 */
 		mixedLocalPaths?: InternalUrlFilesystem;
+		/** Search lists may mix routed URLs with local paths or glob roots, including missing roots. */
+		localParts?: boolean;
 	} = {},
 ): Promise<string[] | null> {
 	const normalizedEntry = normalizePathLikeInput(entry);
@@ -780,7 +782,8 @@ export async function splitDelimitedPathEntry(
 			? parts
 			: null;
 	}
-	if (options.mixedLocalPaths !== undefined && isInternalUrlPath(normalizedEntry)) {
+	// Search lists (localParts) split on every raw `;` without probing; see below.
+	if (options.localParts !== true && options.mixedLocalPaths !== undefined && isInternalUrlPath(normalizedEntry)) {
 		// Before the all-internal branch, which keeps the whole string when any
 		// part is not itself an internal URL. All-URL lists always split. For a
 		// mixed list, probe the range-free URL (or its non-glob base directory)
@@ -796,15 +799,11 @@ export async function splitDelimitedPathEntry(
 		return (await internalUrlEntryResolves(normalizedEntry, options.mixedLocalPaths)) ? null : parts;
 	}
 	if (isInternalUrlPath(normalizedEntry)) {
-		// A `;` list of internal URLs (`local://44.log;local://43.log`) names
-		// several resources: the router resolves one URI per entry, so the list
-		// must split before dispatch (issue #14091). Split only when every part
-		// is itself an internal URL or a `!glob` exclusion (`local://notes;!*.test.ts`)
-		// — a URL whose own path contains `;` stays whole, and a single URL ending
-		// in `;` (`local://report;`) names one resource.
+		// Search lists split raw semicolons; encode literal remote semicolons as %3B.
+		// Other routed URLs split only when every part is a URL or exclusion.
 		const parts = await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "semicolon", "none");
-		return parts &&
-			parts.length > 1 &&
+		if (!parts || parts.length < 2) return null;
+		return options.localParts === true ||
 			parts.every(part => isInternalUrlPath(part) || (options.exclusionParts === true && isExclusionPart(part)))
 			? parts
 			: null;
@@ -881,7 +880,7 @@ export async function expandDelimitedPathEntries(
 	const expanded: string[] = [];
 	for (const entry of entries) {
 		const normalizedEntry = normalizePathLikeInput(entry);
-		const split = await splitDelimitedPathEntry(normalizedEntry, cwd, options);
+		const split = await splitDelimitedPathEntry(normalizedEntry, cwd, { ...options, localParts: true });
 		if (split) expanded.push(...split);
 		else expanded.push(normalizedEntry);
 	}

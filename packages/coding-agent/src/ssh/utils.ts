@@ -1,5 +1,3 @@
-import { quotePosixArgument } from "../utils/shell-quote";
-
 export function sanitizeHostName(name: string): string {
 	const sanitized = name.replace(/[^a-zA-Z0-9._-]+/g, "_");
 	return sanitized.length > 0 ? sanitized : "remote";
@@ -39,5 +37,9 @@ export function buildSshTarget(username: string | undefined, host: string): stri
  * `-lc` to mirror the user's real environment.
  */
 export function wrapInPosixShell(shell: "sh" | "bash" | "zsh", command: string): string {
-	return `${shell} -c ${quotePosixArgument(command)}`;
+	// Fish interprets backslashes even inside single quotes. Keep quote and
+	// backslash bytes in double-quoted runs so both POSIX and fish login shells
+	// pass the exact script to the verified POSIX shell (including nested quotes).
+	const quoted = `'${command.replace(/['\\]/g, char => (char === "'" ? "'\"'\"'" : "'\"\\\\\"'"))}'`;
+	return `${shell} -c ${quoted}`;
 }
