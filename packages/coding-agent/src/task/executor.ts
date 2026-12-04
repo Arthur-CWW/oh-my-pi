@@ -43,6 +43,7 @@ import {
 	formatModelStringWithRouting,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
+	resolveAgentModelSelection,
 	resolveAgentPrewalkPattern,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
@@ -496,11 +497,13 @@ export interface ExecutorOptions {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
-	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
+	/** False only when the frontend selected the parent's model through inheritance. */
+	modelSelectionExplicit?: boolean;
+	/** Effective role provenance or extension routing note, surfaced as `resolvedModelRoute`. */
 	modelRoute?: string;
 	/**
-	 * Active model selector of the parent session, used as an auth-aware fallback
-	 * if the resolved subagent model has no working credentials. See #985.
+	 * Active parent model for agents that inherit it. Explicit selections
+	 * must never fall back to this model when unavailable or unauthenticated.
 	 */
 	parentActiveModelPattern?: string;
 	/** Active parent provider, independent of whether parent-model auth fallback is allowed. */
@@ -5051,7 +5054,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			checkAbort();
 
-			if (options.perCallModelGrants) {
+			const selectionIsExplicit =
+				options.modelSelectionExplicit ??
+				(options.perCallModelGrants !== undefined ||
+					modelRole !== undefined ||
+					resolveAgentModelSelection({ requestModel: modelOverride, agentModel: agent.model, settings }).explicit);
+			if (selectionIsExplicit) {
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 			}
 			const allowedProvider = cfgOffline.get(settings)
@@ -5083,7 +5091,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					modelRegistry,
 					settings,
 					id,
-					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
+					{
+						exactOnly: !!options.perCallModelGrants,
+						allowedProvider,
+						allowParentFallback: options.perCallModelGrants || selectionIsExplicit ? false : undefined,
+					},
 				),
 			);
 			if (cfgOffline.get(settings) && !model) {
@@ -5092,6 +5104,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (options.perCallModelGrants && !model) {
 				throw new PerCallModelError(
 					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
+				);
+			}
+			if (selectionIsExplicit && !model) {
+				const source =
+					modelRole !== undefined
+						? `Model role @${modelRole} (${settings.getModelRoleSourceDescription(modelRole)})`
+						: "Explicit subagent model";
+				throw new Error(
+					`${source} cannot resolve ${JSON.stringify(modelPatterns)} to an available model. Check the selector, disabled providers and provider credentials; refusing to substitute the parent/default model.`,
 				);
 			}
 			if (modelResolutionWarning) {
@@ -5583,6 +5604,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				agent: agent.name,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
 				resolvedModel: progress.resolvedModel,
+				modelSource: options.modelRoute,
 				...(perCallModelGrants
 					? {
 							perCallModel: true,

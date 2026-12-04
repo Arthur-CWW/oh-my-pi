@@ -1495,6 +1495,8 @@ export interface AgentModelSelection {
 	patterns: string[];
 	/** Role alias the patterns came from (`@task` -> `task`), when the source named one. */
 	role: string | undefined;
+	/** A request, settings override or non-inheriting agent definition selected these patterns. */
+	explicit: boolean;
 }
 
 /**
@@ -1505,7 +1507,7 @@ export interface AgentModelSelection {
  */
 export function resolveAgentModelSelection(options: AgentModelPatternResolutionOptions): AgentModelSelection {
 	const { source, patterns } = resolveEffectiveAgentModelSelection(options);
-	return { patterns, role: resolveExplicitModelRole(source, options.settings) };
+	return { patterns, role: resolveExplicitModelRole(source, options.settings), explicit: source !== undefined };
 }
 
 /** Effective agent model patterns alone, for callers with no interest in role identity. */
@@ -2009,9 +2011,12 @@ export function sessionModelDiscoveryProviders(
  * configured local model is never silently rerouted to the parent's remote
  * provider (see #1008).
  *
- * If neither the subagent nor the parent has working auth, returns the
- * primary resolution unchanged so the existing error path still surfaces
- * a meaningful failure downstream.
+ * For inherited selections, if neither the subagent nor the parent has
+ * working auth, returns the primary unchanged for the downstream error path.
+ *
+ * Explicit subagent selections set `allowParentFallback: false`: their own
+ * ordered selectors remain valid fallbacks, but an unrelated parent is not one.
+ * If none of those selectors has working auth, resolution fails immediately.
  */
 export async function resolveModelOverrideWithAuthFallback(
 	modelPatterns: string[],
@@ -2019,7 +2024,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	modelRegistry: ModelLookupRegistry & Pick<ModelRegistry, "getApiKey">,
 	settings?: Settings,
 	sessionId?: string,
-	options?: { exactOnly?: boolean; allowedProvider?: string | null },
+	options?: { exactOnly?: boolean; allowedProvider?: string | null; allowParentFallback?: boolean },
 ): Promise<{
 	model?: Model<Api>;
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -2040,11 +2045,17 @@ export async function resolveModelOverrideWithAuthFallback(
 		lookupRegistry = { getAvailable: () => enabledModels };
 	}
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
-	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
+	if (
+		!primary.model &&
+		options?.allowedProvider !== undefined &&
+		options.allowParentFallback !== false &&
+		parentActiveModelPattern &&
+		!options.exactOnly
+	) {
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 		if (fallback.model) return { ...fallback, authFallbackUsed: true };
 	}
-	if (!primary.model || !parentActiveModelPattern) {
+	if (!primary.model || (!parentActiveModelPattern && options?.allowParentFallback !== false)) {
 		return { ...primary, authFallbackUsed: false };
 	}
 
@@ -2062,6 +2073,12 @@ export async function resolveModelOverrideWithAuthFallback(
 			return { ...candidate, authFallbackUsed: false };
 		}
 	}
+	if (options?.allowParentFallback === false) {
+		throw new Error(
+			`Configured subagent model ${JSON.stringify(modelPatterns)} has no working provider credentials; refusing to substitute the parent/default model.`,
+		);
+	}
+	if (!parentActiveModelPattern) return { ...primary, authFallbackUsed: false };
 
 	const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 	if (!fallback.model) {

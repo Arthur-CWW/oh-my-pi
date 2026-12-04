@@ -13,7 +13,6 @@ import {
 	resolveAgentAdvisorRolePattern,
 	resolveExactModelIdentity,
 } from "../config/model-resolver";
-import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { MCPManager } from "../mcp/manager";
 import { initializeExtensions } from "../modes/runtime-init";
@@ -431,10 +430,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(spec.settings));
 	const oauthAccountPools =
 		init.agent && Object.hasOwn(agentAccountPools, init.agent) ? agentAccountPools[init.agent] : undefined;
-	const spawnModelPattern =
-		init.modelRole && init.modelRole !== "default"
-			? [formatModelRoleAlias(init.modelRole), ...(init.resolvedModel ? [init.resolvedModel] : [])]
-			: init.resolvedModel;
+	// A role is launch provenance, not permission to retarget a recorded child
+	// when the owner's role configuration changes between turns.
+	const spawnModelPattern = init.resolvedModel;
 	// A session-local switch since spawn (a prewalk handoff) is the model the agent
 	// was working on; the spawn selection only backs it up when it is unavailable.
 	const sessionLocalModel = reopened.getSessionLocalModelChange()?.model;

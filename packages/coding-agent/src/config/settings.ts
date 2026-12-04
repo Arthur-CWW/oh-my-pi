@@ -136,6 +136,7 @@ type ProjectSettingsReadResult = {
 	settings: RawSettings;
 	fileSettings: RawSettings;
 	shellPathSource: string | undefined;
+	modelRoleSources: Map<string, string>;
 	/** Discovered project files to invalidate and watch, including filtered or temporarily missing sources. */
 	sourcePaths: string[];
 	/** Project warnings surfaced for this read; commit with the layer as `#projectSettingsWarningsSeen`. */
@@ -165,6 +166,7 @@ const CONFIG_WATCH_DEBOUNCE_MS = 200;
 type ConfigOverlayReadResult = {
 	settings: RawSettings;
 	shellPathSource: string | undefined;
+	modelRoleSources: Map<string, string>;
 };
 
 export interface SettingsOptions {
@@ -309,6 +311,13 @@ function projectLayerForMerge(project: RawSettings): RawSettings {
 	return filteredRoles ? { ...project, modelRoles: filteredRoles } : project;
 }
 
+/** Retain per-role file attribution while merging, rather than guessing from the final value. */
+function recordModelRoleSources(settings: RawSettings, source: string, sources: Map<string, string>): void {
+	const roles = settings.modelRoles;
+	if (!isRecord(roles)) return;
+	for (const role of Object.keys(roles)) sources.set(role, source);
+}
+
 /** One instance's own layers, lowest precedence first. */
 interface OwnLayers {
 	global: RawSettings;
@@ -337,6 +346,9 @@ export interface SettingsMirrorState {
 	readonly derived: boolean;
 	readonly projectShellPathSource: string | undefined;
 	readonly overlayShellPathSource: string | undefined;
+	readonly configPath: string | null;
+	readonly projectModelRoleSources: ReadonlyMap<string, string>;
+	readonly overlayModelRoleSources: ReadonlyMap<string, string>;
 }
 
 /** A write made on a worker mirror, replayed on its main-thread instance; settings travel by id. */
@@ -757,12 +769,14 @@ export class Settings {
 	#configOverlay: RawSettings = {};
 	/** Project settings file that most recently supplied shellPath. */
 	#projectShellPathSource: string | undefined;
+	#projectModelRoleSources = new Map<string, string>();
 	/** Project files to invalidate and watch, including filtered or temporarily missing sources. */
 	#projectSourcePaths: string[] = [];
 	/** Capability warnings already surfaced for the current project scope; reloads stay quiet. */
 	#projectSettingsWarningsSeen = new Set<string>();
 	/** Explicit config overlay that most recently supplied shellPath. */
 	#overlayShellPathSource: string | undefined;
+	#overlayModelRoleSources = new Map<string, string>();
 	/** Runtime overrides (not persisted) */
 	#overrides: RawSettings = {};
 	/** Settings whose runtime override is a soft-pinned default ({@link pinDefaultValue}). */
@@ -1113,6 +1127,9 @@ export class Settings {
 			derived: this.#derived,
 			projectShellPathSource: this.#projectShellPathSource,
 			overlayShellPathSource: this.#overlayShellPathSource,
+			configPath: this.#configPath,
+			projectModelRoleSources: new Map(this.#projectModelRoleSources),
+			overlayModelRoleSources: new Map(this.#overlayModelRoleSources),
 		};
 	}
 
@@ -1138,6 +1155,9 @@ export class Settings {
 		this.#derived = state.derived;
 		this.#projectShellPathSource = state.projectShellPathSource;
 		this.#overlayShellPathSource = state.overlayShellPathSource;
+		this.#configPath = state.configPath;
+		this.#projectModelRoleSources = new Map(state.projectModelRoleSources);
+		this.#overlayModelRoleSources = new Map(state.overlayModelRoleSources);
 		this.#rebuildMerged();
 		if (previous) this.#fireChangesSince(previous);
 	}
@@ -1632,6 +1652,7 @@ export class Settings {
 		if (this.#parent) {
 			cloned = (await this.#parent.cloneForCwd(cwd)).overlay({}, { derived: this.#derived });
 			cloned.#project = structuredClone(this.#project);
+			cloned.#projectModelRoleSources = new Map(this.#projectModelRoleSources);
 		} else {
 			cloned = new Settings({
 				cwd,
@@ -1648,11 +1669,13 @@ export class Settings {
 					})
 				: structuredClone(this.#project);
 			if (!this.#persist) cloned.#projectShellPathSource = this.#projectShellPathSource;
+			if (!this.#persist) cloned.#projectModelRoleSources = new Map(this.#projectModelRoleSources);
 			cloned.#configFiles = [...this.#configFiles];
 			cloned.#overlayShellPathSource = this.#overlayShellPathSource;
 		}
 		cloned.#global = structuredClone(this.#global);
 		cloned.#configOverlay = structuredClone(this.#configOverlay);
+		cloned.#overlayModelRoleSources = new Map(this.#overlayModelRoleSources);
 		// A soft-pinned default yields to a value the clone's own scope configures.
 		cloned.#softPins = new Set(this.#softPins);
 		const layers = { ...cloned.#ownLayers(), overrides: this.#buildOriginalOverrides() };
@@ -1755,13 +1778,14 @@ export class Settings {
 				});
 			}
 			if (overlayResult.status === "fulfilled") {
-				const { settings, shellPathSource } = overlayResult.value;
+				const { settings, shellPathSource, modelRoleSources } = overlayResult.value;
 				refreshed.push({
 					layer: "configOverlay",
 					settings,
 					source: this.#configFiles.join(", "),
 					commit: () => {
 						this.#overlayShellPathSource = shellPathSource;
+						this.#overlayModelRoleSources = modelRoleSources;
 					},
 				});
 			}
@@ -2108,6 +2132,7 @@ export class Settings {
 		const current: Record<string, unknown> = isRecord(projectRoles) ? { ...projectRoles } : {};
 		current[role] = modelId;
 		setByPath(this.#project, ["modelRoles"], current);
+		this.#projectModelRoleSources.set(role, path.join(getProjectAgentDir(this.#cwd), "config.yml"));
 		this.#modifiedProjectModelRoles.add(role);
 		this.#persistedMutationGeneration++;
 		this.#rebuildMerged();
@@ -2232,6 +2257,23 @@ export class Settings {
 		if (this.#modelRoleLayerOwns(projectLayerForMerge(this.#project), role)) return "project";
 		if (this.#modelRoleLayerOwns(this.#global, role)) return "global";
 		return this.#parent?.getModelRoleProvenance(role) ?? "default";
+	}
+
+	/** Effective role layer and its exact supplying file, when file-backed. No I/O at spawn. */
+	getModelRoleSourceDescription(role: ModelRole | string): string {
+		if (this.#modelRoleLayerOwns(this.#overrides, role)) return "runtime";
+		if (this.#modelRoleLayerOwns(this.#configOverlay, role)) {
+			const source = this.#overlayModelRoleSources.get(role);
+			return source ? `overlay: ${source}` : "overlay";
+		}
+		if (this.#modelRoleLayerOwns(projectLayerForMerge(this.#project), role)) {
+			const source = this.#projectModelRoleSources.get(role);
+			return source ? `project: ${source}` : "project";
+		}
+		if (this.#modelRoleLayerOwns(this.#global, role)) {
+			return this.#configPath ? `global: ${this.#configPath}` : "global";
+		}
+		return this.#parent?.getModelRoleSourceDescription(role) ?? "default";
 	}
 
 	/**
@@ -2888,10 +2930,16 @@ export class Settings {
 			}
 			project = filtered;
 		}
+		recordModelRoleSources(
+			{ modelRoles: read.nativeModelRoles } as RawSettings,
+			path.join(getProjectAgentDir(read.cwd), "config.yml"),
+			project.modelRoleSources,
+		);
 		return {
 			settings: this.#migrateRawSettings(project.settings, read.quarantineInvalid),
 			fileSettings: read.fileSettings,
 			shellPathSource: project.shellPathSource,
+			modelRoleSources: project.modelRoleSources,
 			sourcePaths: [
 				...new Set([
 					...(read.cwd === this.#cwd ? this.#projectSourcePaths : []),
@@ -2906,19 +2954,26 @@ export class Settings {
 	#mergeProjectItems(
 		items: readonly SettingsCapabilityItem[],
 		nativeModelRoles: unknown,
-	): { settings: RawSettings; sourcePaths: string[]; shellPathSource: string | undefined } {
+	): {
+		settings: RawSettings;
+		sourcePaths: string[];
+		shellPathSource: string | undefined;
+		modelRoleSources: Map<string, string>;
+	} {
 		let settings: RawSettings = {};
 		const sourcePaths: string[] = [];
 		let shellPathSource: string | undefined;
+		const modelRoleSources = new Map<string, string>();
 		for (const item of items) {
 			settings = this.#deepMerge(settings, dropSettingsGroupShadows(item.data as RawSettings, item.path), {
 				arrays: "combine",
 			});
 			sourcePaths.push(item.path);
 			if (Object.hasOwn(item.data, "shellPath")) shellPathSource = item.path;
+			recordModelRoleSources(item.data as RawSettings, item.path, modelRoleSources);
 		}
 		if (nativeModelRoles !== undefined) settings = this.#deepMerge(settings, { modelRoles: nativeModelRoles });
-		return { settings, sourcePaths, shellPathSource };
+		return { settings, sourcePaths, shellPathSource, modelRoleSources };
 	}
 
 	/** Provider ids `disabledProviders` resolves to for `cwd` when `layers` are merged (over the overlay parent). */
@@ -2941,24 +2996,28 @@ export class Settings {
 	#commitProjectRead(result: ProjectSettingsReadResult): void {
 		this.#projectFileSettings = result.fileSettings;
 		this.#projectShellPathSource = result.shellPathSource;
+		this.#projectModelRoleSources = result.modelRoleSources;
 		this.#projectSourcePaths = result.sourcePaths;
 		this.#projectSettingsWarningsSeen = result.warningsSeen;
 	}
 
 	async #readConfigOverlays(captureLegacyChangelogVersion = true): Promise<ConfigOverlayReadResult> {
 		let shellPathSource: string | undefined;
+		const modelRoleSources = new Map<string, string>();
 		let settings: RawSettings = {};
 		for (const filePath of this.#configFiles) {
 			const overlay = await this.#loadOverlayYaml(filePath, captureLegacyChangelogVersion);
 			settings = this.#deepMerge(settings, overlay, { arrays: "combine" });
 			if (Object.hasOwn(overlay, "shellPath")) shellPathSource = filePath;
+			recordModelRoleSources(overlay, filePath, modelRoleSources);
 		}
-		return { settings, shellPathSource };
+		return { settings, shellPathSource, modelRoleSources };
 	}
 
 	async #loadConfigOverlays(): Promise<RawSettings> {
 		const result = await this.#readConfigOverlays();
 		this.#overlayShellPathSource = result.shellPathSource;
+		this.#overlayModelRoleSources = result.modelRoleSources;
 		return result.settings;
 	}
 

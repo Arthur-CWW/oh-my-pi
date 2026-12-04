@@ -365,6 +365,8 @@ export interface SessionInitEntry extends SessionEntryBase {
 	modelRole?: string;
 	/** Initially resolved provider/model selector for historical display. */
 	resolvedModel?: string;
+	/** Spawn-time role/override provenance. Historical origin, not the current serving model. */
+	modelSource?: string;
 	/** The model came from a per-call `model`; cold revival re-checks it against the current operator grants. */
 	perCallModel?: boolean;
 	/** Exact canonical provider/id[@upstream] identity, without a thinking suffix; required for per-call revival. */
