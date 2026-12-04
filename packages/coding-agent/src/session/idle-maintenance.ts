@@ -29,6 +29,8 @@ import { isSessionSettled, type SessionSettleState } from "./session-settle";
 export interface IdleMaintenanceOptions {
 	/** True while the owner does not want autonomous work (a draft being composed, the view left, startup unfinished). */
 	isBlocked?: () => boolean;
+	/** Content-free explanation of the owner blocker; omitted owners are reported as busy. */
+	blockedReason?: () => "draft" | "busy";
 	/** True while the owner has decided to start a turn it has not yet admitted (for example a scheduled goal continuation). */
 	scheduledTurn?: () => boolean;
 	/** Receives each nonblank recap reply, after it has been journaled to the history database. */
@@ -61,6 +63,8 @@ const RECAP_MIN_SECONDS = 1;
 const RECAP_MAX_SECONDS = 3600;
 /** Longest single timer; later deadlines are reached by re-deciding at each wake, never clamped. */
 const MAX_TIMER_MS = 2_147_483_647;
+/** Conservative missed-owner-signal backstop; native expiry or a future keeper deadline bounds it. */
+const BLOCKED_RETRY_MS = 30_000;
 
 /** Only the idle-compaction inputs: unrelated `compaction.*` changes must not restart a deadline. */
 const cfgIdleCompaction = combine({
@@ -86,6 +90,8 @@ export class IdleMaintenance {
 	#recapTimer: NodeJS.Timeout | undefined;
 	#compactionTimer: NodeJS.Timeout | undefined;
 	#disposed = false;
+	#lastCompactionDecision: string | undefined;
+	#lastCompactionReason: string | undefined;
 
 	constructor(session: IdleMaintenanceSession, options: IdleMaintenanceOptions) {
 		this.#session = session;
@@ -116,6 +122,8 @@ export class IdleMaintenance {
 		this.#clearTimers();
 		this.#check++;
 		this.#cancelRecap();
+		this.#lastCompactionDecision = undefined;
+		this.#lastCompactionReason = undefined;
 	}
 
 	dispose(): void {
@@ -142,6 +150,7 @@ export class IdleMaintenance {
 	}
 
 	#clearTimers(): void {
+		if (this.#compactionTimer) this.#logCompaction("cancelled", this.#pending ? "refresh" : "invalidated");
 		clearTimeout(this.#recapTimer);
 		clearTimeout(this.#compactionTimer);
 		this.#recapTimer = undefined;
@@ -157,6 +166,42 @@ export class IdleMaintenance {
 	#isBlocked(): boolean {
 		const session = this.#session;
 		return this.#options.isBlocked?.() === true || session.isCompacting || session.isSessionTransitioning;
+	}
+
+	#blockedReason(): "draft" | "busy" {
+		return this.#options.isBlocked?.() === true ? (this.#options.blockedReason?.() ?? "busy") : "busy";
+	}
+
+	/** Suppress identical blocker retries; never log editor contents, prompts or request payloads. */
+	#logCompaction(decision: "armed" | "cancelled" | "skipped" | "fired", reason: string, deadline?: number): void {
+		if (
+			this.#lastCompactionDecision === decision &&
+			this.#lastCompactionReason === reason &&
+			(reason === "draft" || reason === "busy")
+		) return;
+		this.#lastCompactionDecision = decision;
+		this.#lastCompactionReason = reason;
+		logger.info("Idle compaction decision", {
+			decision,
+			reason,
+			provider: this.#session.model?.provider,
+			model: this.#session.model?.id,
+			...(deadline === undefined ? {} : { deadline }),
+		});
+	}
+
+	#retryBlockedCompaction(isCurrent: () => boolean, retryBy: number): void {
+		if (!isCurrent() || !this.#pending?.compaction || this.#compactionTimer) return;
+		const now = Date.now();
+		const delay = Math.min(BLOCKED_RETRY_MS, retryBy > now ? retryBy - now : BLOCKED_RETRY_MS);
+		this.#logCompaction("armed", this.#blockedReason(), now + delay);
+		this.#compactionTimer = setTimeout(() => {
+			this.#compactionTimer = undefined;
+			void this.#armCompaction(isCurrent).catch(error =>
+				logger.warn("Idle compaction decision failed", { error: String(error) }),
+			);
+		}, delay);
+		this.#compactionTimer.unref?.();
 	}
 
 	/** No run is open, live, admitted, queued or scheduled. */
@@ -195,8 +240,11 @@ export class IdleMaintenance {
 			await session.waitForAdmittedSubmissions();
 			if (!isCurrent()) return;
 		}
-		if (this.#isBlocked() || !this.#isSettled()) return;
-		this.#armRecap();
+		if (this.#isBlocked() || !this.#isSettled()) {
+			if (this.#pending?.compaction) this.#logCompaction("skipped", this.#isBlocked() ? this.#blockedReason() : "busy");
+			return;
+		}
+		if (!this.#isBlocked()) this.#armRecap();
 		await this.#armCompaction(isCurrent);
 	}
 
@@ -230,14 +278,30 @@ export class IdleMaintenance {
 	 */
 	async #armCompaction(isCurrent: () => boolean): Promise<void> {
 		const pending = this.#pending;
-		if (!pending?.compaction || !this.#compactionWanted()) return;
+		if (!pending?.compaction || !isCurrent()) return;
+		if (!this.#compactionWanted()) {
+			const idle = cfgIdleCompaction.get(this.#session.settings);
+			this.#logCompaction("skipped", !idle.enabled ? "disabled" : this.#promptCachePersistent() ? "persistent" : "threshold");
+			return;
+		}
+		if (!this.#isSettled()) {
+			this.#logCompaction("skipped", "busy");
+			this.#schedule();
+			return;
+		}
 		const session = this.#session;
 		const entry = session.promptCacheEntry;
 		const model = session.model;
-		if (!entry || !model) return;
+		if (!entry || !model) {
+			this.#logCompaction("skipped", "no_cache");
+			return;
+		}
 		const request = getIdleCompactionRequest(session.messages, model.provider, model.id, entry.touchedAt);
 		const proposedAt = getIdleCompactionDeadline(model.provider, entry.ttlMs, request.lastRequestAt, entry.touchedAt);
-		if (proposedAt === undefined) return;
+		if (proposedAt === undefined) {
+			this.#logCompaction("skipped", "provider_ttl");
+			return;
+		}
 		const decision = await session.extensionRunner?.emitIdleCompactionDecision({
 			type: "idle_compaction_decision",
 			provider: model.provider,
@@ -248,7 +312,10 @@ export class IdleMaintenance {
 		});
 		// Invalidation also discards an in-flight extension decision: activity, transitions and
 		// disposal must never resurrect an old timer.
-		if (!isCurrent() || this.#pending !== pending || this.#compactionTimer) return;
+		if (!isCurrent() || this.#pending !== pending || this.#compactionTimer) {
+			this.#logCompaction("cancelled", "superseded");
+			return;
+		}
 		const current = session.promptCacheEntry;
 		const currentRequest = getIdleCompactionRequest(
 			session.messages,
@@ -263,14 +330,31 @@ export class IdleMaintenance {
 			current?.touchedAt !== entry.touchedAt ||
 			current?.ttlMs !== entry.ttlMs
 		) {
+			this.#logCompaction("cancelled", "cache_changed");
 			this.#schedule();
 			return;
 		}
-		if (this.#isBlocked() || !this.#isSettled() || !this.#compactionWanted()) return;
+		if (!this.#isSettled()) {
+			this.#logCompaction("skipped", "busy");
+			this.#schedule();
+			return;
+		}
+		if (!this.#compactionWanted()) {
+			this.#logCompaction("skipped", cfgIdleCompaction.get(session.settings).enabled ? "threshold" : "disabled");
+			return;
+		}
 		const now = Date.now();
 		if (shouldSkipIdleCompaction(now, request.lastRequestAt, entry.touchedAt, entry.ttlMs, decision)) {
 			// Skipped for this idle stretch: refreshes and warm hits do not revive it, the next agent run does.
+			this.#logCompaction("skipped", decision?.skip ? "handler_skip" : "expired");
 			this.#complete(pending, "compaction");
+			return;
+		}
+		if (this.#isBlocked()) {
+			// Policy/expiry must be consulted even while blocked: a cold entry stops retries,
+			// but a keeper's finite warm deferral remains authoritative beyond native expiry.
+			const expiresAt = Math.max(request.lastRequestAt, entry.touchedAt) + entry.ttlMs;
+			this.#retryBlockedCompaction(isCurrent, Math.max(expiresAt, decision?.deferUntil ?? 0));
 			return;
 		}
 		const deadline = Math.max(proposedAt, decision?.deferUntil ?? proposedAt);
@@ -279,6 +363,7 @@ export class IdleMaintenance {
 			this.#onCompactionDue();
 			return;
 		}
+		this.#logCompaction("armed", deadline > proposedAt ? "handler_defer" : "deadline", deadline);
 		this.#compactionTimer = setTimeout(
 			() => {
 				this.#compactionTimer = undefined;
@@ -296,14 +381,23 @@ export class IdleMaintenance {
 		const pending = this.#pending;
 		if (!pending?.compaction) return;
 		// Blocked work stays owed: the owner's refresh re-arms it. Busy means the stretch is not over after all.
-		if (this.#isBlocked()) return;
+		if (this.#isBlocked()) {
+			this.#logCompaction("skipped", this.#blockedReason());
+			this.#schedule();
+			return;
+		}
 		if (!this.#isSettled()) {
+			this.#logCompaction("skipped", "busy");
 			this.#schedule();
 			return;
 		}
 		// Pruning may have run since arming and dropped usage back below the threshold.
-		if (!this.#compactionWanted()) return;
+		if (!this.#compactionWanted()) {
+			this.#logCompaction("skipped", "threshold");
+			return;
+		}
 		this.#complete(pending, "compaction");
+		this.#logCompaction("fired", "deadline");
 		this.#session.runIdleCompaction().catch(error => logger.warn("Idle compaction failed", { error: String(error) }));
 	}
 

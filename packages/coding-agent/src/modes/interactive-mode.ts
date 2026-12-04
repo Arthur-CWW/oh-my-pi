@@ -2095,6 +2095,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		activity.isComposing = this.editor.getText().trim() !== "";
 		target.enableIdleMaintenance({
 			isBlocked: () => !activity.ready || activity.target !== target || activity.isComposing,
+			blockedReason: () => activity.isComposing ? "draft" : "busy",
 			scheduledTurn: () => activity.scheduledTurn?.(target) === true,
 			// Delivered only while unblocked, so `target` is the session on screen.
 			onRecap: recap => activity.presentRecap?.(recap),
