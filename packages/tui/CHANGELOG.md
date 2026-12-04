@@ -8,6 +8,7 @@
 - Pause older Tern transcript backfill when the terminal stops acknowledging frames, so stalled probes remain available for typing and overlays.
 - Keep the Tern composer responsive when opening or recovering a large transcript. Paint the composer and newest history first, then backfill older blocks in credit-paced frames.
 - Repair the active Tern screen when a frame cannot be decoded, keep queued repairs pending through acknowledgements, and avoid logging every rejected operation on a damaged surface.
+- Stop older Tern backfill without resyncing when the terminal evicts the block a backfill frame anchors on, including when the rejection names it as an unknown parent. The rejection is matched to its own frame and failed operation: blocks mounted before that operation stay reconciled, and the frame's remaining operation errors are ignored.
 
 ## [19.1.1] - 2026-11-23
 

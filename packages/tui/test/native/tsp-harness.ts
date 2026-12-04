@@ -32,6 +32,12 @@ export interface TspHarnessOptions {
 	reply?: boolean;
 	/** Acknowledge every frame automatically (default true). */
 	autoAck?: boolean;
+	/**
+	 * Report rejected ops back as `error` events, as Tern does: `"first"` sends the
+	 * first rejected op of each frame, `"all"` one event per rejected op.
+	 * Default: only record them in {@link TspTestTerminal.errors}.
+	 */
+	reportErrors?: "first" | "all";
 	reduceMotion?: boolean;
 	/** The clock the terminal reports (`hour12`; default: none). */
 	hour12?: boolean;
@@ -123,6 +129,11 @@ export class TspTestTerminal implements Terminal {
 	rowBytes = "";
 	/** Id of the most recently opened surface still open. */
 	surface: string | undefined;
+	/**
+	 * Replaces applying a received frame to its document (default `doc.applyFrame`),
+	 * e.g. to evict nodes the way Tern trims its scrollback while applying it.
+	 */
+	applyFrame: ((frame: TspFrame, doc: TspDocument) => TspApplyError[]) | undefined;
 	#options: TspHarnessOptions;
 	#cols: number;
 	#rows: number;
@@ -329,7 +340,12 @@ export class TspTestTerminal implements Terminal {
 				const doc = this.docs.get(frame.sf);
 				// An optimistic frame can follow adopt before its queued gone reply arrives.
 				if (!doc) return;
-				this.errors.push(...doc.applyFrame(frame));
+				const errors = this.applyFrame ? this.applyFrame(frame, doc) : doc.applyFrame(frame);
+				this.errors.push(...errors);
+				const reported = this.#options.reportErrors === "all" ? errors : errors.slice(0, 1);
+				if (this.#options.reportErrors) {
+					for (const error of reported) this.send(tspEvent({ ev: "error", sf: frame.sf, ...error }));
+				}
 				if (this.#options.autoAck !== false) this.send(tspEvent({ ev: "ack", sf: frame.sf, s: frame.s }));
 				return;
 			}

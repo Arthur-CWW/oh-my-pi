@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import type { TspDocument } from "@oh-my-pi/pi-tui/native/apply";
 import { card, md, node } from "@oh-my-pi/pi-tui/native/describe";
 import type { NativeNode } from "@oh-my-pi/pi-tui/native/node";
 import { nativeComponentId } from "@oh-my-pi/pi-tui/native/reconcile";
@@ -6,7 +7,7 @@ import { RECOVERY_MAX_BYTES, RECOVERY_MAX_OPS } from "@oh-my-pi/pi-tui/native/re
 import { settleNative } from "@oh-my-pi/pi-tui/native/settle";
 import { type Component, Container } from "@oh-my-pi/pi-tui/tui";
 import type { TspFrame } from "@oh-my-pi/pi-wire";
-import { TspHarness } from "./tsp-harness";
+import { TspHarness, tspEvent } from "./tsp-harness";
 
 class Probe implements Component {
 	#revision = 0;
@@ -428,38 +429,252 @@ describe("paced native surface recovery", () => {
 		expect(doc.get(nativeComponentId(editor))?.p).toEqual({ text: "still responsive", cursor: 16 });
 	});
 
-	it("stops older main backfill in place on '<id> is not a child of main' error instead of resyncing in a loop", async () => {
+	interface Backfilling {
+		h: TspHarness;
+		sf: string;
+		doc: TspDocument;
+		editor: Probe;
+		blocks: Probe[];
+		byId: Map<string, Probe>;
+		/** Surfaces opened so far (a resync opens another). */
+		opens(): number;
+	}
+
+	/** A replayed transcript whose older history is still backfilling after one acknowledged backfill frame. */
+	async function backfilling(reportErrors?: "first" | "all", count = 300): Promise<Backfilling> {
 		const editor = new Probe(node("editor", { text: "", cursor: 0 }));
-		const blocks = replayed(300);
+		const blocks = replayed(count);
 		harness = await TspHarness.start(
 			tui => {
 				for (const block of blocks) tui.addChild(block);
 				tui.addChild(editor);
 				tui.setFocus(editor);
 			},
-			{ autoAck: false, credits: 4 },
+			{ autoAck: false, credits: 4, reportErrors },
 		);
 		const h = harness;
+		ack(h);
 		const sf = h.terminal.surface!;
 		const doc = h.terminal.docs.get(sf)!;
-		ack(h);
-		const rejectedSeq = h.frames.at(-1)!.s;
-		const missingId = doc.get("main")!.c![0]!.id;
+		const byId = new Map(blocks.map(block => [nativeComponentId(block), block]));
+		return { h, sf, doc, editor, blocks, byId, opens: () => h.terminal.log.filter(m => m.verb === "o").length };
+	}
 
-		// Simulate Tern rejecting an older main prepend frame because its anchor was already evicted.
-		h.event({ ev: "error", sf, s: rejectedSeq, op: 0, msg: `${missingId} is not a child of main` });
+	const mainIds = (h: TspHarness): string[] => h.byId("main")?.c?.map(child => child.id) ?? [];
+	/** A frame's first top-level `main` add; a prepend's anchor is its `before`. */
+	function firstMainAdd(frame: TspFrame): { op: number; anchor: string | null } | undefined {
+		for (let op = 0; op < frame.ops.length; op++) {
+			const sent = frame.ops[op]!;
+			if (sent[0] === "add" && sent[2] === "main") return { op, anchor: sent[3] };
+		}
+		return undefined;
+	}
+
+	/** A later ordinary diff reaches mounted blocks and the composer, stays on the surface and is accepted whole. */
+	async function expectConsistentDiff(state: Backfilling, mounted: Probe, expectedMain: string[]): Promise<void> {
+		const { h, sf, editor } = state;
+		const opens = state.opens();
+		const errors = h.errors.length;
+		expect(mainIds(h)).toEqual(expectedMain);
+		mounted.change(md("mounted block edited after eviction"));
+		editor.change(node("editor", { text: "still responsive", cursor: 16 }));
+		await h.render();
+		ack(h);
+		expect(h.terminal.surface).toBe(sf);
+		expect(state.opens()).toBe(opens);
+		expect(h.errors).toHaveLength(errors);
+		expect(h.byId(nativeComponentId(mounted))?.p).toEqual({ text: "mounted block edited after eviction" });
+		expect(h.byId(nativeComponentId(editor))?.p).toEqual({ text: "still responsive", cursor: 16 });
+		expect(mainIds(h)).toEqual(expectedMain);
+	}
+
+	for (const reportErrors of ["first", "all"] as const) {
+		for (const goneOrder of ["before error", "after error", "never"] as const) {
+			it(`stops backfill on a real eviction of the next frame's anchor (errors: ${reportErrors}, gone: ${goneOrder})`, async () => {
+				const state = await backfilling(reportErrors);
+				const { h, sf, doc } = state;
+				let evicted: string | undefined;
+				h.terminal.applyFrame = (frame, target) => {
+					const anchor = firstMainAdd(frame)?.anchor ?? null;
+					if (evicted !== undefined || anchor === null) return target.applyFrame(frame);
+					// Tern trims its scrollback before this prepend frame lands: the oldest mounted child goes.
+					evicted = anchor;
+					expect(target.applyFrame({ sf, s: frame.s, ops: [["del", anchor]] })).toEqual([]);
+					const gone = tspEvent({ ev: "gone", sf, ids: [anchor] });
+					if (goneOrder === "before error") h.terminal.send(gone);
+					const errors = target.applyFrame(frame);
+					if (goneOrder === "after error") queueMicrotask(() => h.terminal.send(gone));
+					return errors;
+				};
+				const before = mainIds(h);
+				const start = h.frames.length;
+				ack(h);
+				expect(evicted).toBe(before[0]);
+				const rejected = h.frames[start]!;
+				// A real rejection, not an injected one: the anchor was gone when the frame applied.
+				// The frame first finishes the evicted block's subtree, then prepends before it.
+				expect(h.errors.slice(0, 2)).toEqual([
+					{ s: rejected.s, op: 0, msg: `unknown id ${evicted}` },
+					expect.objectContaining({ s: rejected.s }),
+				]);
+				expect(h.errors).toContainEqual({
+					s: rejected.s,
+					op: firstMainAdd(rejected)!.op,
+					msg: `${evicted} is not a child of main`,
+				});
+				h.flush();
+				finish(h);
+				// Nothing from the rejected frame mounted, and backfill did not continue past the eviction.
+				expect(h.errors.every(error => error.s === rejected.s)).toBe(true);
+				expect(doc.has(nativeComponentId(state.blocks[0]!))).toBe(false);
+				const expectedMain = before.slice(1);
+				await expectConsistentDiff(state, state.byId.get(expectedMain[0]!)!, expectedMain);
+			});
+		}
+	}
+
+	it("keeps adds a partially applied backfill frame mounted before Tern evicted mid-frame", async () => {
+		const state = await backfilling("all");
+		const { h, sf } = state;
+		let kept: string | undefined;
+		let evicted: string | undefined;
+		h.terminal.applyFrame = (frame, target) => {
+			const adds = frame.ops.flatMap((op, i) => (op[0] === "add" && op[2] === "main" ? [{ op: i, id: op[1] }] : []));
+			if (evicted !== undefined || adds.length < 3) return target.applyFrame(frame);
+			// Ops before the third prepend mount two older blocks; the scrollback limit then evicts
+			// the oldest (just prepended) one, so the third prepend's anchor is missing.
+			const split = adds[2]!.op;
+			const head = target.applyFrame({ ...frame, ops: frame.ops.slice(0, split) });
+			kept = adds[0]!.id;
+			evicted = adds[1]!.id;
+			expect(target.applyFrame({ sf, s: frame.s, ops: [["del", evicted]] })).toEqual([]);
+			h.terminal.send(tspEvent({ ev: "gone", sf, ids: [evicted] }));
+			const tail = target.applyFrame({ ...frame, ops: frame.ops.slice(split) });
+			return [...head, ...tail.map(error => ({ ...error, op: error.op + split }))];
+		};
+		const before = mainIds(h);
+		const start = h.frames.length;
+		ack(h);
+		const rejected = h.frames[start]!;
+		expect(kept).toBeDefined();
+		expect(h.errors[0]).toMatchObject({ s: rejected.s, msg: `${evicted} is not a child of main` });
+		expect(h.errors[0]!.op).toBeGreaterThan(0);
 		h.flush();
 		finish(h);
+		// The block mounted before the failing op is still in Tern's document and still reconciled.
+		await expectConsistentDiff(state, state.byId.get(kept!)!, [kept!, ...before]);
+	});
 
-		// Surface stays intact (zero resyncs), recovery finishes cleanly, and typing continues without errors.
-		expect(h.terminal.surface).toBe(sf);
-		expect(doc.has(nativeComponentId(blocks[blocks.length - 1]!))).toBe(true);
-		expect(doc.has(nativeComponentId(blocks[0]!))).toBe(false);
-		editor.change(node("editor", { text: "after eviction error", cursor: 20 }));
-		h.tui.requestRender();
+	it("matches a late rejection to its own frame after the next backfill frame was sent", async () => {
+		// Enough history that the rejected frame is not the last one walking `main`.
+		const state = await backfilling(undefined, 1_200);
+		const { h, sf } = state;
+		let evicted: string | undefined;
+		h.terminal.applyFrame = (frame, target) => {
+			const anchor = firstMainAdd(frame)?.anchor ?? null;
+			if (evicted === undefined && anchor !== null) {
+				evicted = anchor;
+				target.applyFrame({ sf, s: frame.s, ops: [["del", anchor]] });
+			}
+			return target.applyFrame(frame);
+		};
+		const before = mainIds(h);
+		const start = h.frames.length;
+		// Tern acknowledges the rejected frame before reporting it: the next frame goes out first.
+		ack(h);
+		ack(h);
+		const rejected = h.frames[start]!;
+		const next = h.frames[start + 1];
+		expect(next?.s).toBe(rejected.s + 1);
+		for (const s of [rejected.s, next!.s]) {
+			const error = h.errors.find(candidate => candidate.s === s)!;
+			h.event({ ev: "error", sf, ...error });
+		}
+		finish(h);
+		await expectConsistentDiff(state, state.byId.get(before[1]!)!, before.slice(1));
+	});
+
+	it("stops backfill on a dotted descendant eviction error (`unknown id <anchor>.run/foot`)", async () => {
+		const editor = new Probe(node("editor", { text: "", cursor: 0 }));
+		const blocks = Array.from({ length: 300 }, (_, i) => {
+			const block = new Probe(
+				card({}, [
+					node("col", { key: "run" }, [
+						node("col", { key: "foot" }, [md(`tool block ${i} ${"output ".repeat(40)}`)]),
+					]),
+				]),
+			);
+			settleNative(block);
+			return block;
+		});
+		harness = await TspHarness.start(
+			tui => {
+				for (const block of blocks) tui.addChild(block);
+				tui.addChild(editor);
+				tui.setFocus(editor);
+			},
+			{ autoAck: false, credits: 4, reportErrors: "first" },
+		);
+		const h = harness;
+		ack(h);
+		const sf = h.terminal.surface!;
+		const opens = () => h.terminal.log.filter(m => m.verb === "o").length;
+		const beforeOpens = opens();
+		const byId = new Map(blocks.map(block => [nativeComponentId(block), block]));
+		let evicted: string | undefined;
+		h.terminal.applyFrame = (frame, target) => {
+			const anchor = firstMainAdd(frame)?.anchor ?? null;
+			const first = frame.ops[0];
+			// Wait until a backfill frame starts by adding under a nested dotted descendant of its anchor.
+			if (evicted === undefined && anchor !== null && first?.[0] === "add" && first[2].startsWith(`${anchor}.`)) {
+				evicted = anchor;
+				expect(target.applyFrame({ sf, s: frame.s, ops: [["del", anchor]] })).toEqual([]);
+			}
+			return target.applyFrame(frame);
+		};
+		let before: string[] = [];
+		for (let i = 0; i < 40 && evicted === undefined; i++) {
+			before = mainIds(h);
+			ack(h);
+		}
+		expect(evicted).toBeDefined();
+		expect(h.errors[0]?.msg).toMatch(new RegExp(`^unknown id ${evicted}\\.`));
 		h.flush();
+		finish(h);
+		expect(opens()).toBe(beforeOpens);
+		const expectedMain = before.slice(1);
+		const mounted = byId.get(expectedMain[0]!)!;
+		mounted.change(md("mounted block edited after dotted eviction"));
+		editor.change(node("editor", { text: "still responsive", cursor: 16 }));
+		await h.render();
+		ack(h);
 		expect(h.terminal.surface).toBe(sf);
-		expect(doc.get(nativeComponentId(editor))?.p).toEqual({ text: "after eviction error", cursor: 20 });
+		expect(opens()).toBe(beforeOpens);
+		expect(h.byId(nativeComponentId(mounted))?.p).toEqual({ text: "mounted block edited after dotted eviction" });
+		expect(h.byId(nativeComponentId(editor))?.p).toEqual({ text: "still responsive", cursor: 16 });
+	});
+
+	it("still resyncs if an unrelated error arrives later in the same rejected backfill frame", async () => {
+		const state = await backfilling("first");
+		const { h, sf } = state;
+		let evicted: string | undefined;
+		h.terminal.applyFrame = (frame, target) => {
+			const anchor = firstMainAdd(frame)?.anchor ?? null;
+			if (evicted === undefined && anchor !== null) {
+				evicted = anchor;
+				expect(target.applyFrame({ sf, s: frame.s, ops: [["del", anchor]] })).toEqual([]);
+			}
+			return target.applyFrame(frame);
+		};
+		const start = h.frames.length;
+		ack(h);
+		const rejected = h.frames[start]!;
+		expect(evicted).toBeDefined();
+		const opensAfterEviction = state.opens();
+		// An unrelated error on the same seq (not naming the evicted chain) must still trigger resync.
+		h.event({ ev: "error", sf, s: rejected.s, op: 999, msg: "unknown id bogus_layer_node" });
+		h.flush();
+		expect(state.opens()).toBe(opensAfterEviction + 1);
 	});
 
 	it("does not reset the consecutive resync cap on an in-recovery ack", async () => {

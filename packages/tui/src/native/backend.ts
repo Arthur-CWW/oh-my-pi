@@ -150,8 +150,31 @@ const MAX_CONSECUTIVE_RESYNCS = 5;
 const FRAME_TRANSPORT_ERROR_PATTERN = /^(?:chunked f\b.*\bdropped|malformed f body\b)/i;
 /** Scoped TSP tree errors recoverable by close→reopen. */
 const TREE_DESYNC_ERROR_PATTERN = /is not a child of|unknown id|unknown surface/i;
-/** Evicted-anchor error during older `main` scrollback backfill; stop backfill instead of resyncing. */
-const MAIN_CHILD_MISSING_ERROR_PATTERN = /^(\S+) is not a child of main$/;
+/**
+ * Rejections naming a `main` child Tern evicted from its scrollback during older-history
+ * backfill: a prepend anchored on it, or ops finishing its subtree. Stop backfill instead of resyncing.
+ */
+const EVICTED_MAIN_CHILD_ERROR_PATTERN = /^(?:(\S+) is not a child of main|unknown id (\S+))$/;
+/** Backfill frames remembered for matching a late error's `s`; backfill keeps one frame in flight. */
+const BACKFILL_FRAME_HISTORY = 8;
+
+/** The top-level `main` adds of one recovery frame, newest first. */
+interface BackfillFrame {
+	/**
+	 * The oldest `main` child mounted before this frame: its first add's anchor. Tern
+	 * evicts the oldest child first, and the frame opens by finishing that child's subtree.
+	 */
+	readonly anchor: string | null;
+	readonly adds: readonly { readonly op: number; readonly id: string; readonly before: string | null }[];
+}
+
+/** Drop the oldest sequence keys beyond {@link BACKFILL_FRAME_HISTORY} (insertion order is send order). */
+function trimBackfillHistory(history: Map<number, unknown> | Set<number>): void {
+	for (const oldest of history.keys()) {
+		if (history.size <= BACKFILL_FRAME_HISTORY) break;
+		history.delete(oldest);
+	}
+}
 
 /** A `blobs` query awaiting its reply; `timer` is unset once its ids no longer depend on it. */
 interface BlobQuery {
@@ -295,8 +318,15 @@ class Surface {
 	recoveryChromeReady = false;
 	recoveryNeedsDiff = false;
 	recoveryDockDirty: "scoped" | "full" | undefined;
-	/** Top-level `main` node ids added by the most recent backfill frame, in case Tern rejects that frame on scrollback eviction. */
-	lastBackfillIds: string[] = [];
+	/**
+	 * Recent older-`main` backfill frames by sequence: each top-level `main` add with its op index.
+	 * Tern applies a frame op by op, so a rejection at op `k` leaves the adds before `k` mounted.
+	 */
+	readonly backfillFrames = new Map<number, BackfillFrame>();
+	/** Oldest top-level `main` block mounted so far during backfill (anchor for continuation frames). */
+	lastBackfillOldest: string | null = null;
+	/** Backfill frames already handled as rejected -> unmounted root ids whose cascading op errors need no resync. */
+	readonly rejectedBackfill = new Map<number, ReadonlySet<string>>();
 	seq = 0;
 	acked = 0;
 	/** Time credits were first exhausted, or undefined while credits are available. */
@@ -791,10 +821,24 @@ export class NativeBackend {
 				logger.debug("TSP recovery frame", { sf: surface.id, ops: ops.length, bytes: Buffer.byteLength(json) });
 			}
 			if (ops.length > 0) {
-				if (!dock && surface.recoveryChromeReady) {
-					const ids: string[] = [];
-					for (const op of ops) if (op[0] === "add" && op[2] === "main") ids.push(op[1]);
-					surface.lastBackfillIds = ids;
+				// Not gated on `recoveryChromeReady`: the final frame's walk resets it before it is sent.
+				if (!dock) {
+					let anchor: string | null = null;
+					const adds: { op: number; id: string; before: string | null }[] = [];
+					for (let op = 0; op < ops.length; op++) {
+						const sent = ops[op]!;
+						if (sent[0] !== "add" || sent[2] !== "main") continue;
+						if (adds.length === 0) anchor = sent[3];
+						adds.push({ op, id: sent[1], before: sent[3] });
+					}
+					if (adds.length > 0) {
+						surface.backfillFrames.set(surface.seq + 1, { anchor, adds });
+						surface.lastBackfillOldest = adds.at(-1)!.id;
+						trimBackfillHistory(surface.backfillFrames);
+					} else if (surface.lastBackfillOldest !== null) {
+						surface.backfillFrames.set(surface.seq + 1, { anchor: surface.lastBackfillOldest, adds });
+						trimBackfillHistory(surface.backfillFrames);
+					}
 				}
 				this.#uploadBlobs(ops);
 				this.#sendFrame(surface, ops, json);
@@ -803,7 +847,7 @@ export class NativeBackend {
 				if (dock) surface.dockRecovery = undefined;
 				else {
 					surface.recovery = undefined;
-					surface.lastBackfillIds = [];
+					surface.lastBackfillOldest = null;
 				}
 				this.#measureSheets(surface, overlays);
 			}
@@ -868,6 +912,9 @@ export class NativeBackend {
 		surface.recoveryChromeReady = false;
 		surface.recoveryNeedsDiff = false;
 		surface.recoveryDockDirty = undefined;
+		surface.backfillFrames.clear();
+		surface.lastBackfillOldest = null;
+		surface.rejectedBackfill.clear();
 		this.#clearStallTimer(surface);
 		if (this.#pendingResync?.sf === surface.id) this.#clearResyncTimer();
 		this.#write("x", { id: surface.id, keep });
@@ -1173,19 +1220,48 @@ export class NativeBackend {
 				const surface = event.sf === undefined ? (this.#screen ?? this.#inline) : this.#surfaceFor(event.sf);
 				// A single rejected frame can report thousands of operations after its surface is retired.
 				if (!surface || this.#pendingResync?.sf === surface.id) return;
-				const mainChildMissing = MAIN_CHILD_MISSING_ERROR_PATTERN.exec(event.msg);
-				if (mainChildMissing && surface.recovery && surface.recoveryChromeReady && !surface.dockRecovery) {
-					const missingId = mainChildMissing[1]!;
-					surface.reconciler.abortMainBackfill([missingId, ...surface.lastBackfillIds]);
-					surface.lastBackfillIds = [];
-					const rejectedSeq = event.s !== undefined ? Math.min(event.s, surface.seq) : surface.seq;
-					if (rejectedSeq > surface.acked) surface.acked = rejectedSeq;
+				// The rest of a rejected backfill frame fails on ids its first rejected op never mounted.
+				const rejectedSeq = event.s ?? surface.seq;
+				const missing = EVICTED_MAIN_CHILD_ERROR_PATTERN.exec(event.msg);
+				const missingId = missing?.[1] ?? missing?.[2];
+				// Descendant ops finishing an evicted block report `unknown id <blockId>.<keypath>` (e.g. `6q4.run`).
+				const missingDot = missingId?.indexOf(".") ?? -1;
+				const missingRoot =
+					missingId === undefined ? undefined : missingDot === -1 ? missingId : missingId.slice(0, missingDot);
+				const rejectedRoots = surface.rejectedBackfill.get(rejectedSeq);
+				if (rejectedRoots !== undefined && missingRoot !== undefined && rejectedRoots.has(missingRoot)) return;
+				const backfill = surface.backfillFrames.get(rejectedSeq);
+				// Tern applies ops in order: only the failed op and later ops anchored on an unmounted
+				// id fail; independent ops with valid anchors still apply and stay reconciled.
+				const failedOp = event.op ?? 0;
+				// Only the oldest `main` child can have been evicted: the frame's anchor, or an older
+				// block this frame prepended before the failed op. Anything else is a real desync.
+				const evicted =
+					backfill !== undefined &&
+					missingRoot !== undefined &&
+					(missingRoot === backfill.anchor || backfill.adds.some(add => add.id === missingRoot && add.op < failedOp));
+				if (evicted) {
+					const unmountedRoots = new Set<string>([missingRoot]);
+					for (const add of backfill.adds) {
+						if (add.op < failedOp) continue;
+						if (add.before !== null && unmountedRoots.has(add.before)) unmountedRoots.add(add.id);
+					}
+					const unmounted = [...unmountedRoots];
+					if (missingId !== missingRoot) unmounted.push(missingId!);
+					surface.reconciler.abortMainBackfill(unmounted);
+					surface.backfillFrames.delete(rejectedSeq);
+					surface.rejectedBackfill.set(rejectedSeq, unmountedRoots);
+					trimBackfillHistory(surface.rejectedBackfill);
+					// A rejected frame may never be acknowledged; backfill waits for one frame in flight.
+					if (rejectedSeq > surface.acked && rejectedSeq <= surface.seq) surface.acked = rejectedSeq;
 					logger.info("TSP: stopped older main backfill at terminal scrollback limit", {
 						sf: surface.id,
-						s: event.s,
+						s: rejectedSeq,
+						op: failedOp,
 						missing: missingId,
+						unmounted: unmountedRoots.size - 1,
 					});
-					this.#host.requestRecoveryRender();
+					if (surface.recovery) this.#host.requestRecoveryRender();
 					return;
 				}
 				if (this.#consecutiveResyncs >= MAX_CONSECUTIVE_RESYNCS) {
