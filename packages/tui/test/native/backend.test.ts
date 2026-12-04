@@ -231,6 +231,63 @@ describe("native backend", () => {
 		expect(h.region("dock")).toBeDefined();
 	});
 
+	it("keeps settled and live main nodes editable after adopting a closed surface", async () => {
+		const block = new Probe(card({ status: "running", collapsed: true }, [md("before")]));
+		const inner = new Container();
+		inner.addChild(block);
+		const outer = new Container();
+		outer.addChild(inner);
+		const live = new Probe(md("live before"));
+		const editor = new Probe(node("editor", { text: "draft", cursor: 5 }));
+		settleNative(block);
+		harness = await TspHarness.start(tui => {
+			tui.setFrameProvider({
+				renderFrame: () => ({ viewport: [] }),
+				acknowledgeHistory: () => {},
+				describeSurface: () => ({ main: [outer, live], dock: [editor] }),
+			});
+			tui.setFocus(editor);
+		});
+		const h = harness;
+		const surface = h.terminal.surface!;
+		const document = h.terminal.docs.get(surface)!;
+		const id = nativeComponentId(block);
+		const liveId = nativeComponentId(live);
+		expect(document.settled.has(id)).toBe(true);
+
+		h.tui.stop();
+		h.flush();
+		// keep:true retains main's whole tree, not just the settled roots.
+		expect(document.has(id)).toBe(true);
+		expect(document.has(`${id}.0`)).toBe(true);
+		expect(document.has(liveId)).toBe(true);
+		expect(document.has("dock")).toBe(false);
+		expect(document.has("layer")).toBe(false);
+		expect(document.focus).toBeNull();
+
+		live.current = md("live after");
+		const sent = h.frames.length;
+		h.tui.start();
+		h.flush();
+		expect(h.terminal.surface).toBe(surface);
+		expect(h.terminal.docs.get(surface)).toBe(document);
+		expect(h.byId(liveId)?.p).toEqual({ text: "live after" });
+		expect(opsOf(h, sent).some(op => op[0] === "add" && op[1] === "main")).toBe(false);
+		expect(document.focus).toBe(nativeComponentId(editor));
+
+		// Unchanged history may emit no ops on resume. Mutate an old settled
+		// root and its child afterwards to expose any stale retained ids.
+		block.current = card({ status: "done", collapsed: false }, [md("after")]);
+		await h.render();
+		expect(h.byId(id)).toEqual({
+			id,
+			k: "card",
+			p: { status: "done", collapsed: false },
+			c: [{ id: `${id}.0`, k: "md", p: { text: "after" } }],
+		});
+		expect(h.errors).toEqual([]);
+	});
+
 	it("announces native rendering once its surface is open, on start and after a stop/start cycle", () => {
 		// Tern drops the shell's title when a command's first surface opens, so
 		// the tab title omp writes when rendering turns native must follow the `o`.
