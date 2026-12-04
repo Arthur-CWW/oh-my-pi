@@ -66,6 +66,7 @@ import {
 import type { Settings } from "./settings";
 
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder } from "./model-settings";
+import { providerModelOverrides, remapProviderModelSelector } from "./provider-model-overrides";
 import { cfgRetryFallbackChains } from "../session/settings";
 
 function isKnownProvider(provider: string): provider is KnownProvider {
@@ -148,7 +149,9 @@ function matchingGlobModels(pattern: string, availableModels: readonly Model<Api
 function resolveGlobScopePattern(
 	pattern: string,
 	availableModels: readonly Model<Api>[],
+	overrides = providerModelOverrides(),
 ): { models: Model<Api>[]; thinkingLevel?: ThinkingLevel; explicitThinkingLevel: boolean } {
+	pattern = remapProviderModelSelector(pattern, overrides);
 	// Glob scopes describe which models are enabled, not per-role thinking.
 	// Coerce the `auto` sentinel to a concrete-only view so scope callers stay
 	// typed on `ThinkingLevel` and `enabledModels: [\"openai/*:auto\"]` doesn't
@@ -210,6 +213,7 @@ export function resolveExactModelIdentity(
 	identity: string,
 	modelRegistry: ModelLookupRegistry,
 ): Model<Api> | undefined {
+	identity = remapProviderModelSelector(identity);
 	const models = modelRegistry.getAvailable();
 	const literal = models.find(model => formatModelStringWithRouting(model) === identity);
 	if (literal) return literal;
@@ -607,6 +611,8 @@ export interface ModelMatchPreferences {
 	 * naming one never falls back to another provider's ids.
 	 */
 	isKnownProvider?: (provider: string) => boolean;
+	/** Current host's provider replacement policy. */
+	providerModelOverrides?: Record<string, string>;
 }
 
 export type ModelLookupRegistry = Pick<ModelRegistry, "getAvailable">;
@@ -639,6 +645,7 @@ interface ModelPreferenceContext {
 	deprioritizedProviders: Set<string>;
 	modelOrder: Map<string, number>;
 	isKnownProvider: ((provider: string) => boolean) | undefined;
+	providerModelOverrides: Record<string, string>;
 }
 
 function buildPreferenceContext(
@@ -669,6 +676,7 @@ function buildPreferenceContext(
 		deprioritizedProviders,
 		modelOrder,
 		isKnownProvider: preferences?.isKnownProvider,
+		providerModelOverrides: preferences?.providerModelOverrides ?? providerModelOverrides(),
 	};
 }
 
@@ -677,6 +685,7 @@ export function getModelMatchPreferences(settings?: Settings): ModelMatchPrefere
 	return {
 		usageOrder: settings.getStorage()?.getModelUsageOrder(),
 		providerOrder: cfgModelProviderOrder.get(settings),
+		providerModelOverrides: providerModelOverrides(settings),
 	};
 }
 
@@ -690,6 +699,7 @@ function mergeModelMatchPreferences(
 		providerOrder: preferences?.providerOrder ?? settingsPreferences.providerOrder,
 		deprioritizeProviders: preferences?.deprioritizeProviders,
 		isKnownProvider: preferences?.isKnownProvider,
+		providerModelOverrides: settingsPreferences.providerModelOverrides,
 	};
 }
 
@@ -1037,6 +1047,7 @@ function parseModelPatternWithContext(
 	context: ModelPreferenceContext,
 	options?: { allowInvalidThinkingSelectorFallback?: boolean },
 ): ParsedModelResult {
+	pattern = remapProviderModelSelector(pattern, context.providerModelOverrides);
 	const pool = isAllowList(availableModels) ? preferredRoutes(availableModels, undefined) : availableModels;
 	return parseModelPatternInPool(pattern, pool, context, options);
 }
@@ -1866,7 +1877,7 @@ export function resolveModelOverride(
 			};
 		};
 		for (const pattern of modelPatterns) {
-			const selector = pattern.trim();
+			const selector = remapProviderModelSelector(pattern.trim(), providerModelOverrides(settings));
 			const direct = exact(selector);
 			if (direct) return direct;
 			// The pin is part of the selection: it rides the resolved model to dispatch.
@@ -2192,7 +2203,7 @@ export async function resolveModelScope(
 				models: matchingModels,
 				thinkingLevel,
 				explicitThinkingLevel,
-			} = resolveGlobScopePattern(pattern, availableModels);
+			} = resolveGlobScopePattern(pattern, availableModels, context.providerModelOverrides);
 
 			if (matchingModels.length === 0) {
 				reportUnmatched(pattern, true);
@@ -2316,7 +2327,7 @@ export function filterAvailableModelsByEnabledPatterns(
 
 	for (const pattern of patterns) {
 		if (pattern.includes("*") || pattern.includes("?") || pattern.includes("[")) {
-			for (const model of resolveGlobScopePattern(pattern, available).models) {
+			for (const model of resolveGlobScopePattern(pattern, available, context.providerModelOverrides).models) {
 				addAllowed(model);
 			}
 			continue;
@@ -2434,7 +2445,9 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 		return { model: undefined, selector: undefined, warning: undefined, error: undefined };
 	}
 
-	const scoped = { ...options, cliModel };
+	const requested = cliProvider ? `${cliProvider}/${cliModel}` : cliModel;
+	const selector = remapProviderModelSelector(requested, providerModelOverrides(settings));
+	const scoped = selector === requested ? { ...options, cliModel } : { ...options, cliProvider: undefined, cliModel: selector };
 	const scope: CliModelScope = {
 		all: modelRegistry.getAll(),
 		available: preferredModels ?? modelRegistry.getAvailable(),

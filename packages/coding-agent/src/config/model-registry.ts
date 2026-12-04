@@ -155,6 +155,7 @@ import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-con
 import { type Settings, settings } from "./settings";
 
 import { cfgDisabledProviders } from "./model-settings";
+import { providerModelOverrides, remapProviderModelSelector } from "./provider-model-overrides";
 import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
@@ -4131,6 +4132,13 @@ export class ModelRegistry {
 	 * advisors, restored and CLI models) would otherwise reach it anyway.
 	 */
 	find(provider: string, modelId: string): Model<Api> | undefined {
+		const overrides = providerModelOverrides(this.#settings);
+		if (overrides[provider.toLowerCase()]) {
+			const selector = remapProviderModelSelector(`${provider}/${modelId}`, overrides);
+			const slash = selector.indexOf("/");
+			provider = selector.slice(0, slash);
+			modelId = selector.slice(slash + 1);
+		}
 		if (this.#isProviderDisabled(provider)) return undefined;
 		return resolveProviderModelReference(provider, modelId, this.#modelsForProviderLookup(provider));
 	}

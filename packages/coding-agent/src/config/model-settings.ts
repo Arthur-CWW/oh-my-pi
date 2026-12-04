@@ -112,6 +112,14 @@ export const cfgDisabledProviders = register({
 	pathScoped: { valuesKey: "providers" },
 });
 
+/** Operator-owned provider outage routing; absent by default on every host. */
+export const cfgProviderModelOverrides = register({
+	id: "providerModelOverrides",
+	type: "record",
+	default: EMPTY_STRING_RECORD,
+	env: "OMP_PROVIDER_MODEL_OVERRIDES",
+});
+
 export const cfgModelRoleStorage = register({
 	id: "modelRoleStorage",
 	type: "enum",
