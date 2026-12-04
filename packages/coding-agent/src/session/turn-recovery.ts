@@ -1673,6 +1673,7 @@ export class TurnRecovery {
 	isRetryableError(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		if (message.providerPayload?.type === "antigravityCliError") return false;
+		if (message.provider === "antigravity-cli" && AIError.is(message.errorId, AIError.Flag.PayloadRejected)) return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
 		const model = this.#host.model();
@@ -2624,6 +2625,7 @@ export class TurnRecovery {
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		if (message.providerPayload?.type === "antigravityCliError") return false;
+		if (message.provider === "antigravity-cli" && AIError.is(message.errorId, AIError.Flag.PayloadRejected)) return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		const model = this.#host.model();
 		if (!model) return false;

@@ -23,18 +23,19 @@ export function readConversationCheckpoint(geminiDir: string, id: string, digest
 	const db = new Database(store, { readonly: true, create: false });
 	let checkpoint: AntigravityCliCheckpoint;
 	let fingerprint: string;
+	let tableFingerprints: Record<string, string>;
 	try {
-		({ checkpoint, fingerprint } = db.transaction(() => {
+		({ checkpoint, fingerprint, tableFingerprints } = db.transaction(() => {
 			assertIdentity(db, id);
 			const marks = highWaterMarks(db);
 			assertCheckpoint(marks);
-			return { checkpoint: marks, fingerprint: prefixFingerprint(db, marks) };
+			return { checkpoint: marks, ...prefixFingerprint(db, marks) };
 		})());
 	} finally {
 		db.close();
 	}
 	// Independent host metadata: agy's schema and source history remain untouched.
-	appendFileSync(`${store}.checkpoints`, `${JSON.stringify({ digest, checkpoint, fingerprint })}\n`, { mode: 0o600 });
+	appendFileSync(`${store}.checkpoints`, `${JSON.stringify({ digest, checkpoint, fingerprint, tableFingerprints })}\n`, { mode: 0o600 });
 	return checkpoint;
 }
 
@@ -50,8 +51,8 @@ export function forkConversation(
 ): string {
 	assertCheckpoint(checkpoint);
 	const store = conversationStorePath(geminiDir, sourceId);
-	const fingerprint = recordedFingerprint(store, checkpoint, digest);
-	if (!DIGEST.test(digest) || !fingerprint) {
+	const recorded = recordedFingerprint(store, checkpoint, digest);
+	if (!DIGEST.test(digest) || !recorded) {
 		throw new Error("Antigravity CLI checkpoint was not recorded for this transcript");
 	}
 	const forkId = crypto.randomUUID();
@@ -64,7 +65,7 @@ export function forkConversation(
 		} finally {
 			source.close();
 		}
-		const fork = new Database(target, { create: false });
+		const fork = new Database(target, { readwrite: true, create: false });
 		try {
 			fork.transaction(() => {
 				assertIdentity(fork, sourceId);
@@ -76,8 +77,13 @@ export function forkConversation(
 				) {
 					throw new Error("Antigravity CLI checkpoint exceeds its conversation store");
 				}
-				if (prefixFingerprint(fork, checkpoint) !== fingerprint) {
-					throw new Error("Antigravity CLI checkpoint history no longer matches its recorded state");
+				const actual = prefixFingerprint(fork, checkpoint);
+				const legacyMatch = !recorded.tableFingerprints && prefixFingerprint(fork, checkpoint, true).fingerprint === recorded.fingerprint;
+				if (actual.fingerprint !== recorded.fingerprint && !legacyMatch) {
+					const changed = recorded.tableFingerprints
+						? Object.keys(actual.tableFingerprints).filter(table => actual.tableFingerprints[table] !== recorded.tableFingerprints?.[table])
+						: [];
+					throw new Error(`Antigravity CLI checkpoint history no longer matches its recorded state${changed.length ? ` (tables: ${changed.join(", ")})` : ""}`);
 				}
 				fork.run("DELETE FROM steps WHERE idx >= ?", [checkpoint.steps]);
 				fork.run("DELETE FROM parent_references WHERE idx >= ?", [checkpoint.steps]);
@@ -88,7 +94,7 @@ export function forkConversation(
 		} finally {
 			fork.close();
 		}
-		appendFileSync(`${target}.checkpoints`, `${JSON.stringify({ digest, checkpoint, fingerprint })}\n`, {
+		appendFileSync(`${target}.checkpoints`, `${JSON.stringify({ digest, checkpoint, ...recorded })}\n`, {
 			mode: 0o600,
 		});
 		return forkId;
@@ -121,7 +127,7 @@ function assertIdentity(db: Database, id: string): void {
 		throw new Error("Antigravity CLI conversation identity mismatch");
 }
 
-function recordedFingerprint(store: string, checkpoint: AntigravityCliCheckpoint, digest: string): string | undefined {
+function recordedFingerprint(store: string, checkpoint: AntigravityCliCheckpoint, digest: string): { fingerprint: string; tableFingerprints?: Record<string, string> } | undefined {
 	let records: string;
 	try {
 		records = readFileSync(`${store}.checkpoints`, "utf8");
@@ -144,7 +150,10 @@ function recordedFingerprint(store: string, checkpoint: AntigravityCliCheckpoint
 				record.checkpoint.generations === checkpoint.generations &&
 				record.checkpoint.executions === checkpoint.executions
 			)
-				return record.fingerprint;
+				return {
+					fingerprint: record.fingerprint,
+					tableFingerprints: isRecord(record.tableFingerprints) ? record.tableFingerprints as Record<string, string> : undefined,
+				};
 		} catch {
 			/* An incomplete trailing record is not a checkpoint. */
 		}
@@ -152,35 +161,44 @@ function recordedFingerprint(store: string, checkpoint: AntigravityCliCheckpoint
 	return undefined;
 }
 
-function prefixFingerprint(db: Database, checkpoint: AntigravityCliCheckpoint): string {
+function prefixFingerprint(db: Database, checkpoint: AntigravityCliCheckpoint, includeGenMetadataData = false): { fingerprint: string; tableFingerprints: Record<string, string> } {
 	const hash = createHash("sha256");
+	const tableFingerprints: Record<string, string> = {};
 	const tables = [
-		["steps", checkpoint.steps],
-		["parent_references", checkpoint.steps],
-		["gen_metadata", checkpoint.generations],
-		["executor_metadata", checkpoint.executions],
+		["steps", checkpoint.steps, "*"],
+		["parent_references", checkpoint.steps, "*"],
+		// agy compacts prior gen_metadata.data blobs (~500 KB -> ~1.2 KB) on the next generation;
+		// verify row indices while hashing full immutable history tables (except legacy pre-upgrade sidecars).
+		["gen_metadata", checkpoint.generations, includeGenMetadataData ? "*" : "idx"],
+		["executor_metadata", checkpoint.executions, "*"],
 	] as const;
-	for (const [table, end] of tables) {
-		hash.update(table);
+	for (const [table, end, columns] of tables) {
+		const tableHash = createHash("sha256");
+		const update = (value: string | Uint8Array) => {
+			hash.update(value);
+			tableHash.update(value);
+		};
+		update(table);
 		for (const row of db
-			.query<Record<string, unknown>, [number]>(`SELECT * FROM ${table} WHERE idx < ? ORDER BY idx`)
+			.query<Record<string, unknown>, [number]>(`SELECT ${columns} FROM ${table} WHERE idx < ? ORDER BY idx`)
 			.iterate(end)) {
 			for (const key of Object.keys(row).sort()) {
-				hash.update(JSON.stringify(key));
+				update(JSON.stringify(key));
 				const value = row[key];
 				if (value instanceof Uint8Array) {
 					// Native steps contain protobuf blobs: hash bytes directly, not a huge JSON byte dictionary.
-					hash.update(`blob:${value.byteLength}:`);
-					hash.update(value);
+					update(`blob:${value.byteLength}:`);
+					update(value);
 				} else {
 					const text = value === null ? "null" : String(value);
-					hash.update(`${typeof value}:${text.length}:${text}`);
+					update(`${typeof value}:${text.length}:${text}`);
 				}
 			}
-			hash.update("\n");
+			update("\n");
 		}
+		tableFingerprints[table] = tableHash.digest("hex");
 	}
-	return hash.digest("hex");
+	return { fingerprint: hash.digest("hex"), tableFingerprints };
 }
 
 function highWaterMarks(db: Database): AntigravityCliCheckpoint {

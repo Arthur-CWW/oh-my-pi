@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+	AgyCheckpointBudgetError,
 	type Ledger,
 	inputBlocks,
 	lateToolResultPrompt,
@@ -282,7 +283,7 @@ describe("replayPrompt", () => {
 		expect(text).toContain("COMPACTED-STATE");
 		expect(text).toContain("historical request 11");
 		expect(text).not.toContain("historical request 0");
-		expect(text).toContain("older complete turns were omitted");
+		expect(text).toContain("Checkpoint replay shortened to fit the ACP prompt budget");
 		expect(text).toContain("/sessions/project/full-session.jsonl");
 		const calls = [...text.matchAll(/<tool_call id="([^"]+)"/g)].map(match => match[1]);
 		const results = [...text.matchAll(/<tool_result id="([^"]+)"/g)].map(match => match[1]);
@@ -291,6 +292,18 @@ describe("replayPrompt", () => {
 		for (const id of results) {
 			expect(text.indexOf(`<tool_call id="${id}"`)).toBeLessThan(text.indexOf(`<tool_result id="${id}"`));
 		}
+	});
+
+	it("notifies when replay must be shortened, but not when it fits", () => {
+		const messages = [user("OLD"), assistant("x".repeat(170_000)), user("LIVE")];
+		let notices = 0;
+		const shortened = replayPrompt(messages, "/sessions/full.jsonl", () => notices++);
+		expect(notices).toBe(1);
+		expect(JSON.stringify(shortened)).toContain("Checkpoint replay shortened");
+		expect(replayPrompt([user("small")], "/sessions/full.jsonl", () => notices++)).toEqual([
+			{ type: "text", text: "small" },
+		]);
+		expect(notices).toBe(1);
 	});
 
 	it("drops a whole oversized historical tool group even when a steer separates its parallel results", () => {
@@ -364,8 +377,39 @@ describe("replayPrompt", () => {
 			assistant("LIVE-CALL", ["live-call"]),
 			toolResult("live-call", result),
 		];
-		expect(() => replayPrompt(messages)).toThrow("active turn and live input cannot be replayed intact");
+		expect(() => replayPrompt(messages)).toThrow(AgyCheckpointBudgetError);
 		expect(messages.at(-1)?.content).toEqual([{ type: "text", text: result }]);
+	});
+
+	it("keeps the newest result when earlier results in the same active turn can be shortened", () => {
+		const messages = [
+			user("LIVE-USER"),
+			assistant("FIRST", ["older"]),
+			toolResult("older", "before " + "🧭".repeat(40_000)),
+			assistant("LATEST", ["latest"]),
+			toolResult("latest", "NEWEST RESULT"),
+		];
+		const blocks = replayPrompt(messages, "/sessions/full.jsonl");
+		const text = JSON.stringify(blocks);
+		expect(Buffer.byteLength(text)).toBeLessThan(160_000);
+		expect(text).toContain("NEWEST RESULT");
+		expect(text).toContain("Preview: before ");
+		expect(text).toContain("/sessions/full.jsonl");
+		expect(text).toContain("LIVE-USER");
+	});
+
+	it("bounds even a single oversized newest result with no old replay and keeps the slot", () => {
+		const full = "NEWEST RESULT " + "🧭".repeat(45_000);
+		const result = toolResult("newest", full);
+		const messages = [user("LIVE INPUT"), assistant("CALL", ["newest"]), result];
+		const blocks = replayPrompt(messages, "/sessions/full.jsonl");
+		const text = blocks.map(block => block.type === "text" ? block.text : "").join("\n");
+		expect(Buffer.byteLength(JSON.stringify(blocks))).toBeLessThan(160_000);
+		expect(text).toContain("LIVE INPUT");
+		expect(text).toContain('<tool_result id="newest"');
+		expect(text).toContain("Preview: NEWEST RESULT");
+		expect(text).toContain("/sessions/full.jsonl");
+		expect(result.content).toEqual([{ type: "text", text: full }]);
 	});
 
 	it("rejects an oversized newest summary rather than silently discarding session state", () => {

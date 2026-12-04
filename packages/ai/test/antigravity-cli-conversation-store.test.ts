@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -104,12 +104,54 @@ describe("agy conversation checkpoints", () => {
 		const state = await store();
 		const checkpoint = readConversationCheckpoint(state.dir, state.id, digest);
 		state.db.run("UPDATE steps SET data = 'edited answer' WHERE idx = 1");
-		expect(() => forkConversation(state.dir, state.id, checkpoint, digest)).toThrow("no longer matches");
+		expect(() => forkConversation(state.dir, state.id, checkpoint, digest)).toThrow("tables: steps");
 		expect((await readdir(path.dirname(state.file))).filter(name => name.endsWith(".db"))).toEqual([
 			`${state.id}.db`,
 		]);
 		state.db.run("DELETE FROM steps WHERE idx = 1");
 		expect(() => forkConversation(state.dir, state.id, checkpoint, digest)).toThrow("exceeds");
+	});
+
+	it("tolerates agy compacting gen_metadata payloads on later turns while still rejecting deleted gen_metadata rows", async () => {
+		const state = await store();
+		const checkpoint = readConversationCheckpoint(state.dir, state.id, digest);
+		state.db.run("UPDATE gen_metadata SET data = 'compacted' WHERE idx = 0");
+		state.db.run("INSERT INTO steps VALUES (2, 'next user'), (3, 'next answer')");
+		state.db.run("INSERT INTO gen_metadata VALUES (1, 'next generation')");
+		state.db.run("INSERT INTO executor_metadata VALUES (1, 'next execution')");
+		const forkId = forkConversation(state.dir, state.id, checkpoint, digest);
+		expect(forkId).not.toBe(state.id);
+		await deleteConversation(state.dir, forkId);
+
+		state.db.run("DELETE FROM gen_metadata WHERE idx = 0");
+		expect(() => forkConversation(state.dir, state.id, checkpoint, digest)).toThrow("tables: gen_metadata");
+	});
+
+	it("accepts legacy pre-upgrade sidecars that hashed gen_metadata.data without per-table fingerprints", async () => {
+		const { createHash } = await import("node:crypto");
+		const state = await store();
+		const checkpoint = readConversationCheckpoint(state.dir, state.id, digest);
+		const legacyHash = createHash("sha256");
+		for (const [table, end] of [["steps", checkpoint.steps], ["parent_references", checkpoint.steps], ["gen_metadata", checkpoint.generations], ["executor_metadata", checkpoint.executions]] as const) {
+			legacyHash.update(table);
+			for (const row of state.db.query<Record<string, unknown>, [number]>(`SELECT * FROM ${table} WHERE idx < ? ORDER BY idx`).iterate(end)) {
+				for (const key of Object.keys(row).sort()) {
+					legacyHash.update(JSON.stringify(key));
+					const value = row[key];
+					const text = value === null ? "null" : String(value);
+					legacyHash.update(`${typeof value}:${text.length}:${text}`);
+				}
+				legacyHash.update("\n");
+			}
+		}
+		const sidecar = `${state.file}.checkpoints`;
+		writeFileSync(sidecar, `${JSON.stringify({ digest, checkpoint, fingerprint: legacyHash.digest("hex") })}\n`);
+		const forkId = forkConversation(state.dir, state.id, checkpoint, digest);
+		expect(forkId).not.toBe(state.id);
+		await deleteConversation(state.dir, forkId);
+
+		state.db.run("UPDATE steps SET data = 'tampered' WHERE idx = 1");
+		expect(() => forkConversation(state.dir, state.id, checkpoint, digest)).toThrow("no longer matches");
 	});
 
 	it("rejects a mismatched source identity", async () => {

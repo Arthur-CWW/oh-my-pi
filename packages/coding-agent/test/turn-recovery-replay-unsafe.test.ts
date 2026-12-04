@@ -160,6 +160,16 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(recovery.isHardErrorFallbackEligible(message)).toBe(false);
 	});
 
+	it("does not retry or route away from a typed Antigravity checkpoint budget error", () => {
+		const agy = { ...model, provider: "antigravity-cli", api: "antigravity-acp", id: "gemini-4-neon" } as Model;
+		const message = makeMessage([], agy);
+		message.errorId = AIError.create(AIError.Flag.PayloadRejected);
+		message.errorMessage = "ACP checkpoint bounds exceeded; compact before retrying";
+		const recovery = new TurnRecovery(createHost(agy, modelRegistry));
+		expect(recovery.isRetryableError(message)).toBe(false);
+		expect(recovery.isHardErrorFallbackEligible(message)).toBe(false);
+	});
+
 	it("rolls back a usage fallback cancelled during model reconciliation", async () => {
 		const fallback = getBundledModel("openai", "gpt-4o-mini");
 		if (!fallback) throw new Error("Expected bundled fallback model");

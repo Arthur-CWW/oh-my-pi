@@ -15,6 +15,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
 import { agyCredentialKey, agyCredentialVersion, stageAgyCredentials } from "./antigravity-cli/credentials";
 import { AgyHost } from "./antigravity-cli/host";
+import { AgyCheckpointBudgetError } from "./antigravity-cli/reconcile";
 import { StepWriter } from "./antigravity-cli/step-writer";
 
 /** Per-request settings supported by the ACP transport. */
@@ -41,6 +42,10 @@ export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
 	const stream = new AssistantMessageEventStream();
 	const writer = new StepWriter(model, stream);
 	void runStep(model, context, options, writer).catch(async error => {
+		if (error instanceof AgyCheckpointBudgetError && !options.signal?.aborted) {
+			writer.fail({ id: AIError.create(AIError.Flag.PayloadRejected), status: undefined, stopReason: "error", message: error.message });
+			return;
+		}
 		const upstream = error instanceof RequestError && readAgyUpstreamError(error.data);
 		if (upstream && !options.signal?.aborted) {
 			writer.output.providerPayload = { type: "antigravityCliError", agyUpstreamError: upstream };

@@ -299,8 +299,8 @@ export class AgyHost implements ProviderSessionState {
 				let forkId: string | undefined;
 				try {
 					forkId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
-				} catch {
-					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
+				} catch (error) {
+					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript", { error: String(error) });
 				}
 				if (forkId) {
 					this.#ownedConversations.add(forkId);
@@ -370,7 +370,12 @@ export class AgyHost implements ProviderSessionState {
 					}
 				}
 			} else {
-				const blocks = replayPrompt(plan.replay, options.sessionFile);
+				const blocks = replayPrompt(plan.replay, options.sessionFile, () => {
+					writer.text(
+						"[Antigravity checkpoint replay omitted earlier conversation history to fit its 160 KB budget. " +
+						"Full history remains in the session JSONL; compact the OMP session to preserve context.]\n\n",
+					);
+				});
 				if (blocks.length === 0) throw new Error("Antigravity CLI has nothing new to send for this request");
 				this.#prompt(blocks);
 			}

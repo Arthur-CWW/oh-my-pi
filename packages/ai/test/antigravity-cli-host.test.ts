@@ -279,6 +279,23 @@ function textOf(blocks: ContentBlock[]): string {
 }
 
 describe("AgyHost stateful steps", () => {
+	it("visibly warns when a fresh replay omits history", async () => {
+		const state = await fixture();
+		const old = new StepWriter(model, new AssistantMessageEventStream());
+		old.text("x".repeat(170_000));
+		const run = step(state.host, [user("old"), old.output, user("live")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		expect(run.writer.output.content).toContainEqual({
+			type: "text",
+			text: expect.stringContaining("checkpoint replay omitted earlier conversation history"),
+		});
+		expect(textOf(prompt.request.prompt)).toContain("Checkpoint replay shortened");
+		fake.text("Continuing.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+	});
+
 	it("rejects an ACP end that contains no usable model response", async () => {
 		const state = await fixture();
 		const run = step(state.host, [user("hello")]);

@@ -86,8 +86,8 @@ export function transcriptDigest(messages: readonly Message[]): string {
 // Stay below agy's per-message cap, including UTF-8, JSON escaping and ACP's envelope.
 const REPLAY_PROMPT_BYTES = 160_000 - 1_024;
 
-/** Bound old checkpoint history without ever cutting the active turn or trailing input. */
-export function replayPrompt(replay: readonly Message[], sessionFile?: string): ContentBlock[] {
+/** Bound replay without trimming live input or its newest rewrite summary. */
+export function replayPrompt(replay: readonly Message[], sessionFile?: string, onShortened?: () => void): ContentBlock[] {
 	let split = replay.length;
 	while (split > 0) {
 		const message = replay[split - 1]!;
@@ -113,18 +113,18 @@ export function replayPrompt(replay: readonly Message[], sessionFile?: string): 
 	if (fixedBytes + sizes.reduce((sum, size) => sum + size, 0) <= REPLAY_PROMPT_BYTES) {
 		return [opening, ...chunks.flatMap(chunk => chunk.blocks), closing, ...live];
 	}
+	onShortened?.();
 	const omission: ContentBlock = {
 		type: "text",
 		text:
-			"[Checkpoint replay shortened: older complete turns were omitted to fit the ACP prompt budget. " +
+			"[Checkpoint replay shortened to fit the ACP prompt budget. " +
 			"Full conversation history, including omitted tool calls and results, remains in the session JSONL on disk" +
 			(sessionFile ? `: ${JSON.stringify(sessionFile)}.` : "; locate it with the session/history tools.") +
 			" Read it if needed; do not repeat completed work.]",
 	};
 	const retained = new Set<number>();
 	let remaining = REPLAY_PROMPT_BYTES - fixedBytes - blocksBytes([omission]);
-	// A reconnect/effort change can replay in the middle of a tool loop. Its whole
-	// newest turn is live, even when the last message is a tool result, not a user.
+	// Restoring a provider session mid-tool-loop carries the active turn first.
 	const activeIndex = chunks.findIndex(chunk => chunk.start === active?.start && !chunk.summary);
 	if (activeIndex !== -1) {
 		retained.add(activeIndex);
@@ -135,6 +135,34 @@ export function replayPrompt(replay: readonly Message[], sessionFile?: string): 
 	if (summaryIndex !== -1) {
 		retained.add(summaryIndex);
 		remaining -= sizes[summaryIndex]!;
+	}
+	if (remaining < 0 && activeIndex !== -1 && sessionFile) {
+		const chunk = chunks[activeIndex]!;
+		const messages = replay.slice(chunk.start, Math.min(chunk.end, split));
+		const newestCall = messages.findLastIndex(message =>
+			message.role === "assistant" && message.content.some(part => part.type === "toolCall"),
+		);
+		const replaceActive = (blocks: ContentBlock[]) => {
+			const bytes = blocksBytes(blocks);
+			remaining += sizes[activeIndex]! - bytes;
+			chunk.blocks = blocks;
+			sizes[activeIndex] = bytes;
+		};
+		const olderResult = (_message: ToolResultMessage, index: number) => index <= newestCall;
+		replaceActive(replayBlocks(messages, olderResult));
+		if (remaining < 0) {
+			// Assistant drafts and tool arguments are also on disk. Prefer retaining
+			// the full newest result over any of that already-acted-on content.
+			replaceActive(replayBlocks(messages, olderResult, true));
+			if (remaining < 0) replaceActive(replayBlocks(messages, () => true, true));
+			if (remaining < 0) replaceActive(replayBlocks(messages, () => true, true, false));
+			if (remaining < 0) {
+				const pointer: ContentBlock = { type: "text", text: "[Active tool transcript is in the session JSONL; recover it before repeating completed work.]" };
+				const inputs = replayBlocks(messages.filter(isInputMessage));
+				const bytes = blocksBytes(inputs);
+				replaceActive(bytes + blocksBytes([pointer]) <= remaining + sizes[activeIndex]! ? [...inputs, pointer] : inputs);
+			}
+		}
 	}
 	assertReplayBudget(REPLAY_PROMPT_BYTES - remaining, sessionFile);
 	// Older compaction/branch summaries may still be useful when they fit.
@@ -159,9 +187,11 @@ export function replayPrompt(replay: readonly Message[], sessionFile?: string): 
 	];
 }
 
+export class AgyCheckpointBudgetError extends Error {}
+
 function assertReplayBudget(bytes: number, sessionFile: string | undefined): void {
 	if (bytes <= REPLAY_PROMPT_BYTES) return;
-	throw new Error(
+	throw new AgyCheckpointBudgetError(
 		"Antigravity CLI checkpoint exceeds the safe ACP prompt limit (160 KB): " +
 			"the newest summary, active turn and live input cannot be replayed intact. Compact the session before retrying. " +
 			"Full history remains in the session JSONL on disk" +
@@ -214,15 +244,39 @@ function blocksBytes(blocks: readonly ContentBlock[]): number {
 	return blocks.reduce((size, block) => size + Buffer.byteLength(JSON.stringify(block), "utf8") + 1, 0);
 }
 
-function replayBlocks(messages: readonly Message[]): ContentBlock[] {
+function replayBlocks(
+	messages: readonly Message[],
+	omitResult?: (message: ToolResultMessage, index: number) => boolean,
+	compactAssistant = false,
+	includePreview = true,
+): ContentBlock[] {
 	const blocks: ContentBlock[] = [];
-	for (const message of messages) {
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index]!;
 		const tag = message.role === "toolResult" ? "tool_result" : message.role;
 		const attrs =
 			message.role === "toolResult"
 				? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
 				: "";
 		blocks.push({ type: "text", text: `<${tag}${attrs}>` });
+		if (message.role === "toolResult" && omitResult?.(message, index)) {
+			const firstText = includePreview ? message.content.find(part => part.type === "text") : undefined;
+			blocks.push({
+				type: "text",
+				text: "[Result shortened for checkpoint replay. Full result for this call is in the session JSONL named above; do not rerun the call.]" +
+					(firstText ? `\nPreview: ${firstText.text.slice(0, 256)}` : ""),
+			});
+			blocks.push({ type: "text", text: `</${tag}>` });
+			continue;
+		}
+		if (message.role === "assistant" && compactAssistant) {
+			for (const part of message.content) {
+				if (part.type !== "toolCall") continue;
+				blocks.push({ type: "text", text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>[Arguments in session JSONL]</tool_call>` });
+			}
+			blocks.push({ type: "text", text: `</${tag}>` });
+			continue;
+		}
 		if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
 		else
 			for (const part of message.content) {
