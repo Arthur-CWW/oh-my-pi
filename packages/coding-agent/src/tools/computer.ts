@@ -18,12 +18,9 @@ import {
 	screenStateNotice,
 	secureInputNotice,
 } from "./computer/protocol";
-import {
-	type ComputerController,
-	ComputerSupervisor,
-	computerTurnInFlight,
-	registerComputerController,
-} from "./computer/supervisor";
+import { createComputerController } from "./computer/controller";
+import { cfgComputerRemoteHost } from "./computer/settings";
+import { type ComputerController, computerTurnInFlight, registerComputerController } from "./computer/supervisor";
 import type { ToolSession } from "./index";
 import { renderFunctionRun, renderStatusCallChain } from "./run-code";
 import { throwIfAborted } from "./tool-errors";
@@ -105,6 +102,7 @@ const getComputerParamsSchema: () => ComputerParamsSchema = once(() =>
 interface ComputerPreludeDetails {
 	code?: string;
 	readOnly?: boolean;
+	remoteHost?: string;
 	screenshots: ComputerScreenshot[];
 	error?: RunErrorPayload;
 	value?: unknown;
@@ -154,7 +152,7 @@ function renderComputerPrompt(template: string, mode: ComputerSessionSnapshot["t
 export function createComputerPrelude(
 	session: ToolSession,
 	createController: ComputerControllerFactory = currentSession =>
-		new ComputerSupervisor(currentSession, undefined, undefined, callSessionTool),
+		createComputerController(currentSession, callSessionTool),
 ): HostEvalPreludeDefinition {
 	const controller = createController(session);
 	const unregisterOwner = registerComputerController(session.getEvalKernelOwnerId?.() ?? undefined, controller);
@@ -223,13 +221,16 @@ async function invokeComputer(
 		case "call":
 			return await runComputer(session, controller, params, context);
 		case "capabilities": {
+			const remoteHost = cfgComputerRemoteHost.get(session.settings).trim();
 			const capabilities = await controller.capabilities(buildComputerSnapshot(session, true), context.signal);
 			throwIfAborted(context.signal);
+			if (remoteHost !== cfgComputerRemoteHost.get(session.settings).trim())
+				throw new ToolError("Computer backend changed during capabilities request; retry on the current backend");
 			return {
 				content: [
 					{
 						type: "text",
-						text: capabilities ? stringifyReturnValue(capabilities) : "Computer capabilities unavailable",
+						text: `${remoteHost ? `Computer backend: SSH ${remoteHost}\n` : ""}${capabilities ? stringifyReturnValue(capabilities) : "Computer capabilities unavailable"}`,
 					},
 				],
 				details: capabilities,
@@ -238,7 +239,14 @@ async function invokeComputer(
 		case "close":
 			await controller.reset();
 			throwIfAborted(context.signal);
-			return { content: [{ type: "text", text: "Closed computer session" }] };
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Closed computer session${cfgComputerRemoteHost.get(session.settings).trim() ? ` (SSH ${cfgComputerRemoteHost.get(session.settings).trim()})` : ""}`,
+					},
+				],
+			};
 	}
 }
 
@@ -294,11 +302,15 @@ async function runComputer(
 	const readOnly = params.action === "call" ? isReadOnlyComputerCall(params.chain) : (params.read_only ?? false);
 	const timeoutSeconds = clampTimeout("computer", params.timeout, cfgToolsMaxTimeout.get(session.settings));
 	const snapshot = buildComputerSnapshot(session, readOnly);
+	const remoteHost = cfgComputerRemoteHost.get(session.settings).trim();
 	const run = await controller.run(code, timeoutSeconds * 1000, snapshot, signal, context.context);
 	throwIfAborted(signal);
+	if (remoteHost !== cfgComputerRemoteHost.get(session.settings).trim())
+		throw new ToolError("Computer backend changed during run; retry on the current backend");
 
 	const details: ComputerPreludeDetails = {
 		code,
+		remoteHost: remoteHost || undefined,
 		readOnly: snapshot.readOnly,
 		screenshots: run.screenshots,
 		error: run.error,
@@ -314,6 +326,8 @@ async function runComputer(
 		saveArtifact: full => saveComputerOutputArtifact(session, full),
 	});
 	const content: AgentToolResult<ComputerPreludeDetails>["content"] = [];
+	if (remoteHost)
+		content.push({ type: "text", text: `Computer backend: SSH ${remoteHost} (foreground approval is Mac-local).` });
 	const notice = screenStateNotice(run.capabilities);
 	if (notice) content.push({ type: "text", text: notice });
 	const secure = secureInputNotice(run.capabilities);

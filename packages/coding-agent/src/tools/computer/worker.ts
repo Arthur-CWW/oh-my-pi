@@ -67,6 +67,7 @@ import {
 	screenStateNotice,
 	type ToolReply,
 } from "./protocol";
+import { ComputerContextSampler, type ComputerContextOptions, type ComputerContextSnapshot } from "./context";
 import { describeWindowMiss, matchesWindowApp } from "./window-miss";
 
 /** A native input call; resolves to its takeover focus report when it took over. */
@@ -1639,6 +1640,7 @@ export class ComputerWorkerCore {
 	/** In-flight lazy session creation, shared so concurrent run/capabilities requests never double-create. */
 	#sessionInit?: Promise<NativeDesktopSession>;
 	#runtime?: JsRuntime;
+	readonly #contextSampler = new ComputerContextSampler();
 	#active: ActiveRun | null = null;
 	/** `#session` as the desktop scope sees it, checking for the user's Escape on every access. */
 	#guarded?: NativeDesktopSession;
@@ -2106,6 +2108,14 @@ export class ComputerWorkerCore {
 			focused: false,
 		});
 		return {
+			context: async (options: ComputerContextOptions = {}): Promise<ComputerContextSnapshot> => {
+				strictObject(options, ["tern"], "context");
+				if (options.tern !== undefined && typeof options.tern !== "boolean")
+					throw new ToolError("context requires tern to be a boolean");
+				const { signal } = getContext();
+				const windows = await nativeCall(signal, () => session.listWindows());
+				return await this.#contextSampler.snapshot(windows, signal, options);
+			},
 			// Direct helpers from both preludes already carry the id from a resolved handle.
 			windowAccess: (id: string): WindowAccess => {
 				validateString(id, "window id", { nonEmpty: true });

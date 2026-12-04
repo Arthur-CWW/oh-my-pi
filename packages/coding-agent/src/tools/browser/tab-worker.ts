@@ -1612,6 +1612,7 @@ async function createTrackedPage(
 	browser: Browser,
 	attach: { nearTargetId?: string } | undefined,
 	reportTarget: (targetId: string) => void,
+	background = false,
 ): Promise<Page> {
 	let targetId: string;
 	if (attach) {
@@ -1627,7 +1628,7 @@ async function createTrackedPage(
 	} else {
 		const session = await browser.target().createCDPSession();
 		try {
-			({ targetId } = await session.send("Target.createTarget", { url: "about:blank" }));
+			({ targetId } = await session.send("Target.createTarget", { url: "about:blank", background }));
 			reportTarget(targetId);
 		} finally {
 			await session.detach().catch(() => undefined);
@@ -2223,9 +2224,14 @@ export class WorkerCore {
 						? { nearTargetId: payload.page.nearTargetId }
 						: undefined;
 				try {
-					this.#page = await createTrackedPage(this.#browser, attach, targetId => {
-						this.#transport.send({ type: "page-created", targetId });
-					});
+					this.#page = await createTrackedPage(
+						this.#browser,
+						attach,
+						targetId => {
+							this.#transport.send({ type: "page-created", targetId });
+						},
+						payload.mode === "headless" && payload.background,
+					);
 				} catch (error) {
 					if (!attach) throw error;
 					throw new ToolError(

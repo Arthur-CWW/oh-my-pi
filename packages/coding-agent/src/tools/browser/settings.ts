@@ -29,6 +29,32 @@ export const cfgBrowserCdpUrl = register({
 	},
 });
 
+export const cfgBrowserRemoteHost = register({
+	id: "browser.remoteHost",
+	type: "string",
+	default: "",
+	ui: {
+		tab: "tools",
+		group: "Grep & Browser",
+		label: "Browser Remote SSH Host",
+		description:
+			"Opt in to an already-running Mac browser through a batch-authenticated SSH host alias. Empty disables remote mode; no browser is launched remotely.",
+	},
+});
+
+export const cfgBrowserRemotePort = register({
+	id: "browser.remotePort",
+	type: "number",
+	default: 9222,
+	ui: {
+		tab: "tools",
+		group: "Grep & Browser",
+		label: "Browser Remote CDP Port",
+		description:
+			"Mac loopback HTTP CDP port of the dedicated agent-chrome browser (default 9222). Remote relay mode uses browser.relayUrl's port instead.",
+	},
+});
+
 export const cfgBrowserRelay = register({
 	id: "browser.relay",
 	type: "boolean",

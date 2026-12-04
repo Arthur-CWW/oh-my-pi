@@ -40,6 +40,8 @@ import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
 import {
 	AUTO_UPDATE_WORKER_ARG,
+	COMPUTER_REMOTE_ARG,
+	COMPUTER_SERVE_ARG,
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
@@ -243,6 +245,21 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./tools/browser/tab-worker-entry");
+		return true;
+	}
+	if (arg === COMPUTER_SERVE_ARG) {
+		const index = Bun.argv.indexOf(COMPUTER_SERVE_ARG);
+		if (Bun.argv[index + 1] !== "--socket" || !Bun.argv[index + 2] || Bun.argv.length !== index + 3) {
+			throw new Error("Usage: omp __omp_worker_computer_serve --socket /absolute/private/path/desktop.sock");
+		}
+		// Bootstrap-only GUI satellite: keep native/runtime graphs out of normal CLI startup.
+		const { runComputerSatellite } = await import("./tools/computer/satellite");
+		await runComputerSatellite(Bun.argv[index + 2]!);
+		return true;
+	}
+	if (arg === COMPUTER_REMOTE_ARG) {
+		const { runRemoteComputerHelper } = await import("./tools/computer/remote-entry");
+		await runRemoteComputerHelper();
 		return true;
 	}
 	if (arg === COMPUTER_WORKER_ARG) {

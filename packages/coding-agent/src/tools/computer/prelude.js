@@ -213,6 +213,7 @@
 
 	const computer = {};
 	defineValueMethods(computer, desktopValueMethods, next => [next]);
+	computer.context = options => callValue([step("context", [options])]);
 	computer.display = async selector => makeDisplay(await callValue([step("display", [selector])]));
 	for (const [namespace, methods] of [
 		["apps", ["list"]],

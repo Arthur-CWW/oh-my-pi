@@ -15,6 +15,7 @@ type MethodPolicies = Readonly<Record<string, ComputerCallPolicy>>;
 /** Helpers callable on the `desktop` root; `window` and `ref` also anchor one-hop handle chains. */
 export const DESKTOP_METHODS: MethodPolicies = {
 	capabilities: "read",
+	context: "read",
 	displays: "read",
 	display: "read",
 	"apps.list": "read",

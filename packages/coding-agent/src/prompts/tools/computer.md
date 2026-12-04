@@ -25,6 +25,13 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 - `windows()` lists at most 48 matches. On macOS `window(id | {app})` searches every window; on Linux and Windows it searches the first 48.
   - On macOS without Screen Recording, other apps' window titles are empty: resolve by `app` or id and read `ax()`.
   - A failed `title` filter does not prove the window is absent.
+- `await computer.context({tern?: boolean})` is a cheap read-only worker-host snapshot:
+  ISO timestamp, host platform/hostname, focused-window metadata, up to 48 windows,
+  and the last 32 focus changes sampled only on context calls (not complete activity history).
+  - No screenshot, AX tree, clipboard, input, polling, or persistence.
+  - Tern defaults on: `tern inspect --json` has a 1-second deadline and bounded output;
+    `tern.status` explicitly reports `available`, `unavailable`, `failed`, or `omitted`.
+  - Use `{tern: false}` to omit it; Python also accepts `await computer.context(tern=False)`.
 - `await win.observe({silent?, all?, maxDepth?})` returns/emits the full screenshot and AX tree together
   (`ax`, `nodeCount`, `truncated`, plus screenshot metadata).
   Use it when you need both visual and semantic context.

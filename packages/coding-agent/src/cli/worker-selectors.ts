@@ -9,6 +9,10 @@
 export const AUTO_UPDATE_WORKER_ARG = "__omp_worker_auto_update";
 /** Computer-worker selector shared by the CLI dispatcher and worker launcher. */
 export const COMPUTER_WORKER_ARG = "__omp_worker_computer";
+/** Mac-local SSH stdio computer helper; never starts a listener. */
+export const COMPUTER_REMOTE_ARG = "__omp_worker_computer_remote";
+/** GUI-lineage private Unix socket computer satellite. */
+export const COMPUTER_SERVE_ARG = "__omp_worker_computer_serve";
 /** Parent-death watchdog thread selector shared by the CLI dispatcher and `startParentWatchdog`. */
 export const PARENT_WATCHDOG_WORKER_ARG = "__omp_worker_parent_watchdog";
 /** Subagent host worker selector shared by the CLI dispatcher and `SubagentWorker`. */

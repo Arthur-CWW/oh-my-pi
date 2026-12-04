@@ -21,8 +21,9 @@ import { type EmulationViewport, viewportSchema } from "./browser/emulation";
 import { sameAddress } from "./browser/navigation";
 import { resolveInitScriptSources } from "./browser/open-options";
 import type { BrowserRelayGuidance } from "./browser/prelude-definition";
-import { isRelayOnly, resolveRelayKind } from "./browser/relay/kind";
+import { isRelayOnly, resolveRelayKind, type RelayKind } from "./browser/relay/kind";
 import { relayExtensionNotice } from "./browser/relay/probe";
+import { remoteBrowserEndpoint, remoteRelayPort } from "./browser/remote";
 import { describeTernTargets, listTernBlocks, type TernTarget, ternTargets } from "./browser/tern/blocks";
 import { resolveTernKind } from "./browser/tern/kind";
 import { isTernUnavailable } from "./browser/tern/wire";
@@ -66,6 +67,8 @@ import {
 	cfgBrowserIdleCloseSec,
 	cfgBrowserRelay,
 	cfgBrowserRelayUrl,
+	cfgBrowserRemoteHost,
+	cfgBrowserRemotePort,
 	cfgBrowserTern,
 	cfgBrowserWebKit,
 	cfgBrowserWebKitPath,
@@ -181,6 +184,8 @@ interface BrowserPreludeDetails {
  * started from the extension's side panel) every open, a subagent's included,
  * goes to the relay, and any `app` but `"relay"` throws. `app: "tern"` and `app: "webkit"` are explicit:
  * they throw when Tern or omp's WebKit host is unavailable.
+ * With `browser.remoteHost`, every non-explicit open drives the remote host's
+ * relay or dedicated CDP port instead of local CDP, Tern, cmux or omp's own browser.
  */
 export function resolveBrowserKind(
 	params: BrowserParams,
@@ -215,11 +220,19 @@ export function resolveBrowserKind(
 		return { kind: "spawned", path: exe, args };
 	}
 	const relayUrl = cfgBrowserRelayUrl.get(session.settings);
+	const remoteHost = cfgBrowserRemoteHost.get(session.settings).trim();
+	const remoteKind = (relay: RelayKind | null): BrowserKind => {
+		if (relay) {
+			return { ...relay, remote: remoteBrowserEndpoint(remoteHost, remoteRelayPort(relay.cdpUrl)) };
+		}
+		const remote = remoteBrowserEndpoint(remoteHost, cfgBrowserRemotePort.get(session.settings));
+		return { kind: "connected", cdpUrl: `http://127.0.0.1:${remote.port}`, remote };
+	};
 	// Explicit app: "relay" wins over every setting; PI_BROWSER_RELAY stays the
 	// final kill switch (a relay that is down would otherwise brick the tool).
 	if (app === "relay") {
 		const relayKind = resolveRelayKind({ settingEnabled: true, url: relayUrl }, env);
-		if (relayKind) return relayKind;
+		if (relayKind) return remoteHost ? remoteKind(relayKind) : relayKind;
 	}
 	if (app === "tern") {
 		const ternKind = resolveTernKind({ settingEnabled: true }, env);
@@ -244,6 +257,13 @@ export function resolveBrowserKind(
 	}
 	if (app === "chromium") return chromiumKind(params, session);
 	if (app === "own") return ownBrowserKind(params, session, env);
+	if (remoteHost) {
+		const relayKind =
+			app === "auto"
+				? null
+				: resolveRelayKind({ settingEnabled: cfgBrowserRelay.get(session.settings), url: relayUrl }, env);
+		return remoteKind(relayKind);
+	}
 	// Relay before cdpUrl among settings: enabling the opt-out-by-default relay
 	// is a deliberate mode selection, while cdpUrl is a standing fallback
 	// endpoint. A configured endpoint is a default, not an override: an
@@ -694,6 +714,11 @@ async function openOnKind(
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
 	const downloadsPath = params.downloads === undefined ? undefined : resolveToCwd(params.downloads, session.cwd);
+	if (kind.kind === "relay" && kind.remote && !params.target?.trim()) {
+		throw new ToolError(
+			"Remote relay opens require an explicit target. Call browser.targets() first; the user's visible Mac tab is never adopted by default.",
+		);
+	}
 	details.browser = kind.kind;
 
 	// If a tab with this name already exists on a different browser kind, fail fast — caller must close first.
@@ -870,7 +895,7 @@ async function listTargets(
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
 	const listSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	try {
-		if (kind.kind === "connected") {
+		if (kind.kind === "connected" && !kind.remote) {
 			const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
 			const targets = await untilAborted(listSignal, () => listCdpTargets(cdpUrl, listSignal));
 			details.value = targets;
@@ -885,9 +910,9 @@ async function listTargets(
 		try {
 			let targets: TernTarget[] | CdpTarget[];
 			let text: string;
-			if (kind.kind === "relay") {
-				targets = await untilAborted(listSignal, () => listCdpTargets(kind.cdpUrl, listSignal));
-				text = describeCdpTargets(targets, "Chrome pages via the relay");
+			if ("browser" in browser && (kind.kind === "relay" || kind.kind === "connected")) {
+				targets = await untilAborted(listSignal, () => listCdpTargets(browser.cdpUrl ?? kind.cdpUrl, listSignal));
+				text = describeCdpTargets(targets, kind.kind === "relay" ? "Chrome pages via the relay" : `Pages on SSH ${kind.remote!.host}`);
 			} else if ("tern" in browser) {
 				const blocks = await listTernBlocks(browser.tern, { timeoutMs, signal: listSignal });
 				const taken = ternBlocksTaken();
@@ -1026,9 +1051,9 @@ function describeBrowser(tab: TabSession): string {
 		case "spawned":
 			return `spawned ${handle.kind.path} (pid ${handle.pid ?? "?"})`;
 		case "connected":
-			return `connected ${handle.cdpUrl ?? handle.kind.cdpUrl}`;
+			return `connected ${handle.kind.remote ? `SSH ${handle.kind.remote.host}:${handle.kind.remote.port} via ` : ""}${handle.cdpUrl ?? handle.kind.cdpUrl}`;
 		case "relay":
-			return `relay ${handle.cdpUrl ?? handle.kind.cdpUrl}`;
+			return `relay ${handle.kind.remote ? `SSH ${handle.kind.remote.host}:${handle.kind.remote.port} via ` : ""}${handle.cdpUrl ?? handle.kind.cdpUrl}`;
 	}
 }
 
@@ -1070,9 +1095,9 @@ function describeKind(kind: BrowserKind): string {
 		case "spawned":
 			return `spawned:${kind.path}`;
 		case "connected":
-			return `connected:${kind.cdpUrl}`;
+			return `connected:${kind.remote ? `SSH ${kind.remote.host}:${kind.remote.port}` : kind.cdpUrl}`;
 		case "relay":
-			return `relay:${kind.cdpUrl}`;
+			return `relay:${kind.remote ? `SSH ${kind.remote.host}:${kind.remote.port}` : kind.cdpUrl}`;
 		case "cmux":
 			return `cmux:${kind.surface ?? "split"}`;
 		case "tern":

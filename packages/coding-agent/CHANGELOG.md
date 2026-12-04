@@ -495,6 +495,10 @@
 
 - Added the `antigravity-cli` provider for Google Antigravity over ACP, with managed binary installation, `/login antigravity-cli` Google sign-in, host tool execution, and retained conversations across tool steps and history changes.
 
+### Added
+
+- Browser and computer Eval helpers can explicitly target a Mac over SSH, with background-owned browser pages, a private GUI-session computer satellite, Mac-local foreground confirmation, and bounded `computer.context()` snapshots.
+
 ## [18.20.1] - 2026-11-14
 
 ### Added

@@ -360,6 +360,10 @@ def _make_computer():
         async def windows(self, *args, **kwargs):
             return await self._method("windows", args, kwargs)
 
+        async def context(self, options=None, **kwargs):
+            """Cheap worker-host metadata; focus changes are sampled on context calls only."""
+            return await self._method("context", (options,), kwargs)
+
         async def window(self, *args, **kwargs):
             """Resolve one window by id ("74" or 74) or by `app`/`title` filter keywords."""
             snapshot = await self._method("window", args, kwargs)

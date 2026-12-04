@@ -19,6 +19,13 @@ import {
 } from "./launch";
 import { reapOrphanSharedTargets, type SharedTargetScope } from "./orphan-registry";
 import type { RelayKind } from "./relay/kind";
+import {
+	openBrowserTunnel,
+	remoteBrowserEndpoint,
+	tunnelWebSocketEndpoint,
+	type BrowserTunnel,
+	type RemoteBrowserEndpoint,
+} from "./remote";
 import { requestRelayRestart, UPDATE_RELAY_EXTENSION, waitForRelayExtension } from "./relay/probe";
 import { ensureSharedBrowser } from "./shared-daemon";
 import type { TernKind } from "./tern/kind";
@@ -35,8 +42,8 @@ export type PuppeteerBrowserKind =
 			insecure?: boolean;
 	  }
 	| { kind: "spawned"; path: string; args?: string[] }
-	| { kind: "connected"; cdpUrl: string }
-	| RelayKind;
+	| { kind: "connected"; cdpUrl: string; remote?: RemoteBrowserEndpoint }
+	| (RelayKind & { remote?: RemoteBrowserEndpoint });
 
 export type BrowserKind = PuppeteerBrowserKind | CmuxKind | TernKind | WebKitKind;
 
@@ -63,6 +70,8 @@ export interface PuppeteerBrowserHandle extends BrowserHandleCommon {
 	/** Lease on the shared Chromium daemon unit this handle uses; released on dispose. */
 	daemonLease?: UnitLease;
 	subprocess?: Subprocess;
+	/** The browser remains Mac-owned; only this process's SSH child is disposed. */
+	tunnel?: BrowserTunnel;
 	stealth: { browserSession: CDPSession | null; override: UserAgentOverride | null };
 }
 
@@ -120,9 +129,9 @@ export function browserKey(kind: BrowserKind): string {
 		case "spawned":
 			return `spawned:${JSON.stringify([kind.path, kind.args ?? []])}`;
 		case "connected":
-			return `connected:${kind.cdpUrl}`;
+			return `connected:${kind.remote ? JSON.stringify(kind.remote) : kind.cdpUrl}`;
 		case "relay":
-			return `relay:${kind.cdpUrl}`;
+			return `relay:${kind.remote ? JSON.stringify(kind.remote) : kind.cdpUrl}`;
 		case "cmux":
 			return `cmux:${kind.socketPath}`;
 		case "tern":
@@ -231,7 +240,11 @@ export function normalizeConnectedCdpUrl(rawCdpUrl: string): string {
 	return cdpUrl;
 }
 
-async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions): Promise<BrowserHandle> {
+async function openBrowserHandle(
+	kind: BrowserKind,
+	opts: AcquireBrowserOptions,
+	tunneled = false,
+): Promise<BrowserHandle> {
 	if (kind.kind === "cmux") {
 		const client = new CmuxSocketClient({ socketPath: kind.socketPath, password: kind.password });
 		await client.connect().catch((error: unknown) => {
@@ -260,6 +273,22 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 			webkit: await WebKitHost.launch(kind.path, kind.viewer, opts.signal),
 			refCount: 0,
 		};
+	}
+	if (!tunneled && (kind.kind === "connected" || kind.kind === "relay") && kind.remote) {
+		const remote = remoteBrowserEndpoint(kind.remote.host, kind.remote.port);
+		const tunnel = await openBrowserTunnel(remote, opts.signal);
+		try {
+			const localKind = { ...kind, cdpUrl: tunnel.url };
+			const handle = await openBrowserHandle(localKind, opts, true);
+			if (!("browser" in handle)) throw new ToolError("Remote browser did not create a CDP handle");
+			tunnel.retain();
+			return { ...handle, kind, key: browserKey(kind), tunnel };
+		} catch (error) {
+			tunnel.close();
+			throw new ToolError(
+				`Cannot connect to browser on SSH host ${remote.host} (Mac loopback port ${remote.port}): ${tunnel.failure() ?? (error instanceof Error ? error.message : String(error))}. Start the dedicated agent-chrome endpoint or Mac relay first; no local fallback was attempted.`,
+			);
+		}
 	}
 	if (kind.kind === "headless") {
 		// Every real omp process (session, subagent, worker — anything with a CLI
@@ -291,7 +320,9 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		await waitForCdp(cdpUrl, 5_000, opts.signal);
 		const puppeteer = await loadPuppeteer();
 		const browser = await connectPuppeteer(puppeteer, {
-			browserURL: cdpUrl,
+			...(kind.remote
+				? { browserWSEndpoint: await tunnelWebSocketEndpoint(cdpUrl, opts.signal) }
+				: { browserURL: cdpUrl }),
 			defaultViewport: null,
 			protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
 		});
@@ -340,7 +371,9 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		}
 		const puppeteer = await loadPuppeteer();
 		const browser = await connectPuppeteer(puppeteer, {
-			browserURL: cdpUrl,
+			...(kind.remote
+				? { browserWSEndpoint: await tunnelWebSocketEndpoint(cdpUrl, opts.signal) }
+				: { browserURL: cdpUrl }),
 			defaultViewport: null,
 			protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
 		});
@@ -486,6 +519,7 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 			}
 		}
 		await handle.daemonLease?.release();
+		handle.tunnel?.close();
 		return;
 	}
 	if (handle.browser.connected) {

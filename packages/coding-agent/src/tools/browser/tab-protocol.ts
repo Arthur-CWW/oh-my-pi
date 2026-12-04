@@ -107,6 +107,8 @@ export type WorkerInitPayload =
 			uploadDir: string;
 			/** Keep the page tied to an OMP-owned worker without pinning a visible window's layout viewport. */
 			emulateViewport?: boolean;
+			/** Create without activation and never raise for screenshots (remote dedicated browser). */
+			background?: boolean;
 			viewport?: Viewport;
 			dialogs?: "accept" | "dismiss";
 			/** Hostname patterns allowed for every page request. */

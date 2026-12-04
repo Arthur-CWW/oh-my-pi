@@ -2426,7 +2426,8 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 	const safeDir = getPuppeteerDir();
 	const uploadDir = newUploadStagingDir();
 	const browserWSEndpoint = browser.wsEndpoint;
-	if (browser.kind.kind === "headless") {
+	const remoteOwned = browser.kind.kind === "connected" && browser.kind.remote && !opts.target;
+	if (browser.kind.kind === "headless" || remoteOwned) {
 		return {
 			mode: "headless",
 			browserWSEndpoint,
@@ -2434,7 +2435,8 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 			uploadDir,
 			// Visible launches still need an OMP-owned page, stealth setup, and
 			// independent lifecycle; only their fixed device emulation is disabled.
-			emulateViewport: browser.kind.headless,
+			emulateViewport: browser.kind.kind === "headless" ? browser.kind.headless : false,
+			background: !!remoteOwned,
 			frontTab: frontTabSource(browser.kind),
 			browserPid: browser.pid,
 			viewport: opts.viewport,
@@ -2466,7 +2468,7 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 		// A spawned app (Electron) without a target adopts its first window; an explicit target is borrowed.
 		const picked = await pickElectronTarget(browser.browser, {
 			matcher: opts.target,
-			relayJson: browser.kind.kind === "relay" ? browser.kind.cdpUrl : undefined,
+			relayJson: browser.kind.kind === "relay" ? (browser.cdpUrl ?? browser.kind.cdpUrl) : undefined,
 			signal: opts.signal,
 		});
 		const targetId = await targetIdForPage(picked);

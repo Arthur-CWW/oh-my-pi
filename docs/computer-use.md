@@ -36,6 +36,85 @@ Both Eval runtimes preserve computer images at the captured dimensions with orig
 
 `tools.approvalMode: write` allows inspection helpers (window listing, screenshots, AX reads, clipboard reads) and `computer.run` calls declared with `read_only: true`; it prompts for input and mutation helpers. An explicit `tools.approval.computer: allow | prompt | deny` overrides the mode.
 
+### Remote Mac desktop (opt-in)
+
+Set `computer.remoteHost` to an SSH config host alias to execute the same native desktop worker on your Mac. Empty (the default) keeps the existing local backend. The Mac must have batch SSH access, a logged-in desktop user, and a matching OMP/native addon installation with the required macOS privacy permissions. SSH is the only transport: no HTTP service or broad network listener is opened.
+
+```yaml
+computer:
+   enabled: true
+   remoteHost: arthur-macbook-pro
+   remoteCommand: [omp]
+```
+
+On macOS, prefer `computer.remoteSocket` with a GUI-launched satellite. A helper spawned directly by `sshd` can have a different TCC privacy identity from OMP running in the user's desktop session; a successful local screenshot does not imply SSH-spawned capture is permitted. Do not reset or grant extra privacy permissions merely to bypass this distinction.
+
+Install the stable GUI launcher from the repository root on the Mac:
+
+```sh
+sh scripts/mac-bridge/install.sh
+```
+
+The launcher installs at `~/Applications/OMP Mac Bridge.app` and uses `~/.omp-computer/satellite.sock`. The installed `omp` must include the `__omp_worker_computer_serve` selector; installing the launcher alone does not upgrade OMP. Launch it within the Mac GUI login session, without activation, using the **Mac-local** computer prelude (substitute the actual absolute home path):
+
+```js
+await computer.apps.open("/Users/arthur/Applications/OMP Mac Bridge.app", { activate: false });
+```
+
+There is no automatic login-item installation or startup. The app runs without a window or foreground activation; relaunch it when needed. Configure the remote owning session separately:
+
+```yaml
+computer:
+   enabled: true
+   remoteHost: arthur-macbook-pro
+   remoteSocket: /Users/arthur/.omp-computer/satellite.sock
+```
+
+Then use the normal API from nixbox/desktop:
+
+```js
+display(await computer.context({ tern: true }));
+const win = await computer.window({ app: "Code" });
+await win.screenshot();
+const tree = await win.ax({ maxDepth: 6 });
+```
+
+For a source-only proof, separately launch the staged CLI from the intended Mac GUI lineage instead of the stable installed app:
+
+```sh
+bun /Users/arthur/scratch/mac-bridge-helper/packages/coding-agent/src/cli.ts \
+  __omp_worker_computer_serve --socket "$HOME/.omp-computer/satellite.sock"
+```
+
+Then set `computer.remoteSocket` to that **absolute Mac path**, alongside `computer.remoteHost`. SSH runs only `/usr/bin/nc -U` to that private Unix socket; `remoteCommand` is ignored in socket mode. Each socket connection owns a fresh native helper/desktop session. The satellite refuses to replace existing sockets or symlinks, requires a private owner-only parent directory, and exposes no TCP listener. Launch it from the GUI lineage that already has the intended native permissions; the satellite cannot manufacture TCC grants.
+
+Watched changes to `remoteHost`, `remoteSocket`, `remoteCommand`, or `enabled` immediately detach and close the previous controller, cancelling its work and revoking task control before another backend is used. Backend initialization remains lazy. A failed shutdown prevents switching rather than silently retaining a previous foreground grant.
+
+Enable and launch OMP Mac Bridge in the Mac GUI login session; it runs without a window or foreground activation. If macOS requests Screen Recording or Accessibility access, approve each physically in System Settings → Privacy & Security. OMP does not grant permissions or modify TCC. A stable app path and bundle ID keep the intended identity/path consistent, but do not guarantee TCC permission survives signature changes.
+
+`computer.remoteCommand` is an executable/argument array, **not shell source**; arguments are shell-quoted individually for SSH. It defaults to `[omp]`. The hidden `__omp_worker_computer_remote` selector is appended automatically; do not include it in the setting. For a source-only smoke route with a matching installed native addon, use an absolute Bun executable and the staged source CLI:
+
+```yaml
+computer:
+   remoteHost: arthur-macbook-pro
+   remoteCommand:
+      - /absolute/path/to/bun
+      - /Users/arthur/scratch/mac-bridge-helper/packages/coding-agent/src/cli.ts
+```
+
+The staged source tree must resolve its dependencies and installed Mac native addon; the original runtime checkout need not be changed. A direct stdio readiness smoke is `bun /Users/arthur/scratch/mac-bridge-helper/packages/coding-agent/src/cli.ts __omp_worker_computer_remote` on the Mac. Requests are one JSON object per line (for example `{"type":"ping","id":"smoke"}` and `{"type":"close"}`); replies wrap the existing native worker protocol in a `message` field. This helper is an internal trusted-code transport, not a sandbox.
+
+Window IDs, AX refs, screenshots, and native TCC identity belong to the Mac worker. Screenshot bytes are copied to local temporary PNG paths, including paths embedded in returned values; delivered images survive `computer.close()` just like local screenshots. Frames and captures are bounded (64 MiB JSONL frame; 24 MiB per PNG). Remote screenshot staging is removed at helper shutdown. Remote code starts in the Mac user's home directory rather than using a nonexistent nixbox working directory. Session tool callbacks still return to the owning OMP session; the Mac does not load or expose model tool executors.
+
+Background inspection remains the default. Foreground control acquisition opens a **Mac-local native Allow/Deny dialog**, with Deny as the default and a 60-second timeout. No remote OMP UI can grant it. Headless/error/timeout denies; abort, revoke, shutdown, and SSH EOF kill an outstanding dialog and discard late approval. The helper does not activate an app, synthesize focus events, or use the clipboard. SSH failures identify the remote host and explain how to check batch access and the remote command. `/computer status` and run results identify the selected remote host.
+
+### Cheap current context
+
+`await computer.context({tern?: boolean})` returns a read-only snapshot on the computer worker host (the Mac when remote): ISO `timestamp`, `host.platform`/`host.hostname`, `focusedWindow`, up to 48 `windows` with `windowsTruncated`, and `recentFocus.changes` (oldest first, at most 32). Focus is sampled only when context is called; this worker-lifetime in-memory ring is not a complete activity history. There is no polling, persistence, AX traversal, screenshot, clipboard access, or input. Window id/app/title strings are capped at 512 characters.
+
+Optional Tern inspection defaults on; `{tern: false}` omits it (Python: `await computer.context(tern=False)`). It executes only `tern inspect --json` on that same host, with a one-second timeout and a 128-KiB cap per stdout/stderr stream. `tern.status` is `available` (bounded `layout` plus `truncated`), `unavailable` (`command-not-found`), `failed` (bounded error and reason), or `omitted`; failures never masquerade as an empty successful layout. The layout projection caps depth at 10, nodes at 512, arrays at 48 items, objects at 32 entries, strings at 512 characters, and total string/key characters at 16,384. `context` needs read approval and is also available as `desktop.context()` inside a read-only run.
+
+
 ## Eval API and execution model
 
 The `computer` global exposes direct helpers from JavaScript or Python Eval. Each helper runs one approved call in the persistent desktop session and returns a real structured value:

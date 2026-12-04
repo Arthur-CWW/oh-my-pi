@@ -23,7 +23,12 @@ import { commandConsumed, errorMessage, parseSubcommand, usage } from "./helpers
 import { formatDumpArchiveReport } from "../session/session-dump-format";
 import type { SlashCommandSpec } from "./types";
 
-import { cfgBrowserEnabled, cfgBrowserHeadless } from "../tools/browser/settings";
+import {
+	cfgBrowserEnabled,
+	cfgBrowserHeadless,
+	cfgBrowserRemoteHost,
+	cfgBrowserRemotePort,
+} from "../tools/browser/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../commands/settings";
 
 /** Join hint printed by /collab: compact terminal link + clickable browser deep link. */
@@ -506,26 +511,38 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		name: "browser",
 		icon: "globe",
 		description: "Toggle browser eval-prelude headless vs visible mode",
-		acpInputHint: "[headless|visible]",
+		acpInputHint: "[status|headless|visible]",
 		subcommands: [
+			{ name: "status", description: "Show browser mode and remote SSH host" },
 			{ name: "headless", description: "Switch to headless mode" },
 			{ name: "visible", description: "Switch to visible mode" },
 		],
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgBrowserEnabled.get(runtime.ctx.settings)) return "Browser: disabled";
+			const host = cfgBrowserRemoteHost.get(runtime.ctx.settings).trim();
+			if (host) return `Browser: remote SSH ${host}`;
 			return cfgBrowserHeadless.get(runtime.ctx.settings) ? "Browser: headless" : "Browser: visible";
 		},
 		handle: async (command, runtime) => {
 			const arg = command.args.toLowerCase();
 			const enabled = cfgBrowserEnabled.get(runtime.settings);
 			if (!enabled) return usage("Browser capability is disabled (enable in settings).", runtime);
+			const host = cfgBrowserRemoteHost.get(runtime.settings).trim();
+			if (arg === "status" || (host && !arg)) {
+				await runtime.output(
+					host
+						? `Browser: remote SSH ${host}; dedicated CDP port ${cfgBrowserRemotePort.get(runtime.settings)} (relay uses browser.relayUrl when enabled). No remote browser launch or local fallback.`
+						: `Browser: local ${cfgBrowserHeadless.get(runtime.settings) ? "headless" : "visible"} default (explicit app options and relay/CDP settings may override).`,
+				);
+				return commandConsumed();
+			}
 			const current = cfgBrowserHeadless.get(runtime.settings);
 			let next = current;
 			if (!arg) next = !current;
 			else if (arg === "headless" || arg === "hidden") next = true;
 			else if (arg === "visible" || arg === "show" || arg === "headful") next = false;
-			else return usage("Usage: /browser [headless|visible]", runtime);
+			else return usage("Usage: /browser [status|headless|visible]", runtime);
 			cfgBrowserHeadless.set(runtime.settings, next);
 			try {
 				await applyBrowserModeChange(next);
@@ -549,6 +566,16 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				clearSubmittedText(runtime);
 				return;
 			}
+			const host = cfgBrowserRemoteHost.get(settings).trim();
+			if (arg === "status" || (host && !arg)) {
+				runtime.ctx.showStatus(
+					host
+						? `Browser: remote SSH ${host}; dedicated CDP port ${cfgBrowserRemotePort.get(settings)} (relay uses browser.relayUrl when enabled). No remote browser launch or local fallback.`
+						: `Browser: local ${current ? "headless" : "visible"} default (explicit app options and relay/CDP settings may override).`,
+				);
+				clearSubmittedText(runtime);
+				return;
+			}
 			if (!arg) {
 				next = !current;
 			} else if (arg === "headless" || arg === "hidden") {
@@ -556,7 +583,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			} else if (arg === "visible" || arg === "show" || arg === "headful") {
 				next = false;
 			} else {
-				runtime.ctx.showStatus("Usage: /browser [headless|visible]");
+				runtime.ctx.showStatus("Usage: /browser [status|headless|visible]");
 				clearSubmittedText(runtime);
 				return;
 			}
