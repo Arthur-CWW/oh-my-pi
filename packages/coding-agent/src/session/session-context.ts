@@ -201,6 +201,8 @@ export interface BuildSessionContextOptions {
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
 export interface TranscriptSessionContextOptions extends Pick<BuildSessionContextOptions, "collapseCompactedHistory"> {
+	/** Append-only suffix already validated by the retained view's journal cursor. */
+	retainedSuffix?: SessionEntry[];
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
 	 * so a mid-turn rebuild keeps them routable. Calls left unpaired by earlier

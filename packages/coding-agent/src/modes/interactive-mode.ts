@@ -2200,7 +2200,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.composer.setHoveredClickId(id);
 	}
 
+	evictRetainedTranscript(agentId: string): void {
+		this.#uiHelpers.evictRetainedTranscript(agentId);
+	}
+
 	clearTransientSessionUi(options?: { viewOnly?: boolean }): void {
+		if (options?.viewOnly) this.#uiHelpers.prepareTranscriptDeparture();
+		else this.#uiHelpers.invalidateRetainedTranscripts();
 		this.#hideSessionInfo();
 		if (this.loadingAnimation) {
 			this.loadingAnimation.stop();
@@ -2451,7 +2457,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			onNativeRenderingChange(() => {
 				if ((this.viewSession.extensionRunner?.getLinkSchemes().length ?? 0) > 0) this.#redrawExtensionLinks();
 				// Rows draw no tray: stop the work that feeds it until a tray host describes again.
-				if (!isNativeRendering()) this.#releaseTray();
+				if (!isNativeRendering()) {
+					this.#uiHelpers?.invalidateRetainedTranscripts();
+					this.#releaseTray();
+				}
 			}),
 		);
 		this.#eventBusUnsubscribers.push(() => {
@@ -2591,13 +2600,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Store pending commands for init() where file commands are loaded async
 		this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 
-		this.#uiHelpers = new UiHelpers(this);
+		this.#uiHelpers = new UiHelpers(this, (previous, next) => this.composer.replaceRuntimeChild(previous, next));
 		this.#btwController = new BtwController(this);
 		this.#tanCommandController = new TanCommandController(this);
 		this.#omfgController = new OmfgController(this);
 		this.#cleanseController = new CleanseCommandController(this);
 		this.#extensionUiController = new ExtensionUiController(this);
-		this.#eventController = new EventController(this);
+		this.#eventController = new EventController(this, this.#uiHelpers);
 		this.#commandController = new CommandController(this);
 		this.#todoCommandController = new TodoCommandController(this);
 		this.#liveCommandController = new LiveCommandController(this);
@@ -3219,6 +3228,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Set up theme file watcher
 		this.#eventBusUnsubscribers.push(
 			onThemeChange(event => {
+				this.#uiHelpers.invalidateRetainedTranscripts();
 				this.#refreshSlashCommandIcons();
 				this.#clearWorkingMessageAccentCache();
 				clearRenderCache();
@@ -4498,6 +4508,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * listener, so a bulk reload rebuilds the transcript at most once.
 	 */
 	#applyUiSettingChanges(next: LiveUiSettings, previous: LiveUiSettings): void {
+		this.#uiHelpers.invalidateRetainedTranscripts();
 		const any = (...ids: (keyof LiveUiSettings)[]) => ids.some(id => !Bun.deepEquals(next[id], previous[id]));
 		let rebuildChat = false;
 		let resetDisplay = false;
@@ -4741,6 +4752,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * the link browser, whose copy was drawn with the renderers and links of before.
 	 */
 	#redrawExtensionLinks(): void {
+		this.#uiHelpers.invalidateRetainedTranscripts();
 		this.closeLinkBrowser();
 		// The rebuild keeps the live reply's components; re-run their renderers rather than waiting
 		// for the next streaming update.
@@ -4946,6 +4958,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	refreshTranscriptPresentation(ids?: ReadonlySet<string>): void {
+		this.#uiHelpers.invalidateRetainedTranscripts();
 		const refresh = (block: Component) => isTranscriptPresentable(block) && block.refreshTranscriptPresentation(ids);
 		this.redrawTranscriptBlocks(this.chatContainer.children, refresh);
 		// `!`/`$` runs queued while the agent streams wait outside the transcript, always live.
@@ -5209,6 +5222,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(options: { reuseSettledComponents?: boolean } = {}): void {
+		this.#uiHelpers.invalidateRetainedTranscripts();
 		this.#extensionLinkRebuildPending = false;
 		// A transcript setting may draw links it did not before.
 		this.#linkBrowserMiss = undefined;
@@ -8488,6 +8502,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	stop(): void {
 		this.#closeAttempt?.abort();
+		this.#uiHelpers.invalidateRetainedTranscripts();
 		this.syncIdleMaintenanceView(null);
 		this.session.setPreparedShutdownHandler(undefined);
 		this.#hidePlanReview();
@@ -9217,6 +9232,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	resetTranscript(): void {
+		this.#uiHelpers.invalidateRetainedTranscripts();
 		this.transcriptMessageComponents = new WeakMap<AgentMessage, Component>();
 		this.chatContainer.dispose();
 		this.chatContainer.clear();

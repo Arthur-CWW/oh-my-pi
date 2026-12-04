@@ -143,6 +143,8 @@ export interface ResumeSessionOptions {
 
 export interface RenderSessionContextOptions {
 	updateFooter?: boolean;
+	/** Render a disjoint suffix into a restored view, preserving its usage/model baseline. */
+	appendToRetainedView?: boolean;
 	reuseSettledComponents?: boolean;
 	/** Tool calls whose existing live component remains the sole render owner across a rebuild. */
 	preservedLiveToolCallIds?: ReadonlySet<string>;
@@ -150,6 +152,8 @@ export interface RenderSessionContextOptions {
 
 export interface RenderInitialMessagesOptions {
 	preserveExistingChat?: boolean;
+	/** Native focus switch, keyed by registry id (or main). */
+	retainedAgentId?: string;
 	clearTerminalHistory?: boolean;
 	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
@@ -304,6 +308,8 @@ export interface InteractiveModeContext {
 	/** Clear loader, transient HUD/pending containers, streaming state, and pending tools. `viewOnly`
 	 *  (focus switch, main session unchanged) keeps the main session's compaction queues. */
 	clearTransientSessionUi(options?: { viewOnly?: boolean }): void;
+	/** Drop a departed view whose worker is no longer live. */
+	evictRetainedTranscript?(agentId: string): void;
 	settings: Settings;
 	keybindings: KeybindingsManager;
 	agent: AgentSession["agent"];

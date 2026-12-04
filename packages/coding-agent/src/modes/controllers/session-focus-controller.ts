@@ -194,10 +194,11 @@ export class SessionFocusController {
 	}
 
 	#onRegistryEvent(event: RegistryEvent): void {
-		if (event.ref.id !== this.#focusedAgentId) return;
 		const gone = event.type === "removed";
 		const dead = event.type === "status_changed" && (event.ref.status === "parked" || event.ref.status === "aborted");
 		if (!gone && !dead) return;
+		this.ctx.evictRetainedTranscript?.(event.ref.id);
+		if (event.ref.id !== this.#focusedAgentId) return;
 		void this.#detachToMain().then(() => {
 			this.ctx.showStatus(`Agent ${event.ref.id} is ${gone ? "gone" : event.ref.status}; returned to main session`);
 		});
@@ -325,6 +326,7 @@ export class SessionFocusController {
 		const resultTools = new Set<string>();
 		await this.ctx.renderInitialMessages({
 			clearTerminalHistory: true,
+			retainedAgentId: this.#focusedAgentId ?? MAIN_AGENT_ID,
 			onCommit: context => {
 				for (const message of context.messages) {
 					const key = transcriptKey(message);

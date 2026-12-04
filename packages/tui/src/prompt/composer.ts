@@ -1088,6 +1088,17 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 		this.ui.requestRender();
 	}
 
+	/** Swap one runtime root without remounting the composer, dock, or other chrome. */
+	replaceRuntimeChild(previous: Component, next: Component): void {
+		const index = this.#runtimeChildren.indexOf(previous);
+		const uiIndex = this.ui.children.indexOf(previous);
+		if (index < 0 || uiIndex < 0) return;
+		const roots = this.#runtimeChildren.slice();
+		roots[index] = next;
+		this.#runtimeChildren = roots;
+		this.ui.children[uiIndex] = next;
+	}
+
 	/** Play or replay the welcome intro against the stable header render target. */
 	playWelcomeIntro(): void {
 		this.#welcome?.playIntro(() => this.ui.requestComponentRender(this.#header));

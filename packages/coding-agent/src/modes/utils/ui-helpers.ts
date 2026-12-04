@@ -13,7 +13,16 @@ import type { AdvisorMessageDetails } from "../../advisor";
 import { InternalUrlRouter } from "../../internal-urls";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type CollabPromptDetails } from "../../collab/protocol";
 import { settings } from "../../config/settings";
+import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import { continuesConversation } from "./conversation-position";
+import {
+	isTranscriptAppend,
+	readTranscriptCursor,
+	RetainedAgentViews,
+	sameTranscriptCursor,
+	transcriptSuffix,
+	type TranscriptCursor,
+} from "./retained-agent-views";
 import { createAdvisorMessageCard } from "@oh-my-pi/pi-tui/chat/advisor-message";
 import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
 import { readMediaPath } from "@oh-my-pi/pi-tui/native/blobs";
@@ -87,7 +96,7 @@ import {
 	type SkillPromptDetails,
 } from "../../session/messages";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
-import { listSessionRecaps } from "../../session/session-index";
+import { listSessionRecaps, type SessionRecap } from "../../session/session-index";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { buildSkillCommandPrompt, invokeSkillCommandFromText, isKnownSkillCommand } from "../skill-command";
@@ -116,6 +125,7 @@ import {
 	cfgDisplayCollapseCompacted,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
+	cfgRecapEnabled,
 	cfgTerminalShowImages,
 } from "../settings";
 import { cfgReadToolResultPreview } from "../../tools/settings";
@@ -234,7 +244,28 @@ function imageLinksForMessage(
 	});
 }
 
+interface RetainedTranscript {
+	readonly id: string;
+	readonly session: InteractiveModeContext["viewSession"];
+	readonly chat: TranscriptContainer;
+	readonly cursor: TranscriptCursor;
+	readonly components: InteractiveModeContext["transcriptMessageComponents"];
+	readonly lastUsage: Usage | undefined;
+	readonly models: ServedModelTracker;
+	readonly lastAssistant: AssistantMessage | undefined;
+	readonly nextCacheMissExplained: boolean | undefined;
+	readonly recap: SessionRecap | undefined;
+	readonly toolsExpanded: boolean;
+	dispose(): void;
+}
+
 export class UiHelpers {
+	readonly #retainedViews = new RetainedAgentViews<RetainedTranscript>(3);
+	#activeView: RetainedTranscript | undefined;
+	readonly #liveMessages: AgentMessage[] = [];
+	#departingView: RetainedTranscript | undefined;
+	#retainedViewEpoch = 0;
+	#replayedRecap: SessionRecap | undefined;
 	/**
 	 * Tail of the transcript-replay chain. Replays swap `ctx.chatContainer` and the
 	 * live component maps for their whole duration, so two overlapping replays would
@@ -254,7 +285,223 @@ export class UiHelpers {
 	/** The latest line of each keyed status ({@link ShowStatusOptions.key}). */
 	readonly #keyedStatuses = new Map<string, StatusNotice>();
 
-	constructor(private ctx: InteractiveModeContext) {}
+	constructor(
+		private ctx: InteractiveModeContext,
+		private readonly replaceTranscriptRoot?: (previous: TranscriptContainer, next: TranscriptContainer) => void,
+	) {}
+
+	/** Record only messages whose live handlers finished updating this transcript. */
+	recordLiveTranscriptMessage(message: AgentMessage): void {
+		const view = this.#activeView;
+		if (
+			view?.session === this.ctx.viewSession &&
+			view.chat === this.ctx.chatContainer &&
+			this.ctx.initialChatRendered
+		) {
+			this.#liveMessages.push(message);
+		}
+	}
+
+	/** The serialized run-end handler has caught up with live rendering and message persistence. */
+	checkpointLiveTranscript(): void {
+		const view = this.#activeView;
+		if (
+			!view ||
+			!this.#liveMessages.length ||
+			view.session !== this.ctx.viewSession ||
+			view.chat !== this.ctx.chatContainer ||
+			!this.ctx.initialChatRendered ||
+			!this.#settledView(view.session)
+		)
+			return;
+		const cursor = readTranscriptCursor(view.session.sessionManager);
+		const lastAssistant = this.#liveMessages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		// A current journal is not evidence that all its entries made it into the live view.
+		// Do not bless an unseen append (or a replay-invalidating rewrite) at departure.
+		const painted = lastAssistant && isTranscriptAppend(view.cursor, cursor, this.#liveMessages);
+		this.#liveMessages.length = 0;
+		if (painted) this.#storeViewCheckpoint(cursor, lastAssistant, false, view.recap);
+		else this.#activeView = undefined;
+	}
+
+	/** Called before focus teardown clears the outgoing view's bookkeeping. */
+	prepareTranscriptDeparture(): void {
+		const view = this.#activeView;
+		if (!view || this.#departingView || view.chat !== this.ctx.chatContainer) return;
+		if (
+			this.ctx.ui.nativeRendering &&
+			this.ctx.initialChatRendered &&
+			this.#liveMessages.length === 0 &&
+			this.#settledView(view.session) &&
+			sameTranscriptCursor(view.cursor, readTranscriptCursor(view.session.sessionManager))
+		) {
+			this.#departingView = { ...view, toolsExpanded: this.ctx.toolOutputExpanded };
+		}
+	}
+
+	invalidateRetainedTranscripts(): void {
+		this.#retainedViewEpoch++;
+		this.#activeView = undefined;
+		this.#liveMessages.length = 0;
+		this.#departingView = undefined;
+		this.#retainedViews.clear();
+	}
+
+	evictRetainedTranscript(id: string): void {
+		this.#retainedViewEpoch++;
+		if (this.#activeView?.id === id) {
+			this.#activeView = undefined;
+			this.#liveMessages.length = 0;
+		}
+		if (this.#departingView?.id === id) this.#departingView = undefined;
+		this.#retainedViews.delete(id);
+	}
+
+	#settledView(session: InteractiveModeContext["viewSession"]): boolean {
+		return (
+			!session.isStreaming &&
+			!session.isCompacting &&
+			!this.ctx.streamingComponent &&
+			this.ctx.pendingTools.size === 0 &&
+			this.ctx.pendingBashComponents.length === 0 &&
+			this.ctx.pendingPythonComponents.length === 0
+		);
+	}
+
+	#swapTranscript(previous: TranscriptContainer, next: TranscriptContainer): void {
+		this.replaceTranscriptRoot?.(previous, next);
+		this.ctx.chatContainer = next;
+		const departing = this.#departingView;
+		this.#departingView = undefined;
+		if (departing?.chat === previous) this.#retainedViews.put(departing.id, departing);
+		else previous.disposeChildren();
+	}
+
+	#checkpointView(
+		cursor: TranscriptCursor | undefined,
+		context: SessionContext | undefined,
+		prior?: RetainedTranscript,
+	): void {
+		const session = this.ctx.viewSession;
+		this.#activeView = undefined;
+		this.#liveMessages.length = 0;
+		if (
+			!cursor ||
+			!this.#settledView(session) ||
+			!sameTranscriptCursor(cursor, readTranscriptCursor(session.sessionManager))
+		)
+			return;
+		const lastAssistant = context?.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		this.#storeViewCheckpoint(
+			cursor,
+			lastAssistant ?? prior?.lastAssistant,
+			lastAssistant || !prior ? context?.nextCacheMissExplained : prior.nextCacheMissExplained,
+			prior ? prior.recap : this.#replayedRecap,
+		);
+	}
+
+	#storeViewCheckpoint(
+		cursor: TranscriptCursor,
+		lastAssistant: AssistantMessage | undefined,
+		nextCacheMissExplained: boolean | undefined,
+		recap: SessionRecap | undefined,
+	): void {
+		const chat = this.ctx.chatContainer;
+		this.#activeView = {
+			id: this.ctx.focusedAgentId ?? MAIN_AGENT_ID,
+			session: this.ctx.viewSession,
+			chat,
+			cursor,
+			components: this.ctx.transcriptMessageComponents,
+			lastUsage: this.ctx.lastAssistantUsage,
+			models: this.ctx.servedModelTracker,
+			lastAssistant,
+			nextCacheMissExplained,
+			recap,
+			toolsExpanded: this.ctx.toolOutputExpanded,
+			dispose: () => chat.disposeChildren(),
+		};
+	}
+
+	async #restoreRetainedTranscript(options: RenderInitialMessagesOptions, generation: number): Promise<boolean> {
+		const id = options.retainedAgentId;
+		if (id === undefined || !this.ctx.ui.nativeRendering || !this.replaceTranscriptRoot) return false;
+		const cached = this.#retainedViews.take(id);
+		if (!cached) return false;
+		const target = this.ctx.viewSession;
+		const epoch = this.#retainedViewEpoch;
+		let mounted = false;
+		try {
+			if (
+				cached.session !== target ||
+				cached.toolsExpanded !== this.ctx.toolOutputExpanded ||
+				target.isCompacting ||
+				target.getAsyncJobSnapshot()?.running.length
+			)
+				return false;
+			const cursor = readTranscriptCursor(target.sessionManager);
+			const suffix = transcriptSuffix(cached.cursor, cursor);
+			if (!suffix) return false;
+			const context = suffix.length ? target.buildTranscriptSessionContext({ retainedSuffix: suffix }) : undefined;
+			if (context?.messages.length) {
+				// A persisted recap is not a branch entry; a newly appended turn can replace it.
+				if (cached.chat.children.at(-1) instanceof RecapNotice) return false;
+				const assistants = context.messages.filter(
+					(message): message is AssistantMessage => message.role === "assistant",
+				);
+				await refreshAssistantMessageLinkTargets(this.ctx, assistants);
+				const first = assistants[0];
+				if (
+					first &&
+					context.cacheMissExplainedAt &&
+					(cached.nextCacheMissExplained ||
+						(cached.lastAssistant &&
+							(cached.lastAssistant.model !== first.model || cached.lastAssistant.provider !== first.provider)))
+				) {
+					context.cacheMissExplainedAt[context.messages.indexOf(first)] = true;
+				}
+			}
+			if (
+				generation !== this.#replayGeneration ||
+				this.ctx.viewSession !== target ||
+				epoch !== this.#retainedViewEpoch ||
+				!sameTranscriptCursor(cursor, readTranscriptCursor(target.sessionManager))
+			)
+				return false;
+
+			if (cached.recap || cfgRecapEnabled.get(this.ctx.settings)) {
+				const [recap] = listSessionRecaps({ sessionIds: [cursor.sessionId], limit: 1 });
+				if (!Bun.deepEquals(recap, cached.recap)) return false;
+			}
+			if (target.isStreaming && cached.chat.children.at(-1) instanceof RecapNotice) return false;
+
+			const previous = this.ctx.chatContainer;
+			this.ctx.chatContainer = cached.chat;
+			this.ctx.transcriptMessageComponents = cached.components;
+			this.ctx.lastAssistantUsage = cached.lastUsage;
+			this.ctx.servedModelTracker = cached.models;
+			try {
+				if (context?.messages.length) this.ctx.renderSessionContext(context, { appendToRetainedView: true });
+			} catch (error) {
+				this.ctx.chatContainer = previous;
+				throw error;
+			}
+			this.#swapTranscript(previous, cached.chat);
+			mounted = true;
+			this.#checkpointView(cursor, context, cached);
+			if (context) options.onCommit?.(context);
+			this.#chatRenderedBeforeReplay = this.ctx.initialChatRendered = true;
+			// No forced history reset: TSP can use normal incremental reconciliation while it fits the budget.
+			this.ctx.ui.requestRender();
+			return true;
+		} finally {
+			if (!mounted) cached.dispose();
+		}
+	}
 
 	/**
 	 * Show a status message in the chat.
@@ -574,10 +821,12 @@ export class UiHelpers {
 		const runningAsyncJobs = this.ctx.viewSession.getAsyncJobSnapshot?.()?.running ?? [];
 		// Reseed the cache-invalidation baseline: this rebuild re-derives every
 		// turn's marker from usage, and the last turn becomes the live baseline.
-		this.ctx.lastAssistantUsage = undefined;
-		// Same for the served-model tracker: replaying history re-flags the first
-		// occurrence of each substitution and carries the memory forward live.
-		this.ctx.servedModelTracker = new ServedModelTracker();
+		if (!options.appendToRetainedView) {
+			this.ctx.lastAssistantUsage = undefined;
+			// Replaying history re-flags the first occurrence of each substitution
+			// and carries the memory forward live.
+			this.ctx.servedModelTracker = new ServedModelTracker();
+		}
 
 		if (options.updateFooter) {
 			this.ctx.statusLine.invalidate();
@@ -1028,14 +1277,18 @@ export class UiHelpers {
 		// The idle recap is journaled only in history.db, never in the session file, so a replay
 		// (resume, /restart, rebuild) would drop it. Re-show the newest one while the conversation
 		// has not moved since it was recorded and the view still stands at that point.
-		const sessionManager = this.ctx.viewSession.sessionManager;
-		const tip = this.ctx.viewSession.isStreaming ? undefined : sessionManager.getConversationTip();
-		if (tip) {
-			const [recap] = listSessionRecaps({ sessionIds: [sessionManager.getSessionId()], limit: 1 });
-			// `createdAt` has second precision; a recap lands at least a second after the turn it follows.
-			if (recap && recap.createdAt * 1000 > Date.parse(tip.timestamp)) {
-				const text = previewLine(recap.recap, TRUNCATE_LENGTHS.RECAP);
-				if (text) this.ctx.chatContainer.addChild(new RecapNotice(text));
+		if (!options.appendToRetainedView) {
+			this.#replayedRecap = undefined;
+			const sessionManager = this.ctx.viewSession.sessionManager;
+			const tip = this.ctx.viewSession.isStreaming ? undefined : sessionManager.getConversationTip();
+			if (tip) {
+				const [recap] = listSessionRecaps({ sessionIds: [sessionManager.getSessionId()], limit: 1 });
+				this.#replayedRecap = recap;
+				// `createdAt` has second precision; a recap lands at least a second after the turn it follows.
+				if (recap && recap.createdAt * 1000 > Date.parse(tip.timestamp)) {
+					const text = previewLine(recap.recap, TRUNCATE_LENGTHS.RECAP);
+					if (text) this.ctx.chatContainer.addChild(new RecapNotice(text));
+				}
 			}
 		}
 		// A compaction (or model/plan-mode switch) after the last assistant turn
@@ -1167,8 +1420,9 @@ export class UiHelpers {
 		// the replay, never also live (issue #1955).
 		if (this.#replaysInFlight++ === 0) this.#chatRenderedBeforeReplay = this.ctx.initialChatRendered;
 		this.ctx.initialChatRendered = false;
+		const target = this.ctx.viewSession;
 		const run = this.#replayTail
-			.then(() => this.#renderInitialMessages(options, generation))
+			.then(() => this.#renderInitialMessages(options, generation, target))
 			.catch((error: unknown) => {
 				// A replay that throws before its rollback (building the transcript context)
 				// must not leave live display closed until some later replay.
@@ -1195,14 +1449,33 @@ export class UiHelpers {
 		return true;
 	}
 
-	async #renderInitialMessages(options: RenderInitialMessagesOptions, generation: number): Promise<void> {
+	async #renderInitialMessages(
+		options: RenderInitialMessagesOptions,
+		generation: number,
+		replayTarget: InteractiveModeContext["viewSession"],
+	): Promise<void> {
+		if (
+			generation === this.#replayGeneration &&
+			replayTarget === this.ctx.viewSession &&
+			options.retainedAgentId !== undefined &&
+			(await this.#restoreRetainedTranscript(options, generation))
+		)
+			return;
 		if (generation !== this.#replayGeneration) return;
+		if (replayTarget !== this.ctx.viewSession) {
+			this.ctx.initialChatRendered = this.#chatRenderedBeforeReplay;
+			return;
+		}
+		const cursorManager =
+			this.replaceTranscriptRoot && this.ctx.ui.nativeRendering ? replayTarget.sessionManager : undefined;
+		const epoch = this.#retainedViewEpoch;
+		let replayCursor = cursorManager && readTranscriptCursor(cursorManager);
 		// Collapsed replay keeps in-flight calls so pending tools remain routable during mid-turn rebuilds.
 		let context = this.ctx.viewSession.buildTranscriptSessionContext({
 			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
 			keepInFlightToolCalls: this.ctx.viewSession.isStreaming,
 		});
-		let replayEntryCount = this.ctx.viewSession.sessionManager.getEntries().length;
+		let replayEntryCount = replayCursor?.length ?? this.ctx.viewSession.sessionManager.getEntries().length;
 
 		// Build against a detached container. Incremental construction still yields
 		// to terminal input, while paints keep using the complete visible transcript
@@ -1228,7 +1501,7 @@ export class UiHelpers {
 				this.ctx,
 				context.messages.filter((message): message is AssistantMessage => message.role === "assistant"),
 			);
-			if (generation !== this.#replayGeneration) return;
+			if (generation !== this.#replayGeneration || replayTarget !== this.ctx.viewSession) return;
 
 			this.ctx.chatContainer = stagedChatContainer;
 			this.ctx.transcriptMessageComponents = new WeakMap<AgentMessage, Component>();
@@ -1249,8 +1522,11 @@ export class UiHelpers {
 				} else {
 					await this.ctx.renderSessionContextIncrementally(context, renderOptions);
 				}
-				if (generation !== this.#replayGeneration) return;
-				const entriesChanged = this.ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
+				if (generation !== this.#replayGeneration || replayTarget !== this.ctx.viewSession) return;
+				const entriesChanged =
+					replayCursor && cursorManager
+						? !sameTranscriptCursor(replayCursor, readTranscriptCursor(cursorManager))
+						: this.ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
 				if (!entriesChanged && passRendererSetVersion === this.#textRendererSetVersion) {
 					break;
 				}
@@ -1270,16 +1546,17 @@ export class UiHelpers {
 				// changed, while the transcript replay yielded. The display callback stayed gated by
 				// initialChatRendered; discard the stale partial tree and replay the current session
 				// once more instead of letting a reentrant synchronous rebuild interleave.
+				replayCursor = cursorManager && readTranscriptCursor(cursorManager);
 				context = this.ctx.viewSession.buildTranscriptSessionContext({
 					collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
 					keepInFlightToolCalls: this.ctx.viewSession.isStreaming,
 				});
-				replayEntryCount = this.ctx.viewSession.sessionManager.getEntries().length;
+				replayEntryCount = replayCursor?.length ?? this.ctx.viewSession.sessionManager.getEntries().length;
 				await refreshAssistantMessageLinkTargets(
 					this.ctx,
 					context.messages.filter((message): message is AssistantMessage => message.role === "assistant"),
 				);
-				if (generation !== this.#replayGeneration) return;
+				if (generation !== this.#replayGeneration || replayTarget !== this.ctx.viewSession) return;
 				stagedChatContainer.disposeChildren();
 				this.ctx.transcriptMessageComponents = new WeakMap<AgentMessage, Component>();
 				this.ctx.pendingTools.clear();
@@ -1287,23 +1564,27 @@ export class UiHelpers {
 				this.ctx.pendingPythonComponents = [];
 			}
 
-			const replayedChatChildren = [...stagedChatContainer.children];
-			stagedChatContainer.clear();
-			this.ctx.chatContainer = visibleChatContainer;
-			if (preservedChatChildren) {
-				visibleChatContainer.clear();
+			const retainPrevious =
+				options.retainedAgentId !== undefined &&
+				this.ctx.ui.nativeRendering &&
+				this.#departingView?.chat === visibleChatContainer &&
+				!preservedChatChildren;
+			const replayedChatChildren = retainPrevious ? stagedChatContainer.children : [...stagedChatContainer.children];
+			if (retainPrevious) {
+				this.#swapTranscript(visibleChatContainer, stagedChatContainer);
 			} else {
-				visibleChatContainer.disposeChildren();
-			}
-			for (const child of replayedChatChildren) {
-				visibleChatContainer.addChild(child);
-			}
-			if (preservedChatChildren) {
-				for (const child of preservedChatChildren) {
-					visibleChatContainer.addChild(child);
+				this.#departingView = undefined;
+				stagedChatContainer.clear();
+				this.ctx.chatContainer = visibleChatContainer;
+				if (preservedChatChildren) visibleChatContainer.clear();
+				else visibleChatContainer.disposeChildren();
+				for (const child of replayedChatChildren) visibleChatContainer.addChild(child);
+				if (preservedChatChildren) {
+					for (const child of preservedChatChildren) visibleChatContainer.addChild(child);
 				}
 			}
 			committed = true;
+			this.#checkpointView(epoch === this.#retainedViewEpoch ? replayCursor : undefined, context);
 			options.onCommit?.(context);
 
 			// Show compaction info if session was compacted.

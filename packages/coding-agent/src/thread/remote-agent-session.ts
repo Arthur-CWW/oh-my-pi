@@ -338,6 +338,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			getUsageStatistics: () => this.#state.usageStatistics,
 			getSessionName: () => this.#view.sessionName,
 			getEntries: () => [...this.#entries],
+			getEntriesView: () => this.#entries,
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
 			getLeafId: () => this.#entryIndex.leafId(),
 			getConversationTip: () => conversationTip(this.#entries, this.#entryIndex.branchView()),
@@ -529,6 +530,9 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	/** Display transcript built on main from the mirrored entries (already in display form) and leaf. */
 	buildTranscriptSessionContext(options?: TranscriptSessionContextOptions): SessionContext {
+		if (options?.retainedSuffix) {
+			return buildSessionContext(options.retainedSuffix, undefined, undefined, { transcript: true });
+		}
 		const keepLive = options?.keepInFlightToolCalls === true && this.#state.isStreaming;
 		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
 			transcript: true,

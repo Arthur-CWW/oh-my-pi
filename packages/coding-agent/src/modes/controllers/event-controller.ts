@@ -62,6 +62,7 @@ import { SpeechEnhancer } from "../../tts/speech-enhancer";
 import { vocalizer } from "../../tts/vocalizer";
 import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
 import { type RunFlowStatus, setRunStatus } from "../../utils/run-status";
+import type { UiHelpers } from "../utils/ui-helpers";
 import {
 	assistantMessageLinkTargets,
 	createAssistantMessageComponent,
@@ -390,7 +391,10 @@ export class EventController {
 	#vocalizedMessageUpdates = new WeakSet<object>();
 	static readonly #MESSAGE_UPDATE_COALESCE_MS = 33;
 
-	constructor(private ctx: InteractiveModeContext) {
+	constructor(
+		private ctx: InteractiveModeContext,
+		private readonly liveTranscript?: Pick<UiHelpers, "recordLiveTranscriptMessage" | "checkpointLiveTranscript">,
+	) {
 		// Enhanced speech (`speech.enhanced`) rewrites blocks through the
 		// tiny/smol role with this session's registry and credentials; the
 		// vocalizer falls back to mechanical cleanup when unset. Tolerates
@@ -440,7 +444,11 @@ export class EventController {
 		this.#handlers = {
 			agent_start: e => this.#handleAgentStart(e),
 			agent_pause: e => this.#handleAgentPause(e),
-			agent_end: e => this.#handleAgentEnd(e),
+			agent_end: async e => {
+				const generation = this.#dispatchGeneration;
+				await this.#handleAgentEnd(e);
+				if (generation === this.#dispatchGeneration) this.liveTranscript?.checkpointLiveTranscript();
+			},
 			turn_start: async () => {},
 			turn_end: async e => this.#handleTurnEnd(e),
 			message_start: e => this.#handleMessageStart(e),
@@ -1438,6 +1446,8 @@ export class EventController {
 				this.ctx.addMessageToChat(event.message);
 			}
 
+			this.liveTranscript?.recordLiveTranscriptMessage(event.message);
+
 			// Never clear the editor here. A local submission (optimistic or
 			// queued-while-streaming) already cleared it at submit time, so clearing
 			// again races with the user typing the next prompt while the previous
@@ -1937,6 +1947,7 @@ export class EventController {
 	}
 
 	async #handleMessageEnd(event: Extract<AgentSessionEvent, { type: "message_end" }>): Promise<void> {
+		const generation = this.#dispatchGeneration;
 		// The persistence slot exists before message_end notification, unlike
 		// tool_execution_end. Resolve HUD identity only after canonical append.
 		if (event.message.role === "toolResult" && event.message.toolName === "todo" && !event.message.isError) {
@@ -1954,6 +1965,15 @@ export class EventController {
 					this.ctx.setTodos(owner.getTodoPhases());
 				}
 			}
+		}
+		if (
+			this.liveTranscript &&
+			generation === this.#dispatchGeneration &&
+			event.message.role === "toolResult" &&
+			this.#toolTimelineComponents.has(event.message.toolCallId) &&
+			!this.ctx.pendingTools.has(event.message.toolCallId)
+		) {
+			this.liveTranscript.recordLiveTranscriptMessage(event.message);
 		}
 		if (event.message.role === "user") {
 			// Live steering stays listed until the agent appends it, which follows
@@ -1979,7 +1999,6 @@ export class EventController {
 			}
 		}
 		if (this.ctx.streamingComponent && event.message.role === "assistant") {
-			const generation = this.#dispatchGeneration;
 			this.ctx.streamingMessage = event.message;
 			this.#streamingReveal.stop();
 			this.#toolArgsReveal.flushAll();
@@ -2124,6 +2143,7 @@ export class EventController {
 			}
 			if (displayMessage === event.message) {
 				this.ctx.transcriptMessageComponents.set(event.message, this.ctx.streamingComponent);
+				this.liveTranscript?.recordLiveTranscriptMessage(event.message);
 			}
 			this.ctx.streamingComponent = undefined;
 			this.ctx.streamingMessage = undefined;

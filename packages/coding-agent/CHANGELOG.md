@@ -13,6 +13,10 @@
 - Fixed schema-derived CLI parsing for unions with both open scalar and finite enum arms, without weakening true finite enums.
 - Added operation-specific help for uniquely tagged schema unions with `<tool> <operation> --help`.
 
+### Changed
+
+- Native terminal agent switches reuse recently rendered transcripts, including turns that finished while the agent was focused, and append eligible new turns without rebuilding the retained prefix.
+
 ## [19.1.1] - 2026-11-23
 
 ### Breaking Changes

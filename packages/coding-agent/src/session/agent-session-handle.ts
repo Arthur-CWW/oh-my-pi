@@ -194,6 +194,10 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getSessionName(): string | undefined;
 	/** Every entry of the session file. */
 	getEntries(): SessionEntry[];
+	/** Borrowed journal; appends grow it in place, journal replacement changes its identity. */
+	getEntriesView(): readonly SessionEntry[];
+	/** Local in-place rewrites; remote mirrors replace their entire journal instead. */
+	readonly bodyRevision?: number;
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
 	/** Id of the current leaf entry. */

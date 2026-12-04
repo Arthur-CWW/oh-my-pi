@@ -19,6 +19,7 @@ import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-tui/prompt/image-for
 import { type CustomMessage, convertToLlm } from "./messages";
 import { IMAGE_ATTACHMENT_DESCRIPTION_TYPE } from "./queued-messages";
 import {
+	buildSessionContext,
 	getReadableCompactionEntry,
 	type SessionContext,
 	type TranscriptSessionContextOptions,
@@ -168,6 +169,13 @@ export class SessionProviderBoundary {
 	 * before the run's prompt (user, custom or developer message) is persisted.
 	 */
 	buildTranscriptSessionContext(options?: TranscriptSessionContextOptions): SessionContext {
+		const obfuscator = this.#host.obfuscator();
+		if (options?.retainedSuffix) {
+			return deobfuscateSessionContext(
+				buildSessionContext(options.retainedSuffix, undefined, undefined, { transcript: true }),
+				obfuscator,
+			);
+		}
 		const keepLive = options?.keepInFlightToolCalls === true && this.#host.agent.state.isStreaming;
 		return deobfuscateSessionContext(
 			this.#host.sessionManager.buildSessionContext({
