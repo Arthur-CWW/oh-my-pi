@@ -1102,4 +1102,94 @@ describe("AgyHost quota retry notices", () => {
 		expect(run.writer.output.content).toEqual([{ type: "text", text: prose.join("") }]);
 		expect(fake.closed).toBe(false);
 	});
+
+	it("reports growing non-zero usage across silent toolUse steps and preserves real response.usage", async () => {
+		const state = await parked();
+		const firstUsage = state.first.writer.output.usage;
+		expect(firstUsage.input).toBeGreaterThan(0);
+		expect(firstUsage.output).toBeGreaterThan(0);
+		expect(firstUsage.totalTokens).toBe(firstUsage.input + firstUsage.output);
+		expect(firstUsage.contextTokens).toBe(firstUsage.totalTokens);
+
+		const bigResult = "file-chunk ".repeat(4_000);
+		const second = step(state.host, [...state.messages, result(state.first.writer.output, bigResult)]);
+		await state.output;
+		state.fake.text("Checking another file.");
+		const nextOutput = state.fake.call("read", { path: "b.txt" });
+		await second.done;
+		const secondUsage = second.writer.output.usage;
+		expect(secondUsage.input).toBeGreaterThan(firstUsage.input + 5_000);
+		expect(secondUsage.output).toBeGreaterThan(0);
+		expect(secondUsage.totalTokens).toBeGreaterThan(firstUsage.totalTokens + 5_000);
+		expect(secondUsage.contextTokens).toBe(secondUsage.totalTokens);
+
+		const third = step(state.host, [
+			...state.messages,
+			result(state.first.writer.output, bigResult),
+			second.writer.output,
+			result(second.writer.output, "second body"),
+		]);
+		await nextOutput;
+		state.fake.text("Done.");
+		state.prompt.response.resolve({
+			stopReason: "end_turn",
+			usage: { inputTokens: 120, cachedReadTokens: 8_000, outputTokens: 15, totalTokens: 8_135 },
+		});
+		await third.done;
+		expect(third.writer.output.usage.input).toBe(120);
+		expect(third.writer.output.usage.cacheRead).toBe(8_000);
+		expect(third.writer.output.usage.output).toBe(15);
+		expect(third.writer.output.usage.totalTokens).toBe(8_135);
+		expect(third.writer.output.usage.contextTokens).toBeGreaterThanOrEqual(secondUsage.contextTokens ?? 0);
+	});
+
+	it("advances contextTokens from a real usage_update across subsequent silent toolUse steps", async () => {
+		const state = await fixture();
+		const messages = [user("read a.txt")];
+		const first = step(state.host, messages);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.options.onUpdate({
+			sessionId: fake.currentId,
+			update: { sessionUpdate: "usage_update", used: 50_000, size: 1_000_000 },
+		});
+		fake.text("Reading.");
+		const out1 = fake.call("read", { path: "a.txt" });
+		await first.done;
+		expect(first.writer.output.usage.contextTokens).toBe(50_000);
+		expect(first.writer.output.usage.totalTokens).toBe(50_000);
+
+		const bigResult = "payload ".repeat(5_000);
+		const second = step(state.host, [...messages, first.writer.output, result(first.writer.output, bigResult)]);
+		await out1;
+		fake.text("Reading next.");
+		const out2 = fake.call("read", { path: "b.txt" });
+		await second.done;
+		expect(second.writer.output.usage.contextTokens).toBeGreaterThan(58_000);
+		expect(second.writer.output.usage.input).toBeGreaterThan(58_000);
+		expect(second.writer.output.usage.output).toBeGreaterThan(0);
+
+		const third = step(state.host, [
+			...messages,
+			first.writer.output,
+			result(first.writer.output, bigResult),
+			second.writer.output,
+			result(second.writer.output, "small"),
+		]);
+		await out2;
+		fake.options.onUpdate({
+			sessionId: fake.currentId,
+			update: { sessionUpdate: "usage_update", used: 64_321, size: 1_000_000 },
+		});
+		fake.text("Complete.");
+		prompt.response.resolve({
+			stopReason: "end_turn",
+			usage: { inputTokens: 500, cachedReadTokens: 63_000, outputTokens: 821, totalTokens: 64_321 },
+		});
+		await third.done;
+		expect(third.writer.output.usage.contextTokens).toBe(64_321);
+		expect(third.writer.output.usage.input).toBe(500);
+		expect(third.writer.output.usage.cacheRead).toBe(63_000);
+		expect(third.writer.output.usage.output).toBe(821);
+	});
 });

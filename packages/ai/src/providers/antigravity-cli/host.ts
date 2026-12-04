@@ -65,6 +65,7 @@ const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b/;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
+const IMAGE_TOKEN_ESTIMATE = 1_000;
 
 /** Per-step request settings. */
 export interface AgyStepOptions {
@@ -152,6 +153,7 @@ interface Conversation {
 interface ActiveStep {
 	writer: StepWriter;
 	messages: readonly Message[];
+	inputTokens: number;
 	done: PromiseWithResolvers<void>;
 	interrupted: PromiseWithResolvers<never>;
 	controller: AbortController;
@@ -172,6 +174,7 @@ interface Turn {
 	stopped: PromiseWithResolvers<never>;
 	cancelling: boolean;
 	cancellation?: Promise<void>;
+	hadToolCall: boolean;
 }
 
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
@@ -189,6 +192,8 @@ export class AgyHost implements ProviderSessionState {
 	readonly #turns = new Set<Turn>();
 	#loading: object | undefined;
 	#contextTokens = 0;
+	#contextTokensBase = 0;
+	#contextTokensFresh = false;
 	/** Trailing line of streamed text withheld because it may still become a quota retry notice. */
 	#held: { kind: "text" | "thinking"; text: string } | undefined;
 	#announced = new Map<string, number>();
@@ -244,6 +249,7 @@ export class AgyHost implements ProviderSessionState {
 		const step: ActiveStep = {
 			writer,
 			messages: context.messages,
+			inputTokens: 0,
 			done: Promise.withResolvers<void>(),
 			interrupted: Promise.withResolvers<never>(),
 			controller: new AbortController(),
@@ -265,6 +271,7 @@ export class AgyHost implements ProviderSessionState {
 			const toolsKey = stableStringifyJson(tools);
 			const system = (context.systemPrompt ?? []).join("\n\n");
 			const systemKey = system;
+			step.inputTokens = estimateInputTokens(system, toolsKey, step.messages);
 			let plan = planTurn(context.messages, this.#ledger);
 			// Effort is configured in place below, before releasing the parked tool.
 			// Only changes that invalidate the conversation/tool transport require replay.
@@ -332,7 +339,7 @@ export class AgyHost implements ProviderSessionState {
 					agyModels: modelValues(created.configOptions),
 					defaultEffort: thoughtLevel(created.configOptions),
 				};
-				this.#contextTokens = 0;
+				this.#resetContextTokens();
 			}
 			await this.#setup(this.#configure(model, options.reasoning));
 			step.controller.signal.throwIfAborted();
@@ -556,7 +563,7 @@ export class AgyHost implements ProviderSessionState {
 				agyModels: modelValues(loaded.configOptions),
 				defaultEffort: thoughtLevel(loaded.configOptions),
 			};
-			this.#contextTokens = 0;
+			this.#resetContextTokens();
 		} finally {
 			if (this.#loading === loading) this.#loading = undefined;
 		}
@@ -599,6 +606,7 @@ export class AgyHost implements ProviderSessionState {
 			response: Promise.withResolvers<PromptResponse>(),
 			stopped: Promise.withResolvers<never>(),
 			cancelling: false,
+			hadToolCall: false,
 		};
 		turn.stopped.promise.catch(() => undefined);
 		this.#held = undefined;
@@ -727,7 +735,8 @@ export class AgyHost implements ProviderSessionState {
 		this.#pending = pending;
 		this.#releaseHeld(step.writer);
 		step.writer.toolCall({ type: "toolCall", id, name, arguments: args });
-		step.writer.usage(this.#contextTokens);
+		this.#turn.hadToolCall = true;
+		this.#recordUsage(step);
 		const digest = transcriptDigest([...step.messages, step.writer.output]);
 		step.writer.finish("toolUse", { type: "antigravityCli", conversationId, digest });
 		this.#ledger = { count: step.messages.length + 1, digest, pendingToolCallId: id };
@@ -773,6 +782,7 @@ export class AgyHost implements ProviderSessionState {
 			}
 			case "usage_update":
 				this.#contextTokens = update.used;
+				this.#contextTokensFresh = true;
 				return;
 			case "tool_call": {
 				const name = MCP_TOOL_NAME.exec(update.title)?.[1];
@@ -845,7 +855,7 @@ export class AgyHost implements ProviderSessionState {
 			this.#fail(new Error("Antigravity CLI ended the request without a usable response"));
 			return;
 		}
-		writer.usage(this.#contextTokens, response.usage);
+		this.#recordUsage(step, response.usage, turn.hadToolCall);
 		const digest = transcriptDigest([...step.messages, writer.output]);
 		let checkpoint: AntigravityCliCheckpoint | undefined;
 		if (response.stopReason === "end_turn") {
@@ -863,6 +873,47 @@ export class AgyHost implements ProviderSessionState {
 		});
 		this.#ledger = { count: step.messages.length + 1, digest };
 		step.done.resolve();
+	}
+
+	#resetContextTokens(): void {
+		this.#contextTokens = 0;
+		this.#contextTokensBase = 0;
+		this.#contextTokensFresh = false;
+	}
+
+	#recordUsage(step: ActiveStep, turn?: PromptResponse["usage"], hadToolCall = false): void {
+		const outputTokens = estimateMessageTokens(step.writer.output);
+		const estimated = step.inputTokens + outputTokens;
+		const turnTotal = turn
+			? turn.inputTokens + (turn.cachedReadTokens ?? 0) + (turn.cachedWriteTokens ?? 0) + turn.outputTokens
+			: 0;
+		let contextTokens: number;
+		if (this.#contextTokensFresh && this.#contextTokens > 0) {
+			contextTokens = this.#contextTokens;
+			this.#contextTokensBase = estimated;
+		} else if (turn && turnTotal > 0 && !hadToolCall) {
+			contextTokens = turnTotal;
+			this.#contextTokens = turnTotal;
+			this.#contextTokensBase = estimated;
+		} else if (this.#contextTokens > 0) {
+			const delta =
+				this.#contextTokensBase > 0
+					? Math.max(0, estimated - this.#contextTokensBase)
+					: Math.max(0, estimated - this.#contextTokens);
+			contextTokens = this.#contextTokens + delta;
+		} else {
+			contextTokens = estimated;
+		}
+		this.#contextTokensFresh = false;
+		if (turn) {
+			step.writer.usage(contextTokens, turn);
+		} else {
+			step.writer.usage(contextTokens, {
+				inputTokens: Math.max(0, contextTokens - outputTokens),
+				outputTokens,
+				totalTokens: contextTokens,
+			});
+		}
 	}
 
 	#fail(error: unknown): void {
@@ -1098,4 +1149,40 @@ async function withTimeout<T>(operation: Promise<T>, ms: number, message: string
 	} finally {
 		timer.cancel();
 	}
+}
+
+function estimateBytesTokens(bytes: number): number {
+	return bytes > 0 ? Math.ceil(bytes / 4) : 0;
+}
+
+function estimateMessageTokens(message: Message): number {
+	let bytes = 0;
+	let tokens = 0;
+	if (typeof message.content === "string") {
+		bytes += Buffer.byteLength(message.content, "utf8");
+	} else {
+		for (const part of message.content) {
+			switch (part.type) {
+				case "text":
+					bytes += Buffer.byteLength(part.text, "utf8");
+					break;
+				case "thinking":
+					bytes += Buffer.byteLength(part.thinking, "utf8");
+					break;
+				case "toolCall":
+					bytes += Buffer.byteLength(part.name, "utf8") + Buffer.byteLength(JSON.stringify(part.arguments ?? {}), "utf8");
+					break;
+				case "image":
+					tokens += IMAGE_TOKEN_ESTIMATE;
+					break;
+			}
+		}
+	}
+	return tokens + estimateBytesTokens(bytes);
+}
+
+function estimateInputTokens(system: string, toolsKey: string, messages: readonly Message[]): number {
+	let tokens = estimateBytesTokens(Buffer.byteLength(system, "utf8") + Buffer.byteLength(toolsKey, "utf8"));
+	for (const message of messages) tokens += estimateMessageTokens(message);
+	return tokens;
 }
