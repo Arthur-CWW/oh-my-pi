@@ -11,6 +11,7 @@ import type { MainThreadLink, SubagentMainApi, SubagentWorkerApi } from "../../s
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { WorkerPeer } from "../../src/thread/services";
 import { settingsThreadService } from "../../src/thread/services/settings";
+import { runtimeThreadService } from "../../src/thread/services/runtime";
 import { cfgCompactionThresholdPercent } from "../../src/session/context-settings";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 
@@ -34,6 +35,7 @@ beforeEach(() => {
 afterEach(() => {
 	if (peer) {
 		settingsThreadService.onWorkerExit?.(peer, "test end");
+		runtimeThreadService.onWorkerExit?.(peer, "test end");
 		peer.link.close("test end");
 	}
 	peer = undefined;
@@ -99,6 +101,7 @@ async function startWorker(): Promise<Probe> {
 	link.handle("ping", nonce => nonce);
 	peer = { threadId: "w1", link };
 	settingsThreadService.installMain?.(peer);
+	runtimeThreadService.installMain?.(peer);
 	let probe: Probe | undefined;
 	await link.call("boot", {
 		settings: settingsThreadService.globals?.(peer),
@@ -111,6 +114,41 @@ async function startWorker(): Promise<Probe> {
 }
 
 describe("settings worker mirror", () => {
+	it("keeps configured role selection and exact launch source across the real worker bridge and reloads", async () => {
+		const agentDir = makeDir("role-agent");
+		const cwd = makeDir("role-project");
+		const projectDir = path.join(cwd, ".omp");
+		fs.mkdirSync(projectDir);
+		const globalFile = path.join(agentDir, "config.yml");
+		const projectFile = path.join(projectDir, "config.yml");
+		const overlayFile = path.join(tmp, "role-overlay.yml");
+		const globalModel = "openai-codex/gpt-6.1-sol:medium";
+		const projectModel = "anthropic/claude-opus-5-5";
+		const overlayModel = "openai-codex/gpt-6-luna:medium";
+		fs.writeFileSync(globalFile, `modelRoles:\n  slow: ${globalModel}\n`);
+		fs.writeFileSync(projectFile, `modelRoles:\n  slow: ${projectModel}\n`);
+		fs.writeFileSync(overlayFile, `modelRoles:\n  slow: ${overlayModel}\n`);
+		const project = await Settings.loadIsolated({ agentDir, cwd });
+		const overlay = await Settings.loadReadOnly({ agentDir, cwd, configFiles: [overlayFile] });
+		const probe = await startWorker();
+		await probe("keep", "projectRole", project);
+		await probe("keep", "overlayRole", overlay);
+		expect(await probe("modelRole", "projectRole", "slow")).toEqual({
+			model: projectModel, source: `project: ${projectFile}`,
+		});
+		expect(await probe("modelRole", "overlayRole", "slow")).toEqual({
+			model: overlayModel, source: `overlay: ${overlayFile}`,
+		});
+		fs.writeFileSync(projectFile, "modelRoles:\n  slow: null\n");
+		await project.reloadFromDisk();
+		await pushes();
+		expect(await probe("modelRole", "projectRole", "slow")).toEqual({
+			model: globalModel, source: `global: ${globalFile}`,
+		});
+		await probe("overlay", "overlayRole", "runtimeRole", { modelRoles: { slow: projectModel } });
+		expect(await probe("modelRole", "runtimeRole", "slow")).toEqual({ model: projectModel, source: "runtime" });
+	});
+
 	it("installs main's global as the worker global and follows main set/override pushes", async () => {
 		const cwd = makeDir("cwd");
 		const global = await Settings.init({ inMemory: true, cwd, agentDir: makeDir("agent") });

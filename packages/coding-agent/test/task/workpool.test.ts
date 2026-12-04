@@ -1,9 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { ModelRegistry } from "../../src/config/model-registry";
+import { AuthStorage } from "../../src/session/auth-storage";
+import { convertToLlm } from "../../src/session/messages";
+import { SessionManager } from "../../src/session/session-manager";
 import { AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
-import type { AgentSession } from "../../src/session/agent-session";
+import { AgentSession } from "../../src/session/agent-session";
 import { WaitTool } from "../../src/tools/wait";
 import type { CustomMessage } from "../../src/session/messages";
 import * as executor from "../../src/task/executor";
@@ -26,6 +34,8 @@ const POLICY = {
 	agentName: "scout",
 	agent: AGENT,
 	effectiveAgent: AGENT,
+	modelSelection: { kind: "role" },
+	modelSelectionExplicit: false,
 	structured: true,
 	schema: { schema: undefined, source: "none", mode: "permissive", outputSchemaOverridesAgent: false },
 	planMode: false,
@@ -257,40 +267,49 @@ describe("WorkPool dispatch", () => {
 
 	it("tombstones the worker session when clearing the yield contract fails", async () => {
 		const session = makeSession([], 1);
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-workpool-real-worker-"));
+		const promptFile = path.join(root, "system-prompt.txt");
+		await fs.writeFile(promptFile, "Worker prompt");
+		const auth = await AuthStorage.create(":memory:");
 		let workerId = "";
-		let disposed = false;
-		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
-			workerId = request.identity?.id ?? "missing";
-			// Retained worker whose prompt rebuild throws after the runtime
-			// contract already flipped: pool-local drop alone would leave it
-			// messageable with a stale keyed declaration.
-			AgentRegistry.global().register({
-				id: workerId,
-				displayName: workerId,
-				kind: "sub",
-				status: "idle",
-				session: {
-					setWorkPoolYieldItems: async () => {
-						throw new Error("prompt rebuild boom");
-					},
-					dispose: async () => {
-						disposed = true;
-					},
-				} as unknown as AgentSession,
+		let worker: AgentSession | undefined;
+		try {
+			vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
+				workerId = request.identity?.id ?? "missing";
+				const manager = SessionManager.create(root, path.join(root, "sessions"));
+				await manager.ensureOnDisk();
+				worker = new AgentSession({
+					agent: new Agent({ initialState: { systemPrompt: ["Worker prompt"], tools: [] }, convertToLlm }),
+					sessionManager: manager,
+					settings: Settings.isolated(),
+					modelRegistry: new ModelRegistry(auth),
+					agentId: workerId,
+					agentKind: "sub",
+					rebuildSystemPrompt: async () => ({ systemPrompt: [await fs.readFile(promptFile, "utf8")] }),
+				});
+				await worker.setWorkPoolYieldItems([{ id: "poison#1", index: 0 }]);
+				// Lose an actual prompt resource after the turn; clearing the contract
+				// must tombstone the complete native session, not just drop its pool slot.
+				await fs.unlink(promptFile);
+				AgentRegistry.global().register({
+					id: workerId, displayName: workerId, kind: "sub", status: "idle", session: worker,
+				});
+				return execution(workerId);
 			});
-			return execution(workerId);
-		});
-		const workpool = pool(session, "poison");
-		workpool.push(["one"]);
-		await finishPool(session, workpool);
-		// The successful turn result survives the cleanup failure, but the
-		// poisoned worker is gone locally and left terminal in the registry: a
-		// later persisted-agent scan must not resurrect it as parked.
-		expect(workpool.batches[0]?.status).toBe("completed");
-		expect(workpool.agents.length).toBe(0);
-		expect(disposed).toBe(true);
-		expect(AgentRegistry.global().get(workerId)?.status).toBe("aborted");
-		expect(AgentRegistry.global().get(workerId)?.session).toBeNull();
+			const workpool = pool(session, "poison");
+			workpool.push(["one"]);
+			await finishPool(session, workpool);
+			// Preserve the successful turn, but never persist the poisoned worker as parked.
+			expect(workpool.batches[0]?.status).toBe("completed");
+			expect(workpool.agents.length).toBe(0);
+			expect(worker?.isDisposed).toBe(true);
+			expect(AgentRegistry.global().get(workerId)?.status).toBe("aborted");
+			expect(AgentRegistry.global().get(workerId)?.session).toBeNull();
+		} finally {
+			await worker?.dispose();
+			auth.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
 	});
 
 	it("requeues a dead agent's queued items onto another worker", async () => {

@@ -1365,7 +1365,7 @@ describe("persisted subagent revival", () => {
 		expect(captured?.getModelRole("advisor")).toBe("anthropic/claude-sonnet-4-5:high");
 	});
 
-	it("restores the persisted custom model role before reopening the session", async () => {
+	it("retains the recorded concrete model instead of retargeting a revived custom role", async () => {
 		const cwd = makeTempDir("@pi-custom-role-revive-");
 		const sessionFile = await createPersistedSession(cwd, false, "review-fast");
 		let capturedOptions: CreateAgentSessionOptions | undefined;
@@ -1379,7 +1379,7 @@ describe("persisted subagent revival", () => {
 		if (!reviver) throw new Error("Expected a persisted reviver");
 		await reviver(ref);
 
-		expect(capturedOptions?.modelPattern).toEqual(["@review-fast", "anthropic/claude-sonnet-4-5"]);
+		expect(capturedOptions?.modelPattern).toBe("anthropic/claude-sonnet-4-5");
 		expect(capturedOptions?.modelPatternParentFallback).toBe("anthropic/claude-sonnet-4-5");
 	});
 

@@ -7,6 +7,7 @@ import { findScopedSettings, Settings, settings, withActiveSettings } from "../.
 import type { SubagentMainApi, SubagentWorkerApi, WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { settingsThreadService } from "../../src/thread/services/settings";
+import { runtimeThreadService } from "../../src/thread/services/runtime";
 
 /** Worker-side probe the test calls through the function it registers at boot. */
 export type SettingsProbe = (op: string, ...args: unknown[]) => unknown;
@@ -47,6 +48,11 @@ const probe: SettingsProbe = async (op, ...args) => {
 			return Settings.instance.isMirror;
 		case "get":
 			return setting(args[1]).get(instance(args[0]));
+		case "modelRole":
+			return {
+				model: instance(args[0]).getModelRole(String(args[1])),
+				source: instance(args[0]).getModelRoleSourceDescription(String(args[1])),
+			};
 		case "globalProxyCwd":
 			return settings.getCwd();
 		case "set":
@@ -113,6 +119,7 @@ port.once("message", (init: { sync: MessagePort; counter: SharedArrayBuffer }) =
 		{ name: "settings-fixture", sync: { port: init.sync, counter: new Int32Array(init.counter) } },
 	);
 	settingsThreadService.installWorker?.(link);
+	runtimeThreadService.installWorker?.(link);
 	link.handle("boot", async globals => {
 		await settingsThreadService.boot?.(globals.settings, link);
 		const register = globals.probe;
