@@ -286,7 +286,7 @@ class Surface {
 	dockRecovery: RecoveryFrames | undefined;
 	recoveryChromeReady = false;
 	recoveryNeedsDiff = false;
-	recoveryDockDirty = false;
+	recoveryDockDirty: "scoped" | "full" | undefined;
 	seq = 0;
 	acked = 0;
 	/** Time credits were first exhausted, or undefined while credits are available. */
@@ -630,21 +630,37 @@ export class NativeBackend {
 			const last = this.#inlineSurface;
 			keepMain = scope !== undefined && last !== null && surface.reconciler.mountedUnder(scope, last.dock);
 			if (surface.recovery) {
-				if (!keepMain) surface.recoveryNeedsDiff = true;
-				surface.recoveryDockDirty ||= keepMain && scope!.size > 0;
-				if (surface.dockRecovery || !surface.recoveryChromeReady || !surface.recoveryDockDirty || last === null) {
+				const changed = scope === undefined || scope.size > 0;
+				if (changed) {
+					if (!keepMain) {
+						surface.recoveryNeedsDiff = true;
+						surface.recoveryDockDirty = "full";
+					} else {
+						surface.recoveryDockDirty ??= "scoped";
+					}
+				}
+				if (surface.dockRecovery || !surface.recoveryChromeReady) {
 					if (this.#canRender(surface)) this.#advanceRecovery(surface, overlays);
 					return;
 				}
-				keepMain = true;
+				if (!surface.recoveryDockDirty) {
+					// Don't arm a probe timer or spend a probe slot just to send old history.
+					if (surface.stalledSince === undefined && this.#hasCredit(surface, false)) {
+						this.#advanceRecovery(surface, overlays);
+					}
+					return;
+				}
+				if (!this.#canRender(surface)) return;
 			}
-			described = keepMain && last !== null ? last : this.#host.describeSurface(this.#cx);
+			const reuse = surface.recovery ? surface.recoveryDockDirty === "scoped" : keepMain;
+			described = reuse && last !== null ? last : this.#host.describeSurface(this.#cx);
+			keepMain ||= surface.recovery !== undefined;
 			main = described.main;
 			dock = described.dock;
 			layer = overlays.map(overlay => this.#overlayNode(overlay));
 		}
 		this.#pruneOverlayNodes(overlays);
-		if (!this.#canRender(surface)) return;
+		if (!(surface.recovery && surface.mode === "inline") && !this.#canRender(surface)) return;
 		if (surface.cold) {
 			surface.cold = false;
 			if (described) this.#inlineSurface = described;
@@ -670,7 +686,7 @@ export class NativeBackend {
 			this.#advanceRecovery(surface, overlays);
 			return;
 		}
-		surface.recoveryDockDirty = false;
+		surface.recoveryDockDirty = undefined;
 		const ops = surface.reconciler.reconcile({ main, dock, layer }, this.#cx, keepMain);
 		if (described) this.#inlineSurface = described;
 		const focus = this.#focusOp(surface);
@@ -785,7 +801,7 @@ export class NativeBackend {
 		surface.dockRecovery = undefined;
 		surface.recoveryChromeReady = false;
 		surface.recoveryNeedsDiff = false;
-		surface.recoveryDockDirty = false;
+		surface.recoveryDockDirty = undefined;
 		this.#clearStallTimer(surface);
 		if (this.#pendingResync?.sf === surface.id) this.#clearResyncTimer();
 		this.#write("x", { id: surface.id, keep });
@@ -822,12 +838,17 @@ export class NativeBackend {
 		this.#host.requestRender();
 	}
 
-	#hasCredit(surface: Surface): boolean {
+	#hasCredit(surface: Surface, allowProbe = true): boolean {
 		if (surface.seq - surface.acked < this.#credits) return true;
 		const now = this.#scheduler.now();
 		surface.blockedSince ??= now;
 		surface.nextProbeAt ??= surface.blockedSince + surface.probeDelay;
-		if (now < surface.nextProbeAt) return false;
+		return allowProbe && now >= surface.nextProbeAt;
+	}
+
+	/** An empty interactive diff must not use up the next stalled probe. */
+	#recordProbe(surface: Surface): void {
+		if (surface.seq - surface.acked < this.#credits) return;
 		if (surface.stalledSince === undefined) {
 			surface.stalledSince = surface.blockedSince;
 			logger.warn("TSP: terminal stopped acknowledging frames; probing without credits", {
@@ -836,8 +857,7 @@ export class NativeBackend {
 		}
 		surface.stallResets++;
 		surface.probeDelay = Math.min(surface.probeDelay * 2, MAX_STALL_PROBE_MS);
-		surface.nextProbeAt = now + surface.probeDelay;
-		return true;
+		surface.nextProbeAt = this.#scheduler.now() + surface.probeDelay;
 	}
 
 	/** Render again once `surface`'s oldest unacked frame counts as stalled, in case no ack ever arrives. */
@@ -860,6 +880,7 @@ export class NativeBackend {
 	}
 
 	#sendFrame(surface: Surface, ops: readonly TspOp[], json?: string): void {
+		this.#recordProbe(surface);
 		surface.seq++;
 		const frame: TspFrame = { sf: surface.id, s: surface.seq, ops };
 		if (surface.doc) {
@@ -1041,10 +1062,8 @@ export class NativeBackend {
 					this.#consecutiveResyncs = 0;
 					this.#reportedResyncCap = false;
 				}
-				if (surface.dirty) {
-					if (surface.recovery) this.#host.requestRecoveryRender();
-					else this.#host.requestRender();
-				}
+				if (surface.recovery) this.#host.requestRecoveryRender();
+				else if (surface.dirty) this.#host.requestRender();
 				return;
 			}
 			case "resize": {

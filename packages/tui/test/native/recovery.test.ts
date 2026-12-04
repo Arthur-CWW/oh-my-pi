@@ -118,6 +118,60 @@ describe("paced native surface recovery", () => {
 		expect(h.errors).toEqual([]);
 	});
 
+	it("pauses history without ACKs and reserves stalled probes for interactive work", async () => {
+		const { group, blocks } = transcript();
+		const editor = new Probe(node("editor", { text: "", cursor: 0 }));
+		harness = await TspHarness.start(
+			tui => {
+				const provider = {
+					renderFrame: () => ({ viewport: [] }),
+					acknowledgeHistory: () => {},
+					describeSurface: () => ({ main: [group], dock: [editor] }),
+				};
+				tui.setFrameProvider(provider);
+				tui.setFocus(editor);
+			},
+			{ autoAck: false, credits: 1 },
+		);
+		const h = harness;
+		const doc = h.terminal.docs.get(h.terminal.surface!)!;
+		const groupId = nativeComponentId(group);
+		const draft = nativeComponentId(editor);
+		const initialTail = doc.get(groupId);
+		expect(h.frames).toHaveLength(1);
+		expect(initialTail?.c?.length).toBeLessThan(blocks.length);
+
+		h.stall(5000);
+		await h.render(); // No-op unscoped render must not consume the available probe either.
+		expect(h.frames).toHaveLength(1);
+		editor.change(node("editor", { text: "/restart", cursor: 8 }));
+		h.tui.requestComponentRender(editor);
+		h.flush();
+		expect(h.frames).toHaveLength(2);
+		expect(doc.get(draft)?.p).toEqual({ text: "/restart", cursor: 8 });
+		expect(doc.get(groupId)).toEqual(initialTail);
+
+		const field = new Probe(node("input", { text: "search", cursor: 6 }));
+		h.tui.showOverlay(field);
+		h.tui.setFocus(field);
+		await h.render();
+		h.stall(499);
+		expect(h.frames).toHaveLength(2);
+		h.stall(1);
+		expect(h.frames).toHaveLength(3);
+		expect(doc.focus).toBe(nativeComponentId(field));
+		expect(doc.get("layer")?.c?.[0]?.c?.[0]?.id).toBe(nativeComponentId(field));
+		h.stall(5000);
+		expect(h.frames).toHaveLength(3);
+		expect(doc.get(groupId)).toEqual(initialTail);
+
+		ack(h);
+		expect(h.frames).toHaveLength(4);
+		finish(h);
+		expect(doc.get(groupId)?.c?.map(child => child.id)).toEqual(blocks.map(nativeComponentId));
+		expect(h.errors).toEqual([]);
+	});
+
 	it("rebuilds adopted IDs and pauses backfill under a /tree-like screen", async () => {
 		const { group, blocks } = transcript();
 		harness = await TspHarness.start(tui => tui.addChild(group), { autoAck: false, credits: 1 });
