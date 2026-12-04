@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { untilAborted } from "@oh-my-pi/pi-utils";
+import { agentPauseGate } from "./pause";
 import { validateAgentToolArguments } from "./tool-arguments";
 import type {
 	AgentContext,
@@ -943,21 +944,24 @@ export class SpeculativeOperationCoordinator {
 			args: candidate.executionArgs,
 			effect: candidate.effect,
 		};
-		void (async () => {
+		// Read mutable state afresh after awaits; cancellation can discard this candidate meanwhile.
+		const isDiscarded = (): boolean => candidate.state === "discarded";
+		void agentPauseGate.runOperation(async () => {
 			try {
+				if (isDiscarded()) return;
 				// Content evidence is captured here — immediately before execution —
 				// rather than at admission: for hook-deferred candidates this runs
 				// after `beforeToolCall`, so a blocked call never triggers content
 				// I/O. Hosts without the hook keep capturing during `authorize`.
 				if (this.config.host?.captureEvidence) {
 					const ready = await this.config.host.captureEvidence(this.#createContext(candidate));
-					if (!ready || candidate.state === "discarded") {
+					if (!ready || isDiscarded()) {
 						await this.#discardCandidate(candidate, "discarded", "host declined speculative evidence capture");
 						return;
 					}
 				}
 				const outcome = await candidate.policy.execute(executionContext, signal);
-				if (candidate.state === "discarded") return;
+				if (isDiscarded()) return;
 				candidate.finishedAt = Date.now();
 				const duration =
 					candidate.virtualDurationMs ??
@@ -976,7 +980,7 @@ export class SpeculativeOperationCoordinator {
 					);
 				}
 			} catch (error) {
-				if (candidate.state !== "discarded") {
+				if (!isDiscarded()) {
 					candidate.finishedAt = Date.now();
 					candidate.state = "failed";
 					candidate.rejectOutcome(error);
@@ -994,6 +998,6 @@ export class SpeculativeOperationCoordinator {
 				this.#drain();
 				if (this.#running === 0) this.onIdle?.();
 			}
-		})();
+		}, signal);
 	}
 }

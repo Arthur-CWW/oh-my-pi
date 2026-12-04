@@ -8,6 +8,7 @@ import { Settings } from "../../src/config/settings";
 import { runEvalWait } from "../../src/eval/handle-bridge";
 import type { JsStatusEvent } from "../../src/eval/js/shared/types";
 import { TextTap } from "../../src/job-widgets/text-tap";
+import { AgentStorage } from "../../src/session/agent-storage";
 import type { ArtifactManagerApi } from "../../src/session/artifacts";
 import { CostCapError, type CostGateApi } from "../../src/session/cost-gate";
 import type { SubagentMainApi, SubagentWorkerApi, WorkerThreadLink } from "../../src/thread/protocol";
@@ -227,6 +228,24 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			storage.setCache("fixture:key", "fixture-value", Math.floor(Date.now() / 1000) + 3_600);
 			storage.recordModelUsage("fixture/model");
 			return { isNull: false, cache: storage.getCache("fixture:key"), usage: storage.getModelUsageOrder()[0] };
+		}
+		case "storage-buffered-model-usage": {
+			const target = args[0];
+			if (!(target instanceof Settings)) throw new Error("expected settings");
+			const storage = target.getStorage();
+			if (!storage) throw new Error("expected storage");
+			const databasePath = storage.getDatabasePath();
+			const flushStorage = await AgentStorage.open(databasePath);
+			try {
+				const before = storage.getModelUsageOrder();
+				flushStorage.recordModelUsageBatch([
+					{ modelKey: "fixture/buffered-model", lastUsedAt: Math.floor(Date.now() / 1000) },
+				]);
+				storage.invalidateModelUsageCache();
+				return { databasePath, before, after: storage.getModelUsageOrder() };
+			} finally {
+				AgentStorage.close();
+			}
 		}
 		default:
 			throw new Error(`unknown probe ${op}`);

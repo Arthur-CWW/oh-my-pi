@@ -190,6 +190,12 @@ export interface AgentSessionConfig {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/**
+	 * Preloaded host-only idle exit. Must synchronously admit/schedule without
+	 * durable I/O, preserve worktrees, and bypass shutdown hooks and disposal.
+	 * Unmirrored transcript tail and deferred cleanup must be disclosed by callers.
+	 */
+	requestPreparedShutdown?: () => void;
 	preservePrompt?: boolean;
 	/**
 	 * Live extension-root policy inherited from the owning session. Subagents use
@@ -367,6 +373,10 @@ export interface AgentSessionConfig {
 	convertToLlm?: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
+	/** Bounded normal-mode discovery for later disk-free model changes. */
+	prepareModelControlInputs?: (toolNames: string[], tools: Map<string, AgentTool>, deadline: number, toolCommands: ToolCommandState | undefined) => Promise<void>;
+	/** Validates cached inputs, then keeps prepared rendering scoped across awaits. */
+	runPreparedModelChange?: <T>(operation: () => Promise<T>) => Promise<T>;
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */
 	systemPromptSources?: SystemPromptSources;
 	/** Tools mounted as bash commands, for `/tools` display. */
@@ -397,6 +407,8 @@ export interface AgentSessionConfig {
 	agentId?: string;
 	/** Whether this is a top-level or subagent session. */
 	agentKind?: "main" | "sub";
+	/** @internal Runtime-validated factory authority; plain objects confer no source lifetime. */
+	readonly taskSourceAuthority?: unknown;
 	/** Registry whose awaits table records this agent blocked on the user while a dialog waits for their answer. */
 	agentRegistry?: AgentRegistryApi;
 	/** Provider-facing session ID override. */

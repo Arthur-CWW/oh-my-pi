@@ -465,6 +465,37 @@ class ManualCompactionNoOpError extends Error {
 	}
 }
 
+/** Archive inputs are compared by descriptors, never by invoking lazy payload getters. */
+interface PreparedArchiveObject {
+	object: object;
+	properties: Map<PropertyKey, PropertyDescriptor>;
+}
+
+interface PreparedArchiveReaders {
+	includeThinking: CompactionSummaryMessage;
+	/**
+	 * What each prepared target reads ({@link archiveReader}): the original, its
+	 * no-reasoning view, or its text-only view for a reader without image input.
+	 */
+	byModel: ReadonlyMap<string, CompactionSummaryMessage>;
+}
+
+interface PreparedModelControlArchives {
+	branch: { entry: SessionEntry; id: string; parentId: string | null }[];
+	inputs: PreparedArchiveObject[];
+	modelKeys: Set<string>;
+	readers: Map<AgentMessage, PreparedArchiveReaders>;
+}
+
+const MODEL_CONTROL_ARCHIVE_PAYLOAD_LIMIT = 32 * 1024 * 1024;
+const MODEL_CONTROL_ARCHIVE_ITEM_LIMIT = 100_000;
+
+function assertModelControlArchiveDeadline(deadline: number | undefined): void {
+	if (deadline !== undefined && performance.now() >= deadline) {
+		throw new Error("Model-control preparation exceeded its 5-second deadline");
+	}
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
 	agent: Agent;
@@ -686,6 +717,8 @@ export class SessionMaintenance {
 		readonly AgentMessage[],
 		{ key: string; length: number; first: AgentMessage | undefined }
 	>();
+	/** Normal-mode, fully materialized reader messages for strict model reconciliation. */
+	#preparedModelControlArchives: PreparedModelControlArchives | undefined;
 	readonly #host: SessionMaintenanceHost;
 
 	get #model(): Model | undefined {
@@ -5162,31 +5195,428 @@ export class SessionMaintenance {
 		archiveText: string,
 		model: Model,
 		maxFrames: number,
+		includeThinking = snapcompact.readerIncludesThinking(model),
+		deadline?: number,
 	): Promise<snapcompact.CompactionResult> {
+		assertModelControlArchiveDeadline(deadline);
 		const details = entry.details as snapcompact.CompactionDetails | undefined;
 		const fileOps = snapcompact.createFileOps();
-		for (const file of details?.readFiles ?? []) fileOps.read.add(file);
-		for (const file of details?.modifiedFiles ?? []) fileOps.edited.add(file);
+		for (const file of details?.readFiles ?? []) {
+			assertModelControlArchiveDeadline(deadline);
+			fileOps.read.add(file);
+		}
+		for (const file of details?.modifiedFiles ?? []) {
+			assertModelControlArchiveDeadline(deadline);
+			fileOps.edited.add(file);
+		}
+		assertModelControlArchiveDeadline(deadline);
 		const shapeSetting = cfgSnapcompactShape.get(this.#host.settings);
 		const shape = snapcompact.resolveShapeForText(archiveText, model, shapeSetting);
-		return await snapcompact.compact(
-			{
-				firstKeptEntryId: entry.firstKeptEntryId,
-				messagesToSummarize: [],
-				turnPrefixMessages: [],
-				tokensBefore: entry.tokensBefore,
-				previousSummary: entry.summary,
-				previousPreserveData: entry.preserveData,
-				fileOps,
-			},
-			{
-				convertToLlm,
-				model,
-				...(shapeSetting === "auto" ? {} : { shape }),
-				maxFrames,
-				includeThinking: snapcompact.readerIncludesThinking(model),
-			},
-		);
+		assertModelControlArchiveDeadline(deadline);
+		try {
+			return await snapcompact.compact(
+				{
+					firstKeptEntryId: entry.firstKeptEntryId,
+					messagesToSummarize: [],
+					turnPrefixMessages: [],
+					tokensBefore: entry.tokensBefore,
+					previousSummary: entry.summary,
+					previousPreserveData: entry.preserveData,
+					fileOps,
+				},
+				{
+					convertToLlm,
+					model,
+					...(shapeSetting === "auto" ? {} : { shape }),
+					maxFrames,
+					includeThinking,
+				},
+			);
+		} finally {
+			assertModelControlArchiveDeadline(deadline);
+		}
+	}
+
+	/**
+	 * Capture both archive reader policies while filesystem access is allowed.
+	 * Does not switch the active model or apply either reader to the agent.
+	 * Prepared payloads/source are capped at 32 MiB and retained structure at
+	 * 100,000 items. Missing no-thinking variants use each target's frame shape.
+	 * The caller supplies the shared absolute performance.now() preparation
+	 * deadline. Started renders settle before expiry is reported.
+	 */
+	async prepareModelControlArchives(models: readonly Model[], deadline: number): Promise<void> {
+		this.#preparedModelControlArchives = undefined;
+		const checkDeadline = () => assertModelControlArchiveDeadline(deadline);
+		checkDeadline();
+		const branch = this.#host.sessionManager.getBranchView();
+		checkDeadline();
+		if (branch.length > MODEL_CONTROL_ARCHIVE_ITEM_LIMIT || models.length > MODEL_CONTROL_ARCHIVE_ITEM_LIMIT) {
+			throw new Error("Prepared model-control archive structure exceeds 100,000 items");
+		}
+		let items = branch.length;
+		const retainItems = (count = 1) => {
+			checkDeadline();
+			items += count;
+			if (items > MODEL_CONTROL_ARCHIVE_ITEM_LIMIT) {
+				throw new Error("Prepared model-control archive structure exceeds 100,000 items");
+			}
+		};
+		const prepared: PreparedModelControlArchives = {
+			branch: branch.map(entry => {
+				checkDeadline();
+				return { entry, id: entry.id, parentId: entry.parentId };
+			}),
+			inputs: [],
+			modelKeys: new Set(),
+			readers: new Map(),
+		};
+		checkDeadline();
+		const objects = new WeakSet<object>();
+		const strings = new Set<string>();
+		let bytes = 0;
+		const retainString = (value: string) => {
+			checkDeadline();
+			if (strings.has(value)) return;
+			retainItems();
+			bytes += Buffer.byteLength(value, "utf8");
+			checkDeadline();
+			if (bytes > MODEL_CONTROL_ARCHIVE_PAYLOAD_LIMIT) {
+				throw new Error("Prepared model-control archive payload exceeds 32 MiB");
+			}
+			strings.add(value);
+		};
+		const targets = new Map<string, Model>();
+		for (const model of models) {
+			checkDeadline();
+			const key = JSON.stringify([model.provider, model.id]);
+			if (targets.has(key)) continue;
+			retainItems();
+			retainString(key);
+			targets.set(key, model);
+			prepared.modelKeys.add(key);
+		}
+		const registerReader = (message: AgentMessage, readers: PreparedArchiveReaders) => {
+			checkDeadline();
+			if (!prepared.readers.has(message)) retainItems();
+			prepared.readers.set(message, readers);
+		};
+		const capture = (value: unknown, depth = 0): void => {
+			checkDeadline();
+			if (typeof value === "string") {
+				retainString(value);
+				return;
+			}
+			if (value === null || typeof value !== "object" || objects.has(value)) return;
+			if (depth > 64) throw new Error("Prepared model-control archive structure exceeds 64 nested levels");
+			retainItems();
+			objects.add(value);
+			const keys = Reflect.ownKeys(value);
+			retainItems(keys.length);
+			const properties = new Map<PropertyKey, PropertyDescriptor>();
+			for (const key of keys) {
+				checkDeadline();
+				retainString(typeof key === "string" ? key : (key.description ?? ""));
+				const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
+				properties.set(key, descriptor);
+				if ("value" in descriptor) capture(descriptor.value, depth + 1);
+			}
+			prepared.inputs.push({ object: value, properties });
+		};
+		checkDeadline();
+		for (const entry of branch) {
+			checkDeadline();
+			if (entry.type === "compaction") capture(entry);
+		}
+		const summaries: CompactionSummaryMessage[] = [];
+		for (const message of this.#host.agent.state.messages) {
+			checkDeadline();
+			if (message.role !== "compactionSummary") continue;
+			retainItems();
+			summaries.push(message);
+		}
+		// Snapshot before any await; concurrent compaction/branch changes fail closed.
+		for (const message of summaries) {
+			checkDeadline();
+			capture(message);
+			capture(this.#originalSummaries.get(message));
+		}
+		checkDeadline();
+		const materialize = (
+			message: CompactionSummaryMessage,
+			summary: string,
+			blocks: CompactionSummaryMessage["blocks"],
+			images: CompactionSummaryMessage["images"] = message.images,
+		): CompactionSummaryMessage => {
+			checkDeadline();
+			retainString(summary);
+			// Spreading each block evaluates lazy data getters now and stores plain
+			// strings. No LazyFrameData/read closure survives in a prepared reader.
+			const copyBlocks = blocks?.map(block => {
+				checkDeadline();
+				const copy = { ...block };
+				checkDeadline();
+				if (copy.type === "image") {
+					if (typeof copy.data !== "string" || copy.data.startsWith("blob:")) {
+						throw new Error("Prepared model-control archive contains an unresolved image payload");
+					}
+					retainString(copy.data);
+				} else {
+					retainString(copy.text);
+				}
+				return copy;
+			});
+			const copyImages = copyBlocks
+				? copyBlocks.filter(block => {
+						checkDeadline();
+						return block.type === "image";
+					})
+				: images?.map(image => {
+						checkDeadline();
+						const copy = { ...image };
+						checkDeadline();
+						if (typeof copy.data !== "string" || copy.data.startsWith("blob:")) {
+							throw new Error("Prepared model-control archive contains an unresolved image payload");
+						}
+						retainString(copy.data);
+						return copy;
+					});
+			checkDeadline();
+			return {
+				...message,
+				summary,
+				blocks: copyBlocks?.length ? copyBlocks : undefined,
+				images: copyImages?.length ? copyImages : undefined,
+			};
+		};
+		for (const message of summaries) {
+			checkDeadline();
+			const original = (this.#originalSummaries.get(message) ?? message) as CompactionSummaryMessage;
+			if (prepared.readers.has(original)) {
+				registerReader(message, prepared.readers.get(original)!);
+				continue;
+			}
+			const entry = branch.findLast((entry): entry is CompactionEntry => {
+				checkDeadline();
+				return (
+					entry.type === "compaction" &&
+					entry.summary === original.summary &&
+					new Date(entry.timestamp).getTime() === original.timestamp &&
+					snapcompact.getPreservedArchive(entry.preserveData) !== undefined
+				);
+			});
+			checkDeadline();
+			const archive = entry ? snapcompact.getPreservedArchive(entry.preserveData)! : undefined;
+			checkDeadline();
+			const includeThinking = materialize(
+				original,
+				original.summary,
+				archive ? this.#host.sessionManager.snapcompactHistoryBlocks(archive) : original.blocks,
+			);
+			const byModel = new Map<string, CompactionSummaryMessage>();
+			const readers: PreparedArchiveReaders = { includeThinking, byModel };
+			checkDeadline();
+			// Mirrors #summaryReplacements: a reader without image input reads the
+			// archive's text-only view, one whose classifier refuses quoted reasoning
+			// reads its no-reasoning view, and any other reads the original.
+			const replaysThinking =
+				snapcompact.summaryIncludesThinking(original.summary) ||
+				(archive !== undefined &&
+					mayHoldArchive(original) &&
+					snapcompact.archiveIncludesThinking(original.summary, archive));
+			// Stored/fail-closed no-reasoning views retain ordinary cross-model reuse semantics.
+			let sharedWithoutThinking: CompactionSummaryMessage | undefined;
+			const textCopies = new Set<CompactionSummaryMessage>();
+			for (const [key, model] of targets) {
+				checkDeadline();
+				const reader = archiveReader(model);
+				let read = includeThinking;
+				if (reader.withoutFrames && mayHoldArchive(original)) {
+					const view = entry && this.#viewWithoutFrames(entry, reader, model);
+					checkDeadline();
+					if (view) {
+						read = materialize(
+							original,
+							view.summary,
+							this.#host.sessionManager.snapcompactHistoryBlocks(view.archive),
+							[],
+						);
+						textCopies.add(read);
+					}
+				} else if (reader.excludeThinking && replaysThinking) {
+					if (entry && archive && !archive.withoutThinking && snapcompact.archiveSourceText(archive)) {
+						// A missing stored variant must first render with the target's geometry.
+						const view = await this.#renderViewWithoutThinking(entry, model, false, deadline);
+						checkDeadline();
+						read = materialize(
+							original,
+							view.summary,
+							this.#host.sessionManager.snapcompactHistoryBlocks(view.archive),
+							[],
+						);
+					} else {
+						if (!sharedWithoutThinking) {
+							const details = entry?.details as Partial<snapcompact.CompactionDetails> | undefined;
+							const view = archive
+								? snapcompact.viewWithoutThinking(
+										original.summary,
+										archive,
+										Array.isArray(details?.readFiles) && Array.isArray(details?.modifiedFiles)
+											? { readFiles: details.readFiles, modifiedFiles: details.modifiedFiles }
+											: undefined,
+									)
+								: {
+										summary: snapcompact.textWithoutThinking(original.summary),
+										archive: { frames: [], totalChars: 0, truncatedChars: 0 },
+									};
+							checkDeadline();
+							sharedWithoutThinking = materialize(
+								original,
+								view.summary,
+								this.#host.sessionManager.snapcompactHistoryBlocks(view.archive),
+								[],
+							);
+						}
+						read = sharedWithoutThinking;
+					}
+				}
+				if (read !== includeThinking && !byModel.has(key)) retainItems();
+				byModel.set(key, read);
+				checkDeadline();
+			}
+			checkDeadline();
+			capture(includeThinking);
+			for (const input of [message, original, includeThinking]) {
+				checkDeadline();
+				registerReader(input, readers);
+			}
+			for (const read of new Set(byModel.values())) {
+				checkDeadline();
+				if (read === includeThinking) continue;
+				capture(read);
+				registerReader(read, readers);
+				this.#originalSummaries.set(read, includeThinking);
+				if (textCopies.has(read)) this.#textCopies.add(read);
+			}
+		}
+		checkDeadline();
+		this.#assertPreparedArchiveInputs(prepared, deadline);
+		this.#assertPreparedArchiveMessages(prepared, this.#host.agent.state.messages, deadline);
+		checkDeadline();
+		// Publish only a complete snapshot; a failed/replaced preparation cannot
+		// leave an older archive available to the strict setter.
+		this.#preparedModelControlArchives = prepared;
+	}
+
+	/**
+	 * Synchronous pre-mutation guard. Only descriptors and in-memory branch
+	 * entries are inspected; blob getters/resolvers are never called here.
+	 * Appended ordinary turns are allowed; divergence or new compaction is not.
+	 */
+	assertPreparedModelControlArchives(): void {
+		const prepared = this.#preparedModelControlArchives;
+		if (!prepared) throw new Error("Model-control archives have not been prepared");
+		this.#assertPreparedArchiveInputs(prepared);
+		this.#assertPreparedArchiveMessages(prepared, this.#host.agent.state.messages);
+	}
+
+	#assertPreparedArchiveInputs(prepared: PreparedModelControlArchives, deadline?: number): void {
+		assertModelControlArchiveDeadline(deadline);
+		const stale = () => {
+			throw new Error("Prepared model-control archives are stale; prepare models again");
+		};
+		const branch = this.#host.sessionManager.getBranchView();
+		if (branch.length < prepared.branch.length) stale();
+		for (let index = 0; index < prepared.branch.length; index++) {
+			assertModelControlArchiveDeadline(deadline);
+			const before = prepared.branch[index]!;
+			const current = branch[index];
+			if (!current || current !== before.entry || current.id !== before.id || current.parentId !== before.parentId) stale();
+		}
+		for (let index = prepared.branch.length; index < branch.length; index++) {
+			assertModelControlArchiveDeadline(deadline);
+			if (branch[index]!.type === "compaction") stale();
+		}
+		for (const { object, properties } of prepared.inputs) {
+			assertModelControlArchiveDeadline(deadline);
+			const keys = Reflect.ownKeys(object);
+			if (keys.length !== properties.size) stale();
+			for (const key of keys) {
+				assertModelControlArchiveDeadline(deadline);
+				const before = properties.get(key);
+				const current = Object.getOwnPropertyDescriptor(object, key);
+				if (
+					!before ||
+					!current ||
+					before.get !== current.get ||
+					before.set !== current.set ||
+					before.enumerable !== current.enumerable ||
+					before.configurable !== current.configurable ||
+					before.writable !== current.writable ||
+					!Object.is(before.value, current.value)
+				) stale();
+			}
+		}
+		assertModelControlArchiveDeadline(deadline);
+	}
+
+	#assertPreparedArchiveMessages(
+		prepared: PreparedModelControlArchives,
+		messages: readonly AgentMessage[],
+		deadline?: number,
+	): void {
+		assertModelControlArchiveDeadline(deadline);
+		for (const message of messages) {
+			assertModelControlArchiveDeadline(deadline);
+			if (message.role === "compactionSummary" && !prepared.readers.has(message)) {
+				throw new Error("Prepared model-control archives do not contain the current summary; prepare models again");
+			}
+		}
+		assertModelControlArchiveDeadline(deadline);
+	}
+
+	/**
+	 * Apply the active model's fully hydrated archive reader, without I/O or
+	 * rerendering frames. Mirrors renderArchiveForModel's message/cache updates.
+	 */
+	renderPreparedArchiveForModel(activeMessages?: AgentMessage[]): void {
+		this.assertPreparedModelControlArchives();
+		const prepared = this.#preparedModelControlArchives!;
+		if (activeMessages) this.#assertPreparedArchiveMessages(prepared, activeMessages);
+		const model = this.#model;
+		if (!model) return;
+		const key = JSON.stringify([model.provider, model.id]);
+		if (!prepared.modelKeys.has(key)) {
+			throw new Error("Model-control archive target has not been prepared");
+		}
+		// The same scan key renderArchiveForModel records for this reader and budget.
+		const scanKey = `${archiveReader(model).key}|${model.provider}/${model.id}|${this.#archiveTextBudget(model)}`;
+		const replacement = (message: AgentMessage): AgentMessage => {
+			const readers = prepared.readers.get(message);
+			if (!readers) return message;
+			const reader = readers.byModel.get(key);
+			if (!reader) throw new Error("Model-control archive target reader has not been prepared");
+			return reader;
+		};
+		const messages = this.#host.agent.state.messages;
+		if (messages.some(message => replacement(message) !== message)) {
+			this.#host.agent.replaceMessages(messages.map(replacement));
+		}
+		if (activeMessages) {
+			let changed = false;
+			for (let index = 0; index < activeMessages.length; index++) {
+				const next = replacement(activeMessages[index]!);
+				if (next === activeMessages[index]) continue;
+				activeMessages[index] = next;
+				changed = true;
+			}
+			if (changed) invalidateConvertToLlmArrayCache(activeMessages);
+		}
+		for (const list of activeMessages
+			? [this.#host.agent.state.messages, activeMessages]
+			: [this.#host.agent.state.messages]) {
+			this.#summaryScans.set(list, { key: scanKey, length: list.length, first: list[0] });
+		}
 	}
 
 	/**
@@ -5477,7 +5907,13 @@ export class SessionMaintenance {
 	 * intact for readers that keep reasoning and for other branches. When the
 	 * render fails, the text-only form without frames is read instead.
 	 */
-	async #renderViewWithoutThinking(entry: CompactionEntry, model: Model): Promise<snapcompact.ArchiveView> {
+	async #renderViewWithoutThinking(
+		entry: CompactionEntry,
+		model: Model,
+		persist = true,
+		deadline?: number,
+	): Promise<snapcompact.ArchiveView> {
+		assertModelControlArchiveDeadline(deadline);
 		const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
 		const details = entry.details as Partial<snapcompact.CompactionDetails> | undefined;
 		// The stored variant, the original when it carries no reasoning, else the
@@ -5491,22 +5927,39 @@ export class SessionMaintenance {
 					: undefined,
 			);
 		const archiveText = snapcompact.archiveSourceText(archive);
+		assertModelControlArchiveDeadline(deadline);
 		if (archive.withoutThinking || !snapcompact.archiveIncludesThinking(entry.summary, archive) || !archiveText) {
-			return readableView();
+			const view = readableView();
+			assertModelControlArchiveDeadline(deadline);
+			return view;
 		}
 		let view: snapcompact.ArchiveView;
 		try {
-			const result = await this.#rerenderSnapcompactArchive(entry, archiveText, model, archive.frames.length);
+			assertModelControlArchiveDeadline(deadline);
+			const result = await this.#rerenderSnapcompactArchive(
+				entry,
+				archiveText,
+				model,
+				archive.frames.length,
+				false,
+				deadline,
+			);
+			assertModelControlArchiveDeadline(deadline);
 			const rendered = snapcompact.getPreservedArchive(result.preserveData);
 			if (!rendered) throw new Error("The re-render produced no archive");
 			// A summary an extension wrote keeps its own words, without reasoning.
 			view = { summary: snapcompact.viewSummary(entry.summary, result.summary, true), archive: rendered };
 		} catch (error) {
+			assertModelControlArchiveDeadline(deadline);
 			logger.warn("Snapcompact archive render without reasoning failed; reading its text without frames", {
 				error: error instanceof Error ? error.message : String(error),
 			});
-			return readableView();
+			const fallback = readableView();
+			assertModelControlArchiveDeadline(deadline);
+			return fallback;
 		}
+		assertModelControlArchiveDeadline(deadline);
+		if (!persist) return view;
 		const preserveData = entry.preserveData;
 		const slot = preserveData?.[snapcompact.PRESERVE_KEY];
 		entry.preserveData = {
@@ -5514,9 +5967,12 @@ export class SessionMaintenance {
 			[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
 		};
 		try {
+			assertModelControlArchiveDeadline(deadline);
 			await this.#host.sessionManager.rewriteEntries();
+			assertModelControlArchiveDeadline(deadline);
 		} catch (error) {
 			entry.preserveData = preserveData;
+			assertModelControlArchiveDeadline(deadline);
 			logger.warn("Persisting the snapcompact archive without reasoning failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});

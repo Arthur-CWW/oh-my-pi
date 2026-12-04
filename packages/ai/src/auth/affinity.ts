@@ -94,6 +94,11 @@ export class SessionAffinity implements SessionsApi {
 		return sessionId !== undefined && this.#restrictions.get(provider)?.has(sessionId) === true;
 	}
 
+	/** RAM-only identity of the currently installed account restriction. */
+	restrictionLease(provider: string, sessionId: string | undefined): SessionRestrictionLease | undefined {
+		return sessionId === undefined ? undefined : this.#restrictions.get(provider)?.get(sessionId)?.lease;
+	}
+
 	/**
 	 * True when `credential` may serve `sessionId`: always for an unrestricted
 	 * session, otherwise only an OAuth credential whose identity key is allowed.

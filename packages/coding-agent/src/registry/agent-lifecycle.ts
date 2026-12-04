@@ -92,6 +92,10 @@ interface AdoptedAgent {
 	onRelease?: () => Promise<void>;
 	onReviverDropped?: () => void;
 	timer?: NodeJS.Timeout;
+	/** Identifies the latest asynchronous home-state read before arming a timer. */
+	timerCheck?: object;
+	/** Retains idle-TTL ownership without scheduling retirement while durability is held. */
+	detachWait?: Promise<void>;
 }
 
 /** Fire (at most once) the adoption's reviver-dropped hook. */
@@ -111,7 +115,7 @@ interface ParkInFlight {
 	ref: AgentRef;
 	/** Resolves when the park attempt finishes (success, cancel, or dispose error). */
 	promise: Promise<void>;
-	/** Cancel before the session is detached. Returns true if cancel took effect. */
+	/** Cancel before home admission commits. Returns true if cancel took effect. */
 	cancel: () => boolean;
 	/** True once cancel() succeeded (ensureLive kept the live session). */
 	cancelled: boolean;
@@ -303,6 +307,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (adopted?.revive !== revive) return false;
 		clearTimeout(adopted.timer);
 		adopted.timer = undefined;
+		adopted.timerCheck = undefined;
 		adopted.revive = undefined;
 		dropReviver(adopted);
 		return true;
@@ -380,7 +385,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * The session is detached (and status flipped to `parked`) *before*
 	 * `session.dispose()` so concurrent {@link ensureLive}/peer sends never
 	 * observe or inject into a disposing session. A concurrent ensureLive that
-	 * arrives before detach cancels the park and keeps the live session.
+	 * arrives before home admission commits cancels the park and keeps it live.
 	 */
 	async park(id: string): Promise<void> {
 		const existing = this.#parks.get(id);
@@ -393,19 +398,15 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const session = ref.session;
 		if (!session) return;
 
-		if (adopted.timer) {
-			clearTimeout(adopted.timer);
-			adopted.timer = undefined;
-		}
-
 		let cancelled = false;
+		let committing = false;
 		const park: ParkInFlight = {
 			ref,
 			promise: undefined as unknown as Promise<void>,
 			cancel: () => {
-				// Cancel only before detach — once detached the old session is already
-				// leaving the registry and must finish disposing.
-				if (park.detached || cancelled) return cancelled;
+				// A home commit is irreversible even while its RPC reply is in flight.
+				// From that point ensureLive must await retirement and then revive.
+				if (park.detached || committing || cancelled) return cancelled;
 				cancelled = true;
 				park.cancelled = true;
 				return true;
@@ -415,16 +416,29 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		};
 
 		park.promise = (async () => {
+			let reservation: number | undefined;
+			let committed = false;
 			try {
 				// Yield so a same-tick ensureLive/hub-send can cancel before we
 				// commit to dispose. Deterministic with Promise microtasks; no timers.
 				await Promise.resolve();
-				if (cancelled) return;
-
-				// Re-check liveness: release/unregister/replace may have raced us.
-				const live = this.#registry.get(id);
-				if (live !== ref || !live.session || live.session !== session) return;
-				if (this.#adopted.get(id)?.ref !== ref) return;
+				const isCurrent = () => !cancelled && this.#registry.get(id) === ref &&
+					ref.session === session && this.#adopted.get(id) === adopted;
+				if (!isCurrent()) return;
+				if (await session.getPendingTaskDetach()) {
+					if (isCurrent()) this.#armTimer(id, adopted);
+					return;
+				}
+				if (!isCurrent()) return;
+				const admission = { requireIdle: false };
+				reservation = await session.reserveLifecycleAdmission(admission);
+				if (!isCurrent()) return;
+				await session.assertLifecycleAdmission(admission, reservation);
+				if (!isCurrent()) return;
+				if (adopted.timer) {
+					clearTimeout(adopted.timer);
+					adopted.timer = undefined;
+				}
 
 				// Preserve cost before detaching the only live source. The session usage
 				// index includes off-transcript model calls; remove completed task-result
@@ -438,22 +452,32 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				} catch (error) {
 					logger.debug("AgentLifecycleManager.park: cost snapshot failed", { id, error: String(error) });
 				}
+				if (!isCurrent()) return;
 
-				// Commit: detach + parked *before* dispose so callers never see a
-				// dying session via ref.session / idle status.
+				// The home gate remains held across every asynchronous check. Once
+				// commit starts, ensureLive must await retirement rather than cancel it.
+				committing = true;
+				await session.finishLifecycleAdmission(reservation, true);
+				reservation = undefined;
+				committed = true;
+				if (!isCurrent()) return;
 				park.detached = true;
 				this.#registry.detachSession(id, ref);
 				this.#registry.setStatus(id, "parked", ref);
-
-				try {
-					await session.dispose();
-				} catch (error) {
-					logger.warn("AgentLifecycleManager.park: session dispose failed", { id, error: String(error) });
-				}
 			} finally {
-				// Only clear if we are still the in-flight entry (a later park would
-				// have replaced us only after we resolved).
-				if (this.#parks.get(id) === park) this.#parks.delete(id);
+				try {
+					if (reservation !== undefined) await session.finishLifecycleAdmission(reservation, false);
+					if (committed) {
+						try {
+							await session.dispose();
+						} catch (error) {
+							logger.warn("AgentLifecycleManager.park: session dispose failed", { id, error: String(error) });
+						}
+					}
+				} finally {
+					// Only retire this attempt, never a replacement ref or adoption.
+					if (this.#parks.get(id) === park) this.#parks.delete(id);
+				}
 			}
 		})();
 
@@ -676,8 +700,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		fence[kind]++;
 		try {
-			await this.#releaseRef(id, ref, adopted, options);
-			return true;
+			return await this.#releaseRef(id, ref, adopted, options);
 		} finally {
 			fence[kind]--;
 			if (fence.kills + fence.removals === 0) this.#releasing.delete(ref);
@@ -689,61 +712,85 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		ref: AgentRef,
 		adopted: AdoptedAgent | undefined,
 		options: AgentReleaseOptions | undefined,
-	): Promise<void> {
+	): Promise<boolean> {
 		const onRelease = adopted && adopted.ref === ref ? adopted.onRelease : undefined;
-		if (adopted?.ref === ref) {
-			clearTimeout(adopted.timer);
-			this.#adopted.delete(id);
-			dropReviver(adopted);
-		}
+		const initialSession = ref.session;
+		const isGeneration = () => this.#registry.get(id) === ref && this.#adopted.get(id) === adopted;
 
+		if (!isGeneration()) return false;
 		const park = this.#parks.get(id);
 		if (park && park.ref === ref) {
 			// Prefer cancel when the session is still live so release owns dispose.
 			if (!park.detached) park.cancel();
 			await park.promise;
 		}
-
-		const live = this.#registry.get(id) === ref ? ref.session : null;
-		if (options?.tombstone) {
-			// Apply the terminal transition before persisting or disposing. The
-			// dying session's own dispose path calls unregisterUnlessParked
-			// (sdk.ts), which spares a ref only when it is already `aborted` AND
-			// already detached; awaiting persistAgentTombstone before this
-			// transition left a window in which that unregister deleted the ref
-			// (issue #10531). Persisting the sidecar afterward is safe: within the
-			// process the still-registered `aborted` row already blocks re-adoption
-			// via the `if (!registry.get(id))` discovery guard, and the sidecar
-			// only needs to exist before a later cross-restart discovery pass —
-			// release awaits the write below before returning.
-			// Detach before publishing `aborted`: setStatus emits synchronously, so
-			// every subscriber must observe a terminal ref with session === null.
-			if (!this.#registry.detachSession(id, ref) || !this.#registry.setStatus(id, "aborted", ref)) {
-				logger.warn("AgentLifecycleManager.release: terminal transition rejected", { id });
-			}
-		}
+		if (!isGeneration()) return false;
+		const session = ref.session;
+		// A committed park may have detached the original session while we waited.
+		if (session && session !== initialSession) return false;
+		const isCurrent = () => isGeneration() && ref.session === session;
+		let reservation: number | undefined;
+		let committed = false;
 		try {
-			if (options?.tombstone && ref.sessionFile) await persistAgentTombstone(ref.sessionFile);
-		} finally {
-			// Detaching removes the registry's only route to the live session. Always
-			// dispose the captured session, even when tombstone persistence fails.
-			if (live) {
-				try {
-					await live.dispose(options?.dispose);
-				} catch (error) {
-					logger.warn("AgentLifecycleManager.release: session dispose failed", { id, error: String(error) });
+			if (session) {
+				if (await session.getPendingTaskDetach()) {
+					throw Object.assign(new Error("pending-durability"), { code: "pending-durability" });
+				}
+				if (!isCurrent()) return false;
+				const admission = { requireIdle: false, allowDisposed: true };
+				reservation = await session.reserveLifecycleAdmission(admission);
+				if (!isCurrent()) return false;
+				await session.assertLifecycleAdmission(admission, reservation);
+				if (!isCurrent()) return false;
+				await session.finishLifecycleAdmission(reservation, true);
+				reservation = undefined;
+				committed = true;
+				if (!isCurrent()) return false;
+			}
+			if (adopted?.ref === ref) {
+				clearTimeout(adopted.timer);
+				adopted.timerCheck = undefined;
+				this.#adopted.delete(id);
+				dropReviver(adopted);
+			}
+			if (options?.tombstone) {
+				// Publish a detached terminal row before disposal can unregister it.
+				if (!this.#registry.detachSession(id, ref) || !this.#registry.setStatus(id, "aborted", ref)) {
+					logger.warn("AgentLifecycleManager.release: terminal transition rejected", { id });
 				}
 			}
 			try {
-				await onRelease?.();
-			} catch (error) {
-				logger.warn("AgentLifecycleManager.release: owned resource cleanup failed", {
-					id,
-					error: String(error),
-				});
+				if (options?.tombstone && ref.sessionFile) await persistAgentTombstone(ref.sessionFile);
+			} finally {
+				if (session) {
+					try {
+						await session.dispose(options?.dispose);
+					} catch (error) {
+						logger.warn("AgentLifecycleManager.release: session dispose failed", { id, error: String(error) });
+					}
+					committed = false;
+				}
+				try {
+					await onRelease?.();
+				} catch (error) {
+					logger.warn("AgentLifecycleManager.release: owned resource cleanup failed", {
+						id,
+						error: String(error),
+					});
+				}
+			}
+			if (!options?.tombstone) this.#registry.unregister(id, ref);
+			return true;
+		} finally {
+			if (reservation !== undefined) await session?.finishLifecycleAdmission(reservation, false);
+			if (committed) {
+				try {
+					await session?.dispose(options?.dispose);
+				} catch (error) {
+					logger.warn("AgentLifecycleManager.release: superseded session dispose failed", { id, error: String(error) });
+				}
 			}
 		}
-		if (!options?.tombstone) this.#registry.unregister(id, ref);
 	}
 
 	/** Teardown everything; disposing the global manager makes its next owner a fresh instance. */
@@ -822,21 +869,52 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 
 	#armTimer(id: string, adopted: AdoptedAgent): void {
-		if (adopted.idleTtlMs <= 0) return;
 		clearTimeout(adopted.timer);
-		const timer = setTimeout(() => {
-			adopted.timer = undefined;
-			// A session still owing turns to IRC messages (held by a run publishing
-			// its result, or queued) would drop them when parked. Try again once the
-			// TTL passes anew.
-			if (adopted.ref.session?.ircWakesPending) {
-				this.#armTimer(id, adopted);
+		adopted.timer = undefined;
+		adopted.timerCheck = undefined;
+		if (adopted.idleTtlMs <= 0) return;
+		const ref = adopted.ref;
+		const session = ref.session;
+		const check = {};
+		adopted.timerCheck = check;
+		const isCurrent = () => !this.#disposed && adopted.timerCheck === check &&
+			this.#adopted.get(id) === adopted && this.#registry.get(id) === ref &&
+			ref.session === session && ref.status === "idle";
+		void (async () => {
+			const pending = session ? await session.getPendingTaskDetach() : false;
+			if (!isCurrent()) return;
+			if (pending && session) {
+				const settled = session.waitForTaskDetach();
+				if (adopted.detachWait === settled) return;
+				adopted.detachWait = settled;
+				try {
+					await settled;
+					if (adopted.detachWait !== settled) return;
+					adopted.detachWait = undefined;
+					if (isCurrent()) this.#armTimer(id, adopted);
+				} catch (error) {
+					if (adopted.detachWait === settled) adopted.detachWait = undefined;
+					logger.warn("Task-detach wait failed; retaining adopted session", { id, error: String(error) });
+				}
 				return;
 			}
-			void this.park(id);
-		}, adopted.idleTtlMs);
-		timer.unref?.();
-		adopted.timer = timer;
+			const timer = setTimeout(() => {
+				adopted.timer = undefined;
+				if (!isCurrent()) return;
+				// IRC wake obligations must survive an idle-TTL retirement.
+				if (session?.ircWakesPending) {
+					this.#armTimer(id, adopted);
+					return;
+				}
+				void this.park(id).catch(error => {
+					logger.warn("Idle park failed; retaining adopted session", { id, error: String(error) });
+				});
+			}, adopted.idleTtlMs);
+			timer.unref?.();
+			adopted.timer = timer;
+		})().catch(error => {
+			logger.warn("Task-detach state read failed; retaining adopted session", { id, error: String(error) });
+		});
 	}
 
 	#onRegistryEvent(event: RegistryEvent): void {
@@ -850,6 +928,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		if (event.type !== "status_changed") return;
 		if (event.ref.status === "running") {
+			adopted.timerCheck = undefined;
 			if (adopted.timer) {
 				clearTimeout(adopted.timer);
 				adopted.timer = undefined;

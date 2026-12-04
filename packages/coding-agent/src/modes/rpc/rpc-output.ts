@@ -21,6 +21,7 @@ export class RpcOutputWriter {
 	#pendingWrites = 0;
 	#failure: Error | undefined;
 	#closing = false;
+	#preparedShutdown = false;
 	#completion: { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void } | undefined;
 
 	constructor(
@@ -33,8 +34,14 @@ export class RpcOutputWriter {
 		process.once("exit", this.#onExit);
 	}
 
+	/** Freeze existing transport state in RAM; native _exit owns final termination.
+	 * Do not close, drain, remove a spool, or discover a fallback on this path. */
+	prepareShutdown(): void {
+		this.#preparedShutdown = true;
+	}
+
 	write(frames: Iterable<string>): void {
-		if (this.#failure || this.#closing) return;
+		if (this.#preparedShutdown || this.#failure || this.#closing) return;
 		try {
 			for (const line of frames) {
 				if (this.#blocked || this.#pumping || this.#spool) this.#append(line);
@@ -93,6 +100,7 @@ export class RpcOutputWriter {
 	}
 
 	#onDrain = (): void => {
+		if (this.#preparedShutdown) return;
 		this.#blocked = false;
 		void this.#pump();
 	};
@@ -108,14 +116,14 @@ export class RpcOutputWriter {
 	};
 
 	async #pump(): Promise<void> {
-		if (this.#pumping || this.#failure) return;
+		if (this.#preparedShutdown || this.#pumping || this.#failure) return;
 		this.#pumping = true;
 		try {
 			while (this.#spool && !this.#blocked && !this.#failure) {
 				const spool = this.#spool;
 				const end = Math.min(spool.written, spool.read + READ_BYTES);
 				const bytes = await spool.file.slice(spool.read, end).bytes();
-				if (this.#failure) break;
+				if (this.#preparedShutdown || this.#failure) break;
 				if (bytes.length !== end - spool.read) throw new Error("RPC output spool ended before delivery completed");
 				spool.read = end;
 				this.#write(bytes);
@@ -145,6 +153,7 @@ export class RpcOutputWriter {
 	}
 
 	#fail(error: unknown): void {
+		if (this.#preparedShutdown) return;
 		if (this.#failure) return;
 		this.#failure = toError(error);
 		try {

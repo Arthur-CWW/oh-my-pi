@@ -3362,6 +3362,7 @@ export class AcpAgent implements Agent {
 				getContextUsage: () => record.session.getContextUsage(),
 				getSystemPrompt: () => record.session.systemPrompt,
 				awaitJournalPersistence: () => record.session.awaitJournalPersistence(),
+				distress: record.session.distress,
 				scheduleTreeNavigation: (targetId, options) => record.session.scheduleTreeNavigation(targetId, options),
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),

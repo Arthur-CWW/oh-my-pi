@@ -19,6 +19,7 @@ import type {
 	AgentSessionHandle,
 	AgentSessionLoopHandle,
 	AgentSessionManagerHandle,
+	LifecycleAdmissionOptions,
 } from "../session/agent-session-handle";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import type {
@@ -211,6 +212,30 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	waitForIrcReplies(): Promise<void> {
 		return mainBridge().remote.call("waitForIrcReplies", this);
+	}
+
+	getPendingTaskDetach(): Promise<boolean> {
+		return mainBridge().remote.call("getPendingTaskDetach", this);
+	}
+
+	waitForTaskDetach(): Promise<void> {
+		return mainBridge().remote.call("waitForTaskDetach", this);
+	}
+
+	assertLifecycleAdmission(options: LifecycleAdmissionOptions, reservation?: number): Promise<void> {
+		return mainBridge().remote.call("assertLifecycleAdmission", this, options, reservation);
+	}
+
+	reserveLifecycleAdmission(options: LifecycleAdmissionOptions): Promise<number> {
+		return mainBridge().remote.call("reserveLifecycleAdmission", this, options);
+	}
+
+	finishLifecycleAdmission(reservation: number, commit: boolean): Promise<void> {
+		return mainBridge().remote.call("finishLifecycleAdmission", this, reservation, commit);
+	}
+
+	beginDispose(): Promise<void> {
+		return mainBridge().remote.call("beginDispose", this);
 	}
 
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {

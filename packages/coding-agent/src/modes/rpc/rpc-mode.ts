@@ -70,6 +70,7 @@ import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { findMostRecentNonEmptySession, findRecentSessionContinuation } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { preparedShutdown } from "../../session/prepared-shutdown";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
@@ -647,6 +648,11 @@ export class RpcInputDispatcher {
 		}
 	}
 
+	/** Cached admission state: prepared close must not abandon an accepted RPC command. */
+	get hasPendingCommands(): boolean {
+		return this.#tasks.size > 0;
+	}
+
 	/** Await every accepted serial command, including commands queued before EOF. */
 	async drain(): Promise<void> {
 		while (this.#tasks.size > 0) {
@@ -705,6 +711,11 @@ export class RpcShutdownCoordinator {
 			// and background tasks catch their own dispatch errors.
 			void this.checkShutdownRequested();
 		});
+	}
+
+	/** Includes background prompt admission and host commands not yet reflected in AgentSession. */
+	get hasPendingTasks(): boolean {
+		return this.#tasks.size > 0;
 	}
 
 	/** Await every tracked task, including tasks tracked while draining. */
@@ -1584,6 +1595,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		createLiveSession,
 		createDictationController,
 	} = options;
+	// Separate from ordinary pi.shutdown(): prepared close must never enter dispose,
+	// even if the client closes stdin or stdout during the native reply grace.
+	let preparedCloseRequested = false;
 	// Signal to RPC clients that the server is ready to accept commands
 	// Suppress terminal notifications: they write \x07 (BEL) or OSC sequences directly to
 	// process.stdout with no newline, which the reader merges with the next JSON line and
@@ -1600,6 +1614,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// The writer can fail before the bridge is constructed.
 	let dictationBridge: RpcDictationBridge | undefined = undefined;
 	const outputWriter = new RpcOutputWriter(stdout, failure => {
+		if (preparedCloseRequested) return;
 		logger.error("RPC output delivery failed", { error: String(failure) });
 		dictationBridge?.dispose();
 		void session
@@ -1618,6 +1633,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}),
 	);
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
+		// Native control ACKs use their own transport. Late RPC event producers
+		// must not create a durable backpressure spool after prepared admission.
+		if (preparedCloseRequested) return;
 		outputWriter.write(frameEncoder.encodeFrames(obj));
 		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
 			frameEncoder.setProtocolVersion(2);
@@ -1935,6 +1953,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// other frame is held, in arrival order, for that loop.
 	let heldFrames: unknown[] | undefined = [];
 	const receiveFrame = (parsed: unknown): void => {
+		// The native control transport owns the close ACK. Do not admit another
+		// RPC command (or emit/spool a response) during its bounded exit grace.
+		if (preparedCloseRequested) return;
 		if (!heldFrames) {
 			inputDispatcher.dispatch(parsed);
 		} else if (isRpcExtensionUIResponse(parsed)) {
@@ -1947,11 +1968,35 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 	// A transport error during startup must not be an unhandled rejection; the final await below still throws it.
 	// Input ending while startup still runs means no client is left to answer a dialog it awaits: reject them.
-	const inputRead = readRpcInputFrames(input, receiveFrame, message => output(error(undefined, "parse", message)));
+	const inputRead = readRpcInputFrames(input, receiveFrame, message => {
+		if (!preparedCloseRequested) output(error(undefined, "parse", message));
+	});
 	const rejectStartupDialogs = (): void => {
 		if (heldFrames) pendingExtensionRequests.rejectAll("RPC client disconnected during startup");
 	};
 	inputRead.then(rejectStartupDialogs, rejectStartupDialogs);
+
+	// Install before initializeExtensions captures session.distress. The real host
+	// handler is present only when native exit was preloaded, and refuses admission
+	// until the RPC controllers and command dispatcher are fully initialized.
+	let rpcInitialized = false;
+	const hostPreparedShutdown = preparedShutdown;
+	if (hostPreparedShutdown) {
+		session.setPreparedShutdownHandler(() => {
+			if (!rpcInitialized) throw new Error("RPC mode is not initialized");
+			if (preparedCloseRequested || shutdownState.requested) throw new Error("Session is already closing");
+			if (inputDispatcher.hasPendingCommands || shutdownCoordinator.hasPendingTasks ||
+				pendingExtensionRequests.size > 0 || builtinCommandAborts.size > 0 ||
+				goalController.continuationPending || btw.hasPendingWork) {
+				throw new Error("Cannot close while an RPC command is pending");
+			}
+			// Preserve worktrees and volatile transcript/queue tails. No extension
+			// hooks, session disposal, bridge stop, or durable output cleanup.
+			preparedCloseRequested = true;
+			outputWriter.prepareShutdown();
+			hostPreparedShutdown();
+		});
+	}
 
 	// Set up extensions with RPC-based UI context
 	await initializeExtensions(session, {
@@ -1991,6 +2036,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		onShutdown: () => {
 			shutdownState.requested = true;
 			dictationBridge.dispose();
+			// A background control request has no later stdin frame to settle.
+			// Do not preempt an owed serial response; its existing completion
+			// hook checks the same latched coordinator after that response.
+			if (rpcInitialized && !inputDispatcher.hasPendingCommands) void shutdownCoordinator.checkShutdownRequested();
 		},
 		trackAgentInvokingMessage: task => {
 			extensionUserMessageTracker.trackAgentMessageTask(task);
@@ -2030,6 +2079,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 * rejection with no latched store failure still surfaces to the caller.
 	 */
 	const disposeAndExit = async (): Promise<never> => {
+		if (preparedCloseRequested) return new Promise<never>(() => {});
+		session.setPreparedShutdownHandler(undefined);
 		try {
 			// The process ends regardless; report an unsaved side answer instead of skipping dispose.
 			await btw.close().catch(btwError => {
@@ -3183,6 +3234,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		acceptInput: command => inputGate.accept(command),
 	});
 
+	rpcInitialized = true;
+	if (shutdownState.requested && !inputDispatcher.hasPendingCommands) void shutdownCoordinator.checkShutdownRequested();
+
 	// Startup is over: run the frames held back meanwhile, then every later frame, through the dispatcher.
 	// Side-channel frames dispatch immediately, ordinary commands serialize through inputDispatcher, and bash
 	// remains background-dispatched so abort_bash can overtake it. readRpcInputFrames reads line-by-line so a
@@ -3190,8 +3244,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// the reader and killing the whole process (issue #5194).
 	const held = heldFrames;
 	heldFrames = undefined;
-	for (const parsed of held) inputDispatcher.dispatch(parsed);
+	for (const parsed of held) {
+		// The native control transport owns the close ACK. Do not admit another
+		// RPC command (or emit/spool a response) during its bounded exit grace.
+		if (!preparedCloseRequested) inputDispatcher.dispatch(parsed);
+	}
 	await inputRead;
+	if (preparedCloseRequested) return new Promise<never>(() => {});
+	// Revoke before the first asynchronous ordinary cleanup boundary.
+	session.setPreparedShutdownHandler(undefined);
 
 	// stdin closed — RPC client is gone. Fail pending side-channel requests
 	// first so active/queued commands can settle, then drain accepted work.

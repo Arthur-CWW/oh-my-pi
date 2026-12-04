@@ -527,11 +527,14 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#closed = true;
 		// Unregister from finalization - we're closing properly
 		writerRegistry.unregister(this);
+		// Closing an old durable descriptor must not block the distress control thread.
+		const closed = Promise.withResolvers<void>();
 		try {
-			fs.closeSync(this.#fd);
+			fs.close(this.#fd, () => closed.resolve());
 		} catch {
-			// Ignore close errors
+			closed.resolve();
 		}
+		await closed.promise;
 		if (this.#error) throw this.#error;
 	}
 

@@ -4196,6 +4196,40 @@ export class ModelRegistry {
 		);
 	}
 
+	/** Normal-mode materialization; the returned validator only observes RAM. */
+	async prepareModelControl(
+		model: Model<Api>,
+		sessionId: string,
+		preparationDeadline: number,
+	): Promise<{ model: Model<Api>; authorized: () => boolean } | undefined> {
+		const assertPreparing = () => {
+			if (performance.now() >= preparationDeadline) throw new Error("Model preparation exceeded its shared deadline.");
+		};
+		assertPreparing();
+		if (this.#isProviderDisabled(model.provider)) return undefined;
+		const target = await this.refreshSelectedModelMetadata(model);
+		assertPreparing();
+		const keyless = this.#isKeylessProvider(target.provider);
+		assertPreparing();
+		const authorization = keyless
+			? this.authStorage.keys.prepareKeylessAuthorization(target.provider, sessionId, preparationDeadline)
+			: await this.authStorage.keys.prepareAuthorization(target.provider, sessionId, {
+					baseUrl: target.baseUrl,
+					modelId: target.id,
+					accountIds: target.accountAccess && Object.keys(target.accountAccess),
+				}, preparationDeadline);
+		assertPreparing();
+		if (!authorization) return undefined;
+		// Validate command-backed headers in normal mode, but do not publish their
+		// secret values on the Model or replace normal per-request auth resolution.
+		await this.resolveModelHeaders(target);
+		assertPreparing();
+		return {
+			model: target,
+			authorized: () => !this.#isProviderDisabled(target.provider) && authorization(),
+		};
+	}
+
 	/** Resolve a model's request credential or the no-auth sentinel. */
 	async getApiKey(
 		model: Model<Api>,
@@ -4745,6 +4779,12 @@ export class ModelRegistry {
 			return false;
 		}
 		return true;
+	}
+
+	/** Normalize with live lookup in normal mode; later clearing is a Map delete only. */
+	prepareSuppressedSelectorClear(selector: string): () => void {
+		const normalized = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
+		return () => { this.#suppressedSelectors.delete(normalized); };
 	}
 
 	/**

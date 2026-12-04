@@ -58,6 +58,8 @@ export type AgentStorageProtocol = {
 	setCache: RpcMethod<[key: string, value: string, expiresAtSec: number], void>;
 	listAuthCredentials: RpcMethod<[provider: string | undefined, includeDisabled: boolean], StoredAuthCredential[]>;
 	recordModelUsage: RpcMethod<[modelKey: string], void>;
+	getDatabasePath: RpcMethod<[], string>;
+	invalidateModelUsageCache: RpcMethod<[], void>;
 	getModelUsageOrder: RpcMethod<[], string[]>;
 	recordModelPerf: RpcMethod<
 		[modelKey: string, sample: ModelPerfSample, serviceTier: ServiceTier | null | undefined],
@@ -300,6 +302,15 @@ export class RemoteAgentStorage implements AgentStorageApi {
 	recordModelUsage(modelKey: string): void {
 		this.#modelUsageOrder = undefined;
 		this.#remote.notify("recordModelUsage", modelKey);
+	}
+
+	getDatabasePath(): string {
+		return this.#remote.callSync("getDatabasePath");
+	}
+
+	invalidateModelUsageCache(): void {
+		this.#modelUsageOrder = undefined;
+		this.#remote.callSync("invalidateModelUsageCache");
 	}
 
 	getModelUsageOrder(): string[] {

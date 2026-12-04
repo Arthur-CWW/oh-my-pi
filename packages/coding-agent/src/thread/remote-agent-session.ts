@@ -59,6 +59,7 @@ import {
 	type AgentViewState,
 	isLocalAgentSession,
 	type ToolExecutionUpdateEvent,
+	type LifecycleAdmissionOptions,
 } from "../session/agent-session-handle";
 import type {
 	AgentSessionDisposeOptions,
@@ -815,6 +816,30 @@ export class RemoteAgentSession implements AgentViewSession {
 	waitForIrcReplies(): Promise<void> {
 		if (this.#closed !== undefined) return Promise.resolve();
 		return this.#command("waitForIrcReplies");
+	}
+
+	getPendingTaskDetach(): Promise<boolean> {
+		return this.#command("getPendingTaskDetach");
+	}
+
+	waitForTaskDetach(): Promise<void> {
+		return this.#command("waitForTaskDetach");
+	}
+
+	assertLifecycleAdmission(options: LifecycleAdmissionOptions, reservation?: number): Promise<void> {
+		return this.#command("assertLifecycleAdmission", options, reservation);
+	}
+
+	reserveLifecycleAdmission(options: LifecycleAdmissionOptions): Promise<number> {
+		return this.#command("reserveLifecycleAdmission", options);
+	}
+
+	finishLifecycleAdmission(reservation: number, commit: boolean): Promise<void> {
+		return this.#command("finishLifecycleAdmission", reservation, commit);
+	}
+
+	beginDispose(): Promise<void> {
+		return this.#command("beginDispose");
 	}
 
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {

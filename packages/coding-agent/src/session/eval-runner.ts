@@ -146,9 +146,16 @@ export class EvalRunner {
 		for (const abortController of this.#abortControllers) abortController.abort();
 	}
 
+	/** Waits for tracked executions, including result recording, without flushing or disposing kernels. */
+	async awaitExecutionQuiescence(): Promise<void> {
+		while (this.#activeExecutions.size > 0) {
+			await Promise.allSettled(this.#activeExecutions);
+		}
+	}
+
 	/** Whether a Python execution is currently running. */
 	get isRunning(): boolean {
-		return this.#abortControllers.size > 0;
+		return this.#activeExecutions.size > 0;
 	}
 
 	/** Whether Python results are waiting for a safe persistence boundary. */

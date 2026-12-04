@@ -807,7 +807,81 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+/** Remote preparation holds owner authority; the final acceptance fence is always synchronous. */
+export type PreparedShutdownAdmission = (() => void) & {
+	/** Await held remote durability before entering a synchronous audit/acceptance gate. */
+	prepareCommit(): void | Promise<void>;
+	assertCurrent(): void;
+	/** Release an abandoned preparation; never reopens committed admission. */
+	rollback(): void | Promise<void>;
+};
+
+/** Native process controls; absent on runtimes without distress support. */
+export interface ExtensionDistressAPI {
+	readonly version: 1;
+	readonly capabilities: {
+		readonly protectedLayoutProtocol: 25;
+		readonly protectedLayoutPatchIdentity: "omp-native-distress-v25";
+		readonly protectedLayoutPatchFingerprint: string;
+	};
+	readonly preparedModelControl: true;
+	readonly emergencyShutdownControl?: true;
+	/** Linux-only, preloaded no-cleanup exit after a fixed reply grace; loses unflushed tails and does not clean external compute. */
+	emergencyShutdown?(): void;
+	/** Normal-mode only: preload configured scope, authorization and prompt/archive inputs. */
+	prepareModels(): Promise<void>;
+	/** Buffered RAM-only selection; accepts provider/id or a unique prepared ID; false means not prepared. */
+	setPreparedModel(model: string): Promise<boolean>;
+	/** Available when a native UI or RPC host supplies its preloaded worktree-preserving exit; admission requires completed host initialization. */
+	readonly preparedShutdownControl?: true;
+	/** Callback refuses pending/flushing/failed durable native state, including a newly appended close audit. */
+	readonly preparedShutdownDurability?: true;
+	/** Graceful recovered close uses the same final idle/admission fence without a no-cleanup exit. */
+	readonly preparedGracefulShutdownControl?: true;
+	/** Prepare idle admission before audit. Await prepareCommit() before the synchronous final callback.
+	 * Roll back every abandoned preparation. Graceful recovery leaves ordinary teardown to the host. */
+	prepareShutdown?(options?: { graceful?: true }): PreparedShutdownAdmission | Promise<PreparedShutdownAdmission>;
+	/** Receipt comes from a genuinely replaced main process after ordinary restart recovery, never request acceptance. */
+	readonly restartRecoveryControl: true;
+	bindRestartIntent(intentId: string): void;
+	/** Admission evidence only, never completion; true once ordinary restart closes new-work gates. */
+	isRestartIntentAccepted(intentId: string): boolean;
+	getRestartRecovery(): {
+		intentId: string;
+		sessionId: string;
+		handoffId: string;
+		sourceBootId: string;
+		recoveredBootId: string;
+	} | undefined;
+	pause(): boolean;
+	resume(): number | undefined;
+	waitForQuiescence(signal?: AbortSignal): Promise<void>;
+	/** Cancel and reap existing background work in this session's descendant tree. */
+	cancelAsyncJobs(): Promise<void>;
+	setPersistenceMode(options: { mode: "buffered" | "durable"; spoolRoot?: string }): Promise<void>;
+	/** Schedule one background write-behind attempt without leaving buffered mode. */
+	flushBufferedPersistence(): void;
+	getPersistenceStatus(): {
+		mode: "buffered" | "durable";
+		pending: boolean;
+		flushing: boolean;
+		error?: string;
+		spoolRoot?: string;
+		/** Exact current native durable receipt; absent while buffered or unconfirmed. */
+		journalStamp?: string;
+	};
+	getLiveSubagents(): Array<SubagentSpawnIdentity & { admitted: boolean }>;
+}
+
+/** Factory-owned source-lifetime classification for one exact native task journal. */
+export interface TaskDetachSource {
+	readonly kind: "stable-persisted" | "unleased";
+	readonly sessionId: string;
+	readonly sessionFile: string | undefined;
+}
+
 export interface ExtensionContext {
+	distress?: ExtensionDistressAPI;
 	/**
 	 * Queue replacement-tool-result recovery after the current turn and its event handlers settle.
 	 * Safe in agent_end: returns immediately, never await idle inside that handler.
@@ -833,6 +907,22 @@ export interface ExtensionContext {
 	sessionManager: ReadonlySessionManager;
 	/** Await already-queued native persistence only. Never flushes, rewrites, or rereads the journal. */
 	readonly awaitJournalPersistence: () => Promise<JournalPersistenceReceipt | undefined>;
+	/**
+	 * Stop this exact native child and publish its final journal before task detachment.
+	 * The caller must fence its controller, owner, and child in assertCurrent.
+	 * Optional in legacy runtimes. Durability failures reject with code
+	 * "pending-durability"; unproven source lifetime rejects with "unsupported".
+	 * Call outside session callbacks whose completion the stop/drain itself awaits.
+	 */
+	readonly prepareTaskDetach?: (assertCurrent: () => void) => Promise<void>;
+	/** Missing, unleased, or mismatched proof must not authorize task promotion. */
+	readonly taskDetachSource?: TaskDetachSource;
+	/**
+	 * Pins this native session for one admitted control response. Release exactly
+	 * once after the real reply transport completes or fails; release is synchronous
+	 * and idempotent. A successful detach does not wait for its own response hold.
+	 */
+	readonly acquireControlResponseHold?: () => () => void;
 	/** Commit notifications run outside writer tails; unsubscribe when the extension shuts down. */
 	readonly onJournalCommitted: (listener: () => void | Promise<void>) => () => void;
 	/** Model registry for API key resolution */
@@ -1275,18 +1365,31 @@ export interface BeforeAgentStartEvent {
 	systemPrompt: string[];
 }
 
-/** Fired in the parent session before a subagent (task tool or eval `agent()`) resolves its model. */
-export interface BeforeSubagentSpawnEvent {
-	type: "before_subagent_spawn";
+/** Identity shared by a child's spawn admission and completion events. */
+export interface SubagentSpawnIdentity {
+	/** Unique dispatch token, stable from spawn admission through completion. */
+	spawnKey: string;
+	/** Exact allocated child artifact/registry ID within its session. */
+	childId: string;
 	/** Agent definition name being spawned. */
 	agent: string;
 	invocationKind: "task" | "eval";
+}
+
+/** Fired in the parent session before a subagent (task tool or eval `agent()`) resolves its model. */
+export interface BeforeSubagentSpawnEvent extends SubagentSpawnIdentity {
+	type: "before_subagent_spawn";
+	/** Cancels admission while the child spawn is awaiting handlers. */
+	signal?: AbortSignal;
 	/** Pre-expansion role alias the patterns came from (`@task` -> "task"); undefined for explicit selectors. */
 	modelRole?: string;
 	/** Expanded model patterns core would spawn with, in attempt order. */
 	patterns: string[];
-	/** Stable per-spawn key for deterministic selection, when the caller supplies one. */
-	spawnKey?: string;
+}
+
+/** Fired in the parent session when an admitted child spawn finishes. */
+export interface SubagentSpawnFinishedEvent extends SubagentSpawnIdentity {
+	type: "subagent_spawn_finished";
 }
 
 export type {
@@ -1759,6 +1862,7 @@ export type ExtensionEvent =
 	| AfterProviderResponseEvent
 	| BeforeAgentStartEvent
 	| BeforeSubagentSpawnEvent
+	| SubagentSpawnFinishedEvent
 	| AgentStartEvent
 	| AgentEndEvent
 	| SessionStopEvent
@@ -2024,6 +2128,7 @@ export interface ExtensionAPI {
 		event: "before_subagent_spawn",
 		handler: ExtensionHandler<BeforeSubagentSpawnEvent, BeforeSubagentSpawnEventResult>,
 	): void;
+	on(event: "subagent_spawn_finished", handler: ExtensionHandler<SubagentSpawnFinishedEvent>): void;
 	on(event: "agent_start", handler: ExtensionHandler<AgentStartEvent>): void;
 	on(event: "agent_end", handler: ExtensionHandler<AgentEndEvent>): void;
 	on(event: "session_stop", handler: ExtensionHandler<SessionStopEvent, SessionStopEventResult>): void;
@@ -2587,6 +2692,7 @@ export interface ExtensionActions {
 
 /** Actions for ExtensionContext (ctx.* in event handlers). */
 export interface ExtensionContextActions {
+	distress?: ExtensionDistressAPI;
 	scheduleTreeNavigation?: (targetId: string, options: ScheduleTreeNavigationOptions) => void;
 	getModel: () => Model | undefined;
 	isIdle: () => boolean;
@@ -2609,6 +2715,9 @@ export interface ExtensionContextActions {
 	getSystemPrompt: () => string[];
 	/** Optional host authority; the exposed context method throws when this is unavailable. */
 	awaitJournalPersistence?: () => Promise<JournalPersistenceReceipt | undefined>;
+	prepareTaskDetach?: (assertCurrent: () => void) => Promise<void>;
+	getTaskDetachSource?: () => TaskDetachSource;
+	acquireControlResponseHold?: () => () => void;
 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
 }

@@ -242,6 +242,14 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		dispose: (_bridge, session, options) => session.dispose(options),
 		deliverIrcMessage: (_bridge, session, msg) => session.deliverIrcMessage(msg),
 		waitForIrcReplies: (_bridge, session) => session.waitForIrcReplies(),
+		getPendingTaskDetach: (_bridge, session) => session.getPendingTaskDetach(),
+		waitForTaskDetach: (_bridge, session) => session.waitForTaskDetach(),
+		assertLifecycleAdmission: (_bridge, session, options, reservation) =>
+			session.assertLifecycleAdmission(options, reservation),
+		reserveLifecycleAdmission: (_bridge, session, options) => session.reserveLifecycleAdmission(options),
+		finishLifecycleAdmission: (_bridge, session, reservation, commit) =>
+			session.finishLifecycleAdmission(reservation, commit),
+		beginDispose: (_bridge, session) => session.beginDispose(),
 		setWorkPoolYieldItems: (_bridge, session, items) => session.setWorkPoolYieldItems(items),
 		emitIrcRelayObservation: (_bridge, session, record) => session.emitIrcRelayObservation(record),
 	};

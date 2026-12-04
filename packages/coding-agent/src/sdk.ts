@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as path from "node:path";
 import { ChangeJournal } from "./commit/selective/journal";
 import { createCommitPrelude } from "./commit/selective/prelude-definition";
@@ -187,6 +188,7 @@ import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
+import { getTaskSourceAuthority, getTaskWorkspaceLifetime, publishTaskSourceBinding } from "./task/source-authority";
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
 import { AgentLifecycleManager } from "./registry/agent-lifecycle";
 import {
@@ -304,6 +306,9 @@ import { createSpeculativeToolExecutionConfig } from "./speculation/host";
 import { closeAllConnections } from "./ssh/connection-manager";
 import {
 	type BuildSystemPromptResult,
+	type BuildSystemPromptOptions as InternalBuildSystemPromptOptions,
+	type ResolvedSystemPromptInputs,
+	resolveSystemPromptInputs,
 	buildSystemPrompt as buildSystemPromptInternal,
 	cfgSystemPromptInputs,
 	composeAppendPrompt,
@@ -644,6 +649,12 @@ function applyMCPEnvironment(result: { exaApiKeys: string[] }): void {
 
 // Types
 export interface CreateAgentSessionOptions {
+	/**
+	 * Optional preloaded host idle exit; never inferred for headless SDK sessions.
+	 * Must preserve worktrees and bypass durable cleanup and shutdown hooks.
+	 * Callers disclose deferred cleanup and any unmirrored transcript tail loss.
+	 */
+	requestPreparedShutdown?: () => void;
 	/** Reuse the recorded effective system/tool prefix instead of re-rendering it on resume/fork/move. */
 	preservePrompt?: boolean;
 	/** Live-captured source PromptSnapshot JSON, appended to the transcript when preserving a session that has none. */
@@ -1122,6 +1133,30 @@ export class SessionModelRestoreError extends Error {
 		super(`Could not restore model ${modelSelector}`);
 		this.name = "SessionModelRestoreError";
 	}
+}
+
+/** @internal Bind a trusted root host declaration to its exact live native workspace. */
+export function createTaskWorkspaceLifetimeGetter(
+	sessionManager: SessionManager,
+	getSession: () => AgentSession | undefined,
+	options: object,
+): NonNullable<ToolSession["getTaskWorkspaceLifetime"]> {
+	const cwd = sessionManager.getCwd();
+	const sessionId = sessionManager.getSessionId();
+	const sessionFile = sessionManager.getSessionFile();
+	return () => {
+		const session = getSession();
+		return getTaskWorkspaceLifetime(options, sessionManager) === "caller-retained" &&
+			sessionFile !== undefined &&
+			session &&
+			!session.isDisposed &&
+			session.sessionManager === sessionManager &&
+			sessionManager.getSessionId() === sessionId &&
+			sessionManager.getSessionFile() === sessionFile &&
+			sessionManager.getCwd() === cwd
+			? session.getTaskWorkspaceLifetime()
+			: undefined;
+	};
 }
 
 /** Result from createAgentSession */
@@ -2171,9 +2206,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		totalLines: 0,
 		agentsMdFiles: [],
 	};
-	const scanWorkspaceTree = (root: string): Promise<WorkspaceTree> => {
+	const scanWorkspaceTree = (root: string, deadline = Infinity): Promise<WorkspaceTree> => {
+		if (performance.now() >= deadline) {
+			throw new Error("Model-control preparation exceeded its 5-second deadline");
+		}
 		const scan = logger.time("buildWorkspaceTree", () =>
-			buildWorkspaceTree(root, { timeoutMs: STARTUP_SCAN_DEADLINE_MS }),
+			buildWorkspaceTree(root, {
+				timeoutMs: Math.max(1, Math.min(STARTUP_SCAN_DEADLINE_MS, Math.ceil(deadline - performance.now()))),
+			}),
 		);
 		scan.catch(() => {});
 		return scan;
@@ -2813,6 +2853,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			taskDepth: options.taskDepth ?? 0,
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
+			getTaskDetachSource: () => session?.getTaskDetachSource(),
+			getTaskWorkspaceLifetime: createTaskWorkspaceLifetimeGetter(
+				sessionManager,
+				() => session,
+				options,
+			),
 			sessionManager,
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
 			getEvalSessionId: () => session?.getEvalSessionId() ?? defaultEvalSessionId(toolSession),
@@ -2864,6 +2910,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getClientBridge: () => session?.clientBridge,
 			emitBeforeSubagentSpawn: (event, signal) =>
 				session?.extensionRunner?.emitBeforeSubagentSpawn(event, signal) ?? Promise.resolve(undefined),
+			emitSubagentSpawnFinished: event => session?.extensionRunner?.emit(event) ?? Promise.resolve(),
 			queueDeferredDiagnostics: entry => session?.yieldQueue.enqueue(LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE, entry),
 			openAsyncNotify: job => session?.openAsyncNotify(job) ?? (() => {}),
 			queueServiceNotify: entry => session?.queueServiceNotify(entry),
@@ -4487,13 +4534,50 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (!own || own.size === 0) return hosted;
 			return new Map([...own, ...hosted].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
 		};
+		interface PreparedPromptInputs {
+			key: string;
+			contextFiles: typeof contextFiles;
+			rulebookRules: typeof rulebookRules;
+			alwaysApplyRules: typeof alwaysApplyRules;
+			activeRepoContext: InternalBuildSystemPromptOptions["activeRepoContext"];
+			memoryBackend: { id: string } | undefined;
+			memoryInstructions: string | undefined;
+			resolvedInputs?: ResolvedSystemPromptInputs;
+		}
+		const preparedPromptScope = new AsyncLocalStorage<{
+			preparing: boolean;
+			deadline?: number;
+			inputs?: PreparedPromptInputs;
+		}>();
+		let preparedPromptInputs: PreparedPromptInputs | undefined;
+		let promptInputGeneration = 0;
+		const promptInputKey = () => JSON.stringify([
+			settings.revision, promptInputGeneration, sessionManager.getCwd(),
+			sessionManager.getAdditionalDirectories(),
+		]);
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
 			tools,
 			toolCommands,
 		): Promise<BuildSystemPromptResult> => {
 			const promptCwd = sessionManager.getCwd();
-			let activeRepoContext = initialActiveRepoContext;
+			const scope = preparedPromptScope.getStore();
+			const checkDeadline = () => {
+				if (performance.now() >= (scope?.deadline ?? Infinity)) {
+					throw new Error("Model-control preparation exceeded its 5-second deadline");
+				}
+			};
+			checkDeadline();
+			const cached = scope?.preparing === false ? scope.inputs : undefined;
+			if (scope?.preparing === false && (!cached || cached.key !== promptInputKey())) {
+				throw new Error("Model prompt inputs are not prepared");
+			}
+			if (!cached) {
+				preparedPromptInputs = undefined;
+				promptInputGeneration++;
+			}
+			const inputKeyAtStart = promptInputKey();
+			let activeRepoContext = cached ? cached.activeRepoContext : initialActiveRepoContext;
 			// Re-discover rules and context files from disk on every session-scoped
 			// rebuild. The rule buckets are otherwise frozen at
 			// session creation, so a `RULES.md` (or any rule) created or edited while omp
@@ -4503,16 +4587,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// injection state is retained only for rule names that remain registered.
 			// Sessions handed an explicit rule set (subagents inherit the parent's) keep it
 			// but still re-bucket, so live `ttsr.*` filter changes apply to them too.
-			if (hasSession) {
+			if (!cached && hasSession) {
+				checkDeadline();
 				// These reads share only the cwd and discovery scope. Start them together:
 				// a slow repository lookup must not delay context files or rules, including
 				// the first refresh after session_start hooks have edited those files.
 				const [repoContext, refreshedContextFiles, ruleItems] = await Promise.all([
 					logger.time("resolveActiveRepoContext", resolveRepoContext, promptCwd),
 					pinnedContextFiles === undefined
-						? logger.time("discoverContextFiles", discoverContextFiles, promptCwd, agentDir, [
-								...cfgDisabledExtensions.get(settings),
-							])
+						? logger.time("discoverContextFiles", loadContextFilesInternal, {
+								cwd: promptCwd,
+								disabledExtensions: [...cfgDisabledExtensions.get(settings)],
+								deadline: scope?.deadline,
+							})
 						: undefined,
 					options.rules ??
 						logger
@@ -4521,6 +4608,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							)
 							.then(result => result.items),
 				]);
+				checkDeadline();
 				activeRepoContext = repoContext;
 				if (refreshedContextFiles !== undefined) {
 					contextFiles = contextFileFilter(refreshedContextFiles);
@@ -4547,10 +4635,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					setActiveRules(nextActiveRules);
 				}
 			}
-			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
-			const memoryInstructions = memoryBackend
-				? await memoryBackend.buildDeveloperInstructions(agentDir, sessionManager.getCwd(), settings, session)
-				: undefined;
+			checkDeadline();
+			const normalMemoryBackend = !cached && !restrictToolNames ? await resolveMemoryBackend(settings) : undefined;
+			checkDeadline();
+			const memoryBackend = cached ? cached.memoryBackend : normalMemoryBackend;
+			const memoryInstructions = cached ? cached.memoryInstructions
+				: normalMemoryBackend
+					? await normalMemoryBackend.buildDeveloperInstructions(agentDir, sessionManager.getCwd(), settings, session)
+					: undefined;
+			checkDeadline();
+			const inputs: PreparedPromptInputs = cached ?? {
+				key: inputKeyAtStart, contextFiles, rulebookRules, alwaysApplyRules,
+				activeRepoContext, memoryBackend, memoryInstructions,
+			};
+			if (scope?.preparing) scope.inputs = inputs;
 			// Advisors get the same memory block (sharpshooter decisions, mnemopi/
 			// hindsight instructions) wrapped as shared background knowledge; the
 			// tool-availability caveat lives in the wrapper template.
@@ -4640,8 +4738,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
 			const nativeTools = resolveDialect(cfgToolsFormat.get(settings), agent?.state.model ?? model) === undefined;
+			checkDeadline();
 			const includeWorkspaceTree = cfgIncludeWorkspaceTree.get(settings);
-			if (includeWorkspaceTree && !options.workspaceTree) {
+			if (!cached && includeWorkspaceTree && !options.workspaceTree) {
 				const treeRoot = path.resolve(promptCwd);
 				const treeEpoch = hasSession ? session.transcriptEpoch : 0;
 				const conversation = sessionManager.getSessionId();
@@ -4658,7 +4757,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						: treeRoot === workspaceTreeRoot
 							? workspaceTreePromise
 							: undefined;
-				const scan = kept ?? scanWorkspaceTree(treeRoot);
+				const scan = kept ?? scanWorkspaceTree(treeRoot, scope?.deadline);
 				workspaceTrees.set(conversation, { root: treeRoot, scan });
 				workspaceTreeConversation = conversation;
 				workspaceTreeRoot = treeRoot;
@@ -4673,6 +4772,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					);
 				}
 			}
+			let promptWorkspaceTree = workspaceTreePromise ?? emptyWorkspaceTree;
+			if (scope?.preparing) {
+				promptWorkspaceTree = await promptWorkspaceTree;
+				checkDeadline();
+			}
 			// Mounted reader commands stay out of the direct inventory, but their skill
 			// capability still drives catalog/URI guidance: project them into the
 			// compact metadata map (inventory rendering stays driven by `toolNames`).
@@ -4683,7 +4787,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? { mode: "compact", toolNames: [...toolNames, ...mountedPromptToolNames] }
 					: { mode: "full" },
 			);
-			const defaultPrompt = await buildSystemPromptInternal({
+			const promptOptions: InternalBuildSystemPromptOptions = {
 				cwd: promptCwd,
 				additionalWorkspaceRoots: sessionManager.getAdditionalDirectories(),
 				noContextFiles: options.noContextFiles,
@@ -4697,11 +4801,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
 				skillDescriptions,
-				contextFiles,
+				contextFiles: inputs.contextFiles,
 				tools: promptTools,
 				toolNames,
-				rules: rulebookRules,
-				alwaysApplyRules,
+				rules: inputs.rulebookRules,
+				alwaysApplyRules: inputs.alwaysApplyRules,
 				resolvedAppendSystemPrompt: appendPrompt,
 				skillsSettings: cfgSkills.get(settings),
 				inlineToolDescriptors,
@@ -4720,7 +4824,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				ovnfs: ovnfsCommand(settings),
 				secretsEnabled: obfuscator?.obfuscates() === true,
 				resultShaping: spotlightExperiment ? SHAPE_RULE : undefined,
-				workspaceTree: workspaceTreePromise ?? emptyWorkspaceTree,
+				workspaceTree: promptWorkspaceTree,
 				includeWorkspaceTree,
 				memoryBackend: memoryBackend?.id,
 				securityEnabled: cfgSecurityEnabled.get(settings),
@@ -4739,7 +4843,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				reactions: agentKind === "main" && options.hasUI === true && cfgTuiReactions.get(settings),
 				encourageEdits: cfgEncourageEdits.get(settings),
 				activeRepoContext,
+			};
+			if (scope?.preparing === false && !cached?.resolvedInputs) {
+				throw new Error("Resolved system prompt inputs are not prepared");
+			}
+			if (scope?.preparing) {
+				checkDeadline();
+				inputs.resolvedInputs = await resolveSystemPromptInputs(promptOptions, true, scope.deadline);
+				checkDeadline();
+			}
+			checkDeadline();
+			const defaultPrompt = await buildSystemPromptInternal({
+				...promptOptions,
+				resolvedInputs: cached?.resolvedInputs
+					? { ...cached.resolvedInputs, resolvedAppendPrompt: appendPrompt }
+					: inputs.resolvedInputs,
 			});
+			checkDeadline();
 
 			if (typeof options.systemPrompt !== "function") {
 				return defaultPrompt;
@@ -4750,6 +4870,79 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 			};
+		};
+		const prepareModelControlInputs = async (
+			toolNames: string[],
+			tools: Map<string, AgentTool>,
+			deadline: number,
+			toolCommands: Parameters<SystemPromptRebuilder>[2],
+		): Promise<void> => {
+			const checkDeadline = () => {
+				if (performance.now() >= deadline) {
+					throw new Error("Model-control preparation exceeded its 5-second deadline");
+				}
+			};
+			checkDeadline();
+			preparedPromptInputs = undefined;
+			if (typeof options.systemPrompt === "function") {
+				throw new Error("Custom prompt callbacks cannot be prepared for RAM model controls");
+			}
+			const scope = { preparing: true, deadline, inputs: undefined as PreparedPromptInputs | undefined };
+			await preparedPromptScope.run(scope, () => rebuildSystemPrompt(toolNames, tools, toolCommands));
+			checkDeadline();
+			const inputKeyAfterPreparation = promptInputKey();
+			if (!scope.inputs || scope.inputs.key !== inputKeyAfterPreparation) {
+				// Report only fixed field names, never prompt text, paths or auth values.
+				const fields = ["settingsRevision", "promptGeneration", "cwd", "additionalDirectories"];
+				const before: unknown[] = scope.inputs ? JSON.parse(scope.inputs.key) : [];
+				const after: unknown[] = JSON.parse(inputKeyAfterPreparation);
+				const changed = scope.inputs
+					? fields.filter((_, index) => JSON.stringify(before[index]) !== JSON.stringify(after[index]))
+					: ["missingSnapshot"];
+				throw new Error(`Model prompt inputs changed during preparation (changed: ${changed.join(", ")})`);
+			}
+			// Bound retained discovery text, not merely the number of cache entries.
+			const maxPreparedPromptBytes = 32 * 1024 * 1024;
+			const maxPreparedPromptEntries = 100_000;
+			let retainedEntries = 0;
+			let retainedBytes = 0;
+			const seen = new WeakSet<object>();
+			const pending: unknown[] = [scope.inputs, options.systemPrompt];
+			while (pending.length > 0) {
+				checkDeadline();
+				const value = pending.pop();
+				if (++retainedEntries > maxPreparedPromptEntries) {
+					throw new Error("Model prompt inputs exceed the RAM preparation entry limit");
+				}
+				if (typeof value === "string") {
+					retainedBytes += Buffer.byteLength(value, "utf8");
+					if (retainedBytes > maxPreparedPromptBytes) {
+						throw new Error("Model prompt inputs exceed the RAM preparation limit");
+					}
+				} else if (value !== null && typeof value === "object" && !seen.has(value)) {
+					seen.add(value);
+					for (const key in value) {
+						if (!Object.hasOwn(value, key)) continue;
+						retainedBytes += Buffer.byteLength(key, "utf8");
+						if (retainedBytes > maxPreparedPromptBytes) {
+							throw new Error("Model prompt inputs exceed the RAM preparation limit");
+						}
+						if (pending.length + retainedEntries >= maxPreparedPromptEntries) {
+							throw new Error("Model prompt inputs exceed the RAM preparation entry limit");
+						}
+						pending.push((value as Record<string, unknown>)[key]);
+					}
+				}
+			}
+			checkDeadline();
+			preparedPromptInputs = scope.inputs;
+		};
+		const runPreparedModelChange = <T>(operation: () => Promise<T>): Promise<T> => {
+			const inputs = preparedPromptInputs;
+			if (!inputs || inputs.key !== promptInputKey()) {
+				throw new Error("Model prompt inputs are not prepared");
+			}
+			return preparedPromptScope.run({ preparing: false, inputs }, operation);
 		};
 
 		const toolNamesFromRegistry = Array.from(toolRegistry.keys());
@@ -5697,6 +5890,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			serviceTierByFamily: initialServiceTierByFamily,
 			sessionManager,
 			settings,
+			requestPreparedShutdown: options.requestPreparedShutdown,
 			preservePrompt,
 			additionalExtensionPaths: options.additionalExtensionPaths,
 			extensionRoots: buildSessionExtensionRoots,
@@ -5756,6 +5950,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			transformContext,
 			transformProviderContext,
 			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
+			taskSourceAuthority: cwd === sessionManager.getCwd() ? getTaskSourceAuthority(options, sessionManager) : undefined,
 			onPayload,
 			onRequestSnapshot,
 			onRequestFinished,
@@ -5764,6 +5959,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
+			prepareModelControlInputs,
+			runPreparedModelChange,
 			systemPromptSources,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
@@ -6264,6 +6461,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			throw new Error(`Agent "${resolvedAgentId}" was replaced during session initialization.`);
 		}
 		hasRegistered = true;
+		const sourceOwner = registeredAgentRef;
+		const sourceSession = session;
+		publishTaskSourceBinding(
+			options,
+			sessionManager,
+			sourceSession.getTaskDetachSource(),
+			sourceOwner,
+			() => !sourceSession.isDisposed && agentRegistry.get(resolvedAgentId) === sourceOwner &&
+				sourceOwner.session === sourceSession && sourceOwner.sessionFile === sessionManager.getSessionFile(),
+		);
 		// MCP notification bridge cleanup — assigned when the bridge is wired below,
 		// invoked from the dispose wrapper AND registered as a postmortem so both
 		// explicit-dispose (SDK embedders that reuse the process across sessions) and
@@ -6277,11 +6484,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const originalDispose = session.dispose.bind(session);
 			let tinyClientReleased = false;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
+				// Refusal must preserve the registry, listeners and resource callbacks:
+				// the same native session owns the pending detach/reply and its retry.
+				// Once admitted, reject new work before the first lifecycle await.
+				// A graceful prepared close already holds remote gates; do not retire
+				// registry/resource ownership until every actual home acknowledged commit.
+				if (session.hasPendingLifecycleAdmissionCommit) await session.waitForLifecycleAdmissionCommit();
+				session.beginDispose();
 				try {
-					// Reject new session work (eval starts) the moment disposal
-					// begins — the lifecycle await below opens an async gap before
-					// AgentSession.dispose() would otherwise set its guards.
-					session.beginDispose();
 					if (agentKind === "main") {
 						// Top-level teardown owns the global agent lifecycle: park timers,
 						// adopted subagent sessions, revivers. Tear it down while shared
@@ -6683,6 +6893,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 		}
 		startDeferredMCPDiscovery?.(session);
+		try {
+			await session.distress.prepareModels();
+		} catch {
+			session.emitNotice("warning", "Native model controls are not prepared.", "distress");
+		}
 
 		startupCleanup.move();
 		return {

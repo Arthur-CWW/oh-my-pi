@@ -7,7 +7,7 @@ import { getProviderDefinition } from "../registry";
 import { assertProviderEnabled, providerPauseReason } from "../registry/oauth";
 import { AUTHENTICATED_SENTINEL, type ProviderDefinition } from "../registry/types";
 import type { SessionAffinity } from "./affinity";
-import type { CredentialPool } from "./pool";
+import { authCredentialEquals, type CredentialPool } from "./pool";
 import type { CredentialSelector, OAuthResolutionResult } from "./select";
 import type {
 	AuthApiKeyOptions,
@@ -32,15 +32,26 @@ async function defaultConfigValueResolver(config: string): Promise<string | unde
 	return envValue || config;
 }
 
+/** Absolute monotonic preparation deadlines never race or abandon in-flight auth work. */
+function withinPreparationDeadline(deadline: number | undefined): boolean {
+	return deadline === undefined || (Number.isFinite(deadline) && performance.now() < deadline);
+}
+
 /** Runtime (--api-key) and config (models.yml) key overrides plus the config-value resolver. */
 export class KeyOverrides {
 	#runtimeOverrides: Map<string, string> = new Map();
 	#configOverrides: Map<string, string> = new Map();
 	#configFallbacks: Map<string, string> = new Map();
 	#configValueResolver: (config: string) => Promise<string | undefined>;
+	#generation = 1;
 
 	constructor(resolver?: (config: string) => Promise<string | undefined>) {
 		this.#configValueResolver = resolver ?? defaultConfigValueResolver;
+	}
+
+	/** In-memory revision of override/config/resolver mutations. */
+	get generation(): number {
+		return this.#generation;
 	}
 
 	has(provider: string): boolean {
@@ -82,6 +93,7 @@ export class KeyOverrides {
 	 */
 	setRuntime(provider: string, apiKey: string): void {
 		this.#runtimeOverrides.set(provider, apiKey);
+		this.#generation += 1;
 	}
 
 	/**
@@ -89,6 +101,7 @@ export class KeyOverrides {
 	 */
 	removeRuntime(provider: string): void {
 		this.#runtimeOverrides.delete(provider);
+		this.#generation += 1;
 	}
 
 	/**
@@ -114,6 +127,7 @@ export class KeyOverrides {
 			this.#configFallbacks.delete(provider);
 			this.#configOverrides.set(provider, apiKeyConfig);
 		}
+		this.#generation += 1;
 	}
 
 	/**
@@ -122,6 +136,7 @@ export class KeyOverrides {
 	removeConfig(provider: string): void {
 		this.#configOverrides.delete(provider);
 		this.#configFallbacks.delete(provider);
+		this.#generation += 1;
 	}
 
 	/**
@@ -131,6 +146,7 @@ export class KeyOverrides {
 	clearConfig(): void {
 		this.#configOverrides.clear();
 		this.#configFallbacks.clear();
+		this.#generation += 1;
 	}
 
 	/**
@@ -141,6 +157,7 @@ export class KeyOverrides {
 	 */
 	setResolver(resolver: (config: string) => Promise<string | undefined>): void {
 		this.#configValueResolver = resolver;
+		this.#generation += 1;
 	}
 }
 
@@ -158,6 +175,8 @@ export interface KeyCascadeDeps {
 /** The provider auth precedence cascade (runtime → config → OAuth → login key → env → stored key). */
 export class KeyCascade implements KeysApi {
 	#deps: KeyCascadeDeps;
+	/** Resolution metadata stays private; callers only receive the existing public key shape. */
+	#resolvedCredentials = new WeakMap<ResolvedApiKey, AuthCredential>();
 
 	constructor(deps: KeyCascadeDeps) {
 		this.#deps = deps;
@@ -358,21 +377,133 @@ export class KeyCascade implements KeysApi {
 		options?: AuthApiKeyOptions,
 	): Promise<ResolvedApiKey | undefined> {
 		assertProviderEnabled(provider);
+		return this.#getWithCredential(provider, sessionId, options);
+	}
+
+	async #getWithCredential(
+		provider: string,
+		sessionId?: string,
+		options?: AuthApiKeyOptions,
+		preparationDeadline?: number,
+	): Promise<ResolvedApiKey | undefined> {
 		let credentialId: number | undefined;
 		let oauthIdentity: OAuthRequestIdentity | undefined;
-		let oauthAccess: string | undefined;
-		const apiKey = await this.#resolve(provider, sessionId, options, (id, identity, access) => {
-			credentialId = id;
-			oauthIdentity = identity;
-			oauthAccess = access;
-		});
+		let selectedCredential: AuthCredential | undefined;
+		const apiKey = await this.#resolve(
+			provider,
+			sessionId,
+			options,
+			(id, identity, credential) => {
+				credentialId = id;
+				oauthIdentity = identity;
+				selectedCredential = credential;
+			},
+			preparationDeadline,
+		);
 		if (apiKey === undefined) return undefined;
-		return {
+		// The OAuth access token behind this bearer, for 401 recovery provenance.
+		const oauthAccess = selectedCredential?.type === "oauth" ? selectedCredential.access : undefined;
+		const resolved = {
 			apiKey,
 			credentialId,
 			...(oauthAccess ? { oauthAccess } : {}),
 			...(oauthIdentity ? { oauthIdentity } : {}),
 		};
+		if (selectedCredential) this.#resolvedCredentials.set(resolved, selectedCredential);
+		return resolved;
+	}
+
+	/**
+	 * Prepare once on the normal auth path. Only the returned predicate belongs on
+	 * a RAM-only control path; it never invokes env resolvers or store-bound APIs.
+	 */
+	async prepareAuthorization(
+		provider: string,
+		sessionId?: string,
+		options?: AuthApiKeyOptions,
+		preparationDeadline?: number,
+	): Promise<(() => boolean) | undefined> {
+		if (!withinPreparationDeadline(preparationDeadline)) return undefined;
+		const { pool, affinity } = this.#deps;
+		const unchanged = this.#captureAuthorization(provider, sessionId);
+		if (!unchanged) return undefined;
+		const resolved = await this.#getWithCredential(provider, sessionId, options, preparationDeadline);
+		if (!withinPreparationDeadline(preparationDeadline)) return undefined;
+		if (!resolved?.apiKey || resolved.apiKey === AUTHENTICATED_SENTINEL) return undefined;
+		const credential = this.#resolvedCredentials.get(resolved);
+		// A stored selection must still be the same live row after async resolution.
+		// Without a durable row id there is no safe pool-revocation binding.
+		if (credential) {
+			const entry = pool.entries(provider).find(candidate => candidate.id === resolved.credentialId);
+			if (!entry || !authCredentialEquals(entry.credential, credential)) return undefined;
+			if (this.isKeylessFallback(provider, credential) || !affinity.allows(provider, sessionId, credential)) {
+				return undefined;
+			}
+		} else if (affinity.isRestricted(provider, sessionId)) {
+			return undefined;
+		}
+		const authorized = this.#retainAuthorization(unchanged, credential?.type === "oauth" ? credential.expires : undefined);
+		return withinPreparationDeadline(preparationDeadline) ? authorized : undefined;
+	}
+
+	/**
+	 * The registry validates keyless model eligibility on the normal path before
+	 * calling this. The retained lease checks RAM only, never source/keyless/env
+	 * resolvers (computed ambient auth can read credentials/config from disk).
+	 */
+	prepareKeylessAuthorization(
+		provider: string,
+		sessionId?: string,
+		preparationDeadline?: number,
+	): (() => boolean) | undefined {
+		if (!withinPreparationDeadline(preparationDeadline) || this.#deps.affinity.isRestricted(provider, sessionId)) {
+			return undefined;
+		}
+		const unchanged = this.#captureAuthorization(provider, sessionId);
+		if (!unchanged || !withinPreparationDeadline(preparationDeadline)) return undefined;
+		const authorized = this.#retainAuthorization(unchanged);
+		return withinPreparationDeadline(preparationDeadline) ? authorized : undefined;
+	}
+
+	/** Snapshot authorization inputs before normal resolution may await external work. */
+	#captureAuthorization(provider: string, sessionId: string | undefined): (() => boolean) | undefined {
+		const { pool, overrides, affinity } = this.#deps;
+		if (pool.closed) return undefined;
+		const overrideGeneration = overrides.generation;
+		const restrictionLease = affinity.restrictionLease(provider, sessionId);
+		// Config and computed env resolvers may consult arbitrary variables.
+		// Snapshot RAM env rather than rerunning those resolvers in the lease.
+		const environment = { ...$env };
+		const environmentSize = Object.keys(environment).length;
+		const environmentUnchanged = (): boolean => {
+			let size = 0;
+			for (const name in $env) {
+				if (!Object.hasOwn(environment, name) || environment[name] !== $env[name]) return false;
+				size += 1;
+			}
+			return size === environmentSize;
+		};
+		return () =>
+			!pool.closed &&
+			overrides.generation === overrideGeneration &&
+			affinity.restrictionLease(provider, sessionId) === restrictionLease &&
+			environmentUnchanged();
+	}
+
+	/** Bind the final live pool revision and both wall/monotonic expiry clocks. */
+	#retainAuthorization(unchanged: () => boolean, credentialExpiresAt = Infinity): (() => boolean) | undefined {
+		const pool = this.#deps.pool;
+		const now = Date.now();
+		const expiresAt = Math.min(now + 60 * 60 * 1000, credentialExpiresAt);
+		if (!Number.isFinite(expiresAt) || expiresAt <= now) return undefined;
+		const generation = pool.generation;
+		const deadline = performance.now() + (expiresAt - now);
+		const authorized = (): boolean =>
+			pool.generation === generation &&
+			Date.now() < expiresAt &&
+			performance.now() < deadline &&
+			unchanged();
+		return authorized() ? authorized : undefined;
 	}
 
 	/**
@@ -408,8 +539,10 @@ export class KeyCascade implements KeysApi {
 		provider: string,
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
-		onCredentialId?: (id: number, identity?: OAuthRequestIdentity, oauthAccess?: string) => void,
+		onCredentialId?: (id: number | undefined, identity?: OAuthRequestIdentity, credential?: AuthCredential) => void,
+		preparationDeadline?: number,
 	): Promise<string | undefined> {
+		if (!withinPreparationDeadline(preparationDeadline)) return undefined;
 		// A provider turned off in its auth rules is reached by no key source:
 		// runtime, models.yml, stored, env or broker.
 		if (providerPauseReason(provider) !== undefined) return undefined;
@@ -433,7 +566,9 @@ export class KeyCascade implements KeysApi {
 		}
 		const configKey = restricted ? undefined : this.#deps.overrides.configKey(provider);
 		if (configKey !== undefined) {
-			return this.#deps.overrides.resolve(configKey);
+			if (!withinPreparationDeadline(preparationDeadline)) return undefined;
+			const apiKey = await this.#deps.overrides.resolve(configKey);
+			return withinPreparationDeadline(preparationDeadline) ? apiKey : undefined;
 		}
 
 		// Precedence: a deliberate OAuth/login credential wins, then an explicit env var,
@@ -443,16 +578,23 @@ export class KeyCascade implements KeysApi {
 		let oauthResolved: OAuthResolutionResult | undefined;
 		let oauthRefreshFailure: AIError.OAuthRefreshUnavailableError | undefined;
 		try {
+			if (!withinPreparationDeadline(preparationDeadline)) return undefined;
 			oauthResolved = await this.#deps.selector.resolveOAuth(provider, sessionId, options);
 		} catch (error) {
 			if (!(error instanceof AIError.OAuthRefreshUnavailableError)) throw error;
 			oauthRefreshFailure = error;
 		}
+		if (!withinPreparationDeadline(preparationDeadline)) return undefined;
 		if (oauthResolved) {
-			if (onCredentialId && oauthResolved.credentialId !== undefined) {
+			if (onCredentialId) {
 				const { accountId, orgId, projectId, region, inferenceRegion } = oauthResolved.credential;
-				const identity = { accountId, orgId, projectId, region, inferenceRegion };
-				onCredentialId(oauthResolved.credentialId, identity, oauthResolved.credential.access);
+				onCredentialId(
+					oauthResolved.credentialId,
+					oauthResolved.credentialId === undefined
+						? undefined
+						: { accountId, orgId, projectId, region, inferenceRegion },
+					oauthResolved.credential,
+				);
 			}
 			return oauthResolved.apiKey;
 		}
@@ -463,12 +605,14 @@ export class KeyCascade implements KeysApi {
 				`No API key for provider: ${provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
 			);
 		}
+		if (!withinPreparationDeadline(preparationDeadline)) return undefined;
 		const loginApiKeySelection = await this.#deps.selector.selectApiKey(
 			provider,
 			sessionId,
 			options,
 			credential => credential.source === "login" && !this.isKeylessFallback(provider, credential),
 		);
+		if (!withinPreparationDeadline(preparationDeadline)) return undefined;
 		if (loginApiKeySelection) {
 			if (options?.recordAffinity !== false) {
 				this.#deps.affinity.record(provider, sessionId, "api_key", loginApiKeySelection.index);
@@ -476,8 +620,10 @@ export class KeyCascade implements KeysApi {
 			const credentialId = onCredentialId
 				? this.#deps.pool.entries(provider)[loginApiKeySelection.index]?.id
 				: undefined;
+			if (!withinPreparationDeadline(preparationDeadline)) return undefined;
 			const apiKey = await this.#deps.overrides.resolve(loginApiKeySelection.credential.key);
-			if (apiKey !== undefined && credentialId !== undefined) onCredentialId?.(credentialId);
+			if (!withinPreparationDeadline(preparationDeadline)) return undefined;
+			if (apiKey !== undefined) onCredentialId?.(credentialId, undefined, loginApiKeySelection.credential);
 			return apiKey;
 		}
 
@@ -487,9 +633,15 @@ export class KeyCascade implements KeysApi {
 		if (sessionId) this.#deps.affinity.forget(provider, sessionId);
 
 		const fallbackKey = this.#deps.overrides.fallbackKey(provider);
-		if (fallbackKey !== undefined) return this.#deps.overrides.resolve(fallbackKey);
+		if (fallbackKey !== undefined) {
+			if (!withinPreparationDeadline(preparationDeadline)) return undefined;
+			const apiKey = await this.#deps.overrides.resolve(fallbackKey);
+			return withinPreparationDeadline(preparationDeadline) ? apiKey : undefined;
+		}
 
+		if (!withinPreparationDeadline(preparationDeadline)) return undefined;
 		const envKey = getEnvApiKey(provider);
+		if (!withinPreparationDeadline(preparationDeadline)) return undefined;
 		if (envKey) return envKey;
 		const apiKeySelection = await this.#deps.selector.selectApiKey(
 			provider,
@@ -497,13 +649,16 @@ export class KeyCascade implements KeysApi {
 			options,
 			credential => credential.source !== "login",
 		);
+		if (!withinPreparationDeadline(preparationDeadline)) return undefined;
 		if (apiKeySelection) {
 			if (options?.recordAffinity !== false) {
 				this.#deps.affinity.record(provider, sessionId, "api_key", apiKeySelection.index);
 			}
 			const credentialId = onCredentialId ? this.#deps.pool.entries(provider)[apiKeySelection.index]?.id : undefined;
+			if (!withinPreparationDeadline(preparationDeadline)) return undefined;
 			const apiKey = await this.#deps.overrides.resolve(apiKeySelection.credential.key);
-			if (apiKey !== undefined && credentialId !== undefined) onCredentialId?.(credentialId);
+			if (!withinPreparationDeadline(preparationDeadline)) return undefined;
+			if (apiKey !== undefined) onCredentialId?.(credentialId, undefined, apiKeySelection.credential);
 			return apiKey;
 		}
 		if (oauthRefreshFailure) throw oauthRefreshFailure;

@@ -6,6 +6,7 @@
  */
 import * as fsSync from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -142,6 +143,7 @@ import {
 	resolvePromptInput,
 } from "./system-prompt";
 import { createPersistedSubagentReviverFactory } from "./task/persisted-revive";
+import { authorizeCliTaskWorkspace } from "./task/source-authority";
 import { type RestoreOutcome, restoreSession } from "./task/restore";
 import { createTelemetryExportConfig, initTelemetryExport, isTelemetryExportEnabled } from "./telemetry-export";
 import { cfgTelemetryOtlpExportEnabled } from "./telemetry-settings";
@@ -755,6 +757,9 @@ async function runInteractiveMode(
 					(startupGoal !== undefined || initialMessage !== undefined || initialMessages.length > 0),
 			}),
 		);
+		// Cross-image identity is not recovery until native host initialization
+		// and session_start extension ingress both completed successfully.
+		session.completeRestartRecovery();
 		startDeferredStartupWork?.(mode);
 
 		if (setupWizard && playStartupSplash) {
@@ -2497,7 +2502,15 @@ export async function runRootCommand(
 
 		const createAgentSessionImpl = deps.createAgentSession ?? createAgentSession;
 		const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
-			const result = await logger.time("createAgentSession", createAgentSessionImpl, options);
+			// Only ordinary CLI roots declare ownership; ACP's arbitrary client
+			// workspaces and resumed task/isolated ancestry remain unknown.
+			const rootCwd = options.cwd ?? getProjectDir();
+			const rootManager =
+				options.sessionManager ??
+				SessionManager.create(rootCwd, SessionManager.getDefaultSessionDir(rootCwd, options.agentDir));
+			const rootOptions: CreateAgentSessionOptions = { ...options, cwd: rootCwd, sessionManager: rootManager };
+			if (mode !== "acp") await authorizeCliTaskWorkspace(rootOptions, rootManager);
+			const result = await logger.time("createAgentSession", createAgentSessionImpl, rootOptions);
 			// Kick off background model discovery only after createAgentSession finishes its parallel
 			// discovery arms; running these concurrently contends for the event loop and stretches
 			// every parallel arm by ~30ms. Interactive startup defers it further, behind the first

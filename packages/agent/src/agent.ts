@@ -1334,6 +1334,17 @@ export class Agent {
 		this.#syncTokenizer(resolved);
 	}
 
+	/** Resolve policy now; the retained commit never invokes a model resolver. */
+	prepareModel(model: Model): () => void {
+		const resolved = this.#modelResolver ? this.#modelResolver(model) : model;
+		return () => {
+			this.#state.model = resolved;
+			// Tokenizer construction and synchronization are RAM-only; data loading
+			// occurs on tokenization, not this model-selection boundary.
+			this.#syncTokenizer(resolved);
+		};
+	}
+
 	/**
 	 * Route every model this agent adopts through `resolver` (e.g. to fit a
 	 * shared catalog row to this agent's own settings), starting with the

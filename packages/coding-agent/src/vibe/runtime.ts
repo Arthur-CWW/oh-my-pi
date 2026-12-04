@@ -1285,8 +1285,9 @@ export class VibeSessionRegistry {
 		// Same exact-name pool task dispatch and persisted revival apply, so a
 		// worker is restricted from its first turn, not only after a revive.
 		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(session.settings));
+		const cwd = session.cwd;
 		return {
-			cwd: session.cwd,
+			cwd,
 			costGate: session.costGate,
 			agent: record.agent,
 			task: message,
@@ -1302,6 +1303,8 @@ export class VibeSessionRegistry {
 			thinkingLevel: record.agent.thinkingLevel,
 			sessionFile,
 			persistArtifacts: Boolean(sessionFile),
+			getParentTaskDetachSource: () => (session.cwd === cwd ? session.getTaskDetachSource?.() : undefined),
+			getParentTaskWorkspaceLifetime: session.getTaskWorkspaceLifetime,
 			artifactsDir,
 			enableLsp: session.enableLsp ?? true,
 			signal,

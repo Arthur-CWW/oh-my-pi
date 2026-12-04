@@ -34,6 +34,14 @@
 - Fixed one-shot retries and title generation for custom Zhipu Coding Plan providers so Beijing-time quota resets are honored.
 - Fixed OpenAI remote compaction (V1 and V2) dropping configured headers of models.yml and extension-registered models, so header-authenticated gateways returned 401 ([#19579](https://github.com/can1357/oh-my-pi/pull/19579) by [@ryanskidmore](https://github.com/ryanskidmore))
 
+### Added
+
+- Added `AgentPauseGate.waitForQuiescence(signal?)` to observe a paused process after in-flight provider, tool, and speculative execution has drained. Nested work awaited by an already-started operation can finish without deadlocking the pause; unrelated operations remain parked.
+
+### Fixed
+
+- Preserved pause admission when foreground task calls adopt unfinished speculative subagents, including children already parked after their launch-time provider ended. Adoption transfers only the awaited run's ancestry; operation counting and independent-work pause boundaries are unchanged.
+
 ## [18.20.1] - 2026-11-14
 
 ### Fixed

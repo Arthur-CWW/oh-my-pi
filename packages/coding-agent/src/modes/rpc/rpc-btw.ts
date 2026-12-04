@@ -61,6 +61,11 @@ export class RpcBtwController {
 		this.#output = output;
 	}
 
+	/** Includes the scheduled-before-start gap and terminal writes, not merely an active model turn. */
+	get hasPendingWork(): boolean {
+		return this.#startingTopic !== undefined || this.#running !== undefined || this.#writes.size > 0;
+	}
+
 	/**
 	 * Start a side question (or a follow-up in topic `recordId`); resolves once it is
 	 * checkpointed as running. The turn itself starts after the caller has answered.

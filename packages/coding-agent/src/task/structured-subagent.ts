@@ -27,6 +27,7 @@ import type { Settings } from "../config/settings";
 import { isProviderEnabled, isUserSourceEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import type { SubagentSpawnIdentity } from "../extensibility/extensions/types";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
@@ -121,6 +122,13 @@ export interface StructuredSubagentIdentity {
 	id?: string;
 	/** Stable user-facing label used when allocating a new id. */
 	label?: string;
+}
+
+const liveStructuredSubagents = new Map<string, SubagentSpawnIdentity & { admitted: boolean }>();
+
+/** All process-local dispatches, including foreground work and pending admission. */
+export function getLiveStructuredSubagents(): Array<SubagentSpawnIdentity & { admitted: boolean }> {
+	return Array.from(liveStructuredSubagents.values(), entry => ({ ...entry }));
 }
 
 /** One normalized child invocation. */
@@ -652,24 +660,21 @@ export async function resolveEffectiveSubagentPolicy(
 async function applySpawnHook(
 	request: StructuredSubagentRequest,
 	policy: EffectiveSubagentPolicy,
+	identity: SubagentSpawnIdentity,
 ): Promise<EffectiveSubagentPolicy> {
+	request.signal?.throwIfAborted();
 	const emit = request.session.emitBeforeSubagentSpawn;
 	if (!emit) return policy;
-	const spawnKey =
-		request.identity?.id ??
-		request.identity?.label ??
-		(request.parentToolCallId !== undefined ? `${request.parentToolCallId}:${request.index ?? 0}` : undefined);
 	const spawnResult = await emit(
 		{
 			type: "before_subagent_spawn",
-			agent: policy.agentName,
-			invocationKind: request.invocationKind,
 			modelRole: policy.modelRole,
 			patterns: policy.modelOverride ?? [],
-			spawnKey,
+			...identity,
 		},
 		request.signal,
 	);
+	request.signal?.throwIfAborted();
 	if (spawnResult?.block) {
 		throw new StructuredSubagentError("preflight", spawnResult.reason ?? "Subagent spawn blocked by extension.");
 	}
@@ -745,13 +750,15 @@ function buildExecutorOptions(
 	id: string,
 ): ExecutorOptions {
 	const { session } = request;
+	const cwd = session.cwd;
+	const parentSession = new WeakRef(session);
 	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
 	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
 	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
 	const steps = request.steps?.length ? renderStepPrompts(request.steps, policy.structured) : undefined;
 	return {
-		cwd: session.cwd,
+		cwd,
 		costGate: session.costGate,
 		additionalDirectories: session.additionalDirectories,
 		getApiKey: session.getApiKey,
@@ -796,6 +803,11 @@ function buildExecutorOptions(
 				}),
 		sessionFile: lease.sessionFile,
 		persistArtifacts: !lease.temporary,
+		getParentTaskDetachSource: () => {
+			const parent = parentSession.deref();
+			return parent?.cwd === cwd ? parent.getTaskDetachSource?.() : undefined;
+		},
+		getParentTaskWorkspaceLifetime: session.getTaskWorkspaceLifetime,
 		artifactsDir: lease.artifactsDir,
 		enableLsp: policy.enableLsp,
 		enableIrc: policy.enableIrc,
@@ -992,7 +1004,47 @@ function describeSalvagedWork(result: SingleResult): string {
  * lease or child dispatch; callers keep responsibility for their result text.
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
-	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
+	const resolvedPolicy = await resolveEffectiveSubagentPolicy(request);
+	const id = await reserveStructuredSubagentId(request.session, {
+		...request.identity,
+		label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
+	});
+	const identity: SubagentSpawnIdentity = {
+		spawnKey: String(Snowflake.next()),
+		childId: id,
+		agent: resolvedPolicy.agentName,
+		invocationKind: request.invocationKind,
+	};
+	const live = { ...identity, admitted: false };
+	liveStructuredSubagents.set(identity.spawnKey, live);
+	let deferredCleanup: Promise<void> | undefined;
+	const finish = async (): Promise<void> => {
+		liveStructuredSubagents.delete(identity.spawnKey);
+		await request.session.emitSubagentSpawnFinished?.({ type: "subagent_spawn_finished", ...identity });
+	};
+	try {
+		const policy = await applySpawnHook(request, resolvedPolicy, identity);
+		live.admitted = true;
+		return await executeStructuredSubagent(request, policy, id, completion => {
+			deferredCleanup = completion;
+		});
+	} finally {
+		if (deferredCleanup) {
+			// A timed-out disposal can outlive the visible result. Keep its
+			// admission until the executor's actual cleanup has settled.
+			trackLateCleanup(deferredCleanup.then(finish, finish), { id, resource: "subagent-admission" });
+		} else {
+			await finish();
+		}
+	}
+}
+
+async function executeStructuredSubagent(
+	request: StructuredSubagentRequest,
+	policy: EffectiveSubagentPolicy,
+	id: string,
+	onCleanupDeferred: (completion: Promise<void>) => void,
+): Promise<StructuredSubagentResult> {
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
@@ -1010,14 +1062,11 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			? (result: SingleResult) => request.session.recordEvalSubagentUsage?.(result.usage?.output ?? 0)
 			: undefined;
 	try {
-		const id = await reserveStructuredSubagentId(request.session, {
-			...request.identity,
-			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
-		});
 		await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
+			onCleanupDeferred(completion);
 		};
 		baseOptions.planReference = await loadPlanReference(request, policy);
 		let isolationContext: IsolationContext | null = null;

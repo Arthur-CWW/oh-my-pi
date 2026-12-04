@@ -217,6 +217,9 @@ interface SessionToolsOptions {
 	 */
 	reconcileSettingsGatedTools?: (isBuiltIn: (name: string) => boolean) => Promise<SettingsGatedToolDelta>;
 	rebuildSystemPrompt?: SystemPromptRebuilder;
+	/** Resolves durable discovery inputs for the exact prompt roster being prepared. */
+	prepareModelControlInputs?: (toolNames: string[], tools: Map<string, AgentTool>, deadline: number, toolCommands: ToolCommandState | undefined) => Promise<void>;
+	runPreparedModelChange?: <T>(operation: () => Promise<T>) => Promise<T>;
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
 	/**
 	 * Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`)
@@ -560,6 +563,12 @@ export class SessionTools {
 	/** `systemPromptTemplates` path selected for the model the base prompt was rendered for. */
 	#promptTemplate: string | undefined;
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
+	#prepareModelControlInputs: SessionToolsOptions["prepareModelControlInputs"];
+	#runPreparedModelChange: SessionToolsOptions["runPreparedModelChange"];
+	#toolRegistryMutationPending = 0;
+	#toolInputGeneration = 0;
+	#preparedToolInputGeneration: number | undefined;
+	#preparedModelChangeScope = new AsyncLocalStorage<boolean>();
 	#getMcpServerInstructions: SessionToolsOptions["getMcpServerInstructions"];
 	/**
 	 * Session-lifetime factory shared by every custom-tool wrapper. Defining it
@@ -625,6 +634,8 @@ export class SessionTools {
 		this.#ensureGoalRegistered = options.ensureGoalRegistered;
 		this.#reconcileSettingsGatedTools = options.reconcileSettingsGatedTools;
 		this.#rebuildSystemPrompt = options.rebuildSystemPrompt;
+		this.#prepareModelControlInputs = options.prepareModelControlInputs;
+		this.#runPreparedModelChange = options.runPreparedModelChange;
 		this.#getMcpServerInstructions = options.getMcpServerInstructions;
 		this.#bindsMcpToEval = options.bindsMcpToEval;
 		this.#toolCommands = options.toolCommands;
@@ -1041,6 +1052,8 @@ export class SessionTools {
 	/** Updates extension ownership when a lifecycle registration commits or rolls back. */
 	setExtensionMCPTool(name: string, tool: AgentTool | undefined): void {
 		if (!isMCPToolName(name)) return;
+		this.#toolInputGeneration++;
+		this.#preparedToolInputGeneration = undefined;
 		if (tool) {
 			this.#extensionMcpTools.set(name, tool);
 			this.#mcpManagerToolNames.delete(name);
@@ -1052,9 +1065,16 @@ export class SessionTools {
 	/** Serializes every registry and presentation mutation for this session. */
 	runToolRegistryMutation<T>(mutation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
 		if (this.#toolRegistryMutationScope.getStore()) return untilAborted(signal, mutation);
+		this.#toolRegistryMutationPending++;
 		const serialized = this.#toolRegistryMutationTail.then(() => {
 			signal?.throwIfAborted();
+			if (!this.#preparedModelChangeScope.getStore()) {
+				this.#toolInputGeneration++;
+				this.#preparedToolInputGeneration = undefined;
+			}
 			return this.#toolRegistryMutationScope.run(true, mutation);
+		}).finally(() => {
+			this.#toolRegistryMutationPending--;
 		});
 		const operation = untilAborted(signal, serialized);
 		this.#toolRegistryMutationTail = serialized.then(
@@ -1062,6 +1082,46 @@ export class SessionTools {
 			() => undefined,
 		);
 		return operation;
+	}
+
+	/** Resolve every durable prompt input in normal mode without changing the model. */
+	async prepareModelControlInputs(deadline: number): Promise<void> {
+		const checkDeadline = () => {
+			if (performance.now() >= deadline) {
+				throw new Error("Model-control preparation exceeded its 5-second deadline");
+			}
+		};
+		checkDeadline();
+		await this.runToolRegistryMutation(async () => {
+			checkDeadline();
+			this.#preparedToolInputGeneration = undefined;
+			const prepare = this.#prepareModelControlInputs;
+			if (!prepare) throw new Error("Model prompt preparation is unavailable");
+			const candidate = this.#derivePromptSurface();
+			checkDeadline();
+			await this.#promptSurfaceScope.run(candidate, () =>
+				prepare(this.getActiveToolNames(), this.#toolRegistry, deadline, this.#toolCommands),
+			);
+			checkDeadline();
+			this.#preparedToolInputGeneration = this.#toolInputGeneration;
+		});
+	}
+
+	/** Fail before model mutation rather than wait behind normal-mode durable work. */
+	runPreparedModelChange<T>(operation: () => Promise<T>): Promise<T> {
+		if (this.#toolRegistryMutationPending !== 0 || this.#toolRegistryMutationScope.getStore()) {
+			return Promise.reject(new Error("Tool inputs are busy; model controls are not prepared"));
+		}
+		const runPrepared = this.#runPreparedModelChange;
+		if (!runPrepared || this.#preparedToolInputGeneration !== this.#toolInputGeneration) {
+			return Promise.reject(new Error("Tool inputs are not prepared"));
+		}
+		return this.#preparedModelChangeScope.run(true, () => this.runToolRegistryMutation(() => {
+			if (this.#preparedToolInputGeneration !== this.#toolInputGeneration) {
+				throw new Error("Tool inputs are not prepared");
+			}
+			return runPrepared(operation);
+		}));
 	}
 
 	/** Names of every registered tool. */
@@ -1232,7 +1292,7 @@ export class SessionTools {
 		const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
 		// The system prompt selects model-specific policy even when it does not display the model id.
 		const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
-		if (editModeChanged || modelChanged || templateChanged) {
+		if (this.#preparedModelChangeScope.getStore() || editModeChanged || modelChanged || templateChanged) {
 			await this.refreshBaseSystemPrompt();
 		}
 	}
@@ -2425,6 +2485,8 @@ export class SessionTools {
 	/** Rediscovers reloadable skills and rebuilds the system prompt's skill list. */
 	refreshSkills(): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
+			this.#toolInputGeneration++;
+			this.#preparedToolInputGeneration = undefined;
 			await this.#rediscoverSkills();
 			this.#promptSkills = this.#skills;
 			await this.refreshBaseSystemPrompt();

@@ -1802,7 +1802,7 @@ export class Settings {
 			this.#configOverlay = layers.configOverlay;
 			this.#overrides = layers.overrides;
 			for (const setting of settled) this.#softPins.delete(setting);
-			this.#rebuildMerged();
+			this.#rebuildMerged(true);
 			this.#fireChangesSince(previous);
 			return;
 		}
@@ -1938,8 +1938,9 @@ export class Settings {
 
 	/**
 	 * Monotonic revision for consumers caching derived effective settings.
-	 * Changes after every merged-layer or cwd-scope rebuild, including overlays
-	 * and path-scoped array re-resolution.
+	 * Changes after merged-layer or cwd-scope rebuilds, including overlays
+	 * and path-scoped array re-resolution. Persistence-only adoption of unchanged
+	 * merged values retains the revision; actual value and cwd-scope changes advance it.
 	 */
 	get revision(): number {
 		this.#syncParent();
@@ -4282,7 +4283,7 @@ export class Settings {
 		if (!this.#acceptsLayers({ ...this.#ownLayers(), global: saved }, source)) return;
 		const previous = this.#snapshot();
 		this.#global = saved;
-		this.#rebuildMerged();
+		this.#rebuildMerged(true);
 		this.#fireChangesSince(previous);
 	}
 
@@ -4366,7 +4367,7 @@ export class Settings {
 			throw error;
 		}
 
-		this.#rebuildMerged();
+		this.#rebuildMerged(true);
 	}
 
 	// ─────────────────────────────────────────────────────────────────────────
@@ -4374,8 +4375,8 @@ export class Settings {
 	// ─────────────────────────────────────────────────────────────────────────
 
 	/** Re-merges after a change to this instance's own layers or scope, then tells {@link onLayersChange} observers. */
-	#rebuildMerged(): void {
-		this.#remerge();
+	#rebuildMerged(preserveUnchangedRevision = false): void {
+		this.#remerge(preserveUnchangedRevision);
 		this.#layerGeneration++;
 		if (this.#layerListeners.size === 0) return;
 		for (const listener of Array.from(this.#layerListeners)) {
@@ -4388,10 +4389,12 @@ export class Settings {
 	}
 
 	/** Rebuilds the merged view from the own layers over the parent's current view. */
-	#remerge(): void {
-		this.#revision++;
+	#remerge(preserveUnchangedRevision = false): void {
 		if (this.#parent) this.#syncedParentRevision = this.#parent.revision;
-		this.#merged = this.#mergeOverParent(this.#mergeOwnLayers(this.#ownLayers()));
+		const nextMerged = this.#mergeOverParent(this.#mergeOwnLayers(this.#ownLayers()));
+		if (preserveUnchangedRevision && settingValuesEqual(this.#merged, nextMerged)) return;
+		this.#revision++;
+		this.#merged = nextMerged;
 	}
 
 	#ownLayers(): OwnLayers {

@@ -349,4 +349,19 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 		expect(storage.getModelUsageOrder()[0]).toBe("fixture/model");
 		expect(await probe("storage", Settings.isolated())).toEqual({ isNull: true });
 	});
+
+	it("refreshes owner and worker model history after isolated persistence writes", async () => {
+		const databasePath = path.join(tmp, "agent.db");
+		const storage = await AgentStorage.open(databasePath);
+		storage.recordModelUsageBatch([
+			{ modelKey: "fixture/model", lastUsedAt: Math.floor(Date.now() / 1000) - 1 },
+		]);
+		const probe = await startWorker();
+		expect(await probe("storage-buffered-model-usage", Settings.isolated({}, { storage }))).toEqual({
+			databasePath,
+			before: ["fixture/model"],
+			after: ["fixture/buffered-model", "fixture/model"],
+		});
+		expect(storage.getModelUsageOrder()).toEqual(["fixture/buffered-model", "fixture/model"]);
+	});
 });

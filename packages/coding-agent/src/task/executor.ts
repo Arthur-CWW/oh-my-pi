@@ -135,6 +135,7 @@ import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
+import { bindTaskFactoryAuthority, createTaskFactoryAuthority, type TaskFactoryAuthority } from "./source-authority";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
@@ -574,6 +575,10 @@ export interface ExecutorOptions {
 	acquiredAt?: number;
 	sessionFile?: string | null;
 	persistArtifacts?: boolean;
+	/** @internal Live native parent proof, never a tool argument or persisted metadata claim. */
+	getParentTaskDetachSource?: ToolSession["getTaskDetachSource"];
+	/** @internal Explicit root host ownership; nested tasks inherit only native source proof. */
+	getParentTaskWorkspaceLifetime?: ToolSession["getTaskWorkspaceLifetime"];
 	artifactsDir?: string;
 	eventBus?: EventBus;
 	subagentEventBus?: EventBus;
@@ -3899,15 +3904,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 	});
 }
 
-/**
- * Settle a subagent's registry lifecycle after a run: unregister for one-shot
- * helpers, idle + lifecycle adoption for kept-alive agents. An aborted run
- * (caller cancel, user interrupt, wall-clock timeout, soft budget) only stops
- * the run: a kept-alive, revivable agent stays interrogable and resumable
- * (IRC wake / revival) from its transcript. Terminal teardown is reserved for
- * explicit kills and agents nothing can revive.
- */
-export async function finalizeSubagentLifecycle(args: {
+/** A held detach retains the original run's cleanup/adoption ownership until a successful retry. */
+const pendingTaskDetachFinalizers = new WeakMap<AgentSession, Promise<void>>();
+
+interface FinalizeSubagentLifecycleArgs {
 	id: string;
 	session: AgentSession;
 	aborted: boolean;
@@ -3920,12 +3920,74 @@ export async function finalizeSubagentLifecycle(args: {
 	cleanupDeadlineAt?: number;
 	onCleanupDeferred?: (completion: Promise<void>) => void;
 	onRelease?: () => Promise<void>;
-}): Promise<void> {
+}
+
+/**
+ * Settle a subagent's registry lifecycle after a run. A pending detach retains
+ * exactly one continuation owning cleanup/adoption until an explicit retry succeeds.
+ * Kept-alive revivable agents remain interrogable; only explicit kills or
+ * agents without a reviver take terminal teardown.
+ */
+export async function finalizeSubagentLifecycle(args: FinalizeSubagentLifecycleArgs): Promise<void> {
+	const deferred = pendingTaskDetachFinalizers.get(args.session);
+	if (deferred) {
+		if (!args.session.hasPendingTaskDetach) await deferred;
+		return;
+	}
+	await finalizeSubagentLifecycleNow(args);
+}
+
+async function finalizeSubagentLifecycleNow(args: FinalizeSubagentLifecycleArgs): Promise<void> {
 	const registry = AgentRegistry.global();
 	const ref = registry.get(args.id);
 	const ownsRef = Boolean(ref && ref.session === args.session);
 	const cleanupDeadlineAt = args.cleanupDeadlineAt ?? Date.now() + 5000;
-	const disposeSession = async (options?: AgentSessionDisposeOptions): Promise<void> => {
+	// A pending detach owns the live session and its RAM tail until durability
+	// succeeds, including after a failed attempt.
+	const retainPendingDetach = (): boolean => {
+		if (!args.session.hasPendingTaskDetach) return false;
+		let completion = pendingTaskDetachFinalizers.get(args.session);
+		if (!completion) {
+			completion = (async () => {
+				do {
+					await args.session.waitForTaskDetach();
+					const cleanups: Promise<void>[] = [];
+					await finalizeSubagentLifecycleNow({
+						...args,
+						cleanupDeadlineAt: undefined,
+						// The original hold continuation owns cleanup discovered by its
+						// retry too; callers may already have snapshotted that promise.
+						onCleanupDeferred: cleanup => { cleanups.push(cleanup); },
+					});
+					await Promise.allSettled(cleanups);
+				} while (args.session.hasPendingTaskDetach);
+			})().finally(() => {
+				if (pendingTaskDetachFinalizers.get(args.session) === completion) {
+					pendingTaskDetachFinalizers.delete(args.session);
+				}
+			});
+			pendingTaskDetachFinalizers.set(args.session, completion);
+			// Keep the held session's isolation/job cleanup attached to its actual
+			// continuation, rather than letting runSubagent's finally retire it.
+			args.onCleanupDeferred?.(completion);
+			void completion.catch(error => logger.warn("Deferred task-detach lifecycle cleanup failed", {
+				id: args.id, error: String(error),
+			}));
+		}
+		if (
+			args.session.isTaskDetachStopped &&
+			!args.session.isStreaming &&
+			ref &&
+			registry.get(args.id) === ref &&
+			ref.session === args.session
+		) {
+			registry.setStatus(args.id, "idle", ref);
+		}
+		return true;
+	};
+	if (retainPendingDetach()) return;
+	const disposeSession = async (options?: AgentSessionDisposeOptions, detached = false): Promise<boolean> => {
+		if (retainPendingDetach()) return false;
 		// On a graceful finish (e.g. a `yield`) the advisor's review of the final
 		// turn was enqueued at turn end but may still be draining. Give it a
 		// chance to land in the transcript before the runtime is torn down —
@@ -3935,22 +3997,32 @@ export async function finalizeSubagentLifecycle(args: {
 			args.session.prepareForHeadlessAdvisorDrain();
 			await args.session.waitForAdvisorCatchup(Math.max(0, cleanupDeadlineAt - Date.now()));
 		}
+		if (retainPendingDetach()) return false;
+		if (
+			ownsRef &&
+			(registry.get(args.id) !== ref || (ref?.session !== args.session && !(detached && ref?.session === null)))
+		) {
+			return false;
+		}
 		const disposal = args.session.dispose(options);
 		const remainingMs = Math.max(0, cleanupDeadlineAt - Date.now());
 		try {
 			await untilAborted(AbortSignal.timeout(remainingMs), () => disposal);
 		} catch (error) {
+			if (retainPendingDetach()) return false;
 			if (Date.now() >= cleanupDeadlineAt) {
 				args.onCleanupDeferred?.(disposal);
-				return;
+				return true;
 			}
 			logger.warn("Subagent session cleanup failed", {
 				id: args.id,
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
+		return !retainPendingDetach();
 	};
 	const releaseOwnedResources = async (): Promise<void> => {
+		if (retainPendingDetach()) return;
 		try {
 			await args.onRelease?.();
 		} catch (error) {
@@ -3978,8 +4050,8 @@ export async function finalizeSubagentLifecycle(args: {
 						id: args.id,
 						error: String(error),
 					});
-					await disposeSession(shutdownDispose);
-					registry.unregister(args.id, ref);
+					if (!(await disposeSession(shutdownDispose))) return;
+					if (registry.get(args.id) === ref && ref.session === args.session) registry.unregister(args.id, ref);
 				}
 			} else {
 				// Route hard kills through the lifecycle owner so the terminal
@@ -3989,13 +4061,15 @@ export async function finalizeSubagentLifecycle(args: {
 					await AgentLifecycleManager.global().release(args.id, ref, { tombstone: true });
 				} catch (error) {
 					logger.warn("runSubagent: failed to persist kill tombstone", { id: args.id, error: String(error) });
+					if (retainPendingDetach()) return;
+					if (registry.get(args.id) !== ref || ref.session !== args.session) return;
 					registry.setStatus(args.id, "aborted", ref);
 					registry.detachSession(args.id, ref);
-					await disposeSession();
+					if (!(await disposeSession(undefined, true))) return;
 				}
 			}
 		} else {
-			await disposeSession(shutdownDispose);
+			if (!(await disposeSession(shutdownDispose))) return;
 		}
 		await releaseOwnedResources();
 		return;
@@ -4003,8 +4077,10 @@ export async function finalizeSubagentLifecycle(args: {
 
 	if (!args.keepAlive) {
 		// One-shot helper: dispose and unregister. No IRC, no revival.
-		await disposeSession();
-		if (ref && ownsRef) registry.unregister(args.id, ref);
+		if (!(await disposeSession())) return;
+		if (ref && ownsRef && registry.get(args.id) === ref && ref.session === args.session) {
+			registry.unregister(args.id, ref);
+		}
 		await releaseOwnedResources();
 		return;
 	}
@@ -4012,7 +4088,7 @@ export async function finalizeSubagentLifecycle(args: {
 	// Keep-alive: finished and failed subagents both stay interrogable.
 	// The lifecycle manager owns idle-TTL parking + revival from here on.
 	if (!ref || !ownsRef || !registry.setStatus(args.id, "idle", ref)) {
-		await disposeSession();
+		if (!(await disposeSession())) return;
 		await releaseOwnedResources();
 		return;
 	}
@@ -4338,6 +4414,8 @@ interface SubagentPromptInputs {
  * rather than the spawning run's options, monitor, abort signals, progress sinks or settings.
  */
 interface SubagentSessionSpec {
+	/** Original factory lease fact; never serialized into SDK options. */
+	sourceAuthority: TaskFactoryAuthority | undefined;
 	options: Omit<
 		CreateAgentSessionOptions,
 		| "settings"
@@ -4362,20 +4440,20 @@ function explicitSubagentToolNames(spec: SubagentSessionSpec): ReadonlySet<strin
 	return new Set((spec.options.customTools ?? []).map(tool => tool.name));
 }
 
-function buildSubagentSessionOptions(
+async function buildSubagentSessionOptions(
 	spec: SubagentSessionSpec,
 	settings: Settings,
 	sessionManager: SessionManager,
 	expectedAgentRef: CreateAgentSessionOptions["expectedAgentRef"],
 	mcpFollower: MCPToolFollower | undefined,
 	launch?: SubagentLaunchInputs,
-): CreateAgentSessionOptions {
+): Promise<CreateAgentSessionOptions> {
 	const inputs = spec.prompt;
 	// MCP proxies are minted per build, not captured in the spec: a kept-alive
 	// subagent revived after `/mcp reload` must see the manager's current tools.
 	const mcpTools = mcpFollower?.proxyTools() ?? [];
 	const customTools = spec.options.customTools ?? [];
-	return {
+	const options: CreateAgentSessionOptions = {
 		...spec.options,
 		mcpTools: mcpTools.length > 0 ? mcpTools : undefined,
 		mcpToolScope: mcpFollower?.scope,
@@ -4425,6 +4503,8 @@ function buildSubagentSessionOptions(
 			return [...defaultPrompt, subagentPrompt];
 		},
 	};
+	await bindTaskFactoryAuthority(options, spec.sourceAuthority, sessionManager);
+	return options;
 }
 
 /**
@@ -4598,7 +4678,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		const sessionLocalModel = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange()?.model;
 		try {
 			try {
-				const options = buildSubagentSessionOptions(
+				const options = await buildSubagentSessionOptions(
 					capture.spec,
 					restoreSubagentSettings(capture.settings),
 					reopened,
@@ -5227,6 +5307,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// createAgentSession with this spec (same agent id, tools, model, system
 			// prompt, artifacts dir) — only the SessionManager and settings differ.
 			const sessionSpec: SubagentSessionSpec = {
+				sourceAuthority: createTaskFactoryAuthority(options, sessionFile),
 				options: {
 					cwd: effectiveCwd,
 					costGate: options.costGate,
@@ -5349,7 +5430,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			let sessionPromise: Promise<CreateAgentSessionResult> | undefined;
 			try {
 				sessionPromise = createAgentSession(
-					buildSubagentSessionOptions(sessionSpec, subagentSettings, sessionManager, null, mcpFollower, {
+					await buildSubagentSessionOptions(sessionSpec, subagentSettings, sessionManager, null, mcpFollower, {
 						workPoolYieldItems: options.workPoolYieldItems ?? [],
 						// A revived session restores the tier history it persisted (including
 						// tiers a provider rejected or an extension changed since spawn); only

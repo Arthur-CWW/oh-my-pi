@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { unlinkSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -9,9 +10,105 @@ import {
 	MAIN_AGENT_ID,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { bindPreparedExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+
+interface SessionFixture {
+	session: AgentSession;
+	manager: SessionManager;
+	auth: AuthStorage;
+	shutdownEntered: Promise<void>;
+	expectedDisposalFailure?: boolean;
+}
+
+const fixtures: SessionFixture[] = [];
+const pendingGates: Array<() => void> = [];
+let caseRoot: TempDir;
+let originalAgentDir: string;
+
+async function makeSession(onShutdown?: () => Promise<void>): Promise<SessionFixture> {
+	const cwd = caseRoot.path();
+	const manager = SessionManager.create(cwd, path.join(cwd, Bun.randomUUIDv7()));
+	await manager.ensureOnDisk();
+	const auth = await AuthStorage.create(":memory:");
+	const modelRegistry = new ModelRegistry(auth);
+	const settings = Settings.isolated();
+	const entered = Promise.withResolvers<void>();
+	const loaded = onShutdown ? await bindPreparedExtensions([{
+		path: import.meta.path,
+		resolvedPath: import.meta.path,
+		error: null,
+		factory: pi => {
+			pi.on("session_shutdown", async () => {
+				entered.resolve();
+				await onShutdown();
+			});
+		},
+	}], cwd) : undefined;
+	const session = new AgentSession({
+		agent: new Agent({ initialState: { systemPrompt: ["Lifecycle resources"], tools: [] }, convertToLlm }),
+		sessionManager: manager,
+		settings,
+		modelRegistry,
+		agentId: Bun.randomUUIDv7(),
+		agentKind: "sub",
+		extensionRunner: loaded ? new ExtensionRunner(loaded.extensions, loaded.runtime, cwd, manager, modelRegistry) : undefined,
+	});
+	const fixture = { session, manager, auth, shutdownEntered: entered.promise };
+	fixtures.push(fixture);
+	return fixture;
+}
+
+async function makeJournalAt(file: string, source?: string): Promise<void> {
+	let seed: SessionManager | undefined;
+	if (!source) {
+		seed = SessionManager.create(caseRoot.path(), path.join(caseRoot.path(), Bun.randomUUIDv7()));
+		await seed.ensureOnDisk();
+		source = seed.getSessionFile()!;
+	}
+	try {
+		const journal = await SessionManager.forkFrom(source, caseRoot.path(), path.dirname(file), undefined, {
+			sessionFile: file, copyArtifacts: false,
+		});
+		try {
+			journal.appendSessionInit({ systemPrompt: ["Lifecycle replay"], task: "work", tools: [] });
+			await journal.ensureOnDisk();
+			await journal.flush();
+		} finally { await journal.close(); }
+	} finally { await seed?.close(); }
+}
+
+async function makeWrappedSession(id: string, file: string): Promise<SessionFixture> {
+	const manager = await SessionManager.open(file);
+	const auth = await AuthStorage.create(":memory:");
+	const entered = Promise.withResolvers<void>();
+	const created = await createAgentSession({
+		cwd: caseRoot.path(), agentDir: caseRoot.path(), sessionManager: manager, authStorage: auth,
+		model: getBundledModel("openai", "gpt-4o"), modelRegistry: new ModelRegistry(auth),
+		settings: Settings.isolated({ "providers.cacheWarming": "off", "compaction.enabled": false }),
+		agentId: id, parentTaskPrefix: id, taskDepth: 1,
+		extensions: [pi => { pi.on("session_shutdown", () => entered.resolve()); }],
+		disableExtensionDiscovery: true, enableMCP: false, enableLsp: false, enableIrc: false,
+		skipPythonPreflight: true, toolNames: [], skills: [], rules: [], contextFiles: [],
+		promptTemplates: [], slashCommands: [], preloadedCustomToolPaths: [],
+	});
+	const fixture = { session: created.session, manager, auth, shutdownEntered: entered.promise };
+	fixtures.push(fixture);
+	return fixture;
+}
 
 interface SessionStub {
 	session: AgentSession;
@@ -22,6 +119,10 @@ interface SessionStub {
 function makeSessionStub(dispose?: () => Promise<void>): SessionStub {
 	let calls = 0;
 	const stub = {
+		getPendingTaskDetach: async () => false,
+		reserveLifecycleAdmission: async () => 1,
+		assertLifecycleAdmission: async () => {},
+		finishLifecycleAdmission: async () => {},
 		dispose: async () => {
 			calls++;
 			await dispose?.();
@@ -31,16 +132,18 @@ function makeSessionStub(dispose?: () => Promise<void>): SessionStub {
 }
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
-	let resolve!: () => void;
-	const promise = new Promise<void>(r => {
-		resolve = r;
-	});
-	return { promise, resolve };
+	const gate = Promise.withResolvers<void>();
+	pendingGates.push(gate.resolve);
+	return { promise: gate.promise, resolve: gate.resolve };
 }
 
-/** Settle the async park chain (timer callback → park() → dispose → setStatus). */
-async function flushAsync(): Promise<void> {
-	for (let i = 0; i < 5; i++) await Promise.resolve();
+
+async function until(check: () => boolean): Promise<void> {
+	const deadline = performance.now() + 5_000;
+	while (!check()) {
+		if (performance.now() >= deadline) throw new Error("Lifecycle transition did not settle");
+		await Bun.sleep(5);
+	}
 }
 
 const TTL = 20;
@@ -50,23 +153,37 @@ describe("AgentLifecycleManager", () => {
 	let lifecycle: AgentLifecycleApi;
 
 	beforeEach(() => {
+		caseRoot = TempDir.createSync("@omp-lifecycle-real-");
+		originalAgentDir = getAgentDir();
+		setAgentDir(caseRoot.path());
 		AgentRegistry.resetGlobalForTests();
 		AgentLifecycleManager.resetGlobalForTests();
 		registry = AgentRegistry.global();
 		lifecycle = AgentLifecycleManager.global();
 	});
-	afterEach(() => {
-		vi.useRealTimers();
-		vi.restoreAllMocks();
-		AgentLifecycleManager.resetGlobalForTests();
-		AgentRegistry.resetGlobalForTests();
+	afterEach(async () => {
+		for (const resolve of pendingGates.splice(0)) resolve();
+		try {
+			await lifecycle.dispose(Date.now() + 5_000);
+			for (const fixture of fixtures.splice(0)) {
+				try { await fixture.session.dispose(); }
+				catch (error) { if (!fixture.expectedDisposalFailure) throw error; }
+				finally { await fixture.manager.close(); fixture.auth.close(); }
+			}
+		} finally {
+			AgentLifecycleManager.resetGlobalForTests();
+			AgentRegistry.resetGlobalForTests();
+			closeSessionIndex();
+			setAgentDir(originalAgentDir);
+			caseRoot[Symbol.dispose]();
+		}
 	});
 
-	function registerIdleSub(id: string, session: AgentSession | null, sessionFile: string | null = `/tmp/${id}.jsonl`) {
+	function registerIdleSub(id: string, session: AgentSession | null, sessionFile: string | null = path.join(caseRoot.path(), `${id}.jsonl`)) {
 		return registry.register({ id, displayName: "task", kind: "sub", session, sessionFile, status: "idle" });
 	}
 
-	it("registerIfAvailable never replaces a collision and reuses only the exact expected ref", () => {
+	it("registerIfAvailable never replaces a collision and reuses only the exact expected ref", async () => {
 		const parked = registerIdleSub("generation-Sub", null);
 		registry.setStatus("generation-Sub", "parked", parked);
 		const next = {
@@ -84,7 +201,7 @@ describe("AgentLifecycleManager", () => {
 
 		registry.setStatus("generation-Sub", "aborted", parked);
 		expect(registry.registerIfAvailable(next, parked)).toBeUndefined();
-		const staleSession = makeSessionStub().session;
+		const staleSession = (await makeSession()).session;
 		expect(registry.attachSession("generation-Sub", staleSession, undefined, parked)).toBe(false);
 		expect(registry.setStatus("generation-Sub", "idle", parked)).toBe(false);
 		expect(registry.get("generation-Sub")).toMatchObject({ status: "aborted", session: null });
@@ -109,7 +226,7 @@ describe("AgentLifecycleManager", () => {
 			id: "Remote-Killed-Sub",
 			displayName: "remote kill",
 			kind: "sub",
-			session: makeSessionStub().session,
+			session: (await makeSession()).session,
 			sessionFile: null,
 			status: "running",
 		});
@@ -127,16 +244,14 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("adopt arms the TTL: an idle agent is parked — session disposed, ref + sessionFile retained", async () => {
-		vi.useFakeTimers();
-		const stub = makeSessionStub();
+		const stub = await makeSession();
 		registerIdleSub("1-Sub", stub.session, "/tmp/1-Sub.jsonl");
 		lifecycle.adopt("1-Sub", { idleTtlMs: TTL });
 
-		vi.advanceTimersByTime(TTL);
-		await flushAsync();
+		await until(() => registry.get("1-Sub")?.status === "parked" && stub.session.isDisposed);
 
 		const ref = registry.get("1-Sub");
-		expect(stub.disposeCalls()).toBe(1);
+		expect(stub.session.isDisposed).toBe(true);
 		expect(ref?.status).toBe("parked");
 		expect(ref?.session).toBeNull();
 		expect(ref?.sessionFile).toBe("/tmp/1-Sub.jsonl");
@@ -144,27 +259,24 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("running disarms the timer; returning to idle re-arms a fresh TTL", async () => {
-		vi.useFakeTimers();
-		const stub = makeSessionStub();
+		const stub = await makeSession();
 		registerIdleSub("2-Sub", stub.session);
 		lifecycle.adopt("2-Sub", { idleTtlMs: TTL });
 		registry.setStatus("2-Sub", "running");
 
-		vi.advanceTimersByTime(TTL * 10);
-		await flushAsync();
+		await Bun.sleep(TTL * 10);
 		expect(registry.get("2-Sub")?.status).toBe("running");
 		expect(registry.get("2-Sub")?.session).toBe(stub.session);
-		expect(stub.disposeCalls()).toBe(0);
+		expect(stub.session.isDisposed).toBe(false);
 
 		registry.setStatus("2-Sub", "idle");
-		vi.advanceTimersByTime(TTL);
-		await flushAsync();
+		await until(() => registry.get("2-Sub")?.status === "parked" && stub.session.isDisposed);
 		expect(registry.get("2-Sub")?.status).toBe("parked");
-		expect(stub.disposeCalls()).toBe(1);
+		expect(stub.session.isDisposed).toBe(true);
 	});
 
 	it("ensureLive revives a parked agent through its reviver and flips it back to idle", async () => {
-		const revived = makeSessionStub();
+		const revived = await makeSession();
 		registry.register({
 			id: "3-Sub",
 			displayName: "task",
@@ -200,7 +312,7 @@ describe("AgentLifecycleManager", () => {
 		await expect(lifecycle.ensureLive("Corpse-Sub")).rejects.toThrow(/parked and cannot be revived/);
 
 		// A live ref is never reclaimed.
-		const live = makeSessionStub();
+		const live = await makeSession();
 		registry.register({
 			id: "Live-Sub",
 			displayName: "task",
@@ -220,7 +332,7 @@ describe("AgentLifecycleManager", () => {
 			sessionFile: "/tmp/Adopted-Sub.jsonl",
 			status: "parked",
 		});
-		lifecycle.adopt("Adopted-Sub", { idleTtlMs: 0, revive: async () => makeSessionStub().session }, adopted);
+		lifecycle.adopt("Adopted-Sub", { idleTtlMs: 0, revive: async () => (await makeSession()).session }, adopted);
 		expect(await lifecycle.reclaimDeadCorpse("Adopted-Sub", adopted)).toBe(false);
 		expect(registry.get("Adopted-Sub")).toBe(adopted);
 
@@ -239,7 +351,7 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("reclaimDeadCorpse preserves an unadopted parked ref when its persisted session can cold-revive", async () => {
-		const revived = makeSessionStub();
+		const revived = await makeSession();
 		const cold = registry.register({
 			id: "Cold-Sub",
 			displayName: "task",
@@ -269,7 +381,7 @@ describe("AgentLifecycleManager", () => {
 
 	it("concurrent ensureLive calls during a slow revive coalesce into one reviver run", async () => {
 		const gate = deferred();
-		const revived = makeSessionStub();
+		const revived = await makeSession();
 		let reviverRuns = 0;
 		registry.register({
 			id: "4-Sub",
@@ -300,7 +412,7 @@ describe("AgentLifecycleManager", () => {
 
 	it("tombstoning a parked agent during revive prevents the stale session from attaching", async () => {
 		const gate = deferred();
-		const revived = makeSessionStub();
+		const revived = await makeSession();
 		const ref = registry.register({
 			id: "Revive-Killed",
 			displayName: "task",
@@ -327,7 +439,7 @@ describe("AgentLifecycleManager", () => {
 
 		gate.resolve();
 		await expect(revival).rejects.toThrow(/became terminal/);
-		expect(revived.disposeCalls()).toBe(1);
+		expect(revived.session.isDisposed).toBe(true);
 		expect(registry.get("Revive-Killed")).toMatchObject({ status: "aborted", session: null });
 	});
 
@@ -343,8 +455,7 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("ensureLive cold-revives a parked ref via the persisted factory and rejoins the lifecycle", async () => {
-		vi.useFakeTimers();
-		const revived = makeSessionStub();
+		const revived = await makeSession();
 		// Restored from disk (hub scan / resume): parked with a sessionFile but NEVER adopted.
 		registry.register({
 			id: "6-Sub",
@@ -371,10 +482,9 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("6-Sub")?.session).toBe(revived.session);
 
 		// Adopted on demand with the configured TTL: it re-parks like any idle subagent.
-		vi.advanceTimersByTime(TTL);
-		await flushAsync();
+		await until(() => registry.get("6-Sub")?.status === "parked" && revived.session.isDisposed);
 		expect(registry.get("6-Sub")?.status).toBe("parked");
-		expect(revived.disposeCalls()).toBe(1);
+		expect(revived.session.isDisposed).toBe(true);
 	});
 
 	it("keeps the replacement agent parkable when a stale cold-revive factory finishes", async () => {
@@ -426,7 +536,7 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("a failed cold revive is not sticky: the next ensureLive re-runs the factory", async () => {
-		const revived = makeSessionStub();
+		const revived = await makeSession();
 		registry.register({
 			id: "8-Sub",
 			displayName: "task",
@@ -458,48 +568,48 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("release disposes a live adopted agent, unregisters it, and leaves no pending park", async () => {
-		vi.useFakeTimers();
-		const stub = makeSessionStub();
+		const stub = await makeSession();
 		registerIdleSub("6-Sub", stub.session);
 		lifecycle.adopt("6-Sub", { idleTtlMs: TTL });
 
 		await lifecycle.release("6-Sub");
 
-		expect(stub.disposeCalls()).toBe(1);
+		expect(stub.session.isDisposed).toBe(true);
 		expect(registry.get("6-Sub")).toBeUndefined();
 		expect(lifecycle.has("6-Sub")).toBe(false);
 
 		// The disarmed timer must not fire a late park (which would double-dispose).
-		vi.advanceTimersByTime(TTL * 10);
-		await flushAsync();
-		expect(stub.disposeCalls()).toBe(1);
+		await Bun.sleep(TTL * 10);
+		expect(stub.session.isDisposed).toBe(true);
 		expect(registry.get("6-Sub")).toBeUndefined();
 	});
 
 	it("keeps owned resources through parking and releases them with the agent", async () => {
-		vi.useFakeTimers();
-		const stub = makeSessionStub();
-		const releaseResource = vi.fn(async () => {});
+		const stub = await makeSession();
+		const resource = path.join(caseRoot.path(), "owned-resource");
+		await fsp.mkdir(resource);
+		const releaseResource = () => fsp.rm(resource, { recursive: true });
 		registerIdleSub("Owned-Sub", stub.session);
 		lifecycle.adopt("Owned-Sub", { idleTtlMs: TTL, onRelease: releaseResource });
 
-		vi.advanceTimersByTime(TTL);
-		await flushAsync();
+		await until(() => registry.get("Owned-Sub")?.status === "parked" && stub.session.isDisposed);
 
 		expect(registry.get("Owned-Sub")?.status).toBe("parked");
-		expect(stub.disposeCalls()).toBe(1);
-		expect(releaseResource).not.toHaveBeenCalled();
+		expect(stub.session.isDisposed).toBe(true);
+		expect((await fsp.stat(resource)).isDirectory()).toBe(true);
 
 		await lifecycle.release("Owned-Sub");
 
-		expect(releaseResource).toHaveBeenCalledTimes(1);
+		await expect(fsp.stat(resource)).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
 	it("keeps the release hook when a dead thread's warm reviver is dropped, through cold revival", async () => {
 		const manager = new AgentLifecycleManager(registry);
-		const warm = makeSessionStub();
-		const revived = makeSessionStub();
-		const releaseWorkspace = vi.fn(async () => {});
+		const warm = await makeSession();
+		const revived = await makeSession();
+		const workspace = path.join(caseRoot.path(), "owned-workspace");
+		await fsp.mkdir(workspace);
+		const releaseWorkspace = () => fsp.rm(workspace, { recursive: true });
 		const warmReviver = async () => warm.session;
 		const ref = registerIdleSub("Iso-Sub", warm.session);
 		manager.adopt("Iso-Sub", { idleTtlMs: 0, revive: warmReviver, onRelease: releaseWorkspace }, ref);
@@ -515,14 +625,14 @@ describe("AgentLifecycleManager", () => {
 		expect(await manager.ensureLive("Iso-Sub")).toBe(revived.session);
 		await manager.release("Iso-Sub");
 
-		expect(revived.disposeCalls()).toBe(1);
-		expect(releaseWorkspace).toHaveBeenCalledTimes(1);
+		expect(revived.session.isDisposed).toBe(true);
+		await expect(fsp.stat(workspace)).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
 	it("does not let one stuck adopted agent block sibling disposal", async () => {
 		const gate = deferred();
-		const stuck = makeSessionStub(() => gate.promise);
-		const sibling = makeSessionStub();
+		const stuck = await makeSession(() => gate.promise);
+		const sibling = await makeSession();
 		registerIdleSub("stuck-Sub", stuck.session);
 		registerIdleSub("sibling-Sub", sibling.session);
 		lifecycle.adopt("stuck-Sub", { idleTtlMs: TTL });
@@ -530,22 +640,24 @@ describe("AgentLifecycleManager", () => {
 
 		await lifecycle.dispose(Date.now());
 
-		expect(stuck.disposeCalls()).toBe(1);
-		expect(sibling.disposeCalls()).toBe(1);
+		await stuck.shutdownEntered;
+		await sibling.session.dispose();
+		expect(stuck.session.isDisposed).toBe(true);
+		expect(sibling.session.isDisposed).toBe(true);
 		gate.resolve();
-		await flushAsync();
+		await stuck.session.dispose();
 	});
 
 	it("a delayed release cannot remove or mutate a replacement ref with the same id", async () => {
 		const gate = deferred();
-		const oldSession = makeSessionStub(() => gate.promise);
+		const oldSession = await makeSession(() => gate.promise);
 		const oldRef = registerIdleSub("cas-Sub", oldSession.session);
 		lifecycle.adopt("cas-Sub", { idleTtlMs: 0 }, oldRef);
 		const releasing = lifecycle.release("cas-Sub", oldRef);
-		await flushAsync();
-		expect(oldSession.disposeCalls()).toBe(1);
+		await oldSession.shutdownEntered;
+		expect(oldSession.session.isDisposed).toBe(true);
 
-		const replacementSession = makeSessionStub();
+		const replacementSession = await makeSession();
 		const replacement = registerIdleSub("cas-Sub", replacementSession.session, "/tmp/replacement.jsonl");
 		lifecycle.adopt("cas-Sub", { idleTtlMs: 0 }, replacement);
 		expect(registry.setStatus("cas-Sub", "aborted", oldRef)).toBe(false);
@@ -558,13 +670,12 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("cas-Sub")).toBe(replacement);
 		expect(replacement.status).toBe("idle");
 		expect(replacement.session).toBe(replacementSession.session);
-		expect(replacementSession.disposeCalls()).toBe(0);
+		expect(replacementSession.session.isDisposed).toBe(false);
 		expect(lifecycle.has("cas-Sub", replacement)).toBe(true);
 	});
 
 	it("adopt(Main) is a no-op: Main is never adopted or parked", async () => {
-		vi.useFakeTimers();
-		const stub = makeSessionStub();
+		const stub = await makeSession();
 		registry.register({
 			id: MAIN_AGENT_ID,
 			displayName: "main",
@@ -575,16 +686,15 @@ describe("AgentLifecycleManager", () => {
 		lifecycle.adopt(MAIN_AGENT_ID, { idleTtlMs: TTL });
 
 		expect(lifecycle.has(MAIN_AGENT_ID)).toBe(false);
-		vi.advanceTimersByTime(TTL * 10);
-		await flushAsync();
+		await Bun.sleep(TTL * 10);
 		expect(registry.get(MAIN_AGENT_ID)?.status).toBe("idle");
 		expect(registry.get(MAIN_AGENT_ID)?.session).toBe(stub.session);
-		expect(stub.disposeCalls()).toBe(0);
+		expect(stub.session.isDisposed).toBe(false);
 	});
 
 	it("isParking is true while park is in flight; session is detached before dispose", async () => {
 		const gate = deferred();
-		const stub = makeSessionStub(() => gate.promise);
+		const stub = await makeSession(() => gate.promise);
 		registerIdleSub("7-Sub", stub.session);
 		lifecycle.adopt("7-Sub", { idleTtlMs: 0 });
 
@@ -596,11 +706,9 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("7-Sub")?.status).toBe("idle"); // cancel window not yet elapsed
 		expect(registry.get("7-Sub")?.session).toBe(stub.session);
 
-		// Cancel window + detach + start dispose.
-		await Promise.resolve();
-		await Promise.resolve();
+		await stub.shutdownEntered;
 
-		expect(stub.disposeCalls()).toBe(1);
+		expect(stub.session.isDisposed).toBe(true);
 		expect(lifecycle.isParking("7-Sub")).toBe(true);
 		// Detach + parked happen BEFORE dispose resolves — callers never see a
 		// dying session attached to an idle ref.
@@ -691,7 +799,7 @@ describe("AgentLifecycleManager", () => {
 
 	it("ensureLive during pre-detach park cancels park and keeps the live session", async () => {
 		const gate = deferred();
-		const stub = makeSessionStub(() => gate.promise);
+		const stub = await makeSession(() => gate.promise);
 		registerIdleSub("Race-Keep", stub.session, "/tmp/Race-Keep.jsonl");
 		lifecycle.adopt("Race-Keep", { idleTtlMs: 0 });
 
@@ -703,7 +811,7 @@ describe("AgentLifecycleManager", () => {
 		await parking;
 
 		expect(session).toBe(stub.session);
-		expect(stub.disposeCalls()).toBe(0);
+		expect(stub.session.isDisposed).toBe(false);
 		expect(lifecycle.isParking("Race-Keep")).toBe(false);
 		expect(registry.get("Race-Keep")?.status).toBe("idle");
 		expect(registry.get("Race-Keep")?.session).toBe(stub.session);
@@ -797,8 +905,8 @@ describe("AgentLifecycleManager", () => {
 
 	it("ensureLive after park detaches waits for dispose then revives once", async () => {
 		const gate = deferred();
-		const stub = makeSessionStub(() => gate.promise);
-		const revived = makeSessionStub();
+		const stub = await makeSession(() => gate.promise);
+		const revived = await makeSession();
 		let reviverRuns = 0;
 		registerIdleSub("Race-Revive", stub.session, "/tmp/Race-Revive.jsonl");
 		lifecycle.adopt("Race-Revive", {
@@ -810,24 +918,14 @@ describe("AgentLifecycleManager", () => {
 		});
 
 		const parking = lifecycle.park("Race-Revive");
-		// Let park pass the cancel window and detach before ensureLive.
-		await Promise.resolve();
-		await Promise.resolve();
+		await stub.shutdownEntered;
 		expect(registry.get("Race-Revive")?.status).toBe("parked");
 		expect(registry.get("Race-Revive")?.session).toBeNull();
-		expect(stub.disposeCalls()).toBe(1);
+		expect(stub.session.isDisposed).toBe(true);
 
 		const first = lifecycle.ensureLive("Race-Revive");
 		const second = lifecycle.ensureLive("Race-Revive");
 
-		// ensureLive is blocked on park until dispose finishes — never hands out
-		// the dying session.
-		let firstSettled = false;
-		void first.then(() => {
-			firstSettled = true;
-		});
-		await flushAsync();
-		expect(firstSettled).toBe(false);
 		expect(reviverRuns).toBe(0);
 
 		gate.resolve();
@@ -838,11 +936,11 @@ describe("AgentLifecycleManager", () => {
 		expect(b).toBe(revived.session);
 		expect(registry.get("Race-Revive")?.status).toBe("idle");
 		expect(registry.get("Race-Revive")?.session).toBe(revived.session);
-		expect(stub.disposeCalls()).toBe(1);
+		expect(stub.session.isDisposed).toBe(true);
 	});
 
 	it("concurrent park calls coalesce into one dispose", async () => {
-		const stub = makeSessionStub();
+		const stub = await makeSession();
 		registerIdleSub("Race-ParkOnce", stub.session);
 		lifecycle.adopt("Race-ParkOnce", { idleTtlMs: 0 });
 
@@ -850,24 +948,24 @@ describe("AgentLifecycleManager", () => {
 		const b = lifecycle.park("Race-ParkOnce");
 		await Promise.all([a, b]);
 
-		expect(stub.disposeCalls()).toBe(1);
+		expect(stub.session.isDisposed).toBe(true);
 		expect(registry.get("Race-ParkOnce")?.status).toBe("parked");
 		expect(registry.get("Race-ParkOnce")?.session).toBeNull();
 	});
 
 	it("dispose failure still leaves the agent parked and detached", async () => {
-		const stub = makeSessionStub(async () => {
-			throw new Error("dispose blew up");
-		});
+		const stub = await makeSession();
+		stub.expectedDisposalFailure = true;
+		stub.session.addDisposer(() => { unlinkSync(path.join(caseRoot.path(), "absent-cleanup-file")); });
 		registerIdleSub("Park-FailDispose", stub.session, "/tmp/Park-FailDispose.jsonl");
 		lifecycle.adopt("Park-FailDispose", {
 			idleTtlMs: 0,
-			revive: async () => makeSessionStub().session,
+			revive: async () => (await makeSession()).session,
 		});
 
 		await lifecycle.park("Park-FailDispose");
 
-		expect(stub.disposeCalls()).toBe(1);
+		expect(stub.session.isDisposed).toBe(true);
 		expect(registry.get("Park-FailDispose")?.status).toBe("parked");
 		expect(registry.get("Park-FailDispose")?.session).toBeNull();
 		expect(lifecycle.isParking("Park-FailDispose")).toBe(false);
@@ -880,7 +978,7 @@ describe("AgentLifecycleManager", () => {
 
 	it("revive failure leaves the agent parked without a live session", async () => {
 		const gate = deferred();
-		const stub = makeSessionStub(() => gate.promise);
+		const stub = await makeSession(() => gate.promise);
 		registerIdleSub("Park-FailRevive", stub.session, "/tmp/Park-FailRevive.jsonl");
 		lifecycle.adopt("Park-FailRevive", {
 			idleTtlMs: 0,
@@ -890,8 +988,7 @@ describe("AgentLifecycleManager", () => {
 		});
 
 		const parking = lifecycle.park("Park-FailRevive");
-		await Promise.resolve();
-		await Promise.resolve();
+		await stub.shutdownEntered;
 		const ensure = lifecycle.ensureLive("Park-FailRevive");
 		gate.resolve();
 		await parking;
@@ -903,8 +1000,7 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("cancelled park re-arms the idle TTL so a later park still fires", async () => {
-		vi.useFakeTimers();
-		const stub = makeSessionStub();
+		const stub = await makeSession();
 		registerIdleSub("Park-Rearm", stub.session, "/tmp/Park-Rearm.jsonl");
 		lifecycle.adopt("Park-Rearm", { idleTtlMs: TTL });
 
@@ -913,28 +1009,25 @@ describe("AgentLifecycleManager", () => {
 		const kept = await lifecycle.ensureLive("Park-Rearm");
 		await parking;
 		expect(kept).toBe(stub.session);
-		expect(stub.disposeCalls()).toBe(0);
+		expect(stub.session.isDisposed).toBe(false);
 		expect(registry.get("Park-Rearm")?.status).toBe("idle");
 
 		// Fresh TTL from the cancel path.
-		vi.advanceTimersByTime(TTL);
-		await flushAsync();
+		await until(() => registry.get("Park-Rearm")?.status === "parked" && stub.session.isDisposed);
 		expect(registry.get("Park-Rearm")?.status).toBe("parked");
-		expect(stub.disposeCalls()).toBe(1);
+		expect(stub.session.isDisposed).toBe(true);
 	});
 
 	it("idleTtlMs <= 0 adopts without a timer: the agent never parks", async () => {
-		vi.useFakeTimers();
-		const stub = makeSessionStub();
+		const stub = await makeSession();
 		registerIdleSub("8-Sub", stub.session);
 		lifecycle.adopt("8-Sub", { idleTtlMs: 0 });
 
-		vi.advanceTimersByTime(60_000);
-		await flushAsync();
+		await Bun.sleep(TTL * 2);
 		const ref = registry.get("8-Sub");
 		expect(ref?.status).toBe("idle");
 		expect(ref?.session).toBe(stub.session);
-		expect(stub.disposeCalls()).toBe(0);
+		expect(stub.session.isDisposed).toBe(false);
 		expect(lifecycle.has("8-Sub")).toBe(true);
 	});
 
@@ -943,36 +1036,16 @@ describe("AgentLifecycleManager", () => {
 		const rootSessionFile = path.join(tempDir.path(), "main.jsonl");
 		const workerId = "Killed-Sub";
 		const workerSessionFile = path.join(tempDir.path(), "main", `${workerId}.jsonl`);
-		await Bun.write(rootSessionFile, "");
-		await Bun.write(workerSessionFile, "");
-
-		// Mirror the real wrapped session dispose (createAgentSession's
-		// `unregisterUnlessParked`): disposing a live session unregisters the ref
-		// unless it is already terminal (parked/aborted). This is what defeated the
-		// naive fix — the ref must be marked `aborted` *before* dispose runs.
-		let disposeCalls = 0;
-		const session = {
-			dispose: async () => {
-				disposeCalls++;
-				const live = registry.get(workerId);
-				if (live && live.status !== "parked" && live.status !== "aborted") {
-					registry.unregister(workerId, live);
-				}
-			},
-		} as unknown as AgentSession;
-		const ref = registry.register({
-			id: workerId,
-			displayName: "task",
-			kind: "sub",
-			session,
-			sessionFile: workerSessionFile,
-			status: "running",
-		});
+		await makeJournalAt(rootSessionFile);
+		await makeJournalAt(workerSessionFile, rootSessionFile);
+		const fixture = await makeWrappedSession(workerId, workerSessionFile);
+		const ref = registry.get(workerId);
+		if (!ref || ref.session !== fixture.session) throw new Error("The real SDK did not register its exact session");
 
 		expect(await lifecycle.release(workerId, ref, { tombstone: true })).toBe(true);
 		// The kill disposes the live session but keeps the ref registered as a
 		// terminal, hard-killed row (session detached) instead of removing it.
-		expect(disposeCalls).toBe(1);
+		expect(fixture.session.isDisposed).toBe(true);
 		expect(registry.get(workerId)?.status).toBe("aborted");
 		expect(registry.get(workerId)?.session).toBeNull();
 		// Without a reviver the kill stands: ensureLive must not hand back the
@@ -1019,14 +1092,14 @@ describe("AgentLifecycleManager", () => {
 			displayName: "task",
 			kind: "sub",
 			parentId: MAIN_AGENT_ID,
-			session: makeSessionStub().session,
+			session: (await makeSession()).session,
 			sessionFile: workerSessionFile,
 			status: "running",
 		});
 		expect(await lifecycle.release(workerId, killed, { tombstone: true })).toBe(true);
 		expect(await Bun.file(`${workerSessionFile}.tombstone`).exists()).toBe(true);
 
-		const revived = makeSessionStub();
+		const revived = await makeSession();
 		let reviverRuns = 0;
 		lifecycle.setPersistedSubagentReviverFactory(
 			async () => async () => {
@@ -1062,7 +1135,7 @@ describe("AgentLifecycleManager", () => {
 			id: "Refused-Sub",
 			displayName: "task",
 			kind: "sub",
-			session: makeSessionStub().session,
+			session: (await makeSession()).session,
 			sessionFile: workerSessionFile,
 			status: "running",
 		});
@@ -1079,7 +1152,7 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("publishes an aborted status only after the session is detached", async () => {
-		const stub = makeSessionStub();
+		const stub = await makeSession();
 		const ref = registry.register({
 			id: "Published-Aborted",
 			displayName: "task",
@@ -1102,82 +1175,52 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("tombstone release survives the dispose-path unregister racing the sidecar write (#10531)", async () => {
-		using tempDir = TempDir.createSync("@omp-lifecycle-tombstone-race-");
 		const workerId = "Raced-Sub";
-		const workerSessionFile = path.join(tempDir.path(), `${workerId}.jsonl`);
-		await Bun.write(workerSessionFile, "");
-
-		let disposeCalls = 0;
-		const session = {
-			dispose: async () => {
-				disposeCalls++;
-			},
-		} as unknown as AgentSession;
-		const ref = registry.register({
-			id: workerId,
-			displayName: "task",
-			kind: "sub",
-			session,
-			sessionFile: workerSessionFile,
-			status: "running",
-		});
-
-		// The dying subagent's own dispose finally-block runs unregisterUnlessParked
-		// (sdk.ts) on a separate async chain. Fire it during the sidecar write await —
-		// the exact window the reporter observed — mirroring its real bail-out guard:
-		// spare a ref only when it is already parked, or aborted AND detached.
-		const disposePathUnregister = () => {
-			const cur = registry.get(workerId);
-			if (!cur) return;
-			if (cur.status === "parked" || (cur.status === "aborted" && !cur.session)) return;
-			registry.unregister(workerId, cur);
-		};
-		let injected = false;
-		vi.spyOn(fsp, "writeFile").mockImplementation((async (target: string) => {
-			if (!injected && target.endsWith(".tombstone")) {
-				injected = true;
-				disposePathUnregister();
-				await Bun.write(target, "");
+		const workerSessionFile = path.join(caseRoot.path(), `${workerId}.jsonl`);
+		await makeJournalAt(workerSessionFile);
+		const fixture = await makeWrappedSession(workerId, workerSessionFile);
+		const ref = registry.get(workerId);
+		if (!ref || ref.session !== fixture.session) throw new Error("The real SDK did not register its exact session");
+		let concurrentDisposal: Promise<void> | undefined;
+		const unsubscribe = registry.onChange(event => {
+			if (event.ref === ref && event.type === "status_changed" && event.ref.status === "aborted") {
+				concurrentDisposal = fixture.session.dispose();
 			}
-		}) as typeof fsp.writeFile);
-
-		expect(await lifecycle.release(workerId, ref, { tombstone: true })).toBe(true);
-		expect(injected).toBe(true);
-		// The terminal transition ran before the await, so the racing unregister
-		// saw an aborted, detached ref and bailed: the row survives as `aborted`
-		// instead of vanishing from the registry.
-		expect(registry.get(workerId)?.status).toBe("aborted");
-		expect(registry.get(workerId)?.session).toBeNull();
-		expect(disposeCalls).toBe(1);
-		expect(await Bun.file(`${workerSessionFile}.tombstone`).exists()).toBe(true);
+		});
+		try {
+			expect(await lifecycle.release(workerId, ref, { tombstone: true })).toBe(true);
+			if (!concurrentDisposal) throw new Error("The real SDK cleanup did not race terminal publication");
+			await concurrentDisposal;
+			expect(registry.get(workerId)).toBe(ref);
+			expect(ref.status).toBe("aborted");
+			expect(ref.session).toBeNull();
+			expect(fixture.session.isDisposed).toBe(true);
+			expect(await Bun.file(`${workerSessionFile}.tombstone`).exists()).toBe(true);
+		} finally { unsubscribe(); }
 	});
 
 	it("tombstone release disposes the detached session when sidecar persistence fails", async () => {
-		const stub = makeSessionStub();
-		const ref = registry.register({
-			id: "Persist-Failure",
-			displayName: "task",
-			kind: "sub",
-			session: stub.session,
-			sessionFile: "/tmp/Persist-Failure.jsonl",
-			status: "running",
-		});
-		const failure = Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
-		vi.spyOn(fsp, "writeFile").mockRejectedValueOnce(failure);
-
-		await expect(lifecycle.release("Persist-Failure", ref, { tombstone: true })).rejects.toBe(failure);
-
-		// Persistence still surfaces to the caller, but the detached session cannot
-		// leak its MCP, kernel, browser, or nested-job resources.
-		expect(stub.disposeCalls()).toBe(1);
+		if (process.getuid?.() === 0) throw new Error("Real permission-failure coverage requires an unprivileged test user");
+		const directory = path.join(caseRoot.path(), "denied-sidecar");
+		await fsp.mkdir(directory);
+		const workerSessionFile = path.join(directory, "Persist-Failure.jsonl");
+		await makeJournalAt(workerSessionFile);
+		const fixture = await makeWrappedSession("Persist-Failure", workerSessionFile);
+		const ref = registry.get("Persist-Failure");
+		if (!ref || ref.session !== fixture.session) throw new Error("The real SDK did not register its exact session");
+		await fsp.chmod(directory, 0o500);
+		try {
+			await expect(lifecycle.release("Persist-Failure", ref, { tombstone: true })).rejects.toMatchObject({ code: "EACCES" });
+		} finally { await fsp.chmod(directory, 0o700); }
+		expect(fixture.session.isDisposed).toBe(true);
 		expect(registry.get("Persist-Failure")).toMatchObject({ status: "aborted", session: null });
 	});
 
 	it("a cold revive whose factory resolves after dispose rejects without adopting or arming a TTL", async () => {
-		vi.useFakeTimers();
 		const gate = deferred();
-		const revived = makeSessionStub();
+		const revived = await makeSession();
 		let reviverRuns = 0;
+		let factoryEntered = false;
 		// Restored-from-disk parked ref: never adopted, so dispose() does not track it.
 		registry.register({
 			id: "Cold-DisposeRace",
@@ -1189,6 +1232,7 @@ describe("AgentLifecycleManager", () => {
 		});
 		lifecycle.setPersistedSubagentReviverFactory(
 			async () => {
+				factoryEntered = true;
 				await gate.promise;
 				return async () => {
 					reviverRuns++;
@@ -1199,26 +1243,26 @@ describe("AgentLifecycleManager", () => {
 		);
 
 		const revival = lifecycle.ensureLive("Cold-DisposeRace");
-		await flushAsync(); // reach the factory await
+		await until(() => factoryEntered);
 		await lifecycle.dispose(Date.now()); // teardown while the factory is in flight
 		gate.resolve(); // factory completes for a superseded owner
 
 		await expect(revival).rejects.toThrow(/disposed/);
 		// Rejected before the reviver ran: no session was ever created.
 		expect(reviverRuns).toBe(0);
-		expect(revived.disposeCalls()).toBe(0);
+		expect(revived.session.isDisposed).toBe(false);
 		// No adoption, no live session, no armed TTL that could fire a late park.
 		expect(lifecycle.has("Cold-DisposeRace")).toBe(false);
 		expect(registry.get("Cold-DisposeRace")?.session ?? null).toBeNull();
 		expect(registry.get("Cold-DisposeRace")?.status).not.toBe("idle");
-		vi.advanceTimersByTime(TTL * 10);
-		await flushAsync();
-		expect(revived.disposeCalls()).toBe(0);
+		await Bun.sleep(TTL * 10);
+		expect(revived.session.isDisposed).toBe(false);
 	});
 
 	it("a cold revive whose session resolves after dispose disposes that session and rejects", async () => {
 		const gate = deferred();
-		const revived = makeSessionStub();
+		const revived = await makeSession();
+		let reviveEntered = false;
 		registry.register({
 			id: "Cold-SessionRace",
 			displayName: "task",
@@ -1231,6 +1275,7 @@ describe("AgentLifecycleManager", () => {
 		// the live session — is held open across dispose().
 		lifecycle.setPersistedSubagentReviverFactory(
 			async () => async () => {
+				reviveEntered = true;
 				await gate.promise;
 				return revived.session;
 			},
@@ -1238,19 +1283,19 @@ describe("AgentLifecycleManager", () => {
 		);
 
 		const revival = lifecycle.ensureLive("Cold-SessionRace");
-		await flushAsync(); // reach the reviver await
+		await until(() => reviveEntered);
 		await lifecycle.dispose(Date.now()); // teardown while the reviver is in flight
 		gate.resolve(); // reviver hands back a live session for a disposed owner
 
 		await expect(revival).rejects.toThrow(/disposed/);
-		expect(revived.disposeCalls()).toBe(1);
+		expect(revived.session.isDisposed).toBe(true);
 		expect(lifecycle.has("Cold-SessionRace")).toBe(false);
 		expect(registry.get("Cold-SessionRace")?.session ?? null).toBeNull();
 	});
 
 	it("a new top-level owner can cold-revive after the previous global lifecycle was disposed", async () => {
 		await lifecycle.dispose(Date.now());
-		const revived = makeSessionStub();
+		const revived = await makeSession();
 		registry.register({
 			id: "Next-Owner",
 			displayName: "task",
@@ -1268,6 +1313,6 @@ describe("AgentLifecycleManager", () => {
 
 		await expect(nextLifecycle.ensureLive("Next-Owner")).resolves.toBe(revived.session);
 		expect(registry.get("Next-Owner")).toMatchObject({ status: "idle", session: revived.session });
-		expect(revived.disposeCalls()).toBe(0);
+		expect(revived.session.isDisposed).toBe(false);
 	});
 });

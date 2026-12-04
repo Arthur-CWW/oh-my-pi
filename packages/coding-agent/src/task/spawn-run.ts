@@ -9,6 +9,7 @@
  * a run that advanced before adoption is not rendered as pending.
  */
 import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
@@ -51,6 +52,7 @@ export interface SpawnRunOwner {
 
 export class SpawnRun {
 	readonly #controller = new AbortController();
+	readonly #admission = agentPauseGate.createAdmissionScope();
 	#onUpdate: AgentToolUpdateCallback<TaskToolDetails> | undefined;
 	#lastUpdate: AgentToolResult<TaskToolDetails> | undefined;
 	#onArtifactsRetained: ((cleanup: () => Promise<void>) => void) | undefined;
@@ -74,7 +76,8 @@ export class SpawnRun {
 	) {
 		const invokedAt = Date.now();
 		this.started = permit.acquire(this.#controller.signal).then(() => ({ invokedAt, acquiredAt: Date.now() }));
-		this.result = this.started.then(async timing => {
+		this.result = this.#admission.run(async () => {
+			const timing = await this.started;
 			try {
 				return await body({
 					signal: this.#controller.signal,
@@ -103,6 +106,9 @@ export class SpawnRun {
 
 	/** Bind the adopting owner: its abort cancels the run, and buffered progress/artifacts flush to it. */
 	attach(owner: SpawnRunOwner): void {
+		// Only foreground owners await this run. Detached jobs must still park
+		// independently rather than borrowing a dispatch operation's admission.
+		if (!this.identity.detached) this.#admission.adopt();
 		const signal = owner.signal;
 		if (signal?.aborted) this.#controller.abort(signal.reason);
 		else if (signal) {

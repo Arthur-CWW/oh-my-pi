@@ -721,7 +721,16 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			!(opts.baseOptions.keepAlive !== false && AgentLifecycleManager.global().has(opts.agentId))
 		) {
 			if (deferredCleanup) {
-				trackLateCleanup(deferredCleanup.then(cleanupHandle), {
+				const expectedRef = AgentRegistry.global().get(opts.agentId);
+				trackLateCleanup(deferredCleanup.then(async () => {
+					// Pending detach may transfer this handle to the lifecycle only
+					// after its explicit durability retry. Recheck that exact owner,
+					// not the pre-retry absence of an adoption or a reused agent id.
+					if (releasePromise || retainWorkspace ||
+						(opts.baseOptions.keepAlive !== false && expectedRef &&
+							AgentLifecycleManager.global().has(opts.agentId, expectedRef))) return;
+					await cleanupHandle();
+				}), {
 					agentId: opts.agentId,
 					resource: "isolation",
 				});

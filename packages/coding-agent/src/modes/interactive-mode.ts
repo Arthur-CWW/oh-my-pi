@@ -170,6 +170,7 @@ import type { AgentViewSession } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
+import { preparedShutdown } from "../session/prepared-shutdown";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
 import { setWordPredictionHost } from "@oh-my-pi/pi-tui/prompt/word-completion";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
@@ -2988,6 +2989,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 		this.#syncEditorMaxHeight();
 		this.isInitialized = true;
+		// Advertise prepared close only once its synchronous host admission can
+		// succeed; exposing it earlier could mutate an audit before refusing.
+		if (preparedShutdown) {
+			this.session.setPreparedShutdownHandler(() => this.requestPreparedShutdown(), () => this.canShutdown());
+		}
 		// The startup composer is already visible. Commit the complete runtime
 		// tree before session_start hooks/reconciliation continue; renderNow keeps
 		// TUI's multiplexer, output-backlog, and image safety gates.
@@ -8447,6 +8453,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	stop(): void {
 		this.#closeAttempt?.abort();
 		this.syncIdleMaintenanceView(null);
+		this.session.setPreparedShutdownHandler(undefined);
 		this.#hidePlanReview();
 		this.#appearanceRefreshRequest = undefined;
 		// Settle any pending approval prompt as dismissed (deny). The
@@ -8535,6 +8542,25 @@ export class InteractiveMode implements InteractiveModeContext {
 			// the guarded exit throws, so host shutdown can use the native exit.
 			postmortem.exitProcess(code);
 		}
+	}
+
+	/**
+	 * Host half of distress.prepareShutdown(): every session home has retained
+	 * its admission gate before this call. Never route through shutdown, stop,
+	 * teardown or postmortem: those can read git state, save drafts, flush durable
+	 * storage, run extensions and remove owned worktrees. Each final home-owned
+	 * durability fence must already include the close audit.
+	 * Prepared idle close preserves every worktree and defers that cleanup.
+	 */
+	requestPreparedShutdown(): void {
+		if (!preparedShutdown) throw new Error("Prepared shutdown is unavailable on this host");
+		if (!this.isInitialized) throw new Error("Interactive mode is not initialized");
+		if (this.#isShuttingDown) throw new Error("Session is already closing");
+		if (this.hasPendingSubmission()) throw new Error("Cannot close while a submission is pending");
+		// Do not render a closing notice: even render scheduling can enter plugin
+		// or persistence paths. The caller has the accepted response to display.
+		this.#isShuttingDown = true;
+		preparedShutdown();
 	}
 
 	/**
@@ -8672,7 +8698,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!options?.force && this.hasPendingSubmission()) {
 			throw new Error("Cannot restart while a submission is pending (use force to interrupt active work)");
 		}
-		this.session.acceptRestart(options);
+		await this.session.acceptRestart(options);
 		// Leave a response-flush window for extension control transports before disposal.
 		setTimeout(() => {
 			void this.restart().catch(error => this.#handleTeardownError("restart", error));
@@ -8705,20 +8731,36 @@ export class InteractiveMode implements InteractiveModeContext {
 		await postmortem.drainStdout();
 		if (process.platform !== "win32") {
 			try {
-				execRestart(cmd); // never returns on success
+				// Only the real handoff carries recovery evidence; admission and
+				// teardown failures must never leave a replacement receipt behind.
+				const rollbackHandoff = this.session.prepareRestartHandoff();
+				try {
+					execRestart(cmd); // never returns on success
+				} finally {
+					rollbackHandoff();
+				}
 			} catch (err) {
 				process.stderr.write(`${chalk.red(`Restart exec failed: ${err instanceof Error ? err.message : err}`)}\n`);
 			}
 		}
 		try {
-			const child = Bun.spawn(cmd, {
-				cwd: process.cwd(),
-				env: process.env,
-				stdin: "inherit",
-				stdout: "inherit",
-				stderr: "inherit",
-			});
-			await postmortem.quit(await child.exited);
+			const rollbackHandoff = this.session.prepareRestartHandoff();
+			let childExited: Promise<number>;
+			try {
+				const child = Bun.spawn(cmd, {
+					cwd: process.cwd(),
+					env: process.env,
+					stdin: "inherit",
+					stdout: "inherit",
+					stderr: "inherit",
+				});
+				childExited = child.exited;
+			} finally {
+				// spawn copied the envelope; the lingering source must not pass it
+				// to any unrelated later child, including when spawn itself fails.
+				rollbackHandoff();
+			}
+			await postmortem.quit(await childExited);
 		} catch (err) {
 			process.stderr.write(`${chalk.red(`Restart spawn failed: ${err instanceof Error ? err.message : err}`)}\n`);
 			await postmortem.quit(1);
@@ -8834,6 +8876,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#pendingSubmittedInput !== undefined;
 	}
 
+	/** Shared final gate for ordinary teardown and graceful native close acceptance. */
+	canShutdown(): boolean {
+		return !(
+			this.isShuttingDown ||
+			this.hasPendingSubmission() ||
+			this.session.hasAdmittedSubmission ||
+			this.session.isStreaming ||
+			this.session.queuedMessageCount > 0 ||
+			this.session.isRunActive
+		);
+	}
+
 	async checkShutdownRequested(): Promise<void> {
 		if (!this.shutdownRequested || this.isShuttingDown) return;
 		// Quiesce in a loop: an admitted submission that settles may have started a turn
@@ -8845,16 +8899,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		// No await between this check and shutdown(): the decision and the start of
 		// teardown share one microtask, so nothing can be admitted in between.
-		if (
-			this.isShuttingDown ||
-			this.hasPendingSubmission() ||
-			this.session.hasAdmittedSubmission ||
-			this.session.isStreaming ||
-			this.session.queuedMessageCount > 0 ||
-			this.session.isRunActive
-		) {
-			return;
-		}
+		if (!this.canShutdown()) return;
 		await this.shutdown({ cancellable: false });
 	}
 

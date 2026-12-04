@@ -648,8 +648,12 @@ export class ExtensionRunner {
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#scheduleTreeNavigationFn?: ExtensionContextActions["scheduleTreeNavigation"];
 	#awaitJournalPersistenceFn?: ExtensionContextActions["awaitJournalPersistence"];
+	#prepareTaskDetachFn?: ExtensionContextActions["prepareTaskDetach"];
+	#getTaskDetachSourceFn?: ExtensionContextActions["getTaskDetachSource"];
+	#acquireControlResponseHoldFn?: ExtensionContextActions["acquireControlResponseHold"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
 	#getAsyncJobSnapshotFn: () => AsyncJobSnapshot | null = () => null;
+	#distress: ExtensionContextActions["distress"];
 	#newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
 	#branchHandler: BranchHandler = async () => ({ cancelled: false });
 	#navigateTreeHandler: NavigateTreeHandler = async () => ({ cancelled: false });
@@ -1068,10 +1072,14 @@ export class ExtensionRunner {
 		this.#getContextUsageFn = contextActions.getContextUsage;
 		this.#compactFn = contextActions.compact;
 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
+		this.#distress = contextActions.distress;
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
 		this.#startLiveFn = contextActions.startLive;
 		this.#scheduleTreeNavigationFn = contextActions.scheduleTreeNavigation;
 		this.#awaitJournalPersistenceFn = contextActions.awaitJournalPersistence;
+		this.#prepareTaskDetachFn = contextActions.prepareTaskDetach;
+		this.#getTaskDetachSourceFn = contextActions.getTaskDetachSource;
+		this.#acquireControlResponseHoldFn = contextActions.acquireControlResponseHold;
 
 		// Command context actions (optional, only for interactive mode)
 		if (commandContextActions) {
@@ -2033,6 +2041,21 @@ export class ExtensionRunner {
 		const getModel = model ? () => model : this.#getModel;
 		const runEphemeralTurn = this.#runEphemeralTurnFn;
 		const createAnnotations = this.#createAnnotations;
+		const prepareTaskDetach = this.#prepareTaskDetachFn;
+		const acquireControlResponseHold = this.#acquireControlResponseHoldFn;
+		const getTaskDetachSource = this.#getTaskDetachSourceFn;
+		const detachManager = prepareTaskDetach || acquireControlResponseHold || getTaskDetachSource ?
+			this.sessionManager : undefined;
+		const detachSessionId = detachManager?.getSessionId();
+		const detachSessionFile = detachManager?.getSessionFile();
+		const getContextTaskDetachSource = getTaskDetachSource ? () => {
+			if (this.#getTaskDetachSourceFn !== getTaskDetachSource || this.sessionManager !== detachManager ||
+				detachManager?.getSessionId() !== detachSessionId ||
+				detachManager?.getSessionFile() !== detachSessionFile) {
+				return { kind: "unleased" as const, sessionId: detachSessionId ?? "", sessionFile: detachSessionFile };
+			}
+			return getTaskDetachSource();
+		} : undefined;
 		const sendUserMessage = (text: string, options?: SendUserMessageOptions): void => {
 			void this.runtime.sendUserMessage(text, options);
 		};
@@ -2047,6 +2070,7 @@ export class ExtensionRunner {
 			getContextUsage: () => this.#getContextUsageFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#getAsyncJobSnapshotFn(),
+			distress: this.#distress,
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
@@ -2077,6 +2101,52 @@ export class ExtensionRunner {
 				if (!this.#awaitJournalPersistenceFn) throw new Error("Journal persistence is not available in this runtime");
 				return this.#awaitJournalPersistenceFn();
 			},
+			...(prepareTaskDetach
+				? {
+						prepareTaskDetach: async (assertCurrent: () => void) => {
+							const assertDetachCurrent = () => {
+								if (this.#prepareTaskDetachFn !== prepareTaskDetach ||
+									this.sessionManager !== detachManager ||
+									detachManager?.getSessionId() !== detachSessionId ||
+									detachManager?.getSessionFile() !== detachSessionFile) {
+									throw Object.assign(new Error("Task detach context changed; retry."), {
+										code: "pending-durability",
+									});
+								}
+								try {
+									assertCurrent();
+								} catch (cause) {
+									throw Object.assign(new Error("Task detach owner changed; retry.", { cause }), {
+										code: "pending-durability",
+									});
+								}
+							};
+							assertDetachCurrent();
+							await prepareTaskDetach(assertDetachCurrent);
+							// Native invokes the guard immediately before its committed ACK.
+							// Deferred finalization may retire this incarnation afterward;
+							// do not turn a completed detach into a spurious stale-context refusal.
+						},
+					}
+				: {}),
+			...(getContextTaskDetachSource
+				? { get taskDetachSource() { return getContextTaskDetachSource(); } }
+				: {}),
+			...(acquireControlResponseHold
+				? {
+						acquireControlResponseHold: () => {
+							if (this.#acquireControlResponseHoldFn !== acquireControlResponseHold ||
+								this.sessionManager !== detachManager ||
+								detachManager?.getSessionId() !== detachSessionId ||
+								detachManager?.getSessionFile() !== detachSessionFile) {
+								throw Object.assign(new Error("Control response context changed."), {
+									code: "pending-response",
+								});
+							}
+							return acquireControlResponseHold();
+						},
+					}
+				: {}),
 			onJournalCommitted: listener => this.sessionManager.onJournalCommitted(listener),
 			runEphemeralTurn: runEphemeralTurn
 				? async options => {
@@ -2218,7 +2288,10 @@ export class ExtensionRunner {
 								event.type === "tool_call" || SESSION_BEFORE_EVENTS[event.type] === true ? budget : undefined,
 							);
 							result = await this.#toolRegistrationScope.run(registrationScope, () =>
-								handler(event, handlerContext),
+								handler(
+									event.type === "before_subagent_spawn" ? { ...event, signal: handlerSignal } : event,
+									handlerContext,
+								),
 							);
 						} catch (error) {
 							handlerFailure = { error };
@@ -3005,6 +3078,7 @@ export class ExtensionRunner {
 		signal?: AbortSignal,
 	): Promise<BeforeSubagentSpawnEventResult | undefined> {
 		if (!this.hasHandlers("before_subagent_spawn")) return undefined;
+		signal?.throwIfAborted();
 		const ctx = this.createContext();
 		let chosen: Pick<BeforeSubagentSpawnEventResult, "model" | "note"> | undefined;
 
@@ -3019,9 +3093,13 @@ export class ExtensionRunner {
 					ctx,
 					ext,
 					extensionHandlerTimeoutMs,
-					undefined,
+					(kind, message) => ({
+						block: true,
+						reason: `Subagent admission handler ${kind}: ${message}`,
+					}),
 					signal,
 				);
+				signal?.throwIfAborted();
 				if (!handlerResult) continue;
 				const result = handlerResult as BeforeSubagentSpawnEventResult;
 				if (result.block) return result;

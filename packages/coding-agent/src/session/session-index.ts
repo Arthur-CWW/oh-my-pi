@@ -44,10 +44,32 @@ CREATE TABLE IF NOT EXISTS session_recaps (
 	session_id TEXT NOT NULL,
 	cwd TEXT NOT NULL,
 	recap TEXT NOT NULL,
+	record_id TEXT,
 	created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
 );
 CREATE INDEX IF NOT EXISTS idx_session_recaps_session ON session_recaps(session_id, created_at);
 `;
+
+function sessionRecapsHaveRecordIds(db: Database): boolean {
+	using statement = db.prepare("PRAGMA table_info(session_recaps)");
+	return (statement.all() as Array<{ name: string }>).some(column => column.name === "record_id");
+}
+
+function ensureSessionIndexSchema(db: Database): void {
+	db.run(SESSION_INDEX_DDL);
+	using recordIndex = db.prepare(
+		"SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_session_recaps_record' AND tbl_name = 'session_recaps'",
+	);
+	// Reopened workers need no migration write transaction once the additive schema is installed.
+	if (sessionRecapsHaveRecordIds(db) && recordIndex.get()) return;
+	// Serialize schema inspection and migration across independently opening workers.
+	db.transaction(() => {
+		// Recheck after taking the write lock: another opener may have just migrated.
+		if (!sessionRecapsHaveRecordIds(db)) db.run("ALTER TABLE session_recaps ADD COLUMN record_id TEXT");
+		// Legacy/unbuffered rows keep NULL identities and remain separate, even with identical content.
+		db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_session_recaps_record ON session_recaps(session_id, record_id)");
+	}).immediate();
+}
 
 interface SessionIndexHandle {
 	dbPath: string;
@@ -98,7 +120,8 @@ function openSessionIndex(): SessionIndexHandle | undefined {
 		const db = new Database(dbPath);
 		// Install the busy handler BEFORE any lock-taking statement (see #2421).
 		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
-		db.run(`PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\n${SESSION_INDEX_DDL}`);
+		db.run("PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;");
+		ensureSessionIndexSchema(db);
 		handle = {
 			dbPath,
 			identity: sqliteFileIdentity(dbPath),
@@ -111,7 +134,10 @@ ON CONFLICT(session_id) DO UPDATE SET
 	updated_at = excluded.updated_at
 			`),
 			selectTitle: db.prepare("SELECT title FROM session_titles WHERE session_id = ? AND typeof(title) = 'text'"),
-			insertRecap: db.prepare("INSERT INTO session_recaps (session_id, cwd, recap) VALUES (?, ?, ?)"),
+			insertRecap: db.prepare(`
+INSERT INTO session_recaps (session_id, cwd, recap, record_id) VALUES (?, ?, ?, ?)
+ON CONFLICT(session_id, record_id) DO NOTHING
+			`),
 		};
 		failedPath = undefined;
 		return handle;
@@ -199,10 +225,23 @@ export function recordSessionRecap(sessionId: string, cwd: string, recap: string
 	const index = openSessionIndex();
 	if (!index) return;
 	try {
-		index.insertRecap.run(sessionId, cwd, recap);
+		index.insertRecap.run(sessionId, cwd, recap, null);
 	} catch (error) {
 		logger.debug("Session recap journal write failed", { sessionId, error: String(error) });
 	}
+}
+
+/** Source identity is assigned once when buffering and retained until the worker's flush is acknowledged. */
+export type BufferedSessionRecap = { id: string; recap: string };
+
+/** Flush atomically; replayed identities are no-ops, but an unavailable journal or other write error still fails. */
+export function recordSessionRecapsStrict(sessionId: string, cwd: string, recaps: readonly BufferedSessionRecap[]): void {
+	if (recaps.length === 0) return;
+	const index = openSessionIndex();
+	if (!index) throw new Error("Session recap journal unavailable");
+	index.db.transaction(() => {
+		for (const recap of recaps) index.insertRecap.run(sessionId, cwd, recap.recap, recap.id);
+	})();
 }
 
 /** One journaled idle recap. */
@@ -291,6 +330,7 @@ interface SalvagedRecap {
 	cwd: unknown;
 	recap: unknown;
 	created_at: unknown;
+	record_id?: unknown;
 }
 
 function readSalvageable<T extends object>(source: Database, table: string, columns: string): T[] {
@@ -304,16 +344,18 @@ function readSalvageable<T extends object>(source: Database, table: string, colu
 
 /**
  * Copies the readable titles and recaps of a quarantined history.db into the
- * replacement `target`. Runs once per quarantined store, so recaps append
- * as-is; a title already rewritten in the replacement keeps the newer value.
+ * replacement `target`. Buffered recap identities survive recovery so a worker
+ * retry cannot append them again; older rows without identities append as-is.
+ * A title already rewritten in the replacement keeps the newer value.
  */
 export function salvageSessionIndex(source: Database, target: Database): { titles: number; recaps: number } {
-	target.run(SESSION_INDEX_DDL);
+	ensureSessionIndexSchema(target);
 	const titles = readSalvageable<SalvagedTitle>(source, "session_titles", "session_id, title, updated_at").filter(
 		row =>
 			typeof row.session_id === "string" && typeof row.title === "string" && Number.isSafeInteger(row.updated_at),
 	);
-	const recaps = readSalvageable<SalvagedRecap>(source, "session_recaps", "session_id, cwd, recap, created_at").filter(
+	// Selecting all columns retains optional source identities without requiring them in older stores.
+	const recaps = readSalvageable<SalvagedRecap>(source, "session_recaps", "*").filter(
 		row =>
 			typeof row.session_id === "string" &&
 			typeof row.cwd === "string" &&
@@ -327,10 +369,19 @@ WHERE excluded.updated_at > session_titles.updated_at
 	`);
 	for (const row of titles) upsertTitle.run(row.session_id as string, row.title as string, row.updated_at as number);
 	using insertRecap = target.prepare(
-		"INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES (?, ?, ?, ?)",
+		`INSERT INTO session_recaps (session_id, cwd, recap, created_at, record_id) VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(session_id, record_id) DO NOTHING`,
 	);
+	let insertedRecaps = 0;
 	for (const row of recaps) {
-		insertRecap.run(row.session_id as string, row.cwd as string, row.recap as string, row.created_at as number);
+		const result = insertRecap.run(
+			row.session_id as string,
+			row.cwd as string,
+			row.recap as string,
+			row.created_at as number,
+			typeof row.record_id === "string" ? row.record_id : null,
+		);
+		insertedRecaps += result.changes;
 	}
-	return { titles: titles.length, recaps: recaps.length };
+	return { titles: titles.length, recaps: insertedRecaps };
 }

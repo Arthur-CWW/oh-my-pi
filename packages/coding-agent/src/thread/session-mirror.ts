@@ -36,6 +36,7 @@ import type {
 	AgentSessionAdvisorOverview,
 	AgentSessionHandle,
 	AgentViewToolSchema,
+	LifecycleAdmissionOptions,
 	ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
@@ -231,6 +232,12 @@ export type SessionHostProtocol = {
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[], void>;
+	getPendingTaskDetach: RpcMethod<[], boolean>;
+	waitForTaskDetach: RpcMethod<[], void>;
+	assertLifecycleAdmission: RpcMethod<[options: LifecycleAdmissionOptions, reservation?: number], void>;
+	reserveLifecycleAdmission: RpcMethod<[options: LifecycleAdmissionOptions], number>;
+	finishLifecycleAdmission: RpcMethod<[reservation: number, commit: boolean], void>;
+	beginDispose: RpcMethod<[], void>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
@@ -306,6 +313,12 @@ export type SessionBridgeProtocol = {
 	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
+	getPendingTaskDetach: RpcMethod<[session: AgentSessionHandle], boolean>;
+	waitForTaskDetach: RpcMethod<[session: AgentSessionHandle], void>;
+	assertLifecycleAdmission: RpcMethod<[session: AgentSessionHandle, options: LifecycleAdmissionOptions, reservation?: number], void>;
+	reserveLifecycleAdmission: RpcMethod<[session: AgentSessionHandle, options: LifecycleAdmissionOptions], number>;
+	finishLifecycleAdmission: RpcMethod<[session: AgentSessionHandle, reservation: number, commit: boolean], void>;
+	beginDispose: RpcMethod<[session: AgentSessionHandle], void>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
 };

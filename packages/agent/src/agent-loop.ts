@@ -131,7 +131,9 @@ export function resolveToolConcurrency(
 
 async function waitForProcessPause(config: AgentLoopConfig, signal?: AbortSignal): Promise<void> {
 	try {
-		while (agentPauseGate.paused && !signal?.aborted) {
+		// One wait: it already re-parks across resume/re-pause, and returns while still
+		// paused only for work nested inside an admitted operation, which must drain.
+		if (agentPauseGate.paused && !signal?.aborted) {
 			config.onPauseChange?.(true);
 			await agentPauseGate.waitUntilResumed(signal);
 		}
@@ -1528,46 +1530,49 @@ async function runLoopBody(
 				let inputsEmitted = false;
 				try {
 					if (agentPauseGate.paused) await waitForProcessPause(config, signal);
-					message = await streamAssistantResponse(
-						currentContext,
-						config,
+					message = await agentPauseGate.runOperation(
+						() => streamAssistantResponse(
+							currentContext,
+							config,
+							signal,
+							stream,
+							telemetry,
+							invokeAgentSpan,
+							stepCounter,
+							streamFn,
+							harmonyRetryAttempt,
+							hostToolChoice,
+							softRequirementState.forcedToolChoice,
+							preparedProviderCall,
+							() => {
+								if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
+								emitTurnInputs();
+								inputsEmitted = true;
+							},
+							message => {
+								const finalToolCalls = message.content.filter(
+									(content): content is Extract<AssistantMessage["content"][number], { type: "toolCall" }> =>
+										content.type === "toolCall" &&
+										(content as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
+								);
+								if (
+									finalToolCalls.length === 0 ||
+									(message.stopReason !== "toolUse" && message.stopReason !== "stop") ||
+									isDeadlineExceeded(config.deadline)
+								) {
+									return false;
+								}
+								const softGateActive =
+									softRequiredTool !== undefined && !hardToolChoiceBlocks(config.toolChoice, softRequiredTool);
+								return (
+									!softGateActive ||
+									finalToolCalls.every(
+										toolCall => softSatisfies?.(toolCall) ?? toolCall.name === softRequiredTool,
+									)
+								);
+							},
+						),
 						signal,
-						stream,
-						telemetry,
-						invokeAgentSpan,
-						stepCounter,
-						streamFn,
-						harmonyRetryAttempt,
-						hostToolChoice,
-						softRequirementState.forcedToolChoice,
-						preparedProviderCall,
-						() => {
-							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
-							emitTurnInputs();
-							inputsEmitted = true;
-						},
-						message => {
-							const finalToolCalls = message.content.filter(
-								(content): content is Extract<AssistantMessage["content"][number], { type: "toolCall" }> =>
-									content.type === "toolCall" &&
-									(content as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
-							);
-							if (
-								finalToolCalls.length === 0 ||
-								(message.stopReason !== "toolUse" && message.stopReason !== "stop") ||
-								isDeadlineExceeded(config.deadline)
-							) {
-								return false;
-							}
-							const softGateActive =
-								softRequiredTool !== undefined && !hardToolChoiceBlocks(config.toolChoice, softRequiredTool);
-							return (
-								!softGateActive ||
-								finalToolCalls.every(
-									toolCall => softSatisfies?.(toolCall) ?? toolCall.name === softRequiredTool,
-								)
-							);
-						},
 					);
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
@@ -3642,12 +3647,22 @@ async function executeToolCalls(
 		// Park before starting this tool while the process-wide pause gate is
 		// engaged. Tools already executing are unaffected (pausing never aborts);
 		// a batch interrupted mid-pause unwinds via the signal checks below.
-		while (agentPauseGate.paused && !record.signal.aborted) {
+		// waitUntilResumed returns while still paused only for nested work an
+		// admitted operation awaits, which must drain rather than park.
+		if (agentPauseGate.paused && !record.signal.aborted) {
 			refreshPauseState();
 			await agentPauseGate.waitUntilResumed(record.signal);
 		}
 		config.onPauseChange?.(false);
+		// Admit before tracking: paused tool waits must not count as active.
+		await agentPauseGate.runOperation(() => runAdmittedTool(record, index, earlierEffectsSettled), record.signal);
+	};
 
+	const runAdmittedTool = async (
+		record: (typeof records)[number],
+		index: number,
+		earlierEffectsSettled: Promise<void> | undefined,
+	): Promise<void> => {
 		const { toolCall, tool } = record;
 		// Validation (and the beforeToolCall hook) ran in the prepare phase; a
 		// failure recorded there surfaces here at the record's scheduled slot so

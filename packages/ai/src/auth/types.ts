@@ -1000,6 +1000,37 @@ export interface KeysApi {
 		options?: AuthApiKeyOptions,
 	): Promise<ResolvedApiKey | undefined>;
 	/**
+	 * Resolve auth normally, then retain a private authorization lease for RAM-only
+	 * control paths. The returned predicate never reads the store, resolves config,
+	 * refreshes OAuth, or returns credential values. It expires within one hour
+	 * (or at the selected OAuth token's actual expiry, if sooner) and rejects pool,
+	 * override/resolver, environment, or session-account restriction changes.
+	 * Missing auth and keyless/ambient sentinels return undefined; transient refresh
+	 * failures have the same behavior as {@link KeysApi.getWithCredential}.
+	 * `preparationDeadline` is an absolute `performance.now()` deadline checked
+	 * cooperatively before and after normal async resolution stages; in-flight
+	 * work is awaited, never raced against a timeout. Expiry returns undefined.
+	 */
+	prepareAuthorization(
+		provider: string,
+		sessionId?: string,
+		options?: AuthApiKeyOptions,
+		preparationDeadline?: number,
+	): Promise<(() => boolean) | undefined>;
+	/**
+	 * Retain RAM-only authorization after the registry has normally validated a
+	 * keyless model. Does not resolve or recheck provider keyless/source status.
+	 * Refuses account-restricted sessions; the predicate rejects pool closure or
+	 * generation, override/resolver, RAM environment, and exact restriction-lease
+	 * changes, and expires within one hour on wall and monotonic clocks.
+	 * `preparationDeadline` is an absolute `performance.now()` deadline.
+	 */
+	prepareKeylessAuthorization(
+		provider: string,
+		sessionId?: string,
+		preparationDeadline?: number,
+	): (() => boolean) | undefined;
+	/**
 	 * Peek at API key for a provider without refreshing OAuth tokens.
 	 * Used for model discovery where we only need to know if credentials exist
 	 * and get a best-effort token. For GitHub Copilot we preserve enterprise

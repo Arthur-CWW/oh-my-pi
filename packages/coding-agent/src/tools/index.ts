@@ -17,6 +17,7 @@ import type {
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
 	PreparedExtension,
+	SubagentSpawnFinishedEvent,
 } from "../extensibility/extensions/types";
 import type { Skill, SkillRediscoveryHost } from "../extensibility/skills";
 import type { GoalModeState, GoalRuntime } from "../goals";
@@ -371,6 +372,16 @@ export interface ToolSession {
 	getEvalSessionId?: () => string | null;
 	/** Get session file */
 	getSessionFile: () => string | null;
+	/** @internal Current native source proof; unknown factories cannot confer workspace lifetime. */
+	getTaskDetachSource?: () =>
+		| {
+				readonly kind: "stable-persisted" | "unleased";
+				readonly sessionId: string;
+				readonly sessionFile: string | undefined;
+		  }
+		| undefined;
+	/** @internal Explicit root host ownership, valid only for its current native workspace. */
+	getTaskWorkspaceLifetime?: () => "caller-retained" | undefined;
 	/**
 	 * Owning journal; full SDK managers also supply registered identity and the
 	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs.
@@ -471,6 +482,8 @@ export interface ToolSession {
 		event: BeforeSubagentSpawnEvent,
 		signal?: AbortSignal,
 	): Promise<BeforeSubagentSpawnEventResult | undefined>;
+	/** Notifies this session's extensions that an admitted child spawn has finished. */
+	emitSubagentSpawnFinished?(event: SubagentSpawnFinishedEvent): Promise<void>;
 	/** Auth storage for passing to subagents (avoids re-discovery) */
 	authStorage?: import("../session/auth-storage").AuthStorage;
 	/** Model registry for passing to subagents (avoids re-discovery) */

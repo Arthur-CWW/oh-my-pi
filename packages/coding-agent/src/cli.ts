@@ -44,6 +44,7 @@ import {
 	COMPUTER_SERVE_ARG,
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
+	PERSISTENCE_FLUSH_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
 	TRANSCRIPT_INDEX_WORKER_ARG,
@@ -322,6 +323,13 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./session/transcript-index-worker");
+		return true;
+	}
+	if (arg === PERSISTENCE_FLUSH_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		// Worker-only message handlers must not attach to the normal CLI's parent port.
+		await import("./session/persistence-flush-worker");
 		return true;
 	}
 	if (arg === PARENT_WATCHDOG_WORKER_ARG) {

@@ -458,6 +458,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	let session: AgentSession;
 	try {
 		({ session } = await createAgentSession({
+			// Cold revival cannot reconstruct the original artifact lease,
+			// keepalive policy, or ancestor workspace ownership. Stay unleased.
 			cwd: spec.root.sessionManager.getCwd(),
 			costGate: spec.costGate,
 			authStorage: spec.authStorage,

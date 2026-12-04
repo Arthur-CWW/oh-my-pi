@@ -33,6 +33,12 @@ type ModelUsageRow = {
 	model_key: string;
 };
 
+/** A model selection's original Unix-second timestamp, not its eventual flush time. */
+export interface ModelUsageRecord {
+	modelKey: string;
+	lastUsedAt: number;
+}
+
 /** Row shape for model_perf table queries */
 type ModelPerfRow = {
 	model_key: string;
@@ -186,6 +192,10 @@ export interface AgentStorageApi {
 	listAuthCredentials(provider?: string, includeDisabled?: boolean): StoredAuthCredential[];
 	/** Record a model use ("provider/modelId"), bumping it in the MRU order. */
 	recordModelUsage(modelKey: string): void;
+	/** Existing file-backed database target for isolated persistence workers. No disk access. */
+	getDatabasePath(): string;
+	/** Invalidate model-order caches after an isolated persistence worker acknowledges its writes. */
+	invalidateModelUsageCache(): void;
 	/** Model keys, most recently used first. */
 	getModelUsageOrder(): string[];
 	/** Fold one completed request's timing into the model's perf aggregates. */
@@ -203,6 +213,7 @@ export interface AgentStorageApi {
  */
 export class AgentStorage implements AgentStorageApi {
 	#db: Database;
+	readonly #dbPath: string | undefined;
 	#authStore: SqliteAuthCredentialStore;
 
 	#listSettingsStmt: Statement;
@@ -222,6 +233,7 @@ export class AgentStorage implements AgentStorageApi {
 
 	private constructor(db: Database, dbPath: string) {
 		this.#db = db;
+		this.#dbPath = dbPath && dbPath !== ":memory:" ? path.resolve(dbPath) : undefined;
 		this.#autoPerfBackfill = dbPath === getAgentDbPath();
 
 		this.#initializeSchema();
@@ -563,6 +575,36 @@ FROM model_usage_legacy
 		} catch (error) {
 			logger.warn("AgentStorage failed to record model usage", { modelKey, error: String(error) });
 		}
+	}
+
+	/** The existing database target for isolated persistence workers. No disk access. */
+	getDatabasePath(): string {
+		if (!this.#dbPath) throw new Error("Buffered model usage requires a file-backed AgentStorage.");
+		return this.#dbPath;
+	}
+
+	/** Invalidate the in-process MRU after an isolated worker acknowledges its writes. */
+	invalidateModelUsageCache(): void {
+		this.#modelUsageCache = null;
+	}
+
+	/**
+	 * Strict transactional replay of captured selections. model_usage stores only
+	 * recency, not a count: replaying the same timestamps is naturally idempotent.
+	 * Older buffered selections must not overwrite newer durable selections.
+	 * Throws on failure so the native buffer cannot acknowledge unwritten records.
+	 */
+	recordModelUsageBatch(records: readonly ModelUsageRecord[]): void {
+		if (records.length === 0) return;
+		using upsert = this.#db.prepare(`
+INSERT INTO model_usage (model_key, last_used_at) VALUES (?, ?)
+ON CONFLICT(model_key) DO UPDATE SET last_used_at = excluded.last_used_at
+WHERE excluded.last_used_at > model_usage.last_used_at
+`);
+		this.#db.transaction(() => {
+			for (const record of records) upsert.run(record.modelKey, record.lastUsedAt);
+		})();
+		this.#modelUsageCache = null;
 	}
 
 	/**

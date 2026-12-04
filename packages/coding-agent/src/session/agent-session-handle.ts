@@ -92,6 +92,20 @@ export interface AgentSessionAdvisorOverview {
 	advisors: AdvisorStatusOverviewEntry[];
 }
 
+/** Home-thread conditions for process-wide lifecycle admission. */
+export interface LifecycleAdmissionOptions {
+	readonly requireIdle: boolean;
+	readonly requireEmptyQueue?: boolean;
+	readonly persistenceMode?: "buffered" | "durable";
+	readonly requireDurableTail?: boolean;
+	/** Prepared close holds the journal immutable through its final synchronous acceptance fence. */
+	readonly freezeJournal?: boolean;
+	/** The main host's prepared-close audit may still own its response hold. */
+	readonly allowControlResponseHold?: boolean;
+	/** Ordinary teardown may own an incarnation whose admission already committed. */
+	readonly allowDisposed?: boolean;
+}
+
 /** The surface other agents' code uses on a session obtained from the registry, lifecycle, or IRC delivery. */
 export interface AgentSessionHandle {
 	/** Cross-thread identity token: `${homeThreadId}:${snowflake}`, unique per session object. */
@@ -112,6 +126,8 @@ export interface AgentSessionHandle {
 	 * job, live service or running subagent of its own that is not waiting on it).
 	 */
 	readonly hasPendingWake: boolean;
+	/** Authoritative home-thread read, never an eventually consistent mirror. */
+	getPendingTaskDetach(): boolean | Promise<boolean>;
 	/** Full message list, including custom message types. */
 	readonly messages: AgentMessage[];
 	/** Current transcript path, or undefined when sessions are disabled. */
@@ -146,6 +162,15 @@ export interface AgentSessionHandle {
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken">;
 	/** Wait for any in-flight IRC wake-turn relays. */
 	waitForIrcReplies(): Promise<void>;
+	/** Retain the exact live incarnation until its detach/control response settles. */
+	waitForTaskDetach(): Promise<void>;
+	/** Validate lifecycle conditions on the home thread, optionally under its reservation. */
+	assertLifecycleAdmission(options: LifecycleAdmissionOptions, reservation?: number): void | Promise<void>;
+	/** Hold all new native work until this exact reservation commits or rolls back. */
+	reserveLifecycleAdmission(options: LifecycleAdmissionOptions): number | Promise<number>;
+	finishLifecycleAdmission(reservation: number, commit: boolean): void | Promise<void>;
+	/** Run ordinary disposal ingress on the home thread. */
+	beginDispose(): void | Promise<void>;
 	/** Send a prompt (or steer/follow up while streaming, per `options.streamingBehavior`). */
 	prompt(text: string, options?: PromptOptions): Promise<boolean>;
 	/** Queue a steering message for the next step boundary. */

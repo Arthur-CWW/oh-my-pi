@@ -557,6 +557,18 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
+	getPendingTaskDetach: publisher => publisher.session.getPendingTaskDetach(),
+	waitForTaskDetach: async publisher => settle(publisher, publisher.session.waitForTaskDetach()),
+	assertLifecycleAdmission: async (publisher, options, reservation) => {
+		if (options.requireDurableTail && publisher.session.sessionManager.getPersistenceStatus().mode === "durable") {
+			await publisher.session.sessionManager.awaitJournalPersistence();
+		}
+		publisher.session.assertLifecycleAdmission(options, reservation);
+	},
+	reserveLifecycleAdmission: (publisher, options) => publisher.session.reserveLifecycleAdmission(options),
+	finishLifecycleAdmission: (publisher, reservation, commit) =>
+		publisher.session.finishLifecycleAdmission(reservation, commit),
+	beginDispose: publisher => publisher.session.beginDispose(),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),
 	watch: (publisher, on) => publisher.watch(on),
