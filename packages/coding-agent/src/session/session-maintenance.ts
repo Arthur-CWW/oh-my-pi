@@ -189,12 +189,11 @@ const WINDOW_GUARD_MAX_PASSES = 3;
 
 /**
  * Antigravity CLI holds its conversation natively: requests carry only new input
- * and replay at most 160 KB of omp history, so branch size never makes an agy
- * request fail (the branch must still stay portable). The same 160 KB ACP prompt
- * cap, and its one live host per session, rule agy out as the summarizer of an
- * oversized branch. Its reported usage measures agy's natively compacted
- * conversation, not the omp branch, so omp compaction decisions never read it:
- * a usage scalar names no cut point and would trim the wrong turns.
+ * and replay at most 160 KB of omp history. Routine compaction is left to agy;
+ * the omp branch is compacted on demand if a later model needs to send it.
+ * The 160 KB cap and agy's one live host per session rule it out as the
+ * summarizer of an oversized branch. Its reported usage measures the native
+ * conversation, not the omp branch, so it cannot select a cut point.
  */
 function holdsConversationNatively(source: { api: Model["api"] }): boolean {
 	return source.api === "antigravity-acp";
@@ -2554,6 +2553,8 @@ export class SessionMaintenance {
 
 	/** Trigger idle compaction through the auto-compaction flow (with UI events). */
 	async runIdleCompaction(): Promise<void> {
+		const model = this.#model;
+		if (model && holdsConversationNatively(model)) return;
 		if (this.#host.isStreaming() || this.isCompacting || this.isBackgroundCompacting || this.#idleCompactionCleanup) {
 			return;
 		}
@@ -3183,11 +3184,7 @@ export class SessionMaintenance {
 		// Floor by the local estimate: a payload-shrinking before_provider_request
 		// hook deflates the provider-anchored breakdown, which must not suppress
 		// pre-prompt compaction (see #estimateStoredContextTokens).
-		const model = this.#model;
-		return compactionContextTokens(
-			model && holdsConversationNatively(model) ? 0 : (breakdown?.usedTokens ?? 0),
-			localEstimate,
-		);
+		return compactionContextTokens(breakdown?.usedTokens ?? 0, localEstimate);
 	}
 
 	/**
@@ -3256,11 +3253,13 @@ export class SessionMaintenance {
 	 * consulted: agy reports the size of its native conversation, which bears no
 	 * relation to the omp branch, and a usage scalar names no cut point.
 	 *
-	 * Returns whether the guard handled this boundary. For a model whose requests
-	 * carry the transcript, a branch that still does not fit throws
-	 * {@link ContextWindowAdmissionError} rather than letting the request 400.
-	 * Antigravity CLI requests never carry the branch, so there the guard is
-	 * best-effort portability maintenance with a growth backoff after a failure.
+	 * Antigravity CLI keeps the conversation natively, so leave its transcript
+	 * intact. If a later request switches to a model that sends the transcript,
+	 * enforce that target's window at dispatch.
+	 *
+	 * Returns whether the guard handled this boundary. At admission a branch
+	 * that still does not fit throws {@link ContextWindowAdmissionError} rather
+	 * than letting the request 400.
 	 */
 	async enforceContextWindow(
 		pendingMessages: AgentMessage[],
@@ -3269,20 +3268,20 @@ export class SessionMaintenance {
 	): Promise<boolean> {
 		const model = this.#model;
 		const contextWindow = model?.contextWindow ?? 0;
-		if (!model || contextWindow <= 0 || this.#usesExperimentalContextManagement()) return false;
+		if (!model || contextWindow <= 0 || holdsConversationNatively(model) || this.#usesExperimentalContextManagement()) {
+			return false;
+		}
 		const budget = promptBudgetTokens(contextWindow, this.#compactionSettings);
 		let contextTokens = this.#estimateStoredContextTokens(pendingMessages);
 		if (contextTokens <= budget) {
 			this.#windowGuardRetryTokens = undefined;
 			return false;
 		}
-		const native = holdsConversationNatively(model);
-		const enforce = admission && !native;
-		if (!enforce && this.#windowGuardRetryTokens !== undefined && contextTokens < this.#windowGuardRetryTokens) {
+		if (!admission && this.#windowGuardRetryTokens !== undefined && contextTokens < this.#windowGuardRetryTokens) {
 			return false;
 		}
 		// A configured larger-window sibling avoids compacting at all; it is then measured in turn.
-		if (!native && (await this.#promoteContextModel())) {
+		if (await this.#promoteContextModel()) {
 			await this.enforceContextWindow(pendingMessages, admission, boundary);
 			return true;
 		}
@@ -3290,7 +3289,6 @@ export class SessionMaintenance {
 			model: `${model.provider}/${model.id}`,
 			contextTokens,
 			budget,
-			native,
 		});
 		for (let pass = 0; pass < WINDOW_GUARD_MAX_PASSES && contextTokens > budget; pass++) {
 			await this.runAutoCompaction("overflow", false, {
@@ -3312,14 +3310,12 @@ export class SessionMaintenance {
 		}
 		// Retry only once the branch has grown by a tenth of the window, not on every boundary.
 		this.#windowGuardRetryTokens = contextTokens + Math.ceil(contextWindow / 10);
-		if (enforce) throw new ContextWindowAdmissionError(contextTokens, contextWindow, model);
+		if (admission) throw new ContextWindowAdmissionError(contextTokens, contextWindow, model);
 		this.#host.emitNotice(
 			"warning",
 			`This branch (~${contextTokens.toLocaleString("en-US")} tokens) exceeds ${model.provider}/${model.id}'s ` +
 				`${contextWindow.toLocaleString("en-US")}-token window and could not be compacted. ` +
-				(native
-					? "Antigravity keeps working from its native conversation, but switching to another model will need a compaction model."
-					: "The next request will be retried through overflow recovery."),
+				"The next request will be retried through overflow recovery.",
 			"compaction",
 		);
 		return true;
@@ -3327,12 +3323,10 @@ export class SessionMaintenance {
 
 	async runPrePromptCompactionIfNeeded(messages: AgentMessage[]): Promise<void> {
 		const model = this.#model;
-		if (!model) return;
+		if (!model || holdsConversationNatively(model)) return;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
 		if (await this.enforceContextWindow(messages, true, { phase: "pre_turn" })) return;
-		// Only the window guard above bounds a branch agy holds natively (see holdsConversationNatively).
-		if (holdsConversationNatively(model)) return;
 		const compactionSettings = this.#compactionSettings;
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
 		const pendingMidTurnDeadEnd = this.#midTurnDeadEndPendingPrePrompt;
@@ -3439,11 +3433,15 @@ export class SessionMaintenance {
 		const contextWindow = model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
 		const compactionSettings = this.#compactionSettings;
+		const native = model !== undefined && holdsConversationNatively(model);
 		// A long tool loop must not outgrow the window between user prompts; this
 		// runs whatever the Auto-Compact toggle says (see enforceContextWindow).
-		const lastStep = activeMessages.findLast(message => message.role === "assistant");
+		const lastStep = native ? undefined : activeMessages.findLast(message => message.role === "assistant");
 		const branchTokens =
-			lastStep?.stopReason === "aborted" || lastStep?.stopReason === "error" || this.#usesExperimentalContextManagement()
+			native ||
+			lastStep?.stopReason === "aborted" ||
+			lastStep?.stopReason === "error" ||
+			this.#usesExperimentalContextManagement()
 				? 0
 				: this.#estimateStoredContextTokens();
 		if (
@@ -3473,8 +3471,7 @@ export class SessionMaintenance {
 		if (
 			(!compactionSettings.enabled && !experimentalNewContextRequest) ||
 			(!this.#usesExperimentalContextManagement() && !hasConfiguredCompactionMethod(compactionSettings)) ||
-			(!experimentalNewContextRequest &&
-				(compactionSettings.midTurnEnabled === false || (model !== undefined && holdsConversationNatively(model))))
+			(!experimentalNewContextRequest && (compactionSettings.midTurnEnabled === false || native))
 		) {
 			return;
 		}
@@ -4128,6 +4125,7 @@ export class SessionMaintenance {
 		const pruneResult = this.#usesExperimentalContextManagement()
 			? undefined
 			: await this.#pruneToolOutputs(pruneNearCompaction);
+		if (holdsConversationNatively(this.#model ?? assistantMessage)) return COMPACTION_CHECK_NONE;
 		const maintenanceTokensFreed = (supersedeResult?.tokensSaved ?? 0) + (pruneResult?.tokensSaved ?? 0);
 		// `errorIsFromBeforeCompaction` (computed above) is the general
 		// "this assistant message predates the latest compaction" predicate here,
@@ -4162,12 +4160,7 @@ export class SessionMaintenance {
 			storedContextTokens,
 		);
 		const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
-		// Threshold compaction serves models that resend the branch. A model holding its
-		// conversation natively keeps only the window guard, which bounds the omp branch
-		// near the window for a later switch; summarizing earlier would only cost a turn.
-		const nativeConversation = holdsConversationNatively(this.#model ?? assistantMessage);
-		const shouldThresholdCompact =
-			!nativeConversation && shouldCompact(contextTokens, contextWindow, compactionSettings);
+		const shouldThresholdCompact = shouldCompact(contextTokens, contextWindow, compactionSettings);
 		logger.debug("Auto-compaction threshold decision", {
 			phase: "post-agent-end",
 			goalModeEnabled: this.#goalModeState?.enabled === true,
@@ -4212,7 +4205,7 @@ export class SessionMaintenance {
 				contextWindow,
 				model: `${assistantMessage.provider}/${assistantMessage.model}`,
 			});
-		} else if (!nativeConversation) {
+		} else {
 			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
 		}
 		return COMPACTION_CHECK_NONE;

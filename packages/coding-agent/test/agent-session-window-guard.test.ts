@@ -114,12 +114,8 @@ describe("window guard", () => {
 			settings: Settings.isolated({ "compaction.keepRecentTokens": 1, ...settings }),
 			modelRegistry,
 		});
-		const notices: Extract<AgentSessionEvent, { type: "notice" }>[] = [];
-		created.subscribe(event => {
-			if (event.type === "notice") notices.push(event);
-		});
 		session = created;
-		return { session: created, requests, notices };
+		return { session: created, requests };
 	}
 
 	/** Twelve ~9k-token agy turns: past a 100k window's ~84k prompt budget, as the KERNEL branch was past 1M. */
@@ -149,14 +145,16 @@ describe("window guard", () => {
 		});
 	}
 
-	it("compacts an over-window agy branch before the first request to a smaller-window model, even with Auto-Compact off and remote-only methods", async () => {
-		const { session, requests } = start(claude, {
+	it("compacts an over-window agy branch only when the next model needs it, even with Auto-Compact off", async () => {
+		const { session, requests } = start(neon, {
 			"compaction.enabled": false,
 			"compaction.methodOrder": ["remote"],
 		});
 		appendAgyStretch(session);
 		const compact = spyCompact();
 
+		await session.setModel(claude);
+		expect(session.messages.some(message => message.role === "compactionSummary")).toBe(false);
 		await session.prompt("continue on Claude");
 		await session.waitForIdle();
 
@@ -269,39 +267,32 @@ describe("window guard", () => {
 			expect(requests.length).toBeGreaterThanOrEqual(1);
 			expect(requests[0]!.model.id).toBe(model().id);
 			if (compacts) expect(compact).toHaveBeenCalled();
-			// agy holds its conversation natively: only the over-window guard bounds the omp branch.
 			else expect(compact).not.toHaveBeenCalled();
 			expect(session.messages.some(message => message.role === "compactionSummary")).toBe(compacts);
 		},
 	);
 
-	it("bounds an over-window agy branch with a non-agy summarizer and never blocks the agy request", async () => {
-		const { session, requests } = start(neon, { "compaction.enabled": false, "compaction.methodOrder": ["remote"] });
-		appendAgyStretch(session);
-		const compact = spyCompact();
-
-		await session.prompt("keep going on neon");
-		await session.waitForIdle();
-
-		expect(compact).toHaveBeenCalled();
-		for (const [, summarizer] of compact.mock.calls) expect(summarizer.provider).not.toBe("antigravity-cli");
-		expect(requests).toHaveLength(1);
-		expect(requests[0]!.model.id).toBe(neon.id);
-	});
-
-	it("keeps agy working when the branch cannot be compacted, with a visible warning", async () => {
-		const { session, requests, notices } = start(neon, {
-			"compaction.enabled": false,
-			"compaction.methodOrder": ["remote"],
+	it("leaves an over-window native agy branch intact across prompts and idle maintenance", async () => {
+		const { session, requests } = start(neon, {
+			"compaction.enabled": true,
+			"compaction.methodOrder": ["soft"],
+			"compaction.thresholdTokens": 60_000,
 		});
 		appendAgyStretch(session);
-		spyCompact(() => new Error("summarizer unavailable"));
+		const originalBranch = session.sessionManager.getBranch();
+		const maintenance: AgentSessionEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start") maintenance.push(event);
+		});
 
 		await session.prompt("keep going on neon");
 		await session.waitForIdle();
+		await session.runIdleCompaction();
 
+		expect(maintenance).toEqual([]);
 		expect(requests).toHaveLength(1);
 		expect(requests[0]!.model.id).toBe(neon.id);
-		expect(notices.some(notice => /exceeds antigravity-cli\/gemini-4-neon/.test(notice.message))).toBe(true);
+		expect(session.sessionManager.getBranch().slice(0, originalBranch.length)).toEqual(originalBranch);
+		expect(session.messages.some(message => message.role === "compactionSummary")).toBe(false);
 	});
 });

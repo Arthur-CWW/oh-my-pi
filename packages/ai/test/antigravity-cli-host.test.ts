@@ -325,9 +325,15 @@ describe("AgyHost stateful steps", () => {
 		await run.done;
 	});
 
-	it("rejects an ACP end that contains no usable model response", async () => {
+	it.each([false, true])("rejects an ACP end without usable model output (replay shortened: %s)", async shortened => {
 		const state = await fixture();
-		const run = step(state.host, [user("hello")]);
+		const messages: Message[] = [];
+		if (shortened) {
+			const old = new StepWriter(model, new AssistantMessageEventStream());
+			old.text("x".repeat(170_000));
+			messages.push(user("old"), old.output);
+		}
+		const run = step(state.host, [...messages, user("hello")]);
 		const fake = await state.started.next();
 		const prompt = await fake.prompts.next();
 		prompt.response.resolve({ stopReason: "end_turn" });
@@ -746,6 +752,10 @@ describe("AgyHost stateful steps", () => {
 		const reseeded = await state.started.next();
 		const prompt = await reseeded.prompts.next();
 		expect(reloader.closed).toBe(true);
+		expect(second.writer.output.content).toContainEqual({
+			type: "text",
+			text: expect.stringContaining("could not load its native checkpoint; using degraded replay"),
+		});
 		expect(textOf(prompt.request.prompt)).toContain("Remembered.");
 		reseeded.text("Continued from replay.");
 		prompt.response.resolve({ stopReason: "end_turn" });
@@ -891,7 +901,10 @@ describe("AgyHost stateful steps", () => {
 		expect(text).not.toContain("FIRST SUFFIX STEER");
 		expect(text).toContain("NEWEST ANSWER");
 		expect(text).toEndWith("LIVE INPUT");
+		const visible = branch.writer.output.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+		expect(visible).toContain("checkpoint replay omitted earlier conversation history");
 		if (valid) {
+			expect(visible).not.toContain("using degraded replay");
 			const forkId = request.sessionId;
 			expect(forkId).not.toBe(sourceId);
 			expect(fake.loads).toEqual([forkId]);
@@ -903,6 +916,7 @@ describe("AgyHost stateful steps", () => {
 				fork.close();
 			}
 		} else {
+			expect(visible).toContain("could not load its native checkpoint; using degraded replay");
 			expect(fake.loads).toEqual([]);
 			expect(fake.created).toHaveLength(2);
 			expect(text).toContain(task);

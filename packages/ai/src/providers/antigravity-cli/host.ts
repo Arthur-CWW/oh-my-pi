@@ -172,6 +172,8 @@ interface ActiveStep {
 	writer: StepWriter;
 	messages: readonly Message[];
 	inputTokens: number;
+	/** Prefix of the first text block emitted by the host, not by the model. */
+	replayNoticeLength?: number;
 	done: PromiseWithResolvers<void>;
 	interrupted: PromiseWithResolvers<never>;
 	controller: AbortController;
@@ -446,15 +448,22 @@ export class AgyHost implements ProviderSessionState {
 					}
 				}
 			} else {
+				if (plan.kind === "fresh" && plan.reason === "checkpoint-unavailable") {
+					const warning =
+						"[Warning: Antigravity CLI could not load its native checkpoint; using degraded replay from the OMP transcript.]\n\n";
+					step.replayNoticeLength = warning.length;
+					writer.text(warning);
+				}
 				const blocks = replayPrompt(
 					plan.replay,
 					options.sessionFile,
 					() => {
 						logger.debug("Antigravity CLI shortened checkpoint replay", { mode: plan.kind });
-						writer.text(
+						const warning =
 							"[Antigravity checkpoint replay omitted earlier conversation history to fit its 160 KB budget. " +
-							"Full history remains in the session JSONL; compact the OMP session to preserve context.]\n\n",
-						);
+							"Full history remains in the session JSONL; compact the OMP session to preserve context.]\n\n";
+						step.replayNoticeLength = (step.replayNoticeLength ?? 0) + warning.length;
+						writer.text(warning);
 					},
 					plan.kind,
 				);
@@ -964,9 +973,12 @@ export class AgyHost implements ProviderSessionState {
 		const writer = step.writer;
 		this.#releaseHeld(writer);
 		if (
-			!writer.output.content.some(
-				block => (block.type === "text" && block.text.trim().length > 0) || block.type === "toolCall",
-			)
+			!writer.output.content.some((block, index) => {
+				if (block.type === "toolCall") return true;
+				if (block.type !== "text") return false;
+				const text = index === 0 && step.replayNoticeLength ? block.text.slice(step.replayNoticeLength) : block.text;
+				return text.trim().length > 0;
+			})
 		) {
 			this.#fail(new Error("Antigravity CLI ended the request without a usable response"));
 			return;
