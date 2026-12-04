@@ -1,6 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
-import { COMPLETION_TEXT_MAX_CHARS, journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import {
+	COMPLETION_TEXT_MAX_CHARS,
+	journalAntigravityCancellation,
+	journalCompletion,
+} from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
 import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
@@ -31,6 +36,28 @@ function reply(text: string): AssistantMessage {
 function journaled(manager: SessionManager): ModelUsageEntry[] {
 	return manager.getEntries().filter((entry): entry is ModelUsageEntry => entry.type === "model_usage");
 }
+
+describe("journalAntigravityCancellation", () => {
+	it("rolls up reported usage on the owning branch and marks an absent ledger without counting it", () => {
+		const manager = SessionManager.inMemory();
+		const model = getBundledModel("antigravity-cli", "gemini-4-neon");
+		const first = manager.appendMessage({ role: "user", content: "read a.txt", timestamp: 1 });
+		const late = journalAntigravityCancellation(manager, model);
+		const successor = manager.appendMessage({ role: "user", content: "read b.txt", timestamp: 2 });
+		const unreported = journalAntigravityCancellation(manager, model);
+		// A late receipt must not advance the active leaf or become a transcript message.
+		late(USAGE);
+		expect(manager.getLeafId()).toBe(successor);
+		manager.branch(first);
+		unreported(undefined);
+		expect(manager.getLeafId()).toBe(first);
+		expect(journaled(manager)).toMatchObject([
+			{ parentId: first, model: model.id, stopReason: "aborted", usage: USAGE },
+			{ parentId: successor, stopReason: "aborted", errorMessage: "Antigravity CLI did not report cancelled prompt usage" },
+		]);
+		expect(manager.getUsageStatistics()).toMatchObject({ totalTokens: 320, input: 300, output: 20, cost: 0.003 });
+	});
+});
 
 describe("journalCompletion", () => {
 	it("journals a side channel's usage, timing, prompt and reply into session totals", () => {

@@ -2,6 +2,7 @@ import { afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "b
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { getProjectDir, removeSyncWithRetries, setProjectDir } from "@oh-my-pi/pi-utils";
 import type { TspProps } from "@oh-my-pi/pi-wire";
 import type { NativeChild, NativeNode } from "../src/native/node";
@@ -167,9 +168,10 @@ function sessionStatusLine(
 	settings: StatusLineSettings,
 	cacheStatus: (nowMs: number) => PromptCacheStatus | undefined,
 	treePosition?: () => SessionTreePosition | undefined,
+	context?: Pick<StatusLineSession, "state" | "getContextUsage" | "contextUsageRevision">,
 ): StatusLineComponent {
 	const session: StatusLineSession = {
-		state: { messages: [] },
+		state: context?.state ?? { messages: [] },
 		messages: [],
 		isStreaming: false,
 		isAutoThinking: false,
@@ -180,7 +182,10 @@ function sessionStatusLine(
 			getUsageStatistics: () => NO_USAGE,
 		},
 		modelRegistry: { isUsingSubscription: () => false },
-		getContextUsage: () => undefined,
+		getContextUsage: context?.getContextUsage ?? (() => undefined),
+		get contextUsageRevision() {
+			return context?.contextUsageRevision;
+		},
 		autoResolvedThinkingLevel: () => undefined,
 		isFastModeActive: () => false,
 		getAsyncJobSnapshot: () => null,
@@ -206,6 +211,45 @@ function sessionStatusLine(
 	};
 	return new StatusLineComponent(session, host);
 }
+
+it("shows only measured Antigravity occupancy, even with no billed tokens yet", () => {
+	const model = getBundledModel("antigravity-cli", "gemini-4-neon");
+	let revision = 0;
+	let nativeContextTokens: number | undefined;
+	const line = sessionStatusLine({ preset: "default" }, () => undefined, undefined, {
+		state: { messages: [], model },
+		getContextUsage: () => ({ tokens: 190_000, contextWindow: 1_000_000, percent: 19, nativeContextTokens }),
+		get contextUsageRevision() {
+			return revision;
+		},
+	});
+	const expectUnknown = () => {
+		setNativeRendering(true);
+		const { context } = line.describeComposerFacts();
+		expect(context.p).toMatchObject({ value: null, total: "1M", title: "Context usage unknown\n1M token window" });
+		expect(context.p).not.toHaveProperty("label");
+		setNativeRendering(false);
+		const ansi = Bun.stripANSI(line.renderBottomBar(110, "full"));
+		expect(ansi).toContain("1M");
+		expect(ansi).not.toMatch(/190K|0K\/|19\.0%|0\.0%|50K/);
+	};
+	try {
+		expectUnknown();
+		nativeContextTokens = 50_000;
+		revision++;
+		setNativeRendering(true);
+		const { context, usage } = line.describeComposerFacts();
+		expect(context.p).toMatchObject({ value: 0.05, label: "50K (5%)", total: "1M" });
+		expect(usage.p).toMatchObject({ text: "" });
+		setNativeRendering(false);
+		expect(Bun.stripANSI(line.renderBottomBar(110, "full"))).toContain("50K/1M (5.0%)");
+		nativeContextTokens = undefined;
+		revision++;
+		expectUnknown();
+	} finally {
+		line.dispose();
+	}
+});
 
 const TOUCHED_AT = Date.UTC(2026, 9, 29, 16, 0);
 const TTL_MS = 5 * 60_000;

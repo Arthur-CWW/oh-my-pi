@@ -84,12 +84,15 @@ export function formatContextUsage(
 	contextPercent: number | null | undefined,
 	contextWindow: number,
 	usedTokens?: number,
+	showUsedTokens = false,
 ): string {
 	if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
 		return `${formatNumber(usedTokens ?? 0)}/?`;
 	}
-	const pct = contextPercent === null || contextPercent === undefined ? "?" : `${contextPercent.toFixed(1)}%`;
-	return `${pct}/${formatNumber(contextWindow)}`;
+	const window = formatNumber(contextWindow);
+	if (contextPercent == null) return showUsedTokens ? window : `?/${window}`;
+	const pct = `${contextPercent.toFixed(1)}%`;
+	return showUsedTokens && usedTokens !== undefined ? `${formatNumber(usedTokens)}/${window} (${pct})` : `${pct}/${window}`;
 }
 
 /** Chrome tone for a context-usage level; undefined while usage is normal. */

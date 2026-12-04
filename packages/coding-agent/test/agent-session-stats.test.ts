@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, Usage, UserMessage } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -9,6 +10,8 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { estimateToolSchemaTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import { FooterComponent } from "@oh-my-pi/pi-tui/status-line/footer";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
 
 describe("AgentSession session stats", () => {
 	let authStorage: AuthStorage;
@@ -240,6 +243,46 @@ describe("AgentSession session stats", () => {
 			percent: (120_000 / model.contextWindow) * 100,
 		});
 		expect(stats.contextUsage).toEqual(directUsage);
+	});
+
+	it("keeps a restored Neon usage anchor available for estimation but off the live footer", async () => {
+		await initTheme();
+		const target = getBundledModel("antigravity-cli", "gemini-4-neon");
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		manager.appendMessage({
+			role: "assistant",
+			api: target.api,
+			provider: target.provider,
+			model: target.id,
+			content: [{ type: "text", text: "hi" }],
+			usage: {
+				input: 70_000,
+				output: 50,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 70_050,
+				contextTokens: 80_000,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 2,
+		});
+		session = createStatsSession(manager, target);
+		expect(session.getContextUsage()).toMatchObject({ tokens: 80_000 });
+		expect(session.getContextUsage()).not.toHaveProperty("nativeContextTokens");
+
+		const footer = new FooterComponent(session, { gitEnabled: () => false });
+		try {
+			const ansi = Bun.stripANSI(footer.render(120).join("\n"));
+			expect(ansi).toContain("1M");
+			expect(ansi).not.toMatch(/80K|%/);
+			const native = JSON.stringify(footer.describe());
+			expect(native).toContain('"t":"1M"');
+			expect(native).not.toMatch(/80K|%/);
+		} finally {
+			footer.dispose();
+		}
 	});
 
 	it("treats persisted assistant messages without usage as zero-cost history", async () => {

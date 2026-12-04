@@ -2546,6 +2546,7 @@ function mapOptionsForApi<TApi extends Api>(
 				cwd: options?.cwd,
 				reasoning,
 				providerOptions: options?.providerOptions,
+				onAntigravityCliCancelledPrompt: options?.onAntigravityCliCancelledPrompt,
 			});
 		}
 		default:

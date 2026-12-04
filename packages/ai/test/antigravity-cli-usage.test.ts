@@ -95,6 +95,23 @@ describe("antigravity-cli usage provider", () => {
 		expect(claudeWeekly?.window?.resetsAt).toBeUndefined();
 	});
 
+	it("parses the exact tab-delimited stdout format from agy 1.5.19 and 1.5.20", async () => {
+		// Two isolated Eli-only captures matched byte-for-byte after replacing percentages
+		// and reset dates. Keep the tabs, header omission, and final newline verbatim.
+		const fixture = new URL("fixtures/agy-usage-1.5.19-1.5.20.stdout", import.meta.url);
+		const output = await Bun.file(fixture).text();
+		const reset = Date.parse("2030-01-02T12:34:56Z");
+		const report = parseAgyUsageOutput(output, BASE_PARAMS, 1_700_000_000_000);
+		expect(report.limits.map(limit => [limit.id, limit.amount.remaining, limit.window?.resetsAt])).toEqual([
+			["antigravity-cli:google:default:7d", 69, reset],
+			["antigravity-cli:anthropic:default:7d", 86, reset],
+			["antigravity-cli:google:default:5h", 100, reset],
+			["antigravity-cli:anthropic:default:5h", 100, undefined],
+		]);
+		expect(report.metadata?.availability).toBeUndefined();
+		expect(parseAgyUsageOutput(`\x1b[1m${output}\x1b[0m`, BASE_PARAMS, report.fetchedAt)).toEqual(report);
+	});
+
 	it("marks exhausted (0%) and warning (<=10%) limits accurately", () => {
 		const output = `Quota:
 Gemini Models          Five Hour Limit Remaining  0%    2026-11-25 23:04 UTC
@@ -105,10 +122,43 @@ Claude and GPT models  Weekly Limit Remaining     8%    2026-12-01 07:04 UTC
 		expect(report?.limits[1]?.status).toBe("warning");
 	});
 
-	it("returns null for empty or non-quota output", () => {
-		expect(parseAgyUsageOutput("", BASE_PARAMS)).toBeNull();
-		expect(parseAgyUsageOutput("Quota:\n", BASE_PARAMS)).toBeNull();
-		expect(parseAgyUsageOutput("Not signed in", BASE_PARAMS)).toBeNull();
+	it("returns an explicit unparsed report without private output or partial limits", () => {
+		const now = 1_700_000_000_000;
+		const unparsed = {
+			provider: "antigravity-cli",
+			fetchedAt: now,
+			limits: [],
+			notes: ["Antigravity CLI /usage output was not recognized."],
+			metadata: {
+				source: "agy-cli",
+				accountId: "sub-123",
+				email: "alice@example.com",
+				availability: "unparsed",
+				reason: "unrecognized_output",
+			},
+		};
+		for (const output of ["", "Quota:\n", "Not signed in", "500 bytes of output", `${SAMPLE_OUTPUT}private output\n`]) {
+			expect(parseAgyUsageOutput(output, BASE_PARAMS, now)).toEqual(unparsed);
+		}
+	});
+
+	it("retains an upstream HTTP 500 as unavailable with no fabricated limits", () => {
+		const now = Date.parse("2026-11-25T10:00:00Z");
+		const report = parseAgyUsageOutput("Failed to fetch quota: 500 Internal Server Error\n", BASE_PARAMS, now);
+		expect(report).toEqual({
+			provider: "antigravity-cli",
+			fetchedAt: now,
+			limits: [],
+			notes: ["Antigravity CLI quota unavailable (upstream HTTP 500)."],
+			metadata: {
+				source: "agy-cli",
+				accountId: "sub-123",
+				email: "alice@example.com",
+				availability: "unavailable",
+				reason: "upstream_http_500",
+				httpStatus: 500,
+			},
+		});
 	});
 
 	it("rejects epoch-0 timestamps in parseAgyResetTimestamp", () => {

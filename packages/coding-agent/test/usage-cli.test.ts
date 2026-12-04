@@ -726,6 +726,24 @@ describe("formatUsageBreakdown", () => {
 		{ provider: "cerebras", type: "api_key" },
 	];
 
+	it("distinguishes unparsed Antigravity quota from an upstream failure", () => {
+		const now = Date.now();
+		const reports: UsageReport[] = [
+			{
+				...makeReport("antigravity-cli", "unparsed@example.test", []),
+				metadata: { email: "unparsed@example.test", availability: "unparsed" },
+			},
+			{
+				...makeReport("antigravity-cli", "unavailable@example.test", []),
+				metadata: { email: "unavailable@example.test", availability: "unavailable", httpStatus: 500 },
+			},
+		];
+		const text = stripVTControlCharacters(formatUsageBreakdown(reports, [], now));
+		expect(text).toContain("usage output unparsed");
+		expect(text).toContain("usage unavailable (HTTP 500)");
+		expect(text).not.toContain("no limits reported");
+	});
+
 	it("renders used-only USD spend without fabricating quota data", () => {
 		const spendReport = makeReport("anthropic", "spend@example.test", [
 			{

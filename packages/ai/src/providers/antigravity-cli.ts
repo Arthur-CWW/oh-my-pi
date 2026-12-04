@@ -10,7 +10,14 @@ import * as path from "node:path";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { RequestError } from "@oh-my-pi/pi-utils/acp";
 import * as AIError from "../error";
-import type { AntigravityCliErrorPayload, Context, Model, StreamFunction, StreamOptions } from "../types";
+import type {
+	AntigravityCliErrorPayload,
+	Context,
+	Model,
+	ProviderSessionState,
+	StreamFunction,
+	StreamOptions,
+} from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
 import {
@@ -36,7 +43,21 @@ interface RetainedHost {
 }
 
 const implicitSessions = new Map<string, RetainedHost>();
+const activeAgyHosts = new WeakMap<Map<string, ProviderSessionState>, { sessionId: string | undefined; key: string }>();
 const IDLE_MS = 5 * 60_000;
+
+/** The last admitted account's measurement for this session, never a dormant account's report. */
+export function getAntigravityNativeContextTokens(
+	sessions: Map<string, ProviderSessionState> | undefined,
+	sessionId: string | undefined,
+	modelId: string,
+): number | undefined {
+	if (!sessions) return undefined;
+	const active = activeAgyHosts.get(sessions);
+	if (!active || active.sessionId !== sessionId) return undefined;
+	const host = sessions.get(active.key);
+	return host instanceof AgyHost ? host.getNativeContextTokens(modelId) : undefined;
+}
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */
 export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
@@ -124,6 +145,7 @@ async function runStep(
 		signal: options.signal,
 		credentialVersion: agyCredentialVersion(options.apiKey),
 		credentialExpiresAt: parseAgyApiKey(options.apiKey).expires,
+		onCancelledPrompt: options.onAntigravityCliCancelledPrompt,
 	};
 	const sessions = options.providerSessionState;
 	const key = `antigravity-acp:${account}:${options.sessionId ?? "default"}`;
@@ -131,6 +153,7 @@ async function runStep(
 		const existing = sessions.get(key);
 		const host = existing instanceof AgyHost ? existing : new AgyHost(directory);
 		if (host !== existing) sessions.set(key, host);
+		if (activeAgyHosts.get(sessions)?.key !== key) activeAgyHosts.set(sessions, { sessionId: options.sessionId, key });
 		await host.step(model, providerContext, stepOptions, writer);
 		return;
 	}

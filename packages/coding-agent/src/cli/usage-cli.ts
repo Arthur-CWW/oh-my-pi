@@ -923,7 +923,15 @@ export function formatUsageBreakdown(
 				);
 			}
 			if (report.limits.length === 0) {
-				lines.push(`      ${chalk.dim("no limits reported")}`);
+				const status = report.metadata?.httpStatus;
+				const availability = report.metadata?.availability;
+				const label =
+					availability === "unparsed"
+						? "usage output unparsed"
+						: availability === "unavailable"
+							? `usage unavailable${typeof status === "number" ? ` (HTTP ${status})` : ""}`
+							: "no limits reported";
+				lines.push(`      ${chalk.dim(label)}`);
 				return;
 			}
 			const limitsByKey = Map.groupBy(report.limits, limitRowKey);

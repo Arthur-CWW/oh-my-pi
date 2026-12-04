@@ -283,7 +283,7 @@ import {
 import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
-import { completionRecord } from "./session/model-usage-journal";
+import { completionRecord, journalAntigravityCancellation } from "./session/model-usage-journal";
 import { SessionManager } from "./session/session-manager";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
@@ -5754,6 +5754,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
+					...(streamModel.api === "antigravity-acp"
+						? { onAntigravityCliCancelledPrompt: journalAntigravityCancellation(sessionManager, streamModel) }
+						: {}),
 					onPayload: (...args) => {
 						session.markPromptCacheDispatched(context);
 						return dispatchOnPayload?.(...args);

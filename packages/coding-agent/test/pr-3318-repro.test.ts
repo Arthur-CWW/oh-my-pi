@@ -30,6 +30,20 @@ describe("PR 3318 repro", () => {
 		expect(text).toContain("Models with usage data");
 		expect(text).toContain("test-provider/coding-plan-model");
 	});
+	it("retains unparsed Antigravity quota instead of treating it as missing limits", async () => {
+		const report: UsageReport = {
+			provider: "antigravity-cli",
+			fetchedAt: Date.now(),
+			limits: [],
+			metadata: { email: "usage@example.test", availability: "unparsed" },
+		};
+		const text = await buildUsageReportText({
+			session: { model: undefined, fetchUsageReports: async () => [report] },
+		} as never);
+		expect(text).toContain("usage@example.test: usage output unparsed");
+		expect(text).not.toContain("no limits reported");
+	});
+
 	it("keeps Codex account and reset labels consistent with the live sanitized plan", async () => {
 		const report: UsageReport = {
 			provider: "openai-codex",

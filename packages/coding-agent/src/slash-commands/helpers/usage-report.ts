@@ -127,7 +127,14 @@ function renderUsageReports(
 				const email = typeof report.metadata?.email === "string" ? report.metadata.email : "account";
 				const label =
 					report.provider === "openai-codex" ? formatCodexUsageReportLabel(report, providerReports, email) : email;
-				lines.push(`- ${label}: no limits reported`);
+				const availability = report.metadata?.availability;
+				const state =
+					availability === "unparsed"
+						? "usage output unparsed"
+						: availability === "unavailable"
+							? "usage unavailable"
+							: "no limits reported";
+				lines.push(`- ${label}: ${state}`);
 				continue;
 			}
 			for (let index = 0; index < report.limits.length; index++) {

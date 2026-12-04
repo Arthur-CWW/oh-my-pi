@@ -874,7 +874,9 @@ const contextPctSegment: StatusLineSegment = {
 		// A known window with unknown usage (startup prepaint) shows the window alone.
 		const text = theme.fg(
 			color,
-			pct === null && window > 0 ? formatNumber(window) : formatContextUsage(pct, window, ctx.contextTokens),
+			pct === null && window > 0
+				? formatNumber(window)
+				: formatContextUsage(pct, window, ctx.contextTokens, ctx.session.state.model?.api === "antigravity-acp"),
 		);
 		const content = withIcon(theme.icon.context, `${text}${autoIcon}`);
 
@@ -887,7 +889,9 @@ const contextPctSegment: StatusLineSegment = {
 		const color = getContextUsageThemeColor(level);
 		const spans: TspSpan[] = [
 			span(
-				pct === null && window > 0 ? formatNumber(window) : formatContextUsage(pct, window, ctx.contextTokens),
+				pct === null && window > 0
+					? formatNumber(window)
+					: formatContextUsage(pct, window, ctx.contextTokens, ctx.session.state.model?.api === "antigravity-acp"),
 				color,
 			),
 		];
@@ -1285,6 +1289,10 @@ const usageSegment: StatusLineSegment = {
 	id: "usage",
 	render(ctx) {
 		const u = ctx.usage;
+		if (u?.failure) {
+			const label = u.failure === "unparsed" ? "usage unparsed" : "usage unavailable";
+			return { content: withIcon(theme.icon.time, theme.fg("warning", label)), visible: true };
+		}
 		if (!u || (!u.fiveHour && !u.daily && !u.sevenDay && !u.monthly && !u.resetCredits)) {
 			return { content: "", visible: false };
 		}
@@ -1331,6 +1339,7 @@ const usageSegment: StatusLineSegment = {
 	},
 	describe(ctx) {
 		const u = ctx.usage;
+		if (u?.failure) return segView([span(u.failure === "unparsed" ? "usage unparsed" : "usage unavailable", "warning")], "time");
 		if (!u || (!u.fiveHour && !u.daily && !u.sevenDay && !u.monthly && !u.resetCredits)) return null;
 		const parts: TspSpan[][] = [];
 		if (u.tier) {

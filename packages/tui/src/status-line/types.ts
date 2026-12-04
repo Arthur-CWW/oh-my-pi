@@ -14,6 +14,8 @@ export interface ContextUsage {
 	contextWindow: number;
 	/** Context usage as percentage of context window. */
 	percent: number;
+	/** Occupancy reported by the active native conversation, distinct from the transcript estimate. */
+	nativeContextTokens?: number;
 }
 
 /** Debounced footer snapshot a collab host broadcasts to guests. */
@@ -23,8 +25,6 @@ export type CollabSessionState = SessionState & {
 	 * agent state so model display and context-window math are native.
 	 */
 	model?: Model;
-	/** Host status-line context numbers (guest system prompt/tools differ, so local estimates drift). */
-	contextUsage?: ContextUsage;
 };
 
 /** Collab session indicator + (guest-only) host-state override for segments. */
@@ -201,6 +201,7 @@ export interface SegmentContext {
 	 */
 	worktree: { projectName: string; worktreeName: string } | null;
 	usage: {
+		failure?: "unavailable" | "unparsed";
 		tier?: string;
 		fiveHour?: { percent: number; resetMinutes?: number };
 		daily?: { percent: number; resetMinutes?: number };

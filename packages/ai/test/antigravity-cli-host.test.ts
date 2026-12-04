@@ -274,8 +274,8 @@ function result(message: AssistantMessage, text = "actual file body"): ToolResul
 	};
 }
 
-async function parked(options: AgyHostOptions = {}, stepOptions: Omit<AgyStepOptions, "signal"> = {}) {
-	const state = await fixture(options);
+async function parked(options: AgyHostOptions = {}, stepOptions: Parameters<typeof step>[4] = {}) {
+	const state = await fixture(options, stepOptions.selectedModel ? [stepOptions.selectedModel.id] : undefined);
 	const messages = [user("read a.txt")];
 	const first = step(state.host, messages, {}, undefined, stepOptions);
 	const fake = await state.started.next();
@@ -575,27 +575,58 @@ describe("AgyHost stateful steps", () => {
 		expect(third.writer.output.content).toEqual([{ type: "text", text: "Both show benches." }]);
 	});
 
-	it("waits for confirmed cancellation before releasing a deadline-held MCP call or sending its late result", async () => {
-		const state = await parked({ holdLimitMs: 20, cancelTimeoutMs: 300 });
-		state.fake.cancelMode = "hold";
-		let released = false;
-		void state.output.then(() => {
-			released = true;
+	for (const withLedger of [true, false]) {
+		it(`drains a deadline-held tool call with ${withLedger ? "a reported" : "an unreported"} cancellation ledger`, async () => {
+			const receipts: Array<AssistantMessage["usage"] | undefined> = [];
+			const successorReceipts: typeof receipts = [];
+			const state = await parked(
+				{ holdLimitMs: 20, cancelTimeoutMs: 300 },
+				{ selectedModel: neon, onCancelledPrompt: usage => receipts.push(usage) },
+			);
+			state.fake.cancelMode = "hold";
+			let released = false;
+			void state.output.then(() => {
+				released = true;
+			});
+			state.clock.fire(20);
+			await state.fake.cancellations.next();
+			expect(released).toBe(false);
+			const next = step(
+				state.host,
+				[...state.messages, result(state.first.writer.output, "late actual body")],
+				{},
+				undefined,
+				{ selectedModel: neon, onCancelledPrompt: usage => successorReceipts.push(usage) },
+			);
+			await Promise.resolve();
+			expect(state.fake.promptHistory).toHaveLength(1);
+			state.prompt.response.resolve({
+				stopReason: "cancelled",
+				usage: withLedger
+					? { inputTokens: 400, cachedReadTokens: 12_000, outputTokens: 120, thoughtTokens: 20, totalTokens: 12_520 }
+					: null,
+			});
+			expect((await state.output).isError).toBe(true);
+			const late = await state.fake.prompts.next();
+			expect(textOf(late.request.prompt)).toContain("late actual body");
+			// The tool step is already published and the continuation is not billed for this receipt.
+			expect(state.first.writer.output.usage.totalTokens).toBe(0);
+			expect(next.writer.output.usage.totalTokens).toBe(0);
+			state.fake.text("Late result received.");
+			late.response.resolve({ stopReason: "end_turn", usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 } });
+			await next.done;
+			expect(next.writer.output.usage.totalTokens).toBe(100);
+			expect(successorReceipts).toEqual([]);
+			if (withLedger) {
+				expect(receipts).toEqual([expect.objectContaining({
+					input: 400, cacheRead: 12_000, output: 120, reasoningTokens: 20, totalTokens: 12_520,
+				})]);
+				expect(receipts[0]!.cost.total).toBeCloseTo(0.0048, 12);
+			} else {
+				expect(receipts).toEqual([undefined]);
+			}
 		});
-		state.clock.fire(20);
-		await state.fake.cancellations.next();
-		expect(released).toBe(false);
-		const next = step(state.host, [...state.messages, result(state.first.writer.output, "late actual body")]);
-		await Promise.resolve();
-		expect(state.fake.promptHistory).toHaveLength(1);
-		state.fake.acknowledgeCancel();
-		expect((await state.output).isError).toBe(true);
-		const late = await state.fake.prompts.next();
-		expect(textOf(late.request.prompt)).toContain("late actual body");
-		state.fake.text("Late result received.");
-		late.response.resolve({ stopReason: "end_turn" });
-		await next.done;
-	});
+	}
 
 	it("kills a turn when cancellation is not acknowledged, then reseeds instead of resuming it", async () => {
 		const state = await parked({ holdLimitMs: 10, cancelTimeoutMs: 15 });
@@ -1449,6 +1480,60 @@ describe("AgyHost quota retry notices", () => {
 		expect(third.writer.output.usage.cost.total).toBeCloseTo(0.023265, 12);
 	});
 
+	it.each(["model", "thought_level"] as const)(
+		"publishes the latest matching ACP usage update only after %s configuration succeeds",
+		async lastOption => {
+			const state = await fixture();
+			const effort = lastOption === "thought_level" ? "high" : undefined;
+			const run = step(state.host, [user("hello")], {}, undefined, { reasoning: effort });
+			const fake = await state.started.next();
+			const configuring = new Queue<string>();
+			const gate = Promise.withResolvers<void>();
+			const configure = fake.connection.setSessionConfigOption;
+			fake.connection.setSessionConfigOption = async params => {
+				configuring.push(params.configId);
+				if (params.configId === lastOption) await gate.promise;
+				return configure(params);
+			};
+			expect(await configuring.next()).toBe("model");
+			fake.usage(41_000);
+			expect(state.host.getNativeContextTokens(model.id)).toBeUndefined();
+			if (effort) {
+				expect(await configuring.next()).toBe("thought_level");
+				fake.usage(42_000);
+			}
+			fake.options.onUpdate({
+				sessionId: crypto.randomUUID(),
+				update: { sessionUpdate: "usage_update", used: 99_000, size: 1_000_000 },
+			});
+			expect(state.host.getNativeContextTokens(model.id)).toBeUndefined();
+			gate.resolve();
+			const prompt = await fake.prompts.next();
+			expect(state.host.getNativeContextTokens(model.id)).toBe(effort ? 42_000 : 41_000);
+			expect(state.host.getNativeContextTokens(neon.id)).toBeUndefined();
+			fake.text("Done.");
+			prompt.response.resolve({ stopReason: "end_turn" });
+			await run.done;
+		},
+	);
+
+	it("does not expose a prompt ledger or local estimate as live Neon occupancy", async () => {
+		const state = await fixture({}, [neon.id]);
+		expect(state.host.getNativeContextTokens(neon.id)).toBeUndefined();
+		const run = step(state.host, [user("hi")], {}, undefined, { selectedModel: neon });
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		expect(state.host.getNativeContextTokens(neon.id)).toBeUndefined();
+		fake.text("Done.");
+		prompt.response.resolve({
+			stopReason: "end_turn",
+			usage: { inputTokens: 12_000, outputTokens: 300, totalTokens: 12_300 },
+		});
+		await run.done;
+		expect(run.writer.output.usage).toMatchObject({ totalTokens: 12_300, contextTokens: 12_300 });
+		expect(state.host.getNativeContextTokens(neon.id)).toBeUndefined();
+	});
+
 	it("does not price a completed Neon prompt without a provider usage ledger", async () => {
 		const state = await fixture({}, [neon.id]);
 		const run = step(state.host, [user("hi")], {}, undefined, { selectedModel: neon });
@@ -1493,6 +1578,9 @@ describe("AgyHost across aborts, rewinds and omp rewrites", () => {
 
 	it("restores the last turn end after a mid-stream abort and replays the interrupted turn", async () => {
 		const state = await recorded();
+		state.fake.usage(90_000);
+		expect(state.host.getNativeContextTokens(model.id)).toBe(90_000);
+		expect(state.host.getNativeContextTokens(neon.id)).toBeUndefined();
 		const abort = new AbortController();
 		const interrupted = step(state.host, [...state.head, user("count to ten")], {}, abort.signal);
 		await state.fake.prompts.next();
@@ -1500,6 +1588,7 @@ describe("AgyHost across aborts, rewinds and omp rewrites", () => {
 		abort.abort();
 		await expect(interrupted.done).rejects.toThrow("aborted");
 		expect(state.fake.closed).toBe(true);
+		expect(state.host.getNativeContextTokens(model.id)).toBeUndefined();
 		// omp keeps the partial turn as aborted; the user then continues.
 		const partial: AssistantMessage = { ...interrupted.writer.output, stopReason: "aborted" };
 		expect(textOf(partial.content.flatMap(block => (block.type === "text" ? [block] : [])))).toContain("one two");
@@ -1510,6 +1599,14 @@ describe("AgyHost across aborts, rewinds and omp rewrites", () => {
 		const forkId = state.host.conversationId!;
 		expect(forkId).not.toBe(state.sourceId);
 		expect(restarted.loads).toEqual([forkId]);
+		expect(state.host.getNativeContextTokens(model.id)).toBeUndefined();
+		restarted.options.onUpdate({
+			sessionId: state.sourceId,
+			update: { sessionUpdate: "usage_update", used: 80_000, size: 1_000_000 },
+		});
+		expect(state.host.getNativeContextTokens(model.id)).toBeUndefined();
+		restarted.usage(42_000);
+		expect(state.host.getNativeContextTokens(model.id)).toBe(42_000);
 		const replay = textOf(prompt.request.prompt);
 		expect(replay).toContain("count to ten");
 		expect(replay).toContain("one two");

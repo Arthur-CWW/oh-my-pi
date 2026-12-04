@@ -8,6 +8,7 @@ import type { FooterHost, FooterSession } from "./host";
 import { shortenPath } from "../render/render-utils";
 import { sanitizeStatusText } from "../chrome/shared";
 import { formatMetric } from "../components/metric";
+import { contextUsageForStatus } from "./context-usage";
 import { formatBillingSummary } from "./metrics";
 import {
 	formatContextUsage,
@@ -201,14 +202,19 @@ export class FooterComponent implements Component {
 		const usingSubscription = state.model ? this.session.modelRegistry.isUsingSubscription(state.model) : false;
 		const billing = formatBillingSummary({ cost, usingSubscription, premiumRequests, fractionDigits: 3 }, theme);
 		if (billing) seg("cost", { side: "left", priority: 3, spans: [span(billing, "dim")] });
-		const contextUsage = this.session.getContextUsage();
+		const contextUsage = contextUsageForStatus(this.session.getContextUsage(), state.model);
 		const contextWindow = contextUsage?.contextWindow ?? state.model?.contextWindow ?? 0;
-		const contextPercent = contextWindow > 0 ? (contextUsage?.percent ?? 0) : null;
+		const contextPercent = contextWindow > 0 ? (contextUsage ? contextUsage.percent : 0) : null;
 		const level =
 			contextUsage && contextPercent !== null ? getContextUsageLevel(contextPercent, contextWindow) : "normal";
 		const contextSpans: TspSpan[] = [
 			span(
-				formatContextUsage(contextPercent, contextWindow, contextUsage?.tokens ?? 0),
+				formatContextUsage(
+					contextPercent,
+					contextWindow,
+					contextUsage?.tokens,
+					state.model?.api === "antigravity-acp",
+				),
 				getContextUsageThemeColor(level),
 			),
 		];
@@ -259,10 +265,10 @@ export class FooterComponent implements Component {
 		} = this.session.sessionManager.getUsageStatistics();
 		// Calculate context usage from session (handles compaction correctly).
 		// After compaction, tokens are unknown until the next LLM response.
-		const contextUsage = this.session.getContextUsage();
+		const contextUsage = contextUsageForStatus(this.session.getContextUsage(), state.model);
 		const contextWindow = contextUsage?.contextWindow ?? state.model?.contextWindow ?? 0;
 		const contextTokens = contextUsage?.tokens ?? 0;
-		const contextPercentValue = contextWindow > 0 ? (contextUsage?.percent ?? 0) : null;
+		const contextPercentValue = contextWindow > 0 ? (contextUsage ? contextUsage.percent : 0) : null;
 
 		// Replace home directory with ~
 		let pwd = shortenPath(getProjectDir());
@@ -312,7 +318,13 @@ export class FooterComponent implements Component {
 		// Colorize context percentage based on usage
 		let contextPercentStr: string;
 		const autoIndicator = this.#autoCompactEnabled && autoIcon ? ` ${autoIcon}` : "";
-		const contextPercentDisplay = `${formatContextUsage(contextPercentValue, contextWindow, contextTokens)}${autoIndicator}`;
+		const contextLabel = formatContextUsage(
+			contextPercentValue,
+			contextWindow,
+			contextTokens,
+			state.model?.api === "antigravity-acp",
+		);
+		const contextPercentDisplay = `${contextLabel}${autoIndicator}`;
 		if (contextUsage && contextPercentValue !== null) {
 			const color = getContextUsageThemeColor(getContextUsageLevel(contextPercentValue, contextWindow));
 			contextPercentStr =

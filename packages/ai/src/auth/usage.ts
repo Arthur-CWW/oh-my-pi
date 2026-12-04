@@ -426,7 +426,9 @@ export class UsageService implements UsageApi {
 			const invalidated = usageCacheEpoch !== this.#deps.cache.epoch;
 			if (report !== null) {
 				if (invalidated) return report;
-				this.#deps.blocks.reconcileRequest(request, report);
+				const availability = report.metadata?.availability;
+				if (availability !== "unavailable" && availability !== "unparsed")
+					this.#deps.blocks.reconcileRequest(request, report);
 				const ttlJitter = USAGE_REPORT_TTL_MS * (Math.random() * 0.5 - 0.25);
 				// Success: stagger per-credential cache expiry so all accounts don't
 				// refresh in the same window — Anthropic / OpenAI rate-limit `/usage`

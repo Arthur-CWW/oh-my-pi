@@ -4,6 +4,24 @@ import { effectiveReserveTokens, resolveThresholdTokens } from "@oh-my-pi/pi-age
 import type { Tool as AiTool, Model } from "@oh-my-pi/pi-ai";
 import { renderToolExamples } from "@oh-my-pi/pi-ai/dialect";
 import { stripSchemaDescriptions, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import type { ContextUsage } from "./types";
+
+export type StatusContextUsage = Omit<ContextUsage, "percent"> & { percent: number | null };
+
+/** Native Antigravity occupancy is unknown until ACP reports a size for its live conversation. */
+export function contextUsageForStatus(
+	usage: StatusContextUsage | undefined,
+	model: Model | undefined,
+): StatusContextUsage | undefined {
+	if (model?.api !== "antigravity-acp") return usage;
+	const contextWindow = usage?.contextWindow ?? model.contextWindow;
+	const nativeTokens = usage?.nativeContextTokens;
+	return {
+		tokens: nativeTokens ?? 0,
+		contextWindow,
+		percent: nativeTokens !== undefined && contextWindow > 0 ? (nativeTokens / contextWindow) * 100 : null,
+	};
+}
 
 type ContextTool = Pick<AiTool, "name" | "description" | "parameters" | "examples">;
 

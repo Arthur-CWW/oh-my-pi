@@ -740,6 +740,9 @@ export interface StreamOptions {
 		model?: Model<Api>,
 		signal?: AbortSignal,
 	) => void | Promise<void>;
+	/** Antigravity ACP cancellation receipt for the prompt opened by this stream, not a later tool step.
+	 * `usage` is absent if agy acknowledged cancellation without reporting a ledger. */
+	onAntigravityCliCancelledPrompt?: (usage: Usage | undefined) => void;
 	/** Always runs at logical stream termination, including abort/error before HTTP dispatch. */
 	onRequestFinished?: (
 		finished: ProviderRequestFinished,

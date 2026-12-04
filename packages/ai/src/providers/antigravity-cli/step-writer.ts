@@ -5,8 +5,37 @@
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { PromptResponse } from "@oh-my-pi/pi-utils/acp";
 import type { FinalizeResult } from "../../error/finalize";
-import type { Api, AntigravityCliPayload, AssistantMessage, Model, ToolCall } from "../../types";
+import type { Api, AntigravityCliPayload, AssistantMessage, Model, ToolCall, Usage } from "../../types";
 import type { AssistantMessageEventStream } from "../../utils/event-stream";
+
+/** Price one native prompt ledger, independently of which OMP message is live. */
+export function agyPromptUsage(
+	model: Model<Api>,
+	timestamp: number,
+	turn: NonNullable<PromptResponse["usage"]>,
+	usage = emptyUsage(),
+): Usage {
+	usage.cacheRead = turn.cachedReadTokens ?? 0;
+	usage.cacheWrite = turn.cachedWriteTokens ?? 0;
+	// agy reports uncached input separately and includes thinking in output.
+	usage.input = turn.inputTokens;
+	usage.output = turn.outputTokens;
+	if (turn.thoughtTokens != null) usage.reasoningTokens = turn.thoughtTokens;
+	usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+	calculateCost(model, usage, timestamp);
+	return usage;
+}
+
+function emptyUsage(): Usage {
+	return {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+}
 
 export class StepWriter {
 	readonly output: AssistantMessage;
@@ -25,14 +54,7 @@ export class StepWriter {
 			api: model.api,
 			provider: model.provider,
 			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
+			usage: emptyUsage(),
 			stopReason: "stop",
 			timestamp: Date.now(),
 		};
@@ -106,14 +128,7 @@ export class StepWriter {
 		if (this.done) return;
 		const { usage, timestamp } = this.output;
 		usage.contextTokens = contextTokens;
-		usage.cacheRead = turn.cachedReadTokens ?? 0;
-		usage.cacheWrite = turn.cachedWriteTokens ?? 0;
-		// agy reports uncached input separately and includes thinking in output.
-		usage.input = turn.inputTokens;
-		usage.output = turn.outputTokens;
-		if (turn.thoughtTokens != null) usage.reasoningTokens = turn.thoughtTokens;
-		usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
-		calculateCost(this.#model, usage, timestamp);
+		agyPromptUsage(this.#model, timestamp, turn, usage);
 	}
 
 	/** Finish once, retaining the conversation fingerprint needed by the next request. */

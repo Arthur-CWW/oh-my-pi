@@ -34,7 +34,12 @@ import type { Editor } from "../components/editor";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../theme/session-color";
 import { sanitizeHookStatusText, sanitizeStatusText } from "../chrome/shared";
 import { getThemeEpoch, theme } from "../theme";
-import { type CompactionBoundaries, EMPTY_STRING_PARTS, getToolSchemaMetadataRevision } from "./context-usage";
+import {
+	type CompactionBoundaries,
+	contextUsageForStatus,
+	EMPTY_STRING_PARTS,
+	getToolSchemaMetadataRevision,
+} from "./context-usage";
 import {
 	type CodexResetFireworksEvent,
 	type CodexResetUsageSnapshot,
@@ -64,7 +69,6 @@ import type {
 	StatusLineSegmentOptions,
 	StatusLineSeparatorStyle,
 	StatusLineSettings,
-	StatusResetExpiry,
 } from "./types";
 
 /** Sparkline cells the ANSI jobs segment draws after the freshest widget's headline. */
@@ -410,20 +414,25 @@ function messageFingerprint(msg: AgentMessage): string {
 	return `${role}:${ts}:${textLen}:${blocks}:${images}`;
 }
 
+interface StatusContextBreakdown {
+	readonly usedTokens: number;
+	readonly contextWindow: number;
+	/** Capacity is known, but there is no occupancy to display. */
+	readonly percentUnknown?: true;
+}
+
 interface ContextUsageMemo {
 	messagesRef: readonly AgentMessage[];
 	length: number;
 	lastFingerprint: string | undefined;
+	modelApi: Model["api"] | undefined;
 	modelContextWindow: number;
 	toolSchemasInContext: boolean;
 	contextUsageRevision: number;
 	toolSchemaMetadataRevision: number;
 	settingsRevision: number;
 	tokenizerRef: unknown;
-	usedTokens: number;
-	contextWindow: number;
-	/** The session reported `percent: null`: usage is unknown, so no percent is shown. */
-	percentUnknown: boolean;
+	breakdown: StatusContextBreakdown;
 	systemPromptRef: readonly string[] | undefined;
 	toolsRef: readonly any[] | undefined;
 	skillsRef: readonly any[] | undefined;
@@ -634,14 +643,15 @@ function removeContextSegments(parts: string[], segments: StatusLineSegmentId[])
 	segments.length = writeIndex;
 }
 
-function formatEmbeddedContextPercent(percent: number): string {
-	return `${percent > 0 && percent < 1 ? percent.toFixed(1) : Math.round(percent)}%`;
+function formatEmbeddedContextLabel(ctx: SegmentContext, percent: number): string {
+	const share = `${percent > 0 && percent < 1 ? percent.toFixed(1) : Math.round(percent)}%`;
+	return ctx.session.state.model?.api === "antigravity-acp" ? `${formatNumber(ctx.contextTokens)} (${share})` : share;
 }
 
-/** Gap width the embedded gauge needs for its labels; an unknown percent (`null`) shows the window label alone. */
-function embeddedContextGaugeMinWidth(percent: number | null, contextWindow: number): number {
-	const percentWidth = percent === null ? 0 : formatEmbeddedContextPercent(percent).length + 2;
-	return percentWidth + formatNumber(contextWindow).length + 2;
+/** Gap width the embedded gauge needs for its labels; unknown usage shows the window label alone. */
+function embeddedContextGaugeMinWidth(ctx: SegmentContext): number {
+	const percentWidth = ctx.contextPercent === null ? 0 : formatEmbeddedContextLabel(ctx, ctx.contextPercent).length + 2;
+	return percentWidth + formatNumber(ctx.contextWindow).length + 2;
 }
 
 function hasGitSegment(segments: readonly StatusLineSegmentId[]): boolean {
@@ -848,21 +858,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#lastTokensPerSecondTimestamp: number | null = null;
 
 	// Provider usage caching (5-min TTL, OAuth/sub only)
-	#cachedUsage: {
-		tier?: string;
-		fiveHour?: { percent: number; resetMinutes?: number };
-		daily?: { percent: number; resetMinutes?: number };
-		sevenDay?: { percent: number; resetHours?: number };
-		monthly?: { percent: number; resetHours?: number };
-		resetCredits?: {
-			bankedCount: number;
-			redeemableCount: number;
-			expiryHours?: number;
-			expired?: boolean;
-			unavailableReason?: string;
-			expiring?: StatusResetExpiry;
-		};
-	} | null = null;
+	#cachedUsage: SegmentContext["usage"] = null;
 	#cachedUsageContextKey: string | null = null;
 	#usageFetchedAt = 0;
 	#usageInFlight = false;
@@ -2369,23 +2365,10 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#normalizeUsageReports(
 		reports: unknown,
 		context: { provider?: string; modelId?: string; identity?: OAuthAccountIdentity },
-	): {
-		tier?: string;
-		fiveHour?: { percent: number; resetMinutes?: number };
-		daily?: { percent: number; resetMinutes?: number };
-		sevenDay?: { percent: number; resetHours?: number };
-		monthly?: { percent: number; resetHours?: number };
-		resetCredits?: {
-			bankedCount: number;
-			redeemableCount: number;
-			expiryHours?: number;
-			expired?: boolean;
-			unavailableReason?: string;
-			expiring?: StatusResetExpiry;
-		};
-	} | null {
+	): SegmentContext["usage"] {
 		if (!Array.isArray(reports)) return null;
 		const now = Date.now();
+		let failure: "unavailable" | "unparsed" | undefined;
 		const resetReports: UsageReport[] = [];
 		const activeModelId = normalizeUsageScopeValue(context.modelId);
 		const activeAntigravityCounter =
@@ -2402,6 +2385,14 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			// fetchUsageReports supplies normalized rows; the guards above protect
 			// the unknown session boundary before the account matcher reads metadata.
 			const usageReport = report as UsageReport;
+			const availability = usageReport.metadata?.availability;
+			if (
+				context.provider === "antigravity-cli" &&
+				(availability === "unavailable" || availability === "unparsed") &&
+				(!context.identity || reportMatchesExactIdentity(usageReport, context.identity))
+			) {
+				failure = availability;
+			}
 			if (
 				usageReport.resetCredits &&
 				(!context.identity || reportMatchesExactIdentity(usageReport, context.identity))
@@ -2523,7 +2514,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 						expiring,
 					}
 				: undefined;
-		if (!selectedGroup) return resetCredits ? { resetCredits } : null;
+		if (!selectedGroup) return failure ? { failure } : resetCredits ? { resetCredits } : null;
 
 		let fiveHour: { percent: number; resetMinutes?: number } | undefined;
 		let daily: { percent: number; resetMinutes?: number } | undefined;
@@ -2594,10 +2585,12 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	 * (right after compaction, before the next response). Exposed (non-private)
 	 * for unit tests and the collab host's state broadcast.
 	 */
-	getCachedContextBreakdown(): { usedTokens: number; contextWindow: number } {
+	getCachedContextBreakdown(): StatusContextBreakdown {
 		const messages = this.session.messages ?? EMPTY_MESSAGES;
-		const modelContextWindow = this.session.model?.contextWindow ?? 0;
-		const toolSchemasInContext = this.session.model?.toolSchemasInContext !== false;
+		const model = this.session.state.model ?? this.session.model;
+		const modelApi = model?.api;
+		const modelContextWindow = model?.contextWindow ?? 0;
+		const toolSchemasInContext = model?.toolSchemasInContext !== false;
 		const length = messages.length;
 		const lastFingerprint = length > 0 ? messageFingerprint(messages[length - 1]!) : undefined;
 		// Bumps when the in-flight pending snapshot is set/cleared. Without it a
@@ -2618,6 +2611,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			cache.messagesRef === messages &&
 			cache.length === length &&
 			cache.lastFingerprint === lastFingerprint &&
+			cache.modelApi === modelApi &&
 			cache.modelContextWindow === modelContextWindow &&
 			cache.toolSchemasInContext === toolSchemasInContext &&
 			cache.contextUsageRevision === contextUsageRevision &&
@@ -2628,30 +2622,35 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			cache.tokenizerRef === tokenizer &&
 			cache.skillsRef === skills
 		) {
-			return { usedTokens: cache.usedTokens, contextWindow: cache.contextWindow };
+			return cache.breakdown;
 		}
 
-		const usage = typeof this.session.getContextUsage === "function" ? this.session.getContextUsage() : undefined;
-		const usedTokens = usage?.tokens ?? 0;
-		const contextWindow = usage?.contextWindow ?? modelContextWindow;
+		const usage = contextUsageForStatus(
+			typeof this.session.getContextUsage === "function" ? this.session.getContextUsage() : undefined,
+			model,
+		);
+		const breakdown: StatusContextBreakdown = {
+			usedTokens: usage?.tokens ?? 0,
+			contextWindow: usage?.contextWindow ?? modelContextWindow,
+			...(usage?.percent === null ? { percentUnknown: true } : {}),
+		};
 		this.#contextUsageCache = {
-			percentUnknown: usage?.percent === null,
+			breakdown,
 			messagesRef: messages,
 			length,
 			lastFingerprint,
+			modelApi,
 			modelContextWindow,
 			toolSchemasInContext,
 			contextUsageRevision,
 			toolSchemaMetadataRevision,
 			settingsRevision,
 			tokenizerRef: tokenizer,
-			usedTokens,
-			contextWindow,
 			systemPromptRef: systemPrompt,
 			toolsRef: tools,
 			skillsRef: skills,
 		};
-		return { usedTokens, contextWindow };
+		return breakdown;
 	}
 
 	#buildSegmentContext(
@@ -2691,16 +2690,14 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		let contextTokens = breakdown.usedTokens;
 		contextWindow = breakdown.contextWindow || contextWindow;
 		let contextPercent: number | null =
-			contextWindow > 0 && !this.#contextUsageCache?.percentUnknown
-				? (breakdown.usedTokens / contextWindow) * 100
-				: null;
+			contextWindow > 0 && !breakdown.percentUnknown ? (breakdown.usedTokens / contextWindow) * 100 : null;
 		// Collab guest: context comes from the host's state frames — the local
 		// replica does no accounting of its own.
 		const collabState = this.#collabStatus?.stateOverride;
 		if (collabState?.contextUsage) {
 			contextWindow = collabState.contextUsage.contextWindow || contextWindow;
 			contextTokens = collabState.contextUsage.tokens ?? contextTokens;
-			contextPercent = collabState.contextUsage.percent ?? contextPercent;
+			contextPercent = collabState.contextUsage.percent;
 		}
 
 		const shouldResolveActiveRepo = this.#gitEnabled() && (includePath || includeGit || includePr);
@@ -3331,7 +3328,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		// this budget a long path/session title can leave a one-cell gap: the
 		// context segment is gone, and the gauge silently omits its labels too.
 		const embeddedContextWidth = embedContext
-			? embeddedContextGaugeMinWidth(ctx.contextPercent, ctx.contextWindow)
+			? embeddedContextGaugeMinWidth(ctx)
 			: 0;
 		const minimumGapWidth = (): number => {
 			if (!embeddedContextWidth) return left.length > 0 && right.length > 0 ? 1 : 0;
@@ -3511,9 +3508,9 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		// past the window label — `──200K─120%` with the percent in error color.
 		const percentOverflow = pct !== null && pct > 100;
 		if (embedContext) {
-			const candidatePercent = pct === null ? "" : formatEmbeddedContextPercent(percentOverflow ? pct : clampedPct);
+			const candidatePercent = pct === null ? "" : formatEmbeddedContextLabel(ctx, percentOverflow ? pct : clampedPct);
 			const candidateWindow = formatNumber(ctx.contextWindow);
-			if (gapWidth >= embeddedContextGaugeMinWidth(pct, ctx.contextWindow)) {
+			if (gapWidth >= (candidatePercent ? candidatePercent.length + 2 : 0) + candidateWindow.length + 2) {
 				percentLabel = candidatePercent;
 				windowLabel = candidateWindow;
 				if (percentOverflow) {
@@ -3926,10 +3923,10 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		const pct = ctx.contextPercent;
 		const window = ctx.contextWindow;
 		const boundaries = ctx.autoCompactEnabled ? this.#compactionBoundaries(window) : null;
-		const lines = [
-			pct === null ? "Context usage unknown" : `Context ${Math.round(pct)}% used`,
-			window > 0 ? `${formatNumber(ctx.contextTokens)} of ${formatNumber(window)} tokens` : "No context window",
-		];
+		const lines = [pct === null ? "Context usage unknown" : `Context ${Math.round(pct)}% used`];
+		if (window <= 0) lines.push("No context window");
+		else if (pct === null) lines.push(`${formatNumber(window)} token window`);
+		else lines.push(`${formatNumber(ctx.contextTokens)} of ${formatNumber(window)} tokens`);
 		if (boundaries) lines.push(`Auto-compact at ${Math.round(boundaries.thresholdPercent)}%`);
 		const speculation = ctx.compactionSpeculation;
 		if (speculation === "running") lines.push("Compaction summary in progress");
@@ -3968,7 +3965,13 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 					? { parts: [{ value: speculationAt }, { value: used - speculationAt, token: "accent" }] }
 					: {}),
 				...(marks.length > 0 ? { marks } : {}),
-				...(pct === null ? {} : { label: `${Math.round(pct)}%` }),
+				...(pct === null
+					? {}
+					: {
+							label: ctx.session.state.model?.api === "antigravity-acp"
+								? `${formatNumber(ctx.contextTokens)} (${Math.round(pct)}%)`
+								: `${Math.round(pct)}%`,
+						}),
 				...(window > 0 ? { total: formatNumber(window) } : {}),
 				title: lines.join("\n"),
 				actions: { click: "status.context" },

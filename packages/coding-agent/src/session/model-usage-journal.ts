@@ -14,7 +14,7 @@
  * journal?.(message, userPrompt);
  * ```
  */
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model, StreamOptions } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import type { CompletionRecord } from "./session-entries";
@@ -64,6 +64,35 @@ export interface CompletionJournalOptions {
 	role?: string;
 	/** Journal usage and timing only, for a call whose result the session already stores (a compaction summary). */
 	usageOnly?: boolean;
+}
+
+/** Keep a cancelled ACP prompt's settlement off-transcript, on its initiating branch. */
+export function journalAntigravityCancellation(
+	manager: ModelUsageLedger,
+	{ api, provider, id: model }: Model,
+): NonNullable<StreamOptions["onAntigravityCliCancelledPrompt"]> {
+	const owner = { sessionId: manager.getSessionId(), parentId: manager.getLeafId() };
+	return usage => {
+		manager.appendModelUsage(
+			{
+				purpose: "antigravity-cli:cancelled-prompt",
+				api,
+				provider,
+				model,
+				stopReason: "aborted",
+				usage: usage ?? {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				...(usage === undefined ? { errorMessage: "Antigravity CLI did not report cancelled prompt usage" } : {}),
+			},
+			owner,
+		);
+	};
 }
 
 /** Receives each settled attempt of a side-channel completion, with the user-turn text it was sent. */

@@ -6,6 +6,7 @@ import {
 	type SessionMessageEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ProviderResponseMetadata, Usage } from "@oh-my-pi/pi-ai";
+import { getAntigravityNativeContextTokens } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { type } from "@oh-my-pi/omptype";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
@@ -97,6 +98,7 @@ export class SessionStatsTracker {
 	readonly #host: SessionStatsTrackerHost;
 	#pendingContextSnapshot: PendingContextSnapshot | undefined;
 	#contextUsageRevision = 0;
+	#lastNativeContextTokens: number | undefined;
 	#compactionEpoch = 0;
 
 	constructor(host: SessionStatsTrackerHost) {
@@ -386,15 +388,29 @@ export class SessionStatsTracker {
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined {
 		const breakdown = this.getContextBreakdown(options);
 		if (!breakdown) return undefined;
+		const nativeContextTokens = this.#nativeContextTokens();
 		return {
 			tokens: breakdown.usedTokens,
 			contextWindow: breakdown.contextWindow,
 			percent: breakdown.contextWindow > 0 ? (breakdown.usedTokens / breakdown.contextWindow) * 100 : 0,
+			...(nativeContextTokens === undefined ? {} : { nativeContextTokens }),
 		};
 	}
 
-	/** Monotonic revision for in-flight context snapshot changes. */
+	#nativeContextTokens(): number | undefined {
+		const model = this.#host.model();
+		if (model?.api !== "antigravity-acp") return undefined;
+		const agent = this.#host.agent;
+		return getAntigravityNativeContextTokens(agent.providerSessionState, agent.sessionId, model.id);
+	}
+
+	/** Monotonic revision for in-flight snapshots and live occupancy changes. */
 	get revision(): number {
+		const nativeContextTokens = this.#nativeContextTokens();
+		if (nativeContextTokens !== this.#lastNativeContextTokens) {
+			this.#lastNativeContextTokens = nativeContextTokens;
+			this.#contextUsageRevision++;
+		}
 		return this.#contextUsageRevision;
 	}
 

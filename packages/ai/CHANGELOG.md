@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Keep cancelled Antigravity CLI prompt ledgers in session totals without charging a later prompt. Cancellation acknowledgements without a ledger are recorded as unreported, never estimated as billable tokens.
+- Show Antigravity CLI context occupancy separately from billed token totals in the footer. Keep measurements received while setting the active model, but publish them only after ACP acknowledges configuration. Until the active conversation reports its size, show only the context window; local estimates and prompt ledgers are not live occupancy.
+- Parse the tab-separated `/usage` output from agy 1.5.19 and 1.5.20. Report unknown output as unparsed and upstream HTTP 500s as unavailable, never as missing or unlimited quota.
 - Keep a parked Antigravity CLI tool call alive across a proactive OAuth refresh. While the running agy process still holds the same account's grant with more than a minute left, the restart onto the refreshed grant waits for the next turn boundary instead of abandoning the turn.
 - Count Antigravity CLI tokens once per prompt in session totals. Steps that park at a tool call now record only context occupancy; the prompt's final usage ledger already covers every tool step.
 - Keep the Antigravity CLI context gauge on agy's reported conversation size when agy reports it while loading a conversation, between turns or while a turn cancels, and across a process restart that reloads the same conversation.

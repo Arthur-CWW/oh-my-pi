@@ -23,6 +23,7 @@ import type {
 	Message,
 	Model,
 	ProviderSessionState,
+	StreamOptions,
 	Tool,
 	ToolResultMessage,
 } from "../../types";
@@ -46,7 +47,7 @@ import {
 	toolResultImagesPrompt,
 	transcriptFingerprint,
 } from "./reconcile";
-import type { StepWriter } from "./step-writer";
+import { agyPromptUsage, type StepWriter } from "./step-writer";
 import toolResultImageReferenceTemplate from "./tool-result-image-reference.md" with { type: "text" };
 
 const AGENT_NAME = "bridge";
@@ -81,6 +82,7 @@ export interface AgyStepOptions {
 	credentialVersion?: string;
 	/** Expiry (epoch ms) of the grant behind `credentialVersion`. */
 	credentialExpiresAt?: number;
+	onCancelledPrompt?: StreamOptions["onAntigravityCliCancelledPrompt"];
 }
 
 /** ACP operations required by the host; injectable without module or environment mutation. */
@@ -161,6 +163,11 @@ interface Conversation {
 	defaultEffort?: string;
 }
 
+interface ConfiguringConversation {
+	readonly id: string;
+	nativeContextTokens?: number;
+}
+
 interface ActiveStep {
 	writer: StepWriter;
 	messages: readonly Message[];
@@ -203,9 +210,14 @@ export class AgyHost implements ProviderSessionState {
 	readonly #turns = new Set<Turn>();
 	/** The conversation a `loadSession` is replaying; its replayed chunks are not turn output. */
 	#loading: { readonly id: string } | undefined;
+	/** Do not publish a model's setup-time measurement until ACP accepts the configuration. */
+	#configuring: ConfiguringConversation | undefined;
 	#contextTokens = 0;
 	#contextTokensBase = 0;
 	#contextTokensFresh = false;
+	/** Last occupancy reported by this native conversation, never a local estimate or a prompt ledger. */
+	#nativeContextTokens: number | undefined;
+
 	/** Trailing line of streamed text withheld because it may still become a quota retry notice. */
 	#held: { kind: "text" | "thinking"; text: string } | undefined;
 	#announced = new Map<string, number>();
@@ -234,6 +246,14 @@ export class AgyHost implements ProviderSessionState {
 	/** Stable identity for retaining a host when a caller omitted providerSessionState. */
 	get conversationId(): string | undefined {
 		return this.#conversation?.id;
+	}
+
+	/** The live conversation's last usage_update, not the request ledger or transcript estimate. */
+	getNativeContextTokens(modelId: string): number | undefined {
+		const conversation = this.#conversation;
+		return conversation?.loaded && !this.#loading && !this.#configuring && conversation.model === modelId
+			? this.#nativeContextTokens
+			: undefined;
 	}
 
 	/** True while inference or an unresolved tool result still belongs to this host. */
@@ -320,6 +340,10 @@ export class AgyHost implements ProviderSessionState {
 				else if (plan.toolResult && !this.#pending) resumeBlocked = "parked-tool-missing";
 				if (resumeBlocked) plan = planTurn(context.messages, undefined);
 			}
+			if (plan.kind !== "resume" || (currentConversation?.model !== undefined && modelChanged)) {
+				this.#nativeContextTokens = undefined;
+				if (currentConversation) currentConversation.model = undefined;
+			}
 			if (plan.kind !== "resume") {
 				if (this.#pending) {
 					logger.debug("Antigravity CLI abandoning parked tool continuation", {
@@ -389,7 +413,11 @@ export class AgyHost implements ProviderSessionState {
 				if (pending?.drain) await this.#setup(pending.drain);
 				if (plan.toolResult && pending?.state === "detached") {
 					this.#releasePending();
-					this.#prompt([...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
+					this.#prompt(
+						[...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)],
+						model,
+						options.onCancelledPrompt,
+					);
 				} else {
 					pending?.expiry.cancel();
 					const steer = [
@@ -398,7 +426,7 @@ export class AgyHost implements ProviderSessionState {
 					];
 					if (steer.length > 0) {
 						const previous = this.#turn;
-						this.#prompt(steer);
+						this.#prompt(steer, model, options.onCancelledPrompt);
 						// The old prompt settling proves agy accepted the steer before the held tool resumes.
 						if (previous)
 							await this.#setup(
@@ -431,7 +459,7 @@ export class AgyHost implements ProviderSessionState {
 					plan.kind,
 				);
 				if (blocks.length === 0) throw new Error("Antigravity CLI has nothing new to send for this request");
-				this.#prompt(blocks);
+				this.#prompt(blocks, model, options.onCancelledPrompt);
 			}
 			await step.done.promise;
 		} catch (error) {
@@ -560,6 +588,7 @@ export class AgyHost implements ProviderSessionState {
 	#stopProcess(): void {
 		const agy = this.#process;
 		this.#process = undefined;
+		this.#configuring = undefined;
 		if (this.#turn || this.#pending) this.#ledger = undefined;
 		this.#turn?.stopped.reject(new Error("Antigravity CLI turn stopped"));
 		this.#turn = undefined;
@@ -621,33 +650,46 @@ export class AgyHost implements ProviderSessionState {
 	async #configure(model: Model, effort: string | undefined): Promise<void> {
 		const conversation = this.#conversation;
 		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
-		const connection = this.#requireProcess().connection;
+		const agy = this.#requireProcess();
 		const agyModel = agyModelValue(model, effort, conversation.agyModels);
-		if (conversation.agyModel !== agyModel) {
-			const response = await connection.setSessionConfigOption({
-				sessionId: conversation.id,
-				configId: "model",
-				value: agyModel,
-			});
-			conversation.agyModel = agyModel;
-			conversation.agyModels = modelValues(response.configOptions) ?? conversation.agyModels;
-			conversation.defaultEffort = thoughtLevel(response.configOptions) ?? conversation.defaultEffort;
-			conversation.effort = thoughtLevel(response.configOptions);
-		}
-		conversation.model = model.id;
-		// An effort-suffixed model value already pins the thought level.
-		const desired = agyModel === model.id ? (effort ?? conversation.defaultEffort) : undefined;
-		if (desired && conversation.effort !== desired) {
-			await connection.setSessionConfigOption({
-				sessionId: conversation.id,
-				configId: "thought_level",
-				value: desired,
-			});
-			conversation.effort = desired;
+		const modelChanged = conversation.agyModel !== agyModel;
+		const configuring: ConfiguringConversation | undefined =
+			modelChanged || conversation.model !== model.id ? { id: conversation.id } : undefined;
+		this.#configuring = configuring;
+		try {
+			if (modelChanged) {
+				const response = await agy.connection.setSessionConfigOption({
+					sessionId: conversation.id,
+					configId: "model",
+					value: agyModel,
+				});
+				if (this.#process !== agy) throw new Error("Antigravity CLI configuration was interrupted");
+				const defaultEffort = thoughtLevel(response.configOptions);
+				conversation.agyModel = agyModel;
+				conversation.agyModels = modelValues(response.configOptions) ?? conversation.agyModels;
+				conversation.defaultEffort = defaultEffort ?? conversation.defaultEffort;
+				conversation.effort = defaultEffort;
+			}
+			// An effort-suffixed model value already pins the thought level.
+			const desired = agyModel === model.id ? (effort ?? conversation.defaultEffort) : undefined;
+			if (desired && conversation.effort !== desired) {
+				await agy.connection.setSessionConfigOption({
+					sessionId: conversation.id,
+					configId: "thought_level",
+					value: desired,
+				});
+				if (this.#process !== agy) throw new Error("Antigravity CLI configuration was interrupted");
+				conversation.effort = desired;
+			}
+			conversation.model = model.id;
+			const measured = configuring?.nativeContextTokens;
+			if (measured !== undefined) this.#nativeContextTokens = measured;
+		} finally {
+			if (this.#configuring === configuring) this.#configuring = undefined;
 		}
 	}
 
-	#prompt(blocks: ContentBlock[]): void {
+	#prompt(blocks: ContentBlock[], model: Model, onCancelledPrompt: AgyStepOptions["onCancelledPrompt"]): void {
 		const conversation = this.#conversation;
 		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
 		const turn: Turn = {
@@ -661,10 +703,20 @@ export class AgyHost implements ProviderSessionState {
 		this.#held = undefined;
 		this.#turn = turn;
 		this.#turns.add(turn);
+		const timestamp = onCancelledPrompt ? Date.now() : 0;
 		void turn.response.promise
 			.then(
 				response => {
 					this.#turns.delete(turn);
+					// Cancellation can settle after toolUse was published, with a different
+					// step already waiting. Only this ACP prompt owns its receipt.
+					if (onCancelledPrompt && response.stopReason === "cancelled") {
+						try {
+							onCancelledPrompt(response.usage ? agyPromptUsage(model, timestamp, response.usage) : undefined);
+						} catch (error) {
+							logger.warn("Failed to record Antigravity CLI cancellation receipt", { error: String(error) });
+						}
+					}
 					return this.#turnEnded(turn, response);
 				},
 				error => {
@@ -821,9 +873,16 @@ export class AgyHost implements ProviderSessionState {
 		if (update.sessionUpdate === "usage_update") {
 			// The native conversation's size, not turn output: also measured while it loads,
 			// between turns and while a turn cancels.
-			if (notification.sessionId === (this.#loading?.id ?? this.#conversation?.id)) {
+			if (
+				notification.sessionId === (this.#loading?.id ?? this.#conversation?.id) &&
+				Number.isFinite(update.used) &&
+				update.used >= 0
+			) {
 				this.#contextTokens = update.used;
 				this.#contextTokensFresh = true;
+				const configuring = this.#configuring;
+				if (configuring?.id === notification.sessionId) configuring.nativeContextTokens = update.used;
+				else if (this.#loading || this.#conversation?.model !== undefined) this.#nativeContextTokens = update.used;
 			}
 			return;
 		}
@@ -946,6 +1005,7 @@ export class AgyHost implements ProviderSessionState {
 		this.#contextTokens = 0;
 		this.#contextTokensBase = 0;
 		this.#contextTokensFresh = false;
+		this.#nativeContextTokens = undefined;
 	}
 
 	#recordUsage(step: ActiveStep, turn?: PromptResponse["usage"], hadToolCall = false): void {

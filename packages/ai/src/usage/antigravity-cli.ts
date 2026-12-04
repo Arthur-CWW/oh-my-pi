@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { resolveAgyBinary } from "../providers/antigravity-cli/binary";
 import { agyCredentialEnv, stageAgyCredentials } from "../providers/antigravity-cli/credentials";
 import type {
@@ -47,7 +48,8 @@ const TZ_OFFSETS: Record<string, string> = {
 	NZDT: "+13:00",
 };
 
-const QUOTA_LINE_RE = /^(.+?)\s{2,}(.+?)\s+(\d+(?:\.\d+)?)%(?:\s+(.+))?$/;
+// agy 1.5.19+ emits single-tab columns without the legacy `Quota:` header.
+const QUOTA_LINE_RE = /^(.+?)(?:\t+| {2,})(.+?)[ \t]+(\d+(?:\.\d+)?)%(?:[ \t]+(.+))?$/;
 const DATE_TIME_RE = /^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::(\d{2}))?(?:\s+([A-Za-z]+|[+-]\d{2}:?\d{2}))?$/;
 
 function getUsageStatus(remainingFraction: number): UsageStatus {
@@ -114,24 +116,56 @@ export function parseAgyResetTimestamp(raw: string | undefined): number | undefi
 	return parsed;
 }
 
-/** Parses stdout from `agy -p "/usage"` into a normalized {@link UsageReport}. */
-export function parseAgyUsageOutput(
-	output: string,
-	params: UsageFetchParams,
-	nowMs: number = Date.now(),
-): UsageReport | null {
+function agyUsageMetadata({ credential }: UsageFetchParams): NonNullable<UsageReport["metadata"]> {
+	return {
+		source: "agy-cli",
+		...(credential.email ? { email: credential.email } : {}),
+		...(credential.accountId ? { accountId: credential.accountId } : {}),
+	};
+}
+
+// `agy -p /usage` can print the upstream error to either stream; 500 is not
+// the subprocess exit code or a quota amount.
+const QUOTA_HTTP_500 = /\b(?:HTTP(?:\/[\d.]+)?(?:\s+(?:status|error))?|status(?:\s+code)?|code)\s*[:=]?\s*500\b(?!%)|\b500\s+Internal Server Error\b/i;
+
+function agyQuotaUnavailable(output: string, params: UsageFetchParams, nowMs: number): UsageReport | undefined {
+	if (!QUOTA_HTTP_500.test(output)) return undefined;
+	return {
+		provider: params.provider,
+		fetchedAt: nowMs,
+		limits: [],
+		notes: ["Antigravity CLI quota unavailable (upstream HTTP 500)."],
+		metadata: { ...agyUsageMetadata(params), availability: "unavailable", reason: "upstream_http_500", httpStatus: 500 },
+	};
+}
+
+function agyQuotaUnparsed(params: UsageFetchParams, nowMs: number): UsageReport {
+	return {
+		provider: params.provider,
+		fetchedAt: nowMs,
+		limits: [],
+		notes: ["Antigravity CLI /usage output was not recognized."],
+		metadata: { ...agyUsageMetadata(params), availability: "unparsed", reason: "unrecognized_output" },
+	};
+}
+
+/** Parses stdout from a successful `agy -p "/usage"`, without exposing unknown text. */
+export function parseAgyUsageOutput(output: string, params: UsageFetchParams, nowMs: number = Date.now()): UsageReport {
+	const plainOutput = stripVTControlCharacters(output);
+	const unavailable = agyQuotaUnavailable(plainOutput, params, nowMs);
+	if (unavailable) return unavailable;
 	const limits: UsageLimit[] = [];
 	const seen = new Set<string>();
 
-	for (const rawLine of output.split(/\r?\n/)) {
+	for (const rawLine of plainOutput.split(/\r?\n/)) {
 		const line = rawLine.trim();
 		if (!line || line === "Quota:") continue;
 		const match = QUOTA_LINE_RE.exec(line);
-		if (!match) continue;
+		if (!match) return agyQuotaUnparsed(params, nowMs);
 
 		const [, groupRaw, windowRaw, pctRaw, resetRaw] = match;
 		const pct = Number.parseFloat(pctRaw);
-		if (!Number.isFinite(pct)) continue;
+		if (!Number.isFinite(pct)) return agyQuotaUnparsed(params, nowMs);
 
 		const counter = classifyCounter(groupRaw);
 		const win = classifyWindow(windowRaw);
@@ -172,21 +206,15 @@ export function parseAgyUsageOutput(
 		});
 	}
 
-	if (limits.length === 0) return null;
+	if (limits.length === 0) return agyQuotaUnparsed(params, nowMs);
 
 	limits.sort((a, b) => (a.amount.remainingFraction ?? 1) - (b.amount.remainingFraction ?? 1));
-
-	const metadata: UsageReport["metadata"] = {
-		source: "agy-cli",
-	};
-	if (params.credential.email) metadata.email = params.credential.email;
-	if (params.credential.accountId) metadata.accountId = params.credential.accountId;
 
 	return {
 		provider: params.provider,
 		fetchedAt: nowMs,
 		limits,
-		metadata,
+		metadata: agyUsageMetadata(params),
 	};
 }
 
@@ -208,9 +236,9 @@ function buildAgyApiKey(params: UsageFetchParams): string | undefined {
 function runAgyUsageCommand(
 	binary: string,
 	isolatedHome: string,
-	signal?: AbortSignal,
-): Promise<string> {
-	const { promise, resolve, reject } = Promise.withResolvers<string>();
+	params: UsageFetchParams,
+): Promise<UsageReport | null> {
+	const { promise, resolve, reject } = Promise.withResolvers<UsageReport | null>();
 	const child = execFile(
 		binary,
 		["-p", "/usage"],
@@ -218,16 +246,23 @@ function runAgyUsageCommand(
 			encoding: "utf8",
 			timeout: AGY_USAGE_TIMEOUT_MS,
 			maxBuffer: 256 * 1024,
-			signal,
+			signal: params.signal,
 			env: {
 				...process.env,
 				...agyCredentialEnv(),
 				HOME: isolatedHome,
 			},
 		},
-		(error: Error | null, stdout: string) => {
-			if (error) reject(error);
-			else resolve(stdout);
+		(error, stdout, stderr) => {
+			const nowMs = Date.now();
+			const unavailable = agyQuotaUnavailable(stripVTControlCharacters(stderr), params, nowMs);
+			if (unavailable) resolve(unavailable);
+			else if (error) {
+				const stdoutFailure = agyQuotaUnavailable(stripVTControlCharacters(stdout), params, nowMs);
+				if (stdoutFailure) resolve(stdoutFailure);
+				// execFile's error message includes stderr, which can contain private data.
+				else reject(new Error("Antigravity CLI /usage command failed", { cause: error }));
+			} else resolve(parseAgyUsageOutput(stdout, params, nowMs));
 		},
 	);
 	child.stdin?.end();
@@ -250,8 +285,7 @@ export async function fetchAntigravityCliUsage(
 		await stageAgyCredentials(apiKey, isolatedGeminiDir);
 
 		const binary = await resolveBinary(ctx.fetch);
-		const stdout = await runAgyUsageCommand(binary, home, params.signal);
-		return parseAgyUsageOutput(stdout, params, Date.now());
+		return await runAgyUsageCommand(binary, home, params);
 	} catch (error) {
 		ctx.logger?.warn("Antigravity CLI usage fetch failed", {
 			error: error instanceof Error ? error.message : String(error),
@@ -266,7 +300,7 @@ export async function fetchAntigravityCliUsage(
 
 export const antigravityCliUsageProvider: UsageProvider = {
 	id: "antigravity-cli",
-	cacheVersion: 1,
+	cacheVersion: 2,
 	fetchUsage: fetchAntigravityCliUsage,
 	supports: params => params.provider === "antigravity-cli",
 };

@@ -89,6 +89,17 @@ async function flushUsageRefresh(): Promise<void> {
 }
 
 describe("usage status-line segment", () => {
+	it.each(["unavailable", "unparsed"] as const)("shows %s Antigravity quota only for its owning account", async availability => {
+		const provider = "antigravity-cli";
+		const reports = [{ provider, limits: [], metadata: { accountId: "acct", availability } }];
+		const active = makeComponent(reports, { provider, activeIdentity: { accountId: "acct" } });
+		const sibling = makeComponent(reports, { provider, activeIdentity: { accountId: "other" } });
+		active.refreshUsageInBackground();
+		sibling.refreshUsageInBackground();
+		await flushUsageRefresh();
+		expect(stripVTControlCharacters(active.getTopBorder(200).content)).toContain(`usage ${availability}`);
+		expect(stripVTControlCharacters(sibling.getTopBorder(200).content)).not.toContain(`usage ${availability}`);
+	});
 	it("renders untiered five-hour and seven-day limits", () => {
 		const result = renderSegment("usage", {
 			usage: { fiveHour: { percent: 24, resetMinutes: 30 }, sevenDay: { percent: 8, resetHours: 141 } },

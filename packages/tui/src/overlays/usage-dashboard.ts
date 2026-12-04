@@ -197,10 +197,28 @@ export function buildProviderCards(
 	}
 
 	const cards: ProviderCard[] = [];
-	for (const [provider, providerReports] of grouped) {
+	for (const [provider, reports] of grouped) {
 		const unavailable = unavailableAccounts
 			.filter(account => account.provider === provider)
 			.map(account => account.label);
+		const providerReports = reports.filter((report, index) => {
+			const metadata = report.metadata;
+			if (!metadata) return true;
+			const availability = metadata.availability;
+			if (availability !== "unavailable" && availability !== "unparsed") return true;
+			const label =
+				(typeof metadata.email === "string" && metadata.email) ||
+				(typeof metadata.accountId === "string" && metadata.accountId) ||
+				`account ${index + 1}`;
+			const detail =
+				availability === "unparsed"
+					? "unparsed output"
+					: typeof metadata.httpStatus === "number"
+						? `HTTP ${metadata.httpStatus}`
+						: undefined;
+			unavailable.push(detail ? `${label} (${detail})` : label);
+			return false;
+		});
 		const buckets = new Map<string, { label: string; limits: UsageLimit[] }>();
 		for (const report of providerReports) {
 			for (const limit of report.limits) {
@@ -300,7 +318,7 @@ export function buildProviderCards(
 			unavailableAccounts: unavailable,
 			windows,
 			unlimited: windows.length === 0 && unavailable.length === 0,
-			notes: [...new Set(providerReports.flatMap(report => report.notes ?? []))],
+			notes: [...new Set(reports.flatMap(report => report.notes ?? []))],
 			idle:
 				unavailable.length === 0 &&
 				!resetCredits &&
@@ -1456,10 +1474,10 @@ export class UsageDashboardComponent implements Component {
 		for (const account of entry.unavailableAccounts) {
 			const name = sanitizeDisplayLine(account);
 			who.push(
-				text([span(`${name}: no usage data`, "warning")], {
+				text([span(`${name}: usage unavailable`, "warning")], {
 					role: "omp.usage.provider.meta",
 					truncate: "middle",
-					title: `${name}: no usage data`,
+					title: `${name}: usage unavailable`,
 				}),
 			);
 		}

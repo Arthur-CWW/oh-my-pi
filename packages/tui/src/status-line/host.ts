@@ -2,7 +2,7 @@ import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Tool, UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import type { JobWidgetEntry } from "../tools/job-widget";
-import type { CompactionBoundaries } from "./context-usage";
+import type { CompactionBoundaries, StatusContextUsage } from "./context-usage";
 import type { StatusLineSettings, StatusResetExpiry } from "./types";
 
 export interface StatusAccountIdentity {
@@ -130,7 +130,7 @@ export interface StatusLineSession {
 	modelRegistry: {
 		isUsingSubscription(model: Model): boolean;
 	};
-	getContextUsage(): { tokens: number; contextWindow: number; percent: number | null } | undefined;
+	getContextUsage(): StatusContextUsage | undefined;
 	autoResolvedThinkingLevel(): string | undefined;
 	isFastModeActive(): boolean;
 	/** Anthropic usage-limit label (`limit reached · wrapping up · resets 14:30`, `low priority until 14:30 · 62% left`). */
