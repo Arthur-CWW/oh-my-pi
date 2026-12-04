@@ -1181,6 +1181,7 @@ export class ToolExecutionComponent extends Container {
 	}
 	/** Mark the call parked: it returned, but stays tracked for async job frames. */
 	parkAsBackground(): void {
+		if (!this.#parkedBackground) this.#blockVersion++;
 		this.#parkedBackground = true;
 	}
 
@@ -1734,6 +1735,7 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	setToolActivityVisible(visible: boolean): void {
+		if (this.#toolActivityVisible !== visible) this.#blockVersion++;
 		this.#toolActivityVisible = visible;
 		this.#spotlight.setHidden(!visible);
 		this.#lateDiagnosticsBlock?.block.setToolActivityVisible(visible);
@@ -1770,6 +1772,7 @@ export class ToolExecutionComponent extends Container {
 		const key = `${this.#resultVersion}|${this.#expanded}|${this.#isPartial}|${this.#argsComplete ? "1" : "0"}|${this.#executionStarted ? "1" : "0"}|${this.#spinnerFrame ?? "-"}|${this.#showImages}|${getThemeEpoch()}|${this.#displayInputVersion}|${TERMINAL.imageProtocol ?? "-"}|${this.#imageSizeKey()}|${imageLinksEnabled()}|${this.#toolName === "bash" && chatTranscriptDisplayPreferences.shellVisualization}`;
 		if (key === this.#lastDisplayKey && this.#displayBuilt) return;
 		this.#lastDisplayKey = key;
+		this.#blockVersion++;
 
 		this.#rebuildDisplay();
 		this.#displayBuilt = true;

@@ -152,6 +152,7 @@ export class BashExecutionComponent extends Container {
 	}
 
 	override invalidate(): void {
+		this.#blockVersion++;
 		super.invalidate();
 		this.#displayDirty = false;
 		this.#updateDisplay();

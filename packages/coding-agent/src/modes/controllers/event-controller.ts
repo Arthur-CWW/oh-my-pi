@@ -245,7 +245,9 @@ export class EventController {
 	// emits one read per completion — does not break it, so a run of consecutive
 	// reads collapses into one group even across completion boundaries.
 	#lastVisibleBlockCount = 0;
-	#renderedCustomMessages = new Set<string>();
+	// IRC observations and later injection carry the same canonical object.
+	// Distinct notices may share a timestamp, so time is not a delivery identity.
+	#renderedCustomMessages = new WeakSet<AgentMessage>();
 	#lastIntent: string | undefined = undefined;
 	/** Returned calls parked for their background job's frames ({@link parksAsBackground}). */
 	#backgroundCallIds = new Set<string>();
@@ -324,10 +326,10 @@ export class EventController {
 	#retryPending = false;
 	/** Next-message prediction offered as composer ghost text after a completed turn. */
 	readonly composerPrediction: ComposerPredictionController;
-	#ircExpiryTimers = new Map<string, NodeJS.Timeout>();
+	#ircExpiryTimers = new Map<AgentMessage, NodeJS.Timeout>();
 	// Insertion-ordered IRC cards not yet retired; values are the transcript
 	// components each card contributed (see #retireIrcCard for the guard).
-	#liveIrcCards = new Map<string, Component[]>();
+	#liveIrcCards = new Map<AgentMessage, Component[]>();
 	// Most recent `wait` tool block whose result still had every watched job
 	// running. Kept un-finalized (live) so the next `wait` call displaces it —
 	// one persistent poll instead of a stack of "waiting on N jobs" frames —
@@ -1133,7 +1135,7 @@ export class EventController {
 		this.#dispatchGeneration++;
 		this.#resetReadGroup();
 		this.#lastVisibleBlockCount = 0;
-		this.#renderedCustomMessages.clear();
+		this.#renderedCustomMessages = new WeakSet<AgentMessage>();
 		this.#lastIntent = undefined;
 		this.#toolTimelineComponents.clear();
 		this.#streamedToolCallIdByIndex.clear();
@@ -1358,11 +1360,10 @@ export class EventController {
 				// Streaming is excluded so live-turn rendering is unchanged.
 				return;
 			}
-			const signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
-			if (this.#renderedCustomMessages.has(signature)) {
+			if (this.#renderedCustomMessages.has(event.message)) {
 				return;
 			}
-			this.#renderedCustomMessages.add(signature);
+			this.#renderedCustomMessages.add(event.message);
 			this.#resetReadGroup();
 			// A directly-invoked `/skill:` or writable-collab custom prompt is the
 			// run's initiating message (user attribution): seed the prompt→yield
@@ -1501,27 +1502,27 @@ export class EventController {
 
 	#appendIrcMessage(event: Extract<AgentSessionEvent, { type: "irc_message" }>): void {
 		if (!event.message.display) return;
-		const signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
-		if (this.#renderedCustomMessages.has(signature)) {
+		const message = event.message;
+		if (this.#renderedCustomMessages.has(message)) {
 			return;
 		}
-		this.#renderedCustomMessages.add(signature);
+		this.#renderedCustomMessages.add(message);
 		this.#resetReadGroup();
 		const components = this.ctx.addMessageToChat(event.message);
-		this.#scheduleIrcExpiry(signature, components);
-		this.#enforceIrcCardCap(signature);
+		this.#scheduleIrcExpiry(message, components);
+		this.#enforceIrcCardCap(message);
 		this.ctx.ui.requestRender();
 	}
 
-	#scheduleIrcExpiry(signature: string, components: Component[]): void {
-		if (components.length === 0 || this.#ircExpiryTimers.has(signature)) return;
+	#scheduleIrcExpiry(message: AgentMessage, components: Component[]): void {
+		if (components.length === 0 || this.#ircExpiryTimers.has(message)) return;
 		const timer = setTimeout(() => {
-			this.#ircExpiryTimers.delete(signature);
-			this.#retireIrcCard(signature);
+			this.#ircExpiryTimers.delete(message);
+			this.#retireIrcCard(message);
 		}, IRC_MESSAGE_VISIBLE_TTL_MS);
 		timer.unref?.();
-		this.#ircExpiryTimers.set(signature, timer);
-		this.#liveIrcCards.set(signature, components);
+		this.#ircExpiryTimers.set(message, timer);
+		this.#liveIrcCards.set(message, components);
 	}
 
 	/**
@@ -1529,9 +1530,9 @@ export class EventController {
 	 * active. Pending or committed entries already belong to an immutable
 	 * ordered history batch and remain as final history.
 	 */
-	#retireIrcCard(signature: string): void {
-		const components = this.#liveIrcCards.get(signature);
-		this.#liveIrcCards.delete(signature);
+	#retireIrcCard(message: AgentMessage): void {
+		const components = this.#liveIrcCards.get(message);
+		this.#liveIrcCards.delete(message);
 		if (!components) return;
 		let removed = false;
 		for (const component of components) {
@@ -1543,10 +1544,10 @@ export class EventController {
 	}
 
 	/** Evict oldest live-region cards beyond {@link MAX_LIVE_IRC_CARDS}. */
-	#enforceIrcCardCap(latestSignature: string): void {
+	#enforceIrcCardCap(latestMessage: AgentMessage): void {
 		while (this.#liveIrcCards.size > MAX_LIVE_IRC_CARDS) {
 			const oldest = this.#liveIrcCards.keys().next().value;
-			if (oldest === undefined || oldest === latestSignature) return;
+			if (oldest === undefined || oldest === latestMessage) return;
 			const timer = this.#ircExpiryTimers.get(oldest);
 			if (timer) {
 				clearTimeout(timer);

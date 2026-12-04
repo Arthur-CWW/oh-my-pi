@@ -95,6 +95,15 @@ export class FramedMessageComponent<M extends FramedMessage> extends Container {
 		this.#customComponent = undefined;
 	}
 
+	getTranscriptBlockVersion(): number | undefined {
+		const custom = this.#customComponent as (Component & CompactTranscriptBlock) | undefined;
+		const childVersion = custom?.getTranscriptBlockVersion?.();
+		// The body remains a separately visited component boundary. Only its
+		// compactness participates in this frame's own metadata.
+		if (custom?.isTranscriptBlockCompact && childVersion === undefined) return undefined;
+		return this.#version + (childVersion ?? 0);
+	}
+
 	/**
 	 * The extension renderer's component when it supplied one; otherwise a
 	 * card with the type tag as its head and the markdown body, clamped by the

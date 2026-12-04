@@ -547,7 +547,7 @@ export class ReadToolGroupComponent extends Container implements ToolExecutionHa
 	parkAsBackground(): void {}
 
 	getTranscriptBlockVersion(): number {
-		return this.#blockVersion;
+		return this.#blockVersion + this.#displayVersion;
 	}
 
 	updateArgs(args: ReadRenderArgs, toolCallId?: string): void {
@@ -692,8 +692,15 @@ export class ReadToolGroupComponent extends Container implements ToolExecutionHa
 	}
 
 	setToolActivityVisible(visible: boolean): void {
+		if (this.#toolActivityVisible !== visible) this.#blockVersion++;
 		this.#toolActivityVisible = visible;
 		this.#spotlight.setHidden(!visible);
+		super.invalidate();
+	}
+
+	override invalidate(): void {
+		this.#blockVersion++;
+		this.#displayVersion++;
 		super.invalidate();
 	}
 

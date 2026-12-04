@@ -1844,7 +1844,11 @@ export class ExtensionUiController {
 		// re-render from session entries AND re-append via preserveExistingChat,
 		// duplicating the message. After the initial render the chat must be updated.
 		if (wasStreaming || !message.display || !this.ctx.initialChatRendered) return;
-		if (silentAppendBaseline !== undefined && !this.ctx.session.isStreaming) {
+		// Every non-silent delivery emits message_start/message_end; EventController
+		// already owns that append. Replaying here discarded thousands of settled
+		// assistant/tool components after each ordinary idle extension notice.
+		if (silentAppendBaseline === undefined) return;
+		if (!this.ctx.session.isStreaming) {
 			// Append only the new message instead of replaying the whole transcript (#12183).
 			// The count and type checks fail when the send did not land as a plain append
 			// (e.g. it was queued behind a turn that began meanwhile), which falls through
@@ -1861,7 +1865,7 @@ export class ExtensionUiController {
 				return;
 			}
 		}
-		this.ctx.rebuildChatFromMessages();
+		this.ctx.rebuildChatFromMessages({ reuseSettledComponents: true });
 	}
 
 	/**

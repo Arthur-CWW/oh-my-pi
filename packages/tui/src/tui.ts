@@ -283,6 +283,14 @@ export interface Component {
 	describe?(cx: DescribeContext): NativeNode | null;
 
 	/**
+	 * Monotonic revision of this transcript block's description, compactness
+	 * and trailers. Returning undefined opts out of cross-frame reuse.
+	 * Every visible mutation, including native events and late results, must
+	 * advance it. Child component boundaries are still visited independently.
+	 */
+	getTranscriptBlockVersion?(): number | undefined;
+
+	/**
 	 * Props for the native `overlay` wrapper when this component is shown as
 	 * an overlay: the sheet's `role` (Tern styles `omp.overlay.*` roles as
 	 * glass sheets, so the component's own root must not draw a second frame),

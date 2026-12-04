@@ -4,7 +4,7 @@
  * is the one primitive; {@link OwnerMemo} keys it by an object for stateless
  * renderers (tool describe hooks) that re-describe the same args/result.
  */
-import type { NativeNode } from "./node";
+import type { DescribeContext, NativeNode } from "./node";
 
 /** Element-wise identity (`Object.is`) of two arrays; `undefined` never matches. */
 export function sameItems<T>(a: readonly T[] | undefined, b: readonly T[]): boolean {
@@ -60,5 +60,36 @@ export class OwnerMemo<T> {
 			Object.defineProperty(owner, this.#slot, { value: memo, configurable: true });
 		}
 		return memo.get(deps, build);
+	}
+}
+
+/** Scalar context epoch shared by versioned transcript caches; no per-frame key arrays. */
+export class DescribeContextVersion {
+	#context: DescribeContext | undefined;
+	#cols = 0;
+	#dark = false;
+	#motion = false;
+	#hour12: boolean | undefined;
+	#theme = -1;
+	#version = 0;
+
+	update(context: DescribeContext, theme: number): number {
+		if (
+			this.#context !== context ||
+			this.#cols !== context.cols ||
+			this.#dark !== context.dark ||
+			this.#motion !== context.reduceMotion ||
+			this.#hour12 !== context.hour12 ||
+			this.#theme !== theme
+		) {
+			this.#context = context;
+			this.#cols = context.cols;
+			this.#dark = context.dark;
+			this.#motion = context.reduceMotion;
+			this.#hour12 = context.hour12;
+			this.#theme = theme;
+			this.#version++;
+		}
+		return this.#version;
 	}
 }

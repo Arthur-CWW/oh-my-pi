@@ -473,6 +473,7 @@ export class AssistantMessageComponent extends Container {
 	readonly #pageShotsAwaited = new Set<string>();
 
 	setTextColorTransform(transform?: (text: string) => string): void {
+		this.#nativeViewVersion++;
 		this.#textColorTransform = transform;
 	}
 
@@ -747,6 +748,7 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	setHideThinkingBlock(hide: boolean): void {
+		this.#nativeViewVersion++;
 		this.#hideThinkingBlock = hide;
 		this.#thinkingCollapsed.clear();
 	}
@@ -764,6 +766,7 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	setProseOnlyThinking(proseOnly: boolean): void {
+		if (this.#proseOnlyThinking !== proseOnly) this.#nativeViewVersion++;
 		this.#proseOnlyThinking = proseOnly;
 	}
 
@@ -1767,10 +1770,11 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	getTranscriptBlockVersion(): number {
-		return this.#blockVersion;
+		return this.#blockVersion + this.#nativeViewVersion;
 	}
 
 	markTranscriptBlockFinalized(): void {
+		if (!this.#transcriptBlockFinalized) this.#nativeViewVersion++;
 		this.#transcriptBlockFinalized = true;
 		this.#dropStableRenders();
 		this.#stopThinkingAnimation();

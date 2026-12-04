@@ -1,3 +1,5 @@
+import { DescribeContextVersion } from "./memo";
+import { getThemeEpoch } from "../theme/theme";
 import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 /**
  * Reconciler: turns successive component descriptions into minimal TSP ops.
@@ -202,6 +204,9 @@ interface CompState {
 	container: CompState | null;
 	/** Moved under the surface root this frame to survive a delete or a parent/child swap. */
 	parked: boolean;
+	/** Last observed explicit block revision and describe-context epoch. */
+	version: number | undefined;
+	contextVersion: number;
 }
 
 interface Walk {
@@ -225,6 +230,8 @@ export class Reconciler {
 	readonly surface: string;
 	#cx: DescribeContext | undefined;
 	#states = new Map<Component, CompState>();
+	readonly #descriptionContext = new DescribeContextVersion();
+	#descriptionEpoch = 0;
 	#byId = new Map<string, CompState>();
 	#frame = 0;
 	#ops: TspOp[] = [];
@@ -285,6 +292,7 @@ export class Reconciler {
 
 	#reconcileRegions(regions: NativeRegions, cx: DescribeContext, keepMain: boolean): TspOp[] {
 		this.#cx = cx;
+		this.#descriptionEpoch = this.#descriptionContext.update(cx, getThemeEpoch());
 		this.#frame++;
 		this.#ops = [];
 		this.#dels = [];
@@ -1010,6 +1018,8 @@ export class Reconciler {
 			frame: 0,
 			container: this.#containerOf(parent),
 			parked: false,
+			version: undefined,
+			contextVersion: 0,
 		};
 		owner.state = state;
 		this.#states.set(comp, state);
@@ -1054,17 +1064,29 @@ export class Reconciler {
 		state.weak = null;
 		state.settleSent = false;
 		this.#finish(state, node, settled);
+		state.version = state.comp.getTranscriptBlockVersion?.();
+		state.contextVersion = this.#descriptionEpoch;
 		return wire;
 	}
 
-	#visit(
-		state: CompState,
-		parent: string,
-		before: string | null,
-		settledAbove: boolean,
-		next: NativeNode = this.#resolve(state),
-	): void {
+	#visit(state: CompState, parent: string, before: string | null, settledAbove: boolean, next?: NativeNode): void {
 		state.frame = this.#frame;
+		const version = state.comp.getTranscriptBlockVersion?.();
+		if (
+			next === undefined &&
+			state.settled &&
+			version !== undefined &&
+			version === state.version &&
+			state.contextVersion === this.#descriptionEpoch
+		) {
+			// The terminal retains this settled region, even when off-screen.
+			// Keep nested component/portal ownership live without re-describing
+			// historical blocks or requiring their weak nodes to stay in memory.
+			if (state.kind === "rows") this.#rows++;
+			this.#revisitComponent(state, true);
+			return;
+		}
+		next ??= this.#resolve(state);
 		const settled = settledAbove || state.settled || isNativeSettled(state.comp);
 		if (state.node !== null) {
 			if (next === state.node) this.#revisitComponent(state, settled);
@@ -1081,6 +1103,8 @@ export class Reconciler {
 			this.#replaceSettled(state, next, parent, before, settled);
 		}
 		this.#finish(state, next, settled);
+		state.version = state.comp.getTranscriptBlockVersion?.();
+		state.contextVersion = this.#descriptionEpoch;
 	}
 
 	/** Replay an unchanged component's walk: visit its boundaries, re-offer its overlays. */

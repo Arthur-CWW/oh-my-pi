@@ -116,6 +116,7 @@ export class EvalExecutionComponent extends Container {
 	}
 
 	override invalidate(): void {
+		this.#blockVersion++;
 		super.invalidate();
 		this.#updateDisplay();
 	}

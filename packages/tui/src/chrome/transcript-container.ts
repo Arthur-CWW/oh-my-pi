@@ -4,11 +4,12 @@ import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils";
 import { measureRender, renderForScrollback } from "../components/image";
 import { col } from "../native/describe";
 import type { DescribeContext, NativeNode } from "../native/node";
-import { sameItems } from "../native/memo";
+import { DescribeContextVersion, sameItems } from "../native/memo";
 import { isNativeSettled, settleNative } from "../native/settle";
 import { isUsageRowBlock } from "../overlays/usage-row";
 import { isToolActivityComponent } from "./tool-activity";
 import { directPlacementLift, ImageProtocol, iterm2ImagePayload, TERMINAL } from "../terminal-capabilities";
+import { getThemeEpoch } from "../theme/theme";
 
 /** Shared animation time supplied by the constrained transcript root. */
 export interface AnimationFrame {
@@ -386,6 +387,17 @@ class CompactRun implements Component {
 /** {@link TranscriptContainer.nativeBlocks}' run wrappers while no run has formed. */
 const NO_RUNS: ReadonlyMap<Component, CompactRun> = new Map();
 
+interface NativeBlockMetadata {
+	version: number | undefined;
+	epoch: number;
+	frame: number;
+	compact: boolean;
+	trailers: readonly Component[];
+	empty: boolean | undefined;
+}
+
+const NO_TRAILERS: readonly Component[] = [];
+
 /** Owns transcript order, live capacity, and ordered immutable retirement. */
 export class TranscriptContainer extends Container {
 	#entries: TranscriptEntry[] = [];
@@ -438,6 +450,9 @@ export class TranscriptContainer extends Container {
 	/** Block list handed to the native frame provider, reused while the children are unchanged. */
 	#nativeBlocks: readonly Component[] = [];
 	#nativeNode: NativeNode | undefined;
+	readonly #nativeContext = new DescribeContextVersion();
+	readonly #nativeMetadata = new WeakMap<Component, NativeBlockMetadata>();
+	#nativeFrame = 0;
 	/** `true` when history ends with a compact block whose separator was withheld; history rows never change. */
 	#historyEnd: RowsAbove;
 	/** Native wrappers of compact runs keyed by their first member; see {@link nativeBlocks}. */
@@ -1386,6 +1401,8 @@ export class TranscriptContainer extends Container {
 	}
 
 	#collectNativeBlocks(cx: DescribeContext): readonly Component[] {
+		const epoch = this.#nativeContext.update(cx, getThemeEpoch());
+		this.#nativeFrame++;
 		this.#syncEntries();
 		const children = this.children;
 		// Copies only once some block has trailers; `owners[i]` is the block whose compactness `flat[i]` takes.
@@ -1396,7 +1413,7 @@ export class TranscriptContainer extends Container {
 			if (!isNativeSettled(child) && isFinalized(child)) settleNative(child);
 			flat?.push(child);
 			owners?.push(child);
-			const trailers = child.nativeTrailers?.();
+			const trailers = this.#blockMetadata(child, epoch).trailers;
 			if (!trailers?.length) continue;
 			flat ??= children.slice(0, i + 1);
 			owners ??= children.slice(0, i + 1);
@@ -1406,7 +1423,7 @@ export class TranscriptContainer extends Container {
 			}
 		}
 		const units: readonly Component[] = flat ?? children;
-		const compactAt = (at: number): boolean => isCompact((owners ?? units)[at]!);
+		const compactAt = (at: number): boolean => this.#blockMetadata((owners ?? units)[at]!, epoch).compact;
 		// Copies only once a run forms.
 		let blocks: Component[] | undefined;
 		let runs: Map<Component, CompactRun> | undefined;
@@ -1418,7 +1435,7 @@ export class TranscriptContainer extends Container {
 				// The run reaches over blocks that describe nothing and ends at its last compact member.
 				for (let probe = index + 1; probe < units.length; probe++) {
 					if (compactAt(probe)) last = probe;
-					else if (!describesNothing(units[probe]!, cx)) break;
+					else if (!this.#blockEmpty(units[probe]!, cx, epoch)) break;
 				}
 			}
 			if (last === index) {
@@ -1439,6 +1456,40 @@ export class TranscriptContainer extends Container {
 		this.#nativeBlocks = next === children ? children.slice() : next;
 		this.#nativeNode = undefined;
 		return this.#nativeBlocks;
+	}
+
+	#blockMetadata(component: Component, epoch: number): NativeBlockMetadata {
+		// Explicit revisions also cover parked/pending blocks: finalization is
+		// a retirement policy, not an additional presentation invalidation key.
+		const version = component.getTranscriptBlockVersion?.();
+		const cached = this.#nativeMetadata.get(component);
+		if (
+			cached?.epoch === epoch &&
+			((cached.frame === this.#nativeFrame && cached.version === version) ||
+				(version !== undefined && cached.version === version))
+		)
+			return cached;
+		const metadata: NativeBlockMetadata = cached ?? {
+			version,
+			epoch,
+			frame: 0,
+			compact: false,
+			trailers: NO_TRAILERS,
+			empty: undefined,
+		};
+		metadata.version = version;
+		metadata.epoch = epoch;
+		metadata.frame = this.#nativeFrame;
+		metadata.compact = isCompact(component);
+		metadata.trailers = component.nativeTrailers?.() ?? NO_TRAILERS;
+		metadata.empty = undefined;
+		if (!cached) this.#nativeMetadata.set(component, metadata);
+		return metadata;
+	}
+
+	#blockEmpty(component: Component, cx: DescribeContext, epoch: number): boolean {
+		const metadata = this.#blockMetadata(component, epoch);
+		return (metadata.empty ??= describesNothing(component, cx));
 	}
 
 	/** Embedded as a child (transcript viewers): a stack of the {@link nativeBlocks}. */

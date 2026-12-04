@@ -538,6 +538,7 @@ export class PresentedBlock<T extends WrappedComponent = WrappedComponent>
 	implements TranscriptPresentable
 {
 	readonly inner: T;
+	#version = 0;
 	#block: WrappedTranscriptBlock;
 	#head: BlockHead | undefined;
 	readonly #presentation: TranscriptPresentationState;
@@ -561,6 +562,7 @@ export class PresentedBlock<T extends WrappedComponent = WrappedComponent>
 		const setVisible = inner.setToolActivityVisible?.bind(inner);
 		if (setVisible) {
 			this.setToolActivityVisible = visible => {
+				if (this.#toolActivityVisible !== visible) this.#version++;
 				this.#toolActivityVisible = visible;
 				setVisible(visible);
 			};
@@ -576,6 +578,7 @@ export class PresentedBlock<T extends WrappedComponent = WrappedComponent>
 	 * in scrollback is not drawn again, so a changed answer is reported now for a one-time replay.
 	 */
 	setBlock(block: WrappedTranscriptBlock): void {
+		this.#version++;
 		this.#block = block;
 		this.#head = undefined;
 		this.#presentation.markStale();
@@ -583,19 +586,33 @@ export class PresentedBlock<T extends WrappedComponent = WrappedComponent>
 	}
 
 	setExpanded(expanded: boolean): void {
+		if (this.#expanded !== expanded) this.#version++;
 		this.#expanded = expanded;
 		this.inner.setExpanded?.(expanded);
 	}
 
 	/** The compact row's toggle, or `inner`'s own root toggle, expands the block. */
 	handleNativeEvent(event: NativeUiEvent): void {
+		this.#version++;
 		const expanded = rootToggleExpanded(event);
 		if (expanded !== undefined) this.#expanded = expanded;
 		this.inner.handleNativeEvent?.(event);
 	}
 
 	refreshTranscriptPresentation(ids?: ReadonlySet<string>): boolean {
-		return this.#presentation.refresh(ids);
+		const changed = this.#presentation.refresh(ids);
+		if (changed) this.#version++;
+		return changed;
+	}
+
+	getTranscriptBlockVersion(): number | undefined {
+		const innerVersion = this.inner.getTranscriptBlockVersion?.();
+		if (innerVersion === undefined) {
+			// Full content is a child boundary, not an inlined snapshot. Unknown
+			// child bodies stay live; only delegated presentation policy needs a revision.
+			return this.inner.isTranscriptBlockCompact || this.inner.isExpanded ? undefined : this.#version;
+		}
+		return this.#version + innerVersion;
 	}
 
 	isTranscriptBlockFinalized(): boolean {
@@ -604,7 +621,9 @@ export class PresentedBlock<T extends WrappedComponent = WrappedComponent>
 
 	/** A squeezed compact block keeps its head and as many rows as fit; in full, `inner` decides. */
 	setTranscriptAllocation(rows: number, frame: AnimationFrame): void {
-		this.#allocation = Math.max(0, Math.trunc(rows));
+		const allocation = Math.max(0, Math.trunc(rows));
+		if (this.#allocation !== allocation) this.#version++;
+		this.#allocation = allocation;
 		this.inner.setTranscriptAllocation?.(rows, frame);
 	}
 
@@ -617,6 +636,7 @@ export class PresentedBlock<T extends WrappedComponent = WrappedComponent>
 
 	/** The cached head row carries theme colours and glyphs. */
 	override invalidate(): void {
+		this.#version++;
 		this.#head = undefined;
 		super.invalidate();
 	}

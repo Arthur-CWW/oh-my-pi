@@ -518,6 +518,7 @@
 
 ### Fixed
 
+- Ordinary idle `sendMessage({ display: true }, { triggerTurn: false })` notices keep the event-driven append instead of rebuilding the entire transcript a second time. Consecutive notices preserve settled assistant/tool components and are displayed exactly once, even with identical timestamps. IRC observation/injection deduplicates the canonical message object, so simultaneous messages retain independent expiry timers. Silent `nextTurn` delivery keeps its guarded append path. This reduces replay/render volume; it does not establish the cause of a permanently blocked event loop.
 - Remote directory reads and searches preserve nested shell quoting through fish login shells. Search lists may mix SSH roots and local paths or globs, including missing local roots; separators do not depend on root existence. Encode a literal remote semicolon as `%3B`. Missing roots remain visible and unreadable roots still fail explicitly.
 - Grep deadline and native directory-scan failures name the failing root and incomplete coverage, retaining the 30-second native deadline instead of implying no matches.
 - Per-turn tool-result prunes no longer rewrite large transcripts on every turn: past 1 MiB, prune rewrites are rate-gated to an average of 256 KiB/s, except for a pass freeing ≥32k tokens or one made within twice the speculation lead of a threshold or idle compaction trigger. A deferred pass is undone before anything is written, so the transcript always matches live context; compaction and shutdown are unchanged.

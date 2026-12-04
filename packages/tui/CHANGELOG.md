@@ -190,6 +190,7 @@
 
 ### Fixed
 
+- Native transcript frames reuse finalized entries by component identity and explicit block revision, including compact-run metadata and settled wire regions. Streaming tail updates no longer re-describe unchanged versioned history; late results, expansion, presenter changes, context and theme changes invalidate the affected entries. Unversioned extension components retain their conservative rendering behavior. This fixes measured full-history work, not the unproven permanent-loop incident.
 - Typing in the native (TSP) composer no longer gets slower as the session grows: a frame whose only changes are typing, deleting or caret moves in the composer (keys, or the terminal's own caret and selection edits such as Home/End) or another docked component's self-contained repaint, such as its spinner, reconciles the dock alone instead of re-describing and diffing the whole transcript; full frames reuse unchanged region entries and skip rebuilding reorder indexes and settled-node recovery metadata for unchanged history.
 
 ## [18.20.1] - 2026-11-14

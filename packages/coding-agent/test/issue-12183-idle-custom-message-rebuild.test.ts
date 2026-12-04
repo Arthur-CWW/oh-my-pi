@@ -137,9 +137,10 @@ async function createHarness() {
 
 	return {
 		ctx,
+		controller: eventController,
 		rebuild,
 		history,
-		send: async (display: boolean) => {
+		send: async (display: boolean, delivery: "nextTurn" | "event" = "nextTurn") => {
 			const before = created.sendCustomMessage.bind(created);
 			let sent: Promise<boolean> | undefined;
 			created.sendCustomMessage = ((...args: Parameters<typeof before>) => {
@@ -148,7 +149,7 @@ async function createHarness() {
 			}) as typeof created.sendCustomMessage;
 			actions!.sendMessage(
 				{ customType: "example.notice", content: MARKER, display, attribution: "agent" },
-				{ deliverAs: "nextTurn", triggerTurn: false },
+				delivery === "nextTurn" ? { deliverAs: "nextTurn", triggerTurn: false } : { triggerTurn: false },
 			);
 			// The controller's `.then(applyCustomMessageDisplay)` was registered on this
 			// promise before this continuation, so it has run once the await resumes.
@@ -175,6 +176,53 @@ describe("issue #12183 idle display:true custom message", () => {
 		const rendered = h.rendered();
 		expect(rendered.split(MARKER).length - 1).toBe(1);
 		expect(rendered.indexOf("FINAL_REPLY")).toBeLessThan(rendered.indexOf(MARKER));
+	});
+
+	test("same-timestamp idle notices keep historical components and each append exactly once", async () => {
+		const h = await createHarness();
+		const historical = [...h.ctx.chatContainer.children];
+		const time = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(time);
+		try {
+			await h.send(true, "event");
+			const first = [...h.ctx.chatContainer.children];
+			expect(first.length).toBe(historical.length + 1);
+			expect(h.rendered().split(MARKER).length - 1).toBe(1);
+			await h.send(true, "event");
+			expect(h.rebuild).not.toHaveBeenCalled();
+			expect(h.ctx.chatContainer.children.length).toBe(first.length + 1);
+			for (let i = 0; i < first.length; i++) expect(h.ctx.chatContainer.children[i]).toBe(first[i]!);
+			for (let i = 0; i < historical.length; i++) expect(first[i]).toBe(historical[i]!);
+			expect(h.rendered().split(MARKER).length - 1).toBe(2);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	test("IRC observation and injection deduplicate by canonical object, not a shared timestamp", async () => {
+		const h = await createHarness();
+		const before = h.ctx.chatContainer.children.length;
+		const first = {
+			role: "custom" as const,
+			customType: "irc:incoming",
+			content: MARKER,
+			display: true,
+			details: { id: "one", from: "peer", message: MARKER },
+			timestamp: 1000,
+			attribution: "agent" as const,
+		};
+		const second = { ...first, details: { ...first.details, id: "two" } };
+		try {
+			await h.controller.handleEvent({ type: "irc_message", message: first });
+			await h.controller.handleEvent({ type: "message_start", message: first });
+			expect(h.ctx.chatContainer.children.length).toBe(before + 1);
+			await h.controller.handleEvent({ type: "irc_message", message: second });
+			await h.controller.handleEvent({ type: "message_start", message: second });
+			await h.controller.handleEvent({ type: "irc_message", message: first });
+			expect(h.ctx.chatContainer.children.length).toBe(before + 2);
+		} finally {
+			h.controller.dispose();
+		}
 	});
 
 	test("display:false changes nothing", async () => {
