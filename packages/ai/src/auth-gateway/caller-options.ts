@@ -87,6 +87,7 @@ const OPTION_TIERS = {
 	beforeDispatch: "server",
 	waitForTerminalDrain: "server",
 	onPayload: "server",
+	cacheWarmOnPayload: "server",
 	onResponse: "server",
 	onSseEvent: "server",
 	execHandlers: "server",

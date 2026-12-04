@@ -608,7 +608,7 @@ describe("AgentSession message pipeline", () => {
 			await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
 			const saved = runner.createContext();
 			if (hook === "context") await runner.emitContext([]);
-			else if (hook === "before_provider_request") await runner.emitBeforeProviderRequest({});
+			else if (hook === "before_provider_request") await runner.emitBeforeProviderRequest({}, "agent");
 			else await runner.emitAfterProviderResponse({ status: 200, headers: {} });
 			expect(failures).toHaveLength(0);
 			expect(inference).toHaveBeenCalledTimes(2);
@@ -647,7 +647,7 @@ describe("AgentSession message pipeline", () => {
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: registry,
 			extensionRunner: runner,
-			onPayload: (payload, model, signal) => runner.emitBeforeProviderRequest(payload, model, signal),
+			onPayload: (payload, model, signal) => runner.emitBeforeProviderRequest(payload, "agent", model, signal),
 			sideStreamFn: async (model, _context, options) => {
 				// Reach the provider hook from inside the side-turn pipeline, as a real transport does.
 				await options?.onPayload?.({}, model);

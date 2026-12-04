@@ -685,6 +685,8 @@ export interface StreamOptions {
 		model?: Model<Api>,
 		signal?: AbortSignal,
 	) => unknown | undefined | Promise<unknown | undefined>;
+	/** Payload hook used instead of onPayload for invisible prompt-cache refreshes. */
+	cacheWarmOnPayload?: StreamOptions["onPayload"];
 	/**
 	 * Optional callback for provider response metadata after headers are received.
 	 * Standard Responses WS reports each physical handshake once with

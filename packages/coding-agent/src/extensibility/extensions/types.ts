@@ -1221,6 +1221,8 @@ export type {
 /** Fired before a provider request is sent. Can replace the payload. */
 export interface BeforeProviderRequestEvent {
 	type: "before_provider_request";
+	/** Explicit request origin; cache warming does not represent agent activity. */
+	purpose: "agent" | "cache-warm";
 	payload: unknown;
 }
 

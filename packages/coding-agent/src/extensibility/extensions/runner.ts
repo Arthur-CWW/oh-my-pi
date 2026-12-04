@@ -2791,6 +2791,7 @@ export class ExtensionRunner {
 	/** Runs request payload hooks with the model used for that provider request. */
 	async emitBeforeProviderRequest(
 		payload: unknown,
+		purpose: BeforeProviderRequestEvent["purpose"],
 		model?: Model,
 		signal?: AbortSignal,
 	): Promise<BeforeProviderRequestEventResult> {
@@ -2805,6 +2806,7 @@ export class ExtensionRunner {
 			for (const handler of handlers) {
 				const event: BeforeProviderRequestEvent = {
 					type: "before_provider_request",
+					purpose,
 					payload: currentPayload,
 				};
 				const handlerResult = await this.#runHandlerWithTimeout(

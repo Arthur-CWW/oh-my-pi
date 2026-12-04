@@ -1044,7 +1044,7 @@ export class CacheWarmer {
 	async #replay(run: ActiveRun): Promise<AssistantMessage | undefined> {
 		const cutoff = new AbortController();
 		let stream: CacheWarmStream;
-		const onPayload = run.options.onPayload;
+		const onPayload = run.options.cacheWarmOnPayload ?? run.options.onPayload;
 		const replayOptions: SimpleStreamOptions = {
 			...run.options,
 			maxTokens: 1,

@@ -1053,7 +1053,7 @@ describe("ExtensionRunner", () => {
 				},
 			);
 
-			const payload = await runner.emitBeforeProviderRequest({}, requestModel);
+			const payload = await runner.emitBeforeProviderRequest({}, "agent", requestModel);
 
 			const expected = {
 				provider: requestModel.provider,
@@ -1092,7 +1092,7 @@ describe("ExtensionRunner", () => {
 				modelRegistry,
 			);
 
-			const payload = await runner.emitBeforeProviderRequest({ chain: ["base"] });
+			const payload = await runner.emitBeforeProviderRequest({ chain: ["base"] }, "agent");
 			expect(payload).toEqual({ chain: ["base", "ext1", "ext2"] });
 		});
 
@@ -1128,7 +1128,7 @@ describe("ExtensionRunner", () => {
 				errors.push(err);
 			});
 
-			const payload = await runner.emitBeforeProviderRequest({ original: true });
+			const payload = await runner.emitBeforeProviderRequest({ original: true }, "agent");
 			expect(payload).toEqual({ original: true, preserved: true });
 			expect(errors).toHaveLength(1);
 			expect(errors[0]?.event).toBe("before_provider_request");

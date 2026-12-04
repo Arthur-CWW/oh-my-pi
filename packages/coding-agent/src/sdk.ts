@@ -5067,7 +5067,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return reminded;
 		};
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
-			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
+			return await extensionRunner.emitBeforeProviderRequest(payload, "agent", model, signal);
+		};
+		const cacheWarmOnPayload: SimpleStreamOptions["onPayload"] = async (payload, model, signal) => {
+			return await extensionRunner.emitBeforeProviderRequest(payload, "cache-warm", model, signal);
 		};
 		const onResponse: SimpleStreamOptions["onResponse"] = async (response, model, signal) => {
 			await extensionRunner.emitAfterProviderResponse(response, model, signal);
@@ -5364,8 +5367,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// one-shot fallback-credit redemption.
 				session.startCacheWarming(streamModel, context, {
 					...merged,
-					onPayload: async (payload, payloadModel, signal) => {
-						const replaced = await (streamOptions?.onPayload ?? onPayload)(payload, payloadModel, signal);
+					cacheWarmOnPayload: async (payload, payloadModel, signal) => {
+						const replaced = await cacheWarmOnPayload(payload, payloadModel, signal);
 						const effective = replaced === undefined ? payload : replaced;
 						return wirePrefix ? applyProviderPromptPrefix(effective, wirePrefix, streamModel.api) : effective;
 					},
