@@ -294,12 +294,13 @@ describe("native backend", () => {
 		const live = new Probe(md("live before"));
 		const editor = new Probe(node("editor", { text: "draft", cursor: 5 }));
 		settleNative(block);
+		const provider = {
+			renderFrame: () => ({ viewport: [] }),
+			acknowledgeHistory: () => {},
+			describeSurface: () => ({ main: [outer, live], dock: [editor] }),
+		};
 		harness = await TspHarness.start(tui => {
-			tui.setFrameProvider({
-				renderFrame: () => ({ viewport: [] }),
-				acknowledgeHistory: () => {},
-				describeSurface: () => ({ main: [outer, live], dock: [editor] }),
-			});
+			tui.setFrameProvider(provider);
 			tui.setFocus(editor);
 		});
 		const h = harness;

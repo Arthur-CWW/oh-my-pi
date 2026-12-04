@@ -12,7 +12,7 @@ import {
 } from "../tools/tool-commands";
 import { throwIfAborted } from "../tools/tool-errors";
 import { encodeTerminalImage } from "../utils/terminal-graphics";
-import { mountedCommandProvenance } from "./mounted-command-provenance";
+import { type MountedCommandProvenance, mountedCommandProvenance } from "./mounted-command-provenance";
 import { runToolCli, type ToolCliHost } from "./tool-cli";
 
 /** Whether the session runs tool commands: tool-command state exists and the `bash` tool is active. */
@@ -126,7 +126,7 @@ export function createToolCommandHandler(options: {
 							index,
 							toolName: tool.name,
 						}),
-					} as AgentToolContext,
+					} satisfies AgentToolContext & { [mountedCommandProvenance]?: MountedCommandProvenance },
 				);
 				dispatch = outcome.dispatch;
 				throwIfAborted(signal);
