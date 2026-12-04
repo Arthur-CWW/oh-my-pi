@@ -1,4 +1,4 @@
-/** CLI presentation and explicit-path Git worktree creation. */
+/** CLI presentation, explicit-path Git worktree creation, and managed worktree cleanup. */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -25,7 +25,7 @@ export interface ListWorktreesOptions {
 }
 
 export interface ClearWorktreesOptions {
-	/** Remove all managed entries, including live Git and ovnfs worktrees. */
+	/** Remove all managed entries except task-isolation slots, including live Git and ovnfs worktrees. */
 	all: boolean;
 	/** Print what would be removed without touching the filesystem. */
 	dryRun: boolean;
@@ -129,7 +129,10 @@ export async function listWorktrees(options: ListWorktreesOptions): Promise<void
 
 export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ removed: number; failed: number }> {
 	const entries = await managedWorktrees();
-	const targets = options.all ? entries : entries.filter(entry => entry.orphanReason !== undefined);
+	// Even --all must not bypass repository recovery or remove live task slots.
+	const targets = entries.filter(entry =>
+		entry.kind !== "task-isolation" && (options.all || entry.orphanReason !== undefined),
+	);
 
 	if (targets.length === 0) {
 		if (options.json) {

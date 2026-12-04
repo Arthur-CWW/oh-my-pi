@@ -11,15 +11,12 @@ import type { SettingValueOf } from "../config/registry";
 
 import { patchSectionPaths, splitPatchSections } from "../utils/git-diff-paths";
 import { withRepoLock } from "../utils/repo-lock";
-import { needsNativeTeardown, writeIsolationOwner, writeRetainedBackend } from "./isolation-ownership";
+import { createRepositoryIsolation, cleanupRepositoryIsolation, repositoryTaskRoot } from "./repository-isolation";
 import { mapWithConcurrencyLimit } from "./parallel";
 import type { cfgIsolationBackend } from "./settings";
 
 const { IsoBackendKind } = natives;
 
-const TASK_ISOLATION_DIR_PREFIX = "t";
-const TASK_ISOLATION_DIR_DIGEST_CHARS = 9;
-const TASK_ISOLATION_MOUNT_DIR = "m";
 const GIT_NETWORK_TIMEOUT_MS = 30 * 60 * 1000;
 type IsoBackendKind = natives.IsoBackendKind;
 async function diffTreeOrEmpty(repo: VcsGitRepo, base: string, head: string): Promise<string> {
@@ -48,54 +45,9 @@ export interface WorktreeBaseline {
 	nested: Array<{ relativePath: string; baseline: RepoBaseline }>;
 }
 
-/**
- * The root of the git work tree holding `cwd`, which isolated tasks copy and
- * merge back into.
- *
- * Throws when `cwd` is in a pure Jujutsu workspace, outside any git
- * repository, or in a bare repository's directory — a container whose `.git`
- * is bare and whose work trees live elsewhere — which has no work tree to copy.
- */
+/** The root of the Git or jj workspace holding `cwd`. */
 export async function getRepoRoot(cwd: string): Promise<string> {
-	// Pure-jj check runs first so a jj workspace nested under an unrelated
-	// outer Git checkout is rejected at its own root rather than silently
-	// mutating the surrounding Git tree behind jj's back.
-	if (vcs.isPureJj(cwd)) {
-		throw new Error(
-			"Isolated task execution requires a Git checkout, but this workspace is pure Jujutsu (`.jj/` without a colocated `.git/`). Run `jj git init --colocate` to add a Git checkout, or set `task.isolation.enabled: false` to disable task isolation.",
-		);
-	}
-
-	const repo = vcs.git(cwd);
-	if (!repo) throw new Error("Git repository not found for isolated task execution.");
-	const { repoRoot, gitDir, commonDir } = repo.info();
-	// A linked work tree's git dir differs from the common dir; git ignores
-	// `core.bare` there, so only the main git dir can be bare.
-	if (gitDir === commonDir && isGitTrue(await repo.configGet("core.bare"))) {
-		// The listing names the bare repository itself too, by its real path, and
-		// in git's forward-slash form on Windows; `path.resolve` normalizes both.
-		const own = new Set(
-			[repoRoot, gitDir, await fs.realpath(repoRoot), await fs.realpath(gitDir)].map(dir => path.resolve(dir)),
-		);
-		const worktrees = (await repo.worktrees()).map(entry => path.resolve(entry.path)).filter(dir => !own.has(dir));
-		const remedy =
-			worktrees.length > 0
-				? `Start the session in one of its work trees: ${worktrees.join(", ")}`
-				: "Add a work tree with `git worktree add` and start the session there";
-		throw new Error(
-			`Isolated task execution requires a Git work tree, but ${repoRoot} holds the bare repository ${gitDir} (core.bare=true). ${remedy}, or set \`task.isolation.enabled: false\` to disable task isolation.`,
-		);
-	}
-	return repoRoot;
-}
-
-/** Whether a git config value reads as true; unset and unparsable values count as false. */
-function isGitTrue(value: string | null | undefined): boolean {
-	if (!value) return false;
-	const normalized = value.trim().toLowerCase();
-	if (normalized === "true" || normalized === "yes" || normalized === "on") return true;
-	const number = Number(normalized);
-	return Number.isInteger(number) && number !== 0;
+	return (await repositoryTaskRoot(cwd)).root;
 }
 
 const GIT_NO_INDEX_NULL_PATH = process.platform === "win32" ? "NUL" : "/dev/null";
@@ -346,13 +298,13 @@ export async function captureBaseline(
  * Capture the baseline of a freshly materialised isolation and rebind it to
  * the parent checkout at `repoRoot`.
  *
- * The isolation is a point-in-time copy of the parent's working tree, so its
+ * The isolation starts from a repository snapshot of the parent's working tree, so its
  * own state is the only exact baseline: a baseline read from the live parent
- * before or after the copy also absorbs whatever other agents or merges wrote
+ * before or after workspace creation also absorbs whatever other agents or merges wrote
  * in between, and that drift would surface as this task's changes.
  *
- * Copied linked worktrees may point at either the isolation's or the parent's
- * admin dir, so both count as the root repository.
+ * Linked worktrees share the parent's common admin directory, so both workspace
+ * roots count as the same repository during nested-repository discovery.
  */
 export async function captureIsolationBaseline(
 	isolationDir: string,
@@ -434,7 +386,10 @@ export async function captureDeltaPatch(isolationDir: string, baseline: Worktree
 		const isolatedDir = path.join(isolationDir, relativePath);
 		const sourceDir = path.join(sourceRoot, relativePath);
 		if (!(await hasGitEntry(isolatedDir))) continue;
-		await vcs.copyGitObjects(isolatedDir, (await hasGitEntry(sourceDir)) ? sourceDir : sourceRoot);
+		const destination = (await hasGitEntry(sourceDir)) ? sourceDir : sourceRoot;
+		if (await realCommonDir(isolatedDir) !== await realCommonDir(destination)) {
+			await vcs.copyGitObjects(isolatedDir, destination);
+		}
 	}
 	const rootPatch = await captureRepoDeltaPatch(isolationDir, baseline.root, baseline.root.repoRoot);
 	const nestedPatches: NestedRepoPatch[] = [];
@@ -593,25 +548,13 @@ export function formatIsolationBackend(backend: IsoBackendKind): Exclude<Isolati
 }
 
 export interface IsolationHandle {
-	/** Merged view materialised by the backend; pass this to the task. */
+	/** Registered Git worktree or jj shared-store workspace; never a checkout copy. */
 	mergedDir: string;
-	/** Backend the PAL actually used. */
+	repositoryKind: "git" | "jj";
+	/** Display value retained for callers; task setup no longer invokes native copy backends. */
 	backend: IsoBackendKind;
-	/** True when the resolver downgraded from `preferred` to `backend`. */
 	fellBack: boolean;
-	/** Optional reason associated with `fellBack`. */
 	fallbackReason: string | null;
-}
-
-/**
- * Materialise `merged` for a single task. `preferred` is a hint — when
- * its prerequisites are missing the PAL silently falls back, and the
- * caller learns about that through `IsolationHandle.fellBack` +
- * `fallbackReason`.
- */
-
-function errorMessage(err: unknown): string {
-	return err instanceof Error ? err.message : String(err);
 }
 
 /**
@@ -621,130 +564,29 @@ function errorMessage(err: unknown): string {
  */
 export function taskIsolationBaseDir(repoRoot: string, id: string): string {
 	const key = `${path.resolve(repoRoot)}\0${id}`;
-	const digest = Bun.hash(key).toString(16).padStart(16, "0").slice(-TASK_ISOLATION_DIR_DIGEST_CHARS);
-	return getWorktreeDir(`${TASK_ISOLATION_DIR_PREFIX}${digest}`);
+	const digest = Bun.hash(key).toString(16).padStart(16, "0").slice(-9);
+	return getWorktreeDir(`t${digest}`);
 }
 
-/**
- * Submodule pointers in copied checkouts may target the source admin directory
- * or one under the root `.git` that detach removes. Materialize missing trees
- * from parents down, then detach admin state from leaves up.
- */
-async function detachSubmodules(sourceRoot: string, isolationRoot: string): Promise<void> {
-	const paths = await vcs.requireGit(sourceRoot).submodulePaths();
-	const initialized: Array<{ sourceDir: string; isolatedDir: string; isFile: boolean }> = [];
-	for (const relativePath of paths) {
-		const sourceDir = path.join(sourceRoot, relativePath);
-		const isolatedDir = path.join(isolationRoot, relativePath);
-		try {
-			await fs.lstat(path.join(sourceDir, ".git"));
-		} catch (error) {
-			if (isEnoent(error)) continue;
-			throw error;
-		}
-		let isolatedEntry;
-		try {
-			isolatedEntry = await fs.lstat(path.join(isolatedDir, ".git"));
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-			// `git worktree add` (rcopy) checks out gitlinks but not their trees.
-			await fs.cp(sourceDir, isolatedDir, { recursive: true });
-			isolatedEntry = await fs.lstat(path.join(isolatedDir, ".git"));
-		}
-		initialized.push({ sourceDir, isolatedDir, isFile: isolatedEntry.isFile() });
-	}
-	for (const { sourceDir, isolatedDir, isFile } of initialized.reverse()) {
-		if (!isFile) continue;
-		const info = vcs.requireGit(sourceDir).info();
-		// A relative pointer into the copied root `.git/modules` becomes
-		// dangling after root detach; read from the source until detached.
-		await fs.writeFile(path.join(isolatedDir, ".git"), `gitdir: ${info.gitDir}\n`);
-		await vcs.detachGitDir(isolatedDir, info.commonDir);
-	}
-}
-
+/** Repository isolation ignores filesystem-copy preferences intentionally. */
 export async function ensureIsolation(
 	baseCwd: string,
 	id: string,
-	preferred?: IsoBackendKind,
+	_preferred?: IsoBackendKind,
 ): Promise<IsolationHandle> {
-	const repoRoot = await getRepoRoot(baseCwd);
-	const sourceCommonDir = vcs.requireGit(repoRoot).info().commonDir;
-	const baseDir = taskIsolationBaseDir(repoRoot, id);
-	const mergedDir = path.join(baseDir, TASK_ISOLATION_MOUNT_DIR);
-	const resolution = await natives.isoResolve(preferred ?? null);
-	const candidates = resolution.candidates.length > 0 ? resolution.candidates : [resolution.kind];
-	let fallbackReason = resolution.reason ?? null;
-
-	for (const candidate of candidates) {
-		await fs.rm(baseDir, { recursive: true, force: true });
-		// Claim ownership before the backend materialises `m`. Backends only
-		// create/replace `mergedDir` (and overlay upper/work), never the base
-		// dir, so the marker survives `isoStart` — and a concurrent
-		// `omp worktree clear` never sees this sandbox without a live owner,
-		// even while a large clone is still in progress.
-		await fs.mkdir(baseDir, { recursive: true });
-		await writeIsolationOwner(baseDir, id);
-		try {
-			await natives.isoStart(candidate, repoRoot, mergedDir);
-			// Sever the isolation's git metadata from the source checkout. Copy
-			// backends duplicate `repoRoot`'s `.git` verbatim — a linked-worktree
-			// pointer file (or the rcopy `git worktree add` registration) leaves
-			// the isolation sharing the source's HEAD/index/ref namespace, so a
-			// task's git operations would mutate the parent checkout and stack
-			// parallel task branches. Detaching gives each isolation a private,
-			// frozen repo that still borrows the source object DB via alternates.
-			await detachSubmodules(repoRoot, mergedDir);
-			await vcs.detachGitDir(mergedDir, sourceCommonDir);
-			return {
-				mergedDir,
-				backend: candidate,
-				fellBack: candidate !== resolution.kind || resolution.fellBack,
-				fallbackReason,
-			};
-		} catch (err) {
-			await fs.rm(baseDir, { recursive: true, force: true });
-			const message = errorMessage(err);
-			if (!natives.isoIsUnavailableError(message)) {
-				throw err;
-			}
-			fallbackReason ??= message;
-		}
-	}
-
-	throw new Error(fallbackReason ?? "No isolation backend is available.");
+	const workspace = await createRepositoryIsolation(baseCwd, id, getWorktreeDir(""));
+	return {
+		...workspace,
+		repositoryKind: workspace.kind,
+		backend: IsoBackendKind.Rcopy,
+		fellBack: false,
+		fallbackReason: null,
+	};
 }
 
-/**
- * Tear down a handle returned by {@link ensureIsolation}. When native teardown fails for a mount or
- * subvolume backend, the workspace is kept with a retained-backend sidecar (recursive `rm` would
- * traverse the live mount); `omp worktree clear` retries the teardown later.
- */
+/** Persist recovery first; an error leaves the registered workspace in place. */
 export async function cleanupIsolation(handle: IsolationHandle): Promise<void> {
-	const baseDir = path.dirname(handle.mergedDir);
-	try {
-		await natives.isoStop(handle.backend, handle.mergedDir);
-	} catch (err) {
-		const retain = needsNativeTeardown(handle.backend);
-		logger.warn("isolation backend stop failed during cleanup", {
-			backend: handle.backend,
-			mergedDir: handle.mergedDir,
-			error: err instanceof Error ? err.message : String(err),
-			retained: retain,
-		});
-		if (retain) {
-			try {
-				await writeRetainedBackend(baseDir, handle.backend);
-			} catch (writeErr) {
-				logger.warn("retained-backend record write failed; unmount the workspace manually", {
-					mergedDir: handle.mergedDir,
-					error: writeErr instanceof Error ? writeErr.message : String(writeErr),
-				});
-			}
-			return;
-		}
-	}
-	await fs.rm(baseDir, { recursive: true, force: true });
+	await cleanupRepositoryIsolation(handle.mergedDir);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1052,11 +894,14 @@ export async function commitToBranch(
 			taskId,
 		});
 	} else if (agentCommitted) {
-		// Transfer the agent's commit objects (which live in isolation's `.git`,
-		// stranded once `cleanupIsolation` tears the workspace down) into the
-		// parent repo's object DB and create the branch at the agent's HEAD.
-		// `+HEAD:…` force-overwrites a stale branch from a prior run.
-		await repo.fetch(isolationDir, "HEAD", `refs/heads/${branchName}`, GIT_NETWORK_TIMEOUT_MS);
+		// Shared-store tasks already own these objects. Publish the rescue ref
+		// before capturing leftover WIP; independent callers still import objects
+		// through the original bounded fetch path. Neither route changes source HEAD/index.
+		if (await realCommonDir(isolationDir) === await realCommonDir(repoRoot)) {
+			await repo.createBranch(branchName, isolationHead, true);
+		} else {
+			await repo.fetch(isolationDir, "HEAD", `refs/heads/${branchName}`, GIT_NETWORK_TIMEOUT_MS);
+		}
 		tip = isolationHead;
 		// Leftover = anything still uncommitted in isolation on top of the
 		// agent's last commit (staged, unstaged, untracked). The agent didn't

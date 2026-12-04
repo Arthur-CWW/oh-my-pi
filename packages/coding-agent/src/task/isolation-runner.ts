@@ -1,8 +1,9 @@
+import { REPOSITORY_ISOLATION_FILE, saveRepositoryIsolation } from "./repository-isolation";
 /**
  * Reusable isolation lifecycle for subagent execution.
  *
  * Both `TaskTool` and the eval `agent()` bridge spawn subagents that can run
- * inside a copy-on-write worktree, capture their changes, and (optionally)
+ * inside a shared-store repository workspace, capture their changes, and (optionally)
  * apply those changes back to the parent repo. The orchestration is identical
  * for both callers; this module hosts the shared lifecycle so eval `agent()`
  * does not need to round-trip through `TaskTool.#runSpawn`.
@@ -140,10 +141,10 @@ export interface IsolationContext {
 }
 
 /**
- * Resolve the git repo root isolated spawns are copied from and merged back
- * into. Throws when the cwd is not inside a git repository; callers surface
+ * Resolve the repository root used by registered Git worktrees or jj workspaces.
+ * Throws outside a supported repository; callers surface
  * the error as a task-tool failure. Each spawn captures its own baseline from
- * its isolation copy (see {@link captureIsolationBaseline}).
+ * its isolated workspace (see {@link captureIsolationBaseline}).
  */
 export async function prepareIsolationContext(cwd: string): Promise<IsolationContext> {
 	return { repoRoot: await getRepoRoot(cwd) };
@@ -368,6 +369,8 @@ export async function retainIsolationWorkspace(
 	backend?: natives.IsoBackendKind,
 ): Promise<RetainedWorkspace> {
 	const baseDir = path.dirname(isolationDir);
+	// Registered workspaces cannot be renamed without repairing their admin pointers.
+	if (await Bun.file(path.join(baseDir, REPOSITORY_ISOLATION_FILE)).exists()) return { dir: isolationDir, sidecarOk: true };
 	const needsSidecar = backend !== undefined && needsNativeTeardown(backend);
 	let sidecarOk = !needsSidecar;
 	if (needsSidecar && backend !== undefined) {
@@ -417,14 +420,11 @@ export interface WorkspaceStart {
 	baseline(): Promise<WorktreeBaseline>;
 }
 
-/**
- * The checkout an isolated run works in, from materialisation to teardown:
- * a native copy or mount ({@link nativeWorkspace}) or an ovnfs checkout
- * (`ovnfsWorkspace` in `./ovnfs`). Capture and merge only see {@link dir}.
- */
+/** The registered repository checkout an isolated run works in, from materialisation to teardown. */
 export interface IsolationWorkspace {
 	/** The checkout the subagent runs in. */
 	readonly dir: string;
+	readonly repositoryKind?: "git" | "jj";
 	/** Set when the workspace keeps the state it opened in; then no baseline is taken at start. */
 	readonly start?: WorkspaceStart;
 	/** Keep the workspace past the run (its changes could not be captured) and say where it stays. */
@@ -436,12 +436,13 @@ export interface IsolationWorkspace {
 /** Opens the workspace of one isolated run in `repoRoot` for agent `agentId`. */
 export type OpenWorkspace = (repoRoot: string, agentId: string) => Promise<IsolationWorkspace>;
 
-/** Workspaces materialised by the natives PAL, `backend` a hint (`undefined` ⇒ the resolver picks). */
+/** Open a registered repository workspace; native copy preferences do not govern task isolation. */
 export function nativeWorkspace(backend: IsoBackendKind | undefined): OpenWorkspace {
 	return async (repoRoot, agentId) => {
 		const handle = await ensureIsolation(repoRoot, agentId, backend);
 		return {
 			dir: handle.mergedDir,
+			repositoryKind: handle.repositoryKind,
 			retain: () => retainIsolationWorkspace(handle.mergedDir, handle.backend),
 			cleanup: () => cleanupIsolation(handle),
 		};
@@ -517,6 +518,19 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	const releaseIsolation = (): Promise<void> => {
 		if (releasePromise) return releasePromise;
 		releasePromise = (async () => {
+			if (workspace?.repositoryKind === "jj" && !retainWorkspace) {
+				try {
+					await releaseBase();
+					const recovery = await saveRepositoryIsolation(workspace.dir);
+					AgentRegistry.global().setHistory(opts.agentId, { patchPath: path.join(recovery, "changes.patch") });
+				} catch (error) {
+					retainWorkspace = true;
+					throw new Error(`Jujutsu capture failed; workspace retained at ${workspace.dir}: ${String(error)}`);
+				} finally {
+					await cleanupHandle();
+				}
+				return;
+			}
 			if (!workspace || !changes || retainWorkspace) {
 				await cleanupHandle();
 				return;
@@ -576,11 +590,15 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	try {
 		workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId);
 		const isolationDir = workspace.dir;
-		const runChanges = await trackChanges(workspace, opts.context.repoRoot);
+		const relativeCwd = path.relative(opts.context.repoRoot, await fs.realpath(opts.baseOptions.cwd));
+		if (relativeCwd === ".." || relativeCwd.startsWith(`..${path.sep}`) || path.isAbsolute(relativeCwd)) {
+			throw new Error("Task cwd is outside its repository");
+		}
+		const runChanges = workspace.repositoryKind === "jj" ? undefined : await trackChanges(workspace, opts.context.repoRoot);
 		changes = runChanges;
 		const result = await runSubprocess({
 			...opts.baseOptions,
-			worktree: isolationDir,
+			worktree: path.join(isolationDir, relativeCwd),
 			preloadedExtensionPaths: undefined,
 			preloadedPreparedExtensions: undefined,
 			preloadedCustomToolPaths: undefined,
@@ -602,8 +620,18 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		// A successful result cannot be captured while deferred owner jobs or
 		// shutdown hooks may still write the worktree. Failed runs skip capture,
 		// so their cleanup remains asynchronous.
-		if (deferredCleanup && result.exitCode === 0) {
+		if (deferredCleanup && (result.exitCode === 0 || workspace.repositoryKind === "jj")) {
 			await deferredCleanup;
+		}
+		if (!runChanges) {
+			try {
+				const recovery = await saveRepositoryIsolation(isolationDir);
+				return rememberAgentArtifacts({ ...result, patchPath: path.join(recovery, "changes.patch"),
+					error: [result.error, `Jujutsu task changes saved at ${recovery}; automatic Git merge is unavailable. Apply changes.patch in the source jj workspace or restore the recorded commit.`].filter(Boolean).join("\n") });
+			} catch (error) {
+				retainWorkspace = true;
+				return rememberAgentArtifacts({ ...result, error: `Jujutsu capture failed; workspace retained at ${isolationDir}: ${String(error)}` });
+			}
 		}
 		if (opts.mergeMode === "branch" && result.exitCode === 0) {
 			let commitResult: CommitToBranchResult | null;
@@ -712,6 +740,10 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		}
 		return rememberAgentArtifacts(result);
 	} catch (err) {
+		if (workspace && !changes) {
+			retainWorkspace = true;
+			err = new Error(`${String(err)}; capture/setup failed, workspace retained at ${workspace.dir}`);
+		}
 		return rememberAgentArtifacts(opts.buildFailureResult(err));
 	} finally {
 		if (
@@ -793,6 +825,14 @@ export interface IsolationMergeOutcome {
  */
 export async function mergeIsolatedChanges(opts: IsolationMergeOptions): Promise<IsolationMergeOutcome> {
 	const { result, repoRoot, mergeMode } = opts;
+	if (vcs.isPureJj(repoRoot)) {
+		return {
+			summary: `\n\n${result.error ?? "Jujutsu task recovery requires manual application."}`,
+			changesApplied: false,
+			hadAnyChanges: Boolean(result.patchPath),
+			mergedBranchForNestedPatches: false,
+		};
+	}
 	const repo = vcs.requireGit(repoRoot);
 	try {
 		if (mergeMode === "branch") {

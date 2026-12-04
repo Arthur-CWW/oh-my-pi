@@ -82,7 +82,7 @@ async function scanWorktrees(): Promise<DiskEntry[]> {
 
 	const entries: DiskEntry[] = [];
 	for (const name of topLevel) {
-		if (name === OVNFS_RECORD_DIR) continue;
+		if (name === OVNFS_RECORD_DIR || name === "recovery") continue;
 		const dir = path.join(root, name);
 		const stat = await fs.stat(dir).catch(() => null);
 		if (!stat?.isDirectory()) continue;
@@ -133,7 +133,8 @@ async function classifyDir(dir: string): Promise<DiskEntry | null> {
 	// dir itself (legacy dirs and crashed pre-marker runs). Recognizing the
 	// marker alone keeps an in-progress sandbox from being mistaken for a stray
 	// during the window between marker creation and mount materialisation.
-	let isIsolation = await Bun.file(path.join(dir, ISOLATION_OWNER_FILE)).exists();
+	let isIsolation = path.basename(dir).startsWith("t-repo-") ||
+		await Bun.file(path.join(dir, ISOLATION_OWNER_FILE)).exists();
 	if (!isIsolation) {
 		for (const mountDir of TASK_ISOLATION_MOUNT_DIRS) {
 			const mountStat = await fs.stat(path.join(dir, mountDir)).catch(() => null);

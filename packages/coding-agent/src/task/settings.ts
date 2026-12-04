@@ -33,7 +33,7 @@ export const cfgTaskIsolationEnabled = register({
 		tab: "tasks",
 		group: "Isolation",
 		label: "Allow Isolated Subagents",
-		description: "Allow per-task isolation with `isolated: true`; tasks without it run in the shared checkout",
+		description: "Allow repository-backed per-task isolation with `isolated: true`; tasks without it run in the shared checkout",
 	},
 });
 
@@ -47,13 +47,13 @@ export const cfgIsolationBackend = register({
 		tab: "tasks",
 		group: "Isolation",
 		label: "Isolation Backend",
-		description: "Backend used for subagent isolation and worktree cloning",
+		description: "Backend for session/worktree cloning; isolated tasks always use repository-backed workspaces",
 		options: [
 			{
 				value: "auto",
 				label: "Auto",
 				description:
-					"Isolated subagents and `/wt` use ovnfs checkouts when ovnfs is found; otherwise (and for other worktrees) the PAL picks the best available backend",
+					"`/wt` uses ovnfs checkouts when ovnfs is found; otherwise the PAL picks the best available backend for worktree cloning. Isolated tasks use repository-backed workspaces",
 			},
 			{ value: "apfs", label: "APFS", description: "macOS clonefile reflink (APFS)" },
 			{ value: "btrfs", label: "btrfs", description: "btrfs subvolume snapshot" },
@@ -179,15 +179,14 @@ export const cfgOvnfsPath = register({
 		group: "Isolation",
 		label: "ovnfs Binary",
 		description:
-			"ovnfs executable; unset looks for `ovnfs` on PATH. When it is found, ovnfs checkouts (copy-on-write views of a folder, ready in about a second at any size) serve every separate copy: the system prompt tells agents to open checkouts instead of git worktrees or copies, and with `isolation.backend` on auto, isolated subagents (when allowed) run in checkouts instead of native clones and `/wt` moves the session into a checkout instead of a linked worktree",
+			"ovnfs executable; unset looks for `ovnfs` on PATH. Available checkouts support manual copy-on-write views and prompt guidance. With `isolation.backend` on auto, `/wt` uses an ovnfs checkout; task isolation uses registered Git worktrees or jj workspaces independently of this setting",
 	},
 });
 
 /**
- * The ovnfs command agents and isolated subagents use (`ovnfs.path`, else `ovnfs`),
- * or `undefined` when that binary is not found. Read by the system prompt (checkout
- * guidance), the bash git guard, and, when `isolation.backend` is auto, the task
- * runner (ovnfs-backed isolation) and `/wt` (ovnfs-backed session worktrees).
+ * The ovnfs command for checkout guidance (`ovnfs.path`, else `ovnfs`),
+ * or `undefined` when that binary is not found. Also read by the bash git guard
+ * and, when `isolation.backend` is auto, `/wt`. Task isolation does not use ovnfs.
  * Windows paths come back with forward slashes: the command is pasted into
  * bash, which strips backslashes (`C:\Users\…` runs as `C:Users…`).
  */
@@ -242,7 +241,7 @@ export const cfgWorktreeBase = register({
 		group: "Isolation",
 		label: "Worktree Base Directory",
 		description:
-			"Base directory for agent-managed worktrees — task-isolation copies, `github` PR checkouts, and `omp worktree` cleanup all live here. Unset uses ~/.omp/wt. Must be an absolute or ~-relative path; relative paths are ignored. The OMP_WORKTREE_DIR env var overrides this.",
+			"Base directory for agent-managed workspaces — repository-backed task isolation, durable recovery archives, and `github` PR checkouts live here. Unset uses ~/.omp/wt. Must be an absolute or ~-relative path; relative paths are ignored. The OMP_WORKTREE_DIR env var overrides this.",
 	},
 });
 effect(cfgWorktreeBase, value => {
