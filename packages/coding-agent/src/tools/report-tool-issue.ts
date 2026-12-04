@@ -51,7 +51,7 @@ import { cfgDevAutoqa, cfgDevAutoqaConsent, cfgDevAutoqaPushEndpoint, cfgDevAuto
 
 /** Accepted `report` shapes, appended to format errors. */
 const REPORT_ISSUE_USAGE =
-	"Expected `<tool>: <concise description>`, or the tool name on line 1 with the report body below.";
+	"Expected `<tool>: <concise description>`, JSON with `tool` and `description`, or the tool name on line 1 with the report body below.";
 
 /** Whether a tool call runs `report_issue`, directly or as a `bash` command. */
 export function isReportIssueToolCall(toolCall: { name: string; arguments?: Record<string, unknown> }): boolean {
@@ -120,10 +120,37 @@ function normalizeGrievance(rawTool: string, rawReport: string): { tool: string;
 	return { tool: truncateHeadBytes(tool, MAX_TOOL_BYTES).text, report: `${tool}\n${report}` };
 }
 
+const JSON_TOOL_KEYS = ["tool", "toolName", "tool_name", "name"] as const;
+const JSON_REPORT_KEYS = ["report", "description", "issue", "error", "message", "problem", "details", "body"] as const;
+
+function firstString(record: Record<string, unknown>, keys: readonly string[]): string | undefined {
+	for (const key of keys) {
+		const value = record[key];
+		if (typeof value === "string" && value.trim()) return value.trim();
+	}
+	return undefined;
+}
+
 function parseReportIssueBody(text: string): { tool: string; report: string } {
 	const body = text.trim();
 	if (!body) {
 		throw new ToolError(`Empty report. ${REPORT_ISSUE_USAGE}`);
+	}
+	if (body.startsWith("{") || body.startsWith("[")) {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(body);
+		} catch {
+			throw new ToolError(`Invalid report JSON. ${REPORT_ISSUE_USAGE}`);
+		}
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+			throw new ToolError(`Invalid report format. ${REPORT_ISSUE_USAGE}`);
+		}
+		const record = parsed as Record<string, unknown>;
+		const tool = firstString(record, JSON_TOOL_KEYS);
+		const report = firstString(record, JSON_REPORT_KEYS);
+		if (!tool || !report) throw new ToolError(`Invalid report format. ${REPORT_ISSUE_USAGE}`);
+		return normalizeGrievance(tool, report);
 	}
 	const firstNewline = body.indexOf("\n");
 	if (firstNewline >= 0) {
@@ -726,7 +753,7 @@ export function createReportIssueTool(session: ToolSession): Tool {
 		label: "Report Tool Issue",
 		summary: "Report unexpected tool behavior for automated QA",
 		description:
-			"Report unexpected tool behavior for automated QA as `<tool>: <concise description>`. A two-line form also works: tool name on line 1, report body below.",
+			"Report unexpected tool behavior for automated QA as `<tool>: <concise description>`, or JSON with `tool` and `description`. A two-line form also works: tool name on line 1, report body below.",
 		parameters: reportIssueSchema,
 		strict: true,
 		intent: "omit",
