@@ -5105,7 +5105,7 @@ export class SessionMaintenance {
 	/** Measure the current journal branch, rather than the source provider's last billed prompt. */
 	measureModelAdmission(model: Model): ModelAdmission {
 		const { contextWindow } = model;
-		const knownWindow = Number.isFinite(contextWindow) && contextWindow > 0;
+		const knownWindow = contextWindow !== null && Number.isFinite(contextWindow) && contextWindow > 0;
 		const limitTokens = knownWindow ? promptBudgetTokens(contextWindow, this.#compactionSettings) : 0;
 		const messages = this.#messagesAsRead(
 			this.#host.buildDisplaySessionContext(model).messages,

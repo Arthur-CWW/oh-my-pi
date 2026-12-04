@@ -208,7 +208,12 @@ describe("durable extension compaction", () => {
 			} finally {
 				releaseFence.resolve();
 			}
-			expect(await settled).toEqual(refused ? { error: refusal } : { result: checkpoint });
+			if (refused) {
+				expect(await settled).toEqual({ error: refusal });
+			} else {
+				if (!checkpoint) throw new Error("Expected the durable checkpoint to complete");
+				expect(await settled).toEqual({ result: checkpoint });
+			}
 			await input;
 			expect(session.model?.provider).toBe(refused ? source.provider : reader.provider);
 			expect(modelChanges(manager)).toHaveLength(previousChanges + (refused ? 0 : 1));

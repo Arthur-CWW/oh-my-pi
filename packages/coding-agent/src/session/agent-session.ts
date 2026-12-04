@@ -11167,6 +11167,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			compact: instructionsOrOptions => runExtensionCompact(this, instructionsOrOptions),
 			compactWithResult: instructionsOrOptions => runExtensionCompactWithResult(this, instructionsOrOptions),
+			measureModelAdmission: model => this.measureModelAdmission(model),
 			switchSession: async sessionPath => {
 				const success = await this.switchSession(sessionPath);
 				return { cancelled: !success };

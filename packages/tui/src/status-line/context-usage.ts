@@ -14,7 +14,7 @@ export function contextUsageForStatus(
 	model: Model | undefined,
 ): StatusContextUsage | undefined {
 	if (model?.api !== "antigravity-acp") return usage;
-	const contextWindow = usage?.contextWindow ?? model.contextWindow;
+	const contextWindow = usage?.contextWindow ?? model.contextWindow ?? 0;
 	const nativeTokens = usage?.nativeContextTokens;
 	return {
 		tokens: nativeTokens ?? 0,
