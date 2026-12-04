@@ -132,6 +132,12 @@ const SESSION_ROLE = "omp.session";
 const BLOB_REPLY_MS = 3000;
 /** Expired queries kept to pair late replies with their queries, at most. */
 const MAX_BLOB_QUERIES = 16;
+/** Minimum interval between self-healing surface resyncs after structural TSP desync errors. */
+const DESYNC_RESYNC_COOLDOWN_MS = 2000;
+/** Maximum consecutive resyncs without a healthy ack before pausing to avoid infinite loops. */
+const MAX_CONSECUTIVE_RESYNCS = 5;
+/** Terminal error messages indicating structural TSP tree/frame desync recoverable by close→reopen. */
+const DESYNC_ERROR_PATTERN = /is not a child of|unknown id|chunked\b.*\bdropped|malformed f body|unknown surface/i;
 
 /** A `blobs` query awaiting its reply; `timer` is unset once its ids no longer depend on it. */
 interface BlobQuery {
@@ -346,6 +352,14 @@ export class NativeBackend {
 	#scheduler: RenderScheduler;
 	/** Wakes a render when the oldest unacked frame of a credit-blocked surface turns stalled. */
 	#stallTimer: RenderTimer | undefined;
+	/** Timestamp of the last self-healing surface resync, for rate limiting. */
+	#lastResyncAt: number | undefined;
+	/** Consecutive resyncs since the last healthy terminal ack. */
+	#consecutiveResyncs = 0;
+	/** Single coalesced trailing retry timer when a desync error arrives during cooldown. */
+	#resyncTimer: RenderTimer | undefined;
+	/** Pending surface id and error message for {@link #resyncTimer}. */
+	#pendingResync: { sf: string; msg: string } | undefined;
 	#recent: TspFrame[] = [];
 	#sawResize = false;
 	#live = false;
@@ -454,6 +468,7 @@ export class NativeBackend {
 		this.#unbindMotion = undefined;
 		this.#useNerdSymbols(false);
 		this.#clearStallTimer();
+		this.#clearResyncTimer();
 		// Replies no longer reach the backend: forget the queries outright.
 		this.#resetBlobs();
 		this.#blobQueries = [];
@@ -651,7 +666,39 @@ export class NativeBackend {
 	}
 
 	#close(surface: Surface, keep: boolean): void {
+		if (this.#pendingResync?.sf === surface.id) this.#clearResyncTimer();
 		this.#write("x", { id: surface.id, keep });
+	}
+
+	#clearResyncTimer(): void {
+		this.#resyncTimer?.cancel();
+		this.#resyncTimer = undefined;
+		this.#pendingResync = undefined;
+	}
+
+	#resyncSurface(surface: Surface, msg: string): void {
+		this.#clearStallTimer();
+		this.#clearResyncTimer();
+		this.#close(surface, false);
+		let replacement: Surface;
+		if (surface === this.#inline) {
+			this.#resetBlobs();
+			this.#inline = this.#newSurface("inline", surface.role);
+			replacement = this.#inline;
+		} else if (surface === this.#screen) {
+			this.#screen = this.#newSurface("screen", surface.role);
+			replacement = this.#screen;
+		} else {
+			return;
+		}
+		this.#open(replacement);
+		logger.warn("TSP: resynced surface after structural desync error", {
+			oldSf: surface.id,
+			newSf: replacement.id,
+			mode: surface.mode,
+			msg,
+		});
+		this.#host.requestRender();
 	}
 
 	#hasCredit(surface: Surface): boolean {
@@ -862,6 +909,8 @@ export class NativeBackend {
 					surface.stallResets = 0;
 				}
 				this.#clearStallTimer();
+				this.#consecutiveResyncs = 0;
+				if (this.#pendingResync?.sf === surface.id) this.#clearResyncTimer();
 				if (surface.dirty) this.#host.requestRender();
 				return;
 			}
@@ -892,9 +941,49 @@ export class NativeBackend {
 				return;
 			case "visible":
 				return;
-			case "error":
+			case "error": {
 				logger.warn("TSP: terminal reported an error", event);
+				if (!this.#live || !DESYNC_ERROR_PATTERN.test(event.msg)) return;
+				const surface = this.#surfaceFor(event.sf);
+				if (!surface) return;
+				if (this.#consecutiveResyncs >= MAX_CONSECUTIVE_RESYNCS) {
+					logger.warn("TSP: surface resync cap reached; waiting for terminal ack", {
+						sf: surface.id,
+						consecutiveResyncs: this.#consecutiveResyncs,
+						msg: event.msg,
+					});
+					return;
+				}
+				const now = this.#scheduler.now();
+				const elapsed = this.#lastResyncAt === undefined ? DESYNC_RESYNC_COOLDOWN_MS : now - this.#lastResyncAt;
+				if (elapsed < DESYNC_RESYNC_COOLDOWN_MS) {
+					const remaining = DESYNC_RESYNC_COOLDOWN_MS - elapsed;
+					this.#pendingResync = { sf: surface.id, msg: event.msg };
+					if (!this.#resyncTimer) {
+						this.#resyncTimer = this.#scheduler.scheduleRender(() => {
+							const pending = this.#pendingResync;
+							this.#resyncTimer = undefined;
+							this.#pendingResync = undefined;
+							if (!this.#live || !pending || this.#consecutiveResyncs >= MAX_CONSECUTIVE_RESYNCS) return;
+							const target = this.#surfaceFor(pending.sf);
+							if (!target) return;
+							this.#lastResyncAt = this.#scheduler.now();
+							this.#consecutiveResyncs++;
+							this.#resyncSurface(target, pending.msg);
+						}, remaining);
+					}
+					logger.debug("TSP: coalesced trailing surface resync for cooldown", {
+						sf: surface.id,
+						msg: event.msg,
+						cooldownRemainingMs: remaining,
+					});
+					return;
+				}
+				this.#lastResyncAt = now;
+				this.#consecutiveResyncs++;
+				this.#resyncSurface(surface, event.msg);
 				return;
+			}
 			case "gone":
 				if (event.ids.includes(this.#inline.id)) {
 					// Adopt found nothing (evicted, or another pane): start over.

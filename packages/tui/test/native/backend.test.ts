@@ -465,4 +465,103 @@ describe("native backend", () => {
 		expect(h.byId(id)?.p).toEqual({ text: "in the tray" });
 		expect(h.errors).toEqual([]);
 	});
+
+	it("resyncs the surface with close→reopen on structural TSP desync errors and rate-limits bursts", async () => {
+		class Label implements Component {
+			text = "hello";
+			render(): readonly string[] {
+				return [this.text];
+			}
+			describe(): NativeNode {
+				return md(this.text);
+			}
+		}
+		const label = new Label();
+		harness = await TspHarness.start(tui => tui.addChild(label));
+		const h = harness;
+		const initialSf = h.terminal.surface!;
+		expect(h.byId(nativeComponentId(label))?.p).toEqual({ text: "hello" });
+
+		// Non-structural error does not close or reopen the surface.
+		h.event({ ev: "error", sf: initialSf, msg: "unknown blob abc" });
+		expect(h.terminal.surface).toBe(initialSf);
+
+		// Structural desync error triggers close(keep:false) -> open(new surface) -> re-render.
+		const logBefore = h.terminal.log.length;
+		h.event({ ev: "error", sf: initialSf, msg: "node x is not a child of main" });
+		const secondSf = h.terminal.surface!;
+		expect(secondSf).not.toBe(initialSf);
+		const delta = h.terminal.log.slice(logBefore);
+		expect(delta[0]).toEqual({ verb: "x", body: { id: initialSf, keep: false } });
+		expect(delta[1]).toMatchObject({ verb: "o", body: { id: secondSf } });
+		expect(h.byId(nativeComponentId(label))?.p).toEqual({ text: "hello" });
+
+		// Stale surface id from before the resync is ignored.
+		h.event({ ev: "error", sf: initialSf, msg: "unknown surface" });
+		expect(h.terminal.surface).toBe(secondSf);
+
+		// Burst within cooldown window does not resync immediately, then triggers ONE trailing resync once cooldown expires.
+		h.stall(1000);
+		h.event({ ev: "error", sf: secondSf, msg: "unknown id foo" });
+		h.event({ ev: "error", sf: secondSf, msg: "malformed f body" });
+		expect(h.terminal.surface).toBe(secondSf);
+
+		const logBeforeTrailing = h.terminal.log.length;
+		h.stall(1000);
+		const thirdSf = h.terminal.surface!;
+		expect(thirdSf).not.toBe(secondSf);
+		const trailingCloses = h.terminal.log.slice(logBeforeTrailing).filter(m => m.verb === "x");
+		expect(trailingCloses).toEqual([{ verb: "x", body: { id: secondSf, keep: false } }]);
+		expect(h.byId(nativeComponentId(label))?.p).toEqual({ text: "hello" });
+
+		// A pending trailing resync is canceled if a healthy ack arrives for that surface before cooldown expires.
+		h.stall(500);
+		h.event({ ev: "error", sf: thirdSf, msg: "unknown id bar" });
+		expect(h.terminal.surface).toBe(thirdSf);
+		label.text = "updated";
+		await h.render();
+		h.stall(2000);
+		expect(h.terminal.surface).toBe(thirdSf);
+		expect(h.byId(nativeComponentId(label))?.p).toEqual({ text: "updated" });
+
+		// After cooldown expires, each structural desync pattern triggers a resync.
+		for (const msg of ["unknown id foo", "chunked f message dropped", "malformed f body", "unknown surface"]) {
+			h.stall(2000);
+			const prevSf = h.terminal.surface!;
+			h.event({ ev: "error", sf: prevSf, msg });
+			expect(h.terminal.surface).not.toBe(prevSf);
+			expect(h.byId(nativeComponentId(label))?.p).toEqual({ text: "updated" });
+		}
+		expect(h.errors).toEqual([]);
+	});
+
+	it("caps consecutive desync resyncs without a healthy ack and cancels pending retry on stop", async () => {
+		class Label implements Component {
+			render(): readonly string[] {
+				return ["hello"];
+			}
+			describe(): NativeNode {
+				return md("hello");
+			}
+		}
+		harness = await TspHarness.start(tui => tui.addChild(new Label()), { autoAck: false });
+		const h = harness;
+		for (let i = 0; i < 5; i++) {
+			if (i > 0) h.stall(2000);
+			const prevSf = h.terminal.surface!;
+			h.event({ ev: "error", sf: prevSf, msg: "unknown surface" });
+			expect(h.terminal.surface).not.toBe(prevSf);
+		}
+		// 6th consecutive error without any ack is suppressed by the cap.
+		h.stall(2000);
+		const cappedSf = h.terminal.surface!;
+		h.event({ ev: "error", sf: cappedSf, msg: "unknown surface" });
+		expect(h.terminal.surface).toBe(cappedSf);
+
+		// A healthy ack resets the consecutive counter so resyncs work again.
+		h.terminal.ackAll();
+		h.event({ ev: "error", sf: cappedSf, msg: "unknown surface" });
+		expect(h.terminal.surface).not.toBe(cappedSf);
+		expect(h.errors).toEqual([]);
+	});
 });

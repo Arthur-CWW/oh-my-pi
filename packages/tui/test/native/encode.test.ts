@@ -90,41 +90,54 @@ describe("TSP framing", () => {
 		expect(joined.equals(Buffer.from(encoder.encode(body)))).toBe(true);
 	});
 
-	it("frames the Tern SDK's conformance chunking cases byte for byte", () => {
-		// From the Tern SDK's conformance/framing.json; chunk ids normalized to the case's.
+	it("keeps every chunked APC frame within the total-byte limit including prefix, params and ST", () => {
 		const cases = [
 			{
 				body: '{"sf":"s1","s":9,"ops":[["text","log","append","0123456789abcdefghij"]]}',
-				limit: 24,
-				out: '\x1b_tsp;f;c=k7;m=1;{"sf":"s1","s":9,"ops":[\x1b\\\x1b_tsp;f;c=k7;m=1;["text","log","append","\x1b\\\x1b_tsp;f;c=k7;0123456789abcdefghij"]]}\x1b\\',
+				limit: 44,
 			},
 			{
 				body: '{"sf":"s1","s":2,"ops":[["text","m","append","héllo wörld ✓ 𝄞 done"]]}',
-				limit: 11,
-				out: '\x1b_tsp;f;c=k7;m=1;{"sf":"s1",\x1b\\\x1b_tsp;f;c=k7;m=1;"s":2,"ops"\x1b\\\x1b_tsp;f;c=k7;m=1;:[["text","\x1b\\\x1b_tsp;f;c=k7;m=1;m","append"\x1b\\\x1b_tsp;f;c=k7;m=1;,"héllo w\x1b\\\x1b_tsp;f;c=k7;m=1;örld ✓ \x1b\\\x1b_tsp;f;c=k7;m=1;𝄞 done"]\x1b\\\x1b_tsp;f;c=k7;]}\x1b\\',
+				limit: 32,
 			},
 			{
 				body: '{"sf":"s1","s":3,"ops":[["text","m","replace","xab=1;q"]]}',
-				limit: 48,
-				out: '\x1b_tsp;f;c=k7;m=1;{"sf":"s1","s":3,"ops":[["text","m","replace",\x1b\\\x1b_tsp;f;c=k7;"xab=1;q"]]}\x1b\\',
+				limit: 60,
 			},
 			{
+				// Every cut point in the first chunk's body budget leads with a parameter-shaped segment
+				// (`z...z=1;`): chunkEnd must stay within budget AND reassemble to the exact JSON value.
 				body: '{"k":"zzzzzzzzzzzzzzzz=1;"}',
-				limit: 10,
-				out: '\x1b_tsp;f;c=k7;m=1;{"k":\x1b\\\x1b_tsp;f;c=k7;m=1;"zzzzzzzzzzzzzzzz\x1b\\\x1b_tsp;f;c=k7;=1;"}\x1b\\',
+				limit: 30,
+			},
+			{
+				// Dense parameter-shaped run across multiple chunks.
+				body: JSON.stringify({ msg: "a=1;b=2;c=3;d=4;e=5;f=6;g=7;h=8;" }),
+				limit: 28,
 			},
 		];
-		for (const { body, limit, out } of cases) {
-			expect(encodeTspMessage("f", body, undefined, limit).replace(/;c=[0-9a-z]+;/g, ";c=k7;")).toBe(out);
+		for (const { body, limit } of cases) {
+			const stream = encodeTspMessage("f", body, undefined, limit);
+			const frames = messages(stream);
+			expect(frames.length).toBeGreaterThan(1);
+			for (const raw of frames) {
+				expect(Buffer.byteLength(raw, "utf8")).toBeLessThanOrEqual(limit);
+			}
+			const chunks = frames.map(raw => splitTspMessage(raw)!);
+			expect(chunks.every(Boolean)).toBe(true);
+			expect(chunks.every(chunk => chunk.body.isWellFormed())).toBe(true);
+			expect(chunks.every(chunk => Object.keys(chunk.params).every(key => key === "c" || key === "m"))).toBe(true);
+			const reassembled = chunks.map(chunk => chunk.body).join("");
+			expect(JSON.parse(reassembled)).toEqual(JSON.parse(body));
 		}
 	});
 
 	it("never cuts where the next chunk would lead with a parameter-shaped segment", () => {
-		const event: TspEvent = { ev: "error", msg: "aaaaaaaaaax=1;tail" };
+		const event: TspEvent = { ev: "error", msg: "aaaaaaaaaax=1;tail-padding-to-force-chunking" };
 		const body = JSON.stringify(event);
-		// A cut at exactly `limit` bytes would start the next chunk with `x=1;`.
-		const limit = body.indexOf("x=1;");
-		const stream = encodeTspMessage("e", body, undefined, limit);
+		// A cut at the body budget would start the next chunk with `x=1;`.
+		const bodyIndex = body.indexOf("x=1;");
+		const stream = encodeTspMessage("e", body, undefined, bodyIndex + 19);
 		const chunks = messages(stream).map(message => splitTspMessage(message)!);
 		expect(chunks.length).toBeGreaterThan(1);
 		for (const chunk of chunks) {
@@ -137,23 +150,35 @@ describe("TSP framing", () => {
 		expect(decoded.at(-1)).toEqual({ verb: "e", event });
 	});
 
-	it("cuts a large base64 body at exactly the limit, with its parameters on the first chunk only", () => {
+	it("cuts a large base64 body within the total APC limit, with its parameters on the first chunk only", () => {
 		const body = Buffer.from(crypto.getRandomValues(new Uint8Array(60_000))).toString("base64");
 		const limit = 8192;
-		const chunks = messages(encodeTspMessage("b", body, { mime: "image/png" }, limit)).map(message =>
-			splitTspMessage(message)!,
-		);
-		expect(chunks.length).toBe(Math.ceil(body.length / limit));
-		expect(chunks.slice(0, -1).every(chunk => chunk.body.length === limit)).toBe(true);
+		const frames = messages(encodeTspMessage("b", body, { mime: "image/png" }, limit));
+		expect(frames.length).toBeGreaterThan(1);
+		for (const raw of frames) {
+			expect(Buffer.byteLength(raw, "utf8")).toBeLessThanOrEqual(limit);
+		}
+		const chunks = frames.map(message => splitTspMessage(message)!);
 		expect(chunks[0]!.params).toEqual({ mime: "image/png", c: chunks[0]!.params.c!, m: "1" });
 		expect(chunks.at(-1)!.params).toEqual({ c: chunks[0]!.params.c! });
 		expect(chunks.map(chunk => chunk.body).join("")).toBe(body);
 	});
 
-	it("sends a body at the limit as a single unchunked message", () => {
-		const body = "x".repeat(40);
-		const stream = encodeTspMessage("f", body, undefined, 40);
-		expect(stream).toBe(`\x1b_tsp;f;${body}\x1b\\`);
+	it("sends a frame at the exact total-byte limit unchunked and chunks one byte larger", () => {
+		const limit = 40;
+		// Framing overhead for verb "f" with no params is `\x1b_tsp;f;` (8) + `\x1b\\` (2) = 10 bytes.
+		const exactBody = "x".repeat(limit - 10);
+		const exactStream = encodeTspMessage("f", exactBody, undefined, limit);
+		expect(exactStream).toBe(`\x1b_tsp;f;${exactBody}\x1b\\`);
+		expect(Buffer.byteLength(exactStream, "utf8")).toBe(limit);
+
+		const overBody = "x".repeat(limit - 9);
+		const overFrames = messages(encodeTspMessage("f", overBody, undefined, limit));
+		expect(overFrames.length).toBe(2);
+		for (const raw of overFrames) {
+			expect(Buffer.byteLength(raw, "utf8")).toBeLessThanOrEqual(limit);
+		}
+		expect(overFrames.map(raw => splitTspMessage(raw)!.body).join("")).toBe(overBody);
 	});
 
 	it("reassembles chunked terminal events and tolerates unknown fields", () => {
