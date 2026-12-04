@@ -49,8 +49,12 @@ export function applyCodexAccessPrograms(
 	body: RequestBody,
 	model: Model<"openai-codex-responses">,
 	accountId: string | undefined,
-	requested: boolean | undefined,
+	requested: boolean | "standard" | "daybreak_blue" | undefined,
 ): void {
+	if (typeof requested === "string") {
+		body.access_programs = { cyber: requested };
+		return;
+	}
 	if (!(requested ?? accessProgramsDefault) || !accountId) return;
 	if (!model.accountAccess?.[accountId]?.cyberPrograms?.includes(DAYBREAK_BLUE)) return;
 	if (droppedPrograms.has(`${accountId}\0${model.id}`)) return;

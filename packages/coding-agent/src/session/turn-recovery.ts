@@ -2800,6 +2800,10 @@ export class TurnRecovery {
 	async #applyRetryPolicy(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		// Hardware-key authentication is account/session state, never model policy.
+		// Do not rotate credentials or walk a fallback chain for this failure.
+		if (message.provider === "openai-codex" && /hardware[- ]keys?/i.test(message.errorMessage ?? "") && /authenticat|re-auth needed/i.test(message.errorMessage ?? "")) return false;
+		if (message.cyberRouting && /\bcode=cyber_policy\b/.test(message.errorMessage ?? "")) return false;
 		// The Fireworks Fast→base degrade is an intrinsic model-selection safety net,
 		// not a retry loop, so it runs even when the user disabled retries: it switches
 		// the model once and lets the base turn proceed.

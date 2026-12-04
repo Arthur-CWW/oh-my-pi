@@ -91,6 +91,7 @@ import {
 	withCodexRoutingFieldsFirst,
 } from "./openai-codex/request-transformer";
 import { applyCodexAccessPrograms, dropRejectedCodexAccessPrograms } from "./openai-codex/access-programs";
+import { codexCyberDecision } from "./openai-codex/cyber-routing";
 import {
 	type CodexAcceptedSteer,
 	type CodexSteerAck,
@@ -1536,7 +1537,7 @@ async function openInitialCodexEventStream(
 	try {
 		return await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	} catch (error) {
-		if (!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)) throw error;
+		if (typeof options?.codexAccessPrograms === "string" || !dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)) throw error;
 		return openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	}
 }
@@ -2596,6 +2597,9 @@ class CodexStreamProcessor {
 		const rawResponse = rawEvent.response;
 		const response = rawResponse && typeof rawResponse === "object" ? rawResponse : undefined;
 		const responseId = response && "id" in response && typeof response.id === "string" ? response.id : undefined;
+		if (response && "model" in response && typeof response.model === "string") output.upstreamModel = response.model;
+		const access = response && "access_programs" in response ? asRecord(response.access_programs) : undefined;
+		if (typeof access?.cyber === "string") output.cyberAccessProgram = access.cyber;
 		const usage = response && "usage" in response ? parseCodexResponseUsage(response.usage) : undefined;
 		const serviceTier = response && "service_tier" in response ? parseServiceTier(response.service_tier) : undefined;
 		const status = response && "status" in response ? parseCodexResponseStatus(response.status) : undefined;
@@ -2875,6 +2879,7 @@ class CodexStreamProcessor {
 	 */
 	async #tryDropRejectedAccessPrograms(error: unknown): Promise<boolean> {
 		if (
+			typeof this.options?.codexAccessPrograms === "string" ||
 			hasVisibleAssistantContent(this.output) ||
 			this.options?.signal?.aborted ||
 			!dropRejectedCodexAccessPrograms(
@@ -3224,31 +3229,60 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 
 		try {
 			requestContext = await buildCodexRequestContext(model, context, options);
-			const initialTransport = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
-			const runtime = new CodexStreamRuntime({
-				...initialTransport,
-				websocketState: requestContext.websocketState,
-			});
-			if (requestContext.websocketState) {
-				requestContext.websocketState.lastTransport = initialTransport.transport;
+			for (;;) {
+				try {
+					const initialTransport = output.cyberRouting
+						? await openCodexSseTransport(model, requestContext, requestSetup, options, undefined)
+						: await openInitialCodexEventStream(model, options, requestSetup, requestContext);
+					const runtime = new CodexStreamRuntime({
+						...initialTransport,
+						websocketState: requestContext.websocketState,
+					});
+					if (requestContext.websocketState) {
+						requestContext.websocketState.lastTransport = initialTransport.transport;
+					}
+
+					processingContext = new CodexStreamProcessor({
+						runtime,
+						model,
+						output,
+						stream,
+						options,
+						requestSetup,
+						requestContext,
+						startTime,
+					});
+
+					const completion = await processingContext.process();
+					processingContext.firstTokenTime = completion.firstTokenTime;
+					const message = processingContext.finalize(completion);
+					stream.push({ type: "done", reason: message.stopReason as "stop" | "length" | "toolUse", message });
+					stream.end();
+					break;
+				} catch (error) {
+					const decision = codexCyberDecision(error instanceof Error ? error : String(error), model.id);
+					if (decision === "reauth") {
+						throw new Error(`hardware-key re-auth needed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+					}
+					if (decision !== "daybreak" || output.cyberRouting || options?.signal?.aborted || output.content.length > 0) throw error;
+					// Freeze the final wire request, including payload-hook edits. A replay
+					// must not rebuild/reword the input or run a stateful payload hook twice.
+					// SSE replaces only the WebSocket envelope, not its input/response chain.
+					const replay: RequestBody = { ...(requestContext.rawRequestDump.body as RequestBody), model: "gpt-6-sol", access_programs: { cyber: "daybreak_blue" }, stream: true };
+					delete replay.type;
+					output.cyberRouting = { from: model.id, to: "gpt-6-sol", reason: error instanceof Error ? error.message : String(error) };
+					model = { ...model, id: "gpt-6-sol", requestModelId: "gpt-6-sol" };
+					options = { ...options, codexAccessPrograms: "daybreak_blue", onPayload: undefined };
+					requestContext.transformedBody = replay;
+					requestContext.rawRequestDump.model = "gpt-6-sol";
+					if (requestContext.websocketState) resetCodexWebSocketAppendState(requestContext.websocketState);
+					requestContext.websocketState = undefined;
+					requestContext.turnState.value = undefined;
+					output.model = "gpt-6-sol";
+					processingContext = undefined;
+					logger.warn("Sol cyber_policy: retrying the unchanged request on Daybreak Blue", output.cyberRouting);
+				}
 			}
-
-			processingContext = new CodexStreamProcessor({
-				runtime,
-				model,
-				output,
-				stream,
-				options,
-				requestSetup,
-				requestContext,
-				startTime,
-			});
-
-			const completion = await processingContext.process();
-			processingContext.firstTokenTime = completion.firstTokenTime;
-			const message = processingContext.finalize(completion);
-			stream.push({ type: "done", reason: message.stopReason as "stop" | "length" | "toolUse", message });
-			stream.end();
 		} catch (error) {
 			const failureContext =
 				processingContext ??

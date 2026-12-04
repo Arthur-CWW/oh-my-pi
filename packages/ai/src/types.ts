@@ -663,12 +663,11 @@ export interface StreamOptions {
 	 */
 	storeResponses?: boolean;
 	/**
-	 * Request the Daybreak Blue cyber access program on Codex when the account
-	 * is eligible (see `openai-codex/access-programs.ts`). `false` omits
-	 * `access_programs`. Unset falls back to the host's
-	 * `configureCodexAccessPrograms` default, else on. Ignored elsewhere.
+	 * Request Daybreak Blue automatically when eligible (`true`, the default).
+	 * `false` omits the parameter; `"standard"` and `"daybreak_blue"` select
+	 * the program explicitly per request, without silent downgrade on rejection.
 	 */
-	codexAccessPrograms?: boolean;
+	codexAccessPrograms?: boolean | "standard" | "daybreak_blue";
 	/**
 	 * Disable native reasoning when the caller supplies an external scratchpad.
 	 * OpenAI Responses emits `reasoning: { effort: "none" }`; Anthropic and
@@ -1451,6 +1450,10 @@ export interface AssistantMessage {
 	api: Api;
 	provider: Provider;
 	model: string;
+	/** Original refusal retained when this one request was retried unchanged on Daybreak. */
+	cyberRouting?: { from: string; to: string; reason: string };
+	/** Cyber program actually reported by the provider, not the requested program. */
+	cyberAccessProgram?: string;
 	/** Stored credential row that produced this turn; absent for external or unknown keys. */
 	credentialId?: number;
 	contextSnapshot?: ContextSnapshot;
