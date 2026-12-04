@@ -371,7 +371,7 @@ export function createBrowserPrelude(session: ToolSession): HostEvalPreludeDefin
 
 /** Status-tree line for a completed browser call: `open main https://…`, `main.id(5).click()`, `close all`. */
 function describeBrowserCall(parameters: unknown, result: AgentToolResult<unknown>): string | undefined {
-	const parsed = browserSchema(withStringApp(parameters));
+	const parsed = browserSchema(parameters);
 	if (parsed instanceof type.errors) return undefined;
 	const name = parsed.name ?? DEFAULT_TAB_NAME;
 	switch (parsed.action) {
@@ -461,7 +461,8 @@ async function invokeBrowser(
 	parameters: unknown,
 	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
-	const parsed = browserSchema(withStringApp(parameters));
+	rejectObjectApp(parameters);
+	const parsed = browserSchema(parameters);
 	if (parsed instanceof type.errors) {
 		throw new ToolError(`browser received invalid arguments: ${parsed.summary}`);
 	}
@@ -501,29 +502,22 @@ async function invokeBrowser(
 	}
 }
 
-/**
- * `parameters` with an object `app` (`{tern: false}`, `{relay: true, target}`, `{cdp_url}`, `{path, args}`), the
- * shape `app` had before it became one string, read as the string call that means the same: its `target` and
- * `args` go top-level unless given there too.
- */
-function withStringApp(parameters: unknown): unknown {
-	if (!isRecord(parameters) || !isRecord(parameters.app)) return parameters;
-	const legacy = parameters.app;
-	const { app: _, ...rest } = parameters;
-	const cdpUrl = legacy.cdp_url ?? legacy.cdpUrl;
-	let app: string | undefined;
-	if (typeof cdpUrl === "string") app = cdpUrl;
-	else if (typeof legacy.path === "string") app = legacy.path;
-	else if (legacy.relay === true) app = "relay";
-	else if (legacy.tern === true) app = "tern";
-	else if (legacy.tern === false) app = "own";
-	else if (legacy.relay === false) app = "auto";
-	const normalized: Record<string, unknown> = { ...rest };
-	if (app !== undefined) normalized.app = app;
-	const argv = legacy.args ?? legacy.argv;
-	if (normalized.argv === undefined && Array.isArray(argv)) normalized.argv = argv;
-	if (normalized.target === undefined && typeof legacy.target === "string") normalized.target = legacy.target;
-	return normalized;
+/** Refuse obsolete object selectors before they can silently choose another browser. */
+function rejectObjectApp(parameters: unknown): void {
+	if (!isRecord(parameters) || parameters.app === null || typeof parameters.app !== "object") return;
+	const app = parameters.app;
+	const cdpUrl = isRecord(app) ? app.cdp_url ?? app.cdpUrl : undefined;
+	let correction = 'Pass app as a string: for CDP, use await browser.open({ app: "http://HOST:PORT" });';
+	if (typeof cdpUrl === "string" && cdpUrl.length > 0) {
+		const { action, app: _, ...rest } = parameters;
+		const corrected: Record<string, unknown> = { ...rest, app: cdpUrl };
+		if (isRecord(app) && corrected.target === undefined && typeof app.target === "string") {
+			corrected.target = app.target;
+		}
+		const method = action === "targets" ? "targets" : "open";
+		correction = `Use this corrected CDP URL call instead: await browser.${method}(${JSON.stringify(corrected)});`;
+	}
+	throw new ToolError(`browser app must be a string, not an object. ${correction} No browser was opened or attached.`);
 }
 
 /** An open's `viewport` as Puppeteer sizes a page. */
