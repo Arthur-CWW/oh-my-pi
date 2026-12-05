@@ -45,13 +45,17 @@ if (dirList.length > 0) {
 }
 
 if (all || changed.some(file => /^(?:packages\/(?:coding-agent|natives)\/|crates\/|scripts\/ci-pre-push\.ts$)/.test(file))) {
-	const scratch = await mkdtemp(path.join(tmpdir(), "omp-pre-push-"));
-	try {
-		const env = { HOME: scratch, TMPDIR: scratch, PATH: process.env.PATH ?? "", PI_SKIP_VERSION_CHECK: "1" };
-		const tests = ["sdk-extension-restart", "reload-plugins-mcp", "provider-model-overrides", "extension-durable-compaction"];
-		await run([process.execPath, "test", ...tests.map(name => `packages/coding-agent/test/${name}.test.ts`)], { env });
-	} finally {
-		await rm(scratch, { recursive: true, force: true });
+	const tests = ["sdk-extension-restart", "reload-plugins-mcp", "provider-model-overrides", "extension-durable-compaction"];
+	// SDK suites can initialize process-global settings. A scratch HOME alone
+	// does not isolate those from another suite in the same bun test process.
+	for (const name of tests) {
+		const scratch = await mkdtemp(path.join(tmpdir(), "omp-pre-push-"));
+		try {
+			const env = { HOME: scratch, TMPDIR: scratch, PATH: process.env.PATH ?? "", PI_SKIP_VERSION_CHECK: "1" };
+			await run([process.execPath, "test", `packages/coding-agent/test/${name}.test.ts`], { env });
+		} finally {
+			await rm(scratch, { recursive: true, force: true });
+		}
 	}
 }
 console.log(`pre-push: OMP checks passed in ${((performance.now() - start) / 1_000).toFixed(2)}s`);
