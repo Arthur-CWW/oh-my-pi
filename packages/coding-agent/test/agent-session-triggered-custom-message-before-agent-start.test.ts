@@ -37,7 +37,7 @@ describe("AgentSession turn started by a triggered custom message", () => {
 		session = undefined;
 	});
 
-	function createSession(beforeAgentStart: () => Promise<{ systemPrompt: string[] }>) {
+	function createSession(beforeAgentStart: () => Promise<{ systemPrompt: string[] }>, explicitPromptOnly = false) {
 		const mock = createMockModel({ responses: [{ content: ["Done"] }] });
 		const systemPrompts: string[][] = [];
 		let hookCalls = 0;
@@ -54,8 +54,10 @@ describe("AgentSession turn started by a triggered custom message", () => {
 			agent,
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
-			modelRegistry: { getApiKey: async () => "test-key" } as never,
+			modelRegistry: { getApiKey: async () => "test-key", requiresExplicitUserPrompt: () => explicitPromptOnly } as never,
 			extensionRunner: {
+				hasHandlers: (type: string) => type === "before_agent_start",
+				getNativeTool: () => undefined,
 				emitBeforeAgentStart: async () => {
 					hookCalls++;
 					return beforeAgentStart();
@@ -92,6 +94,18 @@ describe("AgentSession turn started by a triggered custom message", () => {
 
 		expect(hookCalls()).toBe(0);
 		expect(systemPrompts).toEqual([["base"]]);
+	});
+
+	it("journals bounded advisor context without starting an explicit-prompt provider turn", async () => {
+		const { session, systemPrompts, hookCalls } = createSession(async () => ({ systemPrompt: [OVERRIDE] }), true);
+		const content = "a".repeat(5000);
+		expect(await session.sendCustomMessage({ customType: "advisor", content, display: true }, { triggerTurn: true })).toBe(false);
+		await session.waitForIdle();
+		expect(systemPrompts).toEqual([]);
+		expect(hookCalls()).toBe(0);
+		expect(session.sessionManager.getBranch()).toContainEqual(expect.objectContaining({
+			type: "custom", customType: "agent-trigger:queued", data: { label: "advisor", content: content.slice(0, 4096) },
+		}));
 	});
 
 	it("keeps the message without a turn when abort cancels its preparation", async () => {

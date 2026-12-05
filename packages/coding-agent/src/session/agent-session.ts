@@ -1864,14 +1864,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeForIrc(records);
 	}
 
-	/** Append messages to the transcript without starting a turn; the next turn sends them to the
-	 *  model. Used for stranded IRC/extension asides (the plan-mode and post-interrupt fold branches
-	 *  of #resumeStrandedIrcAsides), advisor cards, and messages an interrupt records. All records
-	 *  (custom and non-custom alike) route through emitExternalEvent so message_end both appends to
-	 *  context and notifies event listeners — #persistMessageEnd handles custom-role persistence
-	 *  (sessionManager.appendCustomMessageEntry) from that event, and a displayable custom aside that
-	 *  went stranded mid-stream gets the message_end its sender's rebuild-skip decision expects
-	 *  (extension-ui-controller's #applyCustomMessageDisplay), matching IrcBridge.flushPending(). */
+	/** Journal bounded context for explicit-prompt providers without entering the agent loop. */
+	#deferAgentTriggers(records: readonly AgentMessage[]): boolean {
+		if (!this.#modelRegistry.requiresExplicitUserPrompt?.(this.model)) return false;
+		for (const record of records) {
+			if (record.role === "custom" && record.excludeFromContext) continue;
+			if (record.role !== "custom" && record.role !== "developer" && record.role !== "user") continue;
+			const label = (record.role === "custom" ? record.customType : record.role).slice(0, 80);
+			const content = typeof record.content === "string" ? record.content.slice(0, 4096) : (() => {
+				let text = "";
+				for (const part of record.content) {
+					if (part.type === "text") text += part.text.slice(0, 4096 - text.length);
+					if (text.length === 4096) break;
+				}
+				return text;
+			})();
+			if (!content.trim()) continue;
+			this.sessionManager.appendCustomEntry("agent-trigger:queued", { label, content });
+			this.emitNotice("info", `${label} note queued for your next prompt.`, "agent-trigger");
+		}
+		return true;
+	}
+
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
 		for (const record of records) {
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
@@ -1933,6 +1947,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  because #canAutoContinueForFollowUp suppresses follow-up auto-resume while a user interrupt is
 	 *  in effect, even though the wake left a provider-valid tail. */
 	#wakeForIrc(wakeRecords: AgentMessage[]): void {
+		if (this.#deferAgentTriggers(wakeRecords)) return;
 		if (
 			this.#preparedModelControlInProgress ||
 			this.#modeExitDrainSuppressionDepth > 0 ||
@@ -2416,6 +2431,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isStreaming: () => this.isStreaming,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
+			deferAgentTriggers: records => this.#deferAgentTriggers(records),
 			wakeForIrc: records => this.#wakeForIrc(records),
 		};
 		this.#irc = new IrcBridge(ircHost);
@@ -2778,6 +2794,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A background job may have made a prelude's first call: its guide rides the job's delivery.
 				const guide = this.#tools.takeEvalPreludeGuide();
 				const messages = guide ? [...delivered, guide] : delivered;
+				if (this.#deferAgentTriggers(messages)) return;
 				if (this.#clientBridge?.deferAgentInitiatedTurns) {
 					this.#recordWithoutTurn(messages);
 					return;
@@ -2883,6 +2900,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queued.push(...this.yieldQueue.drainLazy());
 			const thunks: AsideMessage[] = queued.map(entry => () => {
 				const message = typeof entry === "function" ? entry() : entry;
+				if (message && !isUserAuthoredQueuedMessage(message) && this.#deferAgentTriggers([message])) return null;
 				if (message) hasDelivery = true;
 				return message;
 			});
@@ -4099,7 +4117,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * on its own), folds every delivery into context instead.
 	 */
 	#agentInitiatedTurnsSuppressed(): boolean {
-		if (this.#clientBridge?.deferAgentInitiatedTurns) return true;
+		if (this.#clientBridge?.deferAgentInitiatedTurns || this.#modelRegistry.requiresExplicitUserPrompt?.(this.model)) return true;
 		return this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt;
 	}
 
@@ -6036,6 +6054,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<AgentContinueOutcome> {
 		try {
 			this.#assertTaskDetachAdmission();
+			if (this.#deferAgentTriggers(request.options.turnRecords ?? [])) {
+				return { status: "skipped", reason: "session-unavailable" };
+			}
 			// During an automatic-retry saga the primary model's selector cooldown
 			// can expire while a chain-tail fallback is still mid-backoff. Restoring
 			// the primary then would reset the retry budget and re-enter a model
@@ -12134,6 +12155,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Gate for idle-path queued-message auto-continue (see `#scheduleQueuedMessageDrain`).
 	 */
 	#canAutoContinueForFollowUp(): boolean {
+		if (this.#modelRegistry.requiresExplicitUserPrompt?.(this.model)) return false;
 		if (this.#taskDetachStopped) return false;
 		if (this.isRetrying) return false;
 		// An ACP client that defers agent-initiated turns owns turn
@@ -12215,6 +12237,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#queueHiddenNextTurnMessage(message: CustomMessage, triggerTurn: boolean): void {
+		if (triggerTurn && !isUserAuthoredQueuedMessage(message) && this.#deferAgentTriggers([message])) return;
 		this.#pendingNextTurnMessages.push(message);
 		if (!triggerTurn) return;
 		const generation = this.#promptGeneration;
@@ -12572,6 +12595,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			excludeFromContext: normalizedPayload.excludeFromContext,
 			timestamp: Date.now(),
 		};
+		if (!appMessage.excludeFromContext && !isUserAuthoredQueuedMessage(appMessage) &&
+			(options?.triggerTurn || options?.deliverAs || this.isStreaming) && this.#deferAgentTriggers([appMessage])) {
+			return false;
+		}
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
 		if (this.#taskDetachStopped) {
 			// This message was admitted before the authorized stop, so retain it.

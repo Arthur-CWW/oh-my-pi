@@ -17,6 +17,7 @@ export interface IrcBridgeHost {
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	planModeEnabled(): boolean;
+	deferAgentTriggers?(records: readonly AgentMessage[]): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
 }
@@ -261,6 +262,7 @@ export class IrcBridge {
 		};
 		if (peerMessage) this.#peerMessages.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
+		if (this.#host.deferAgentTriggers?.([record])) return "injected";
 		if (streaming) {
 			if (fromParent && !peerMessage) {
 				const steer: AgentMessage = {

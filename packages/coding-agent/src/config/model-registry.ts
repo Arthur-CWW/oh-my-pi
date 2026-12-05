@@ -4478,6 +4478,14 @@ export class ModelRegistry {
 		}
 	}
 
+	/** Whether the registered adapter for this model requires an operator prompt. */
+	requiresExplicitUserPrompt(model: Pick<Model<Api>, "provider" | "api"> | undefined): boolean {
+		if (!model) return false;
+		return this.#runtimeRegistrations.findLast(({ name, config }) =>
+			name === model.provider && config.api === model.api && config.requiresExplicitUserPrompt !== undefined,
+		)?.config.requiresExplicitUserPrompt === true;
+	}
+
 	/**
 	 * Register a provider dynamically (from extensions).
 	 *
@@ -4944,6 +4952,8 @@ export interface ProviderDiscoveryContext {
  * Input type for registerProvider API (from extensions).
  */
 export interface ProviderConfigInput {
+	/** This registered API can serve only operator-initiated session prompts. */
+	requiresExplicitUserPrompt?: boolean;
 	baseUrl?: string;
 	apiKey?: string;
 	api?: Api;
