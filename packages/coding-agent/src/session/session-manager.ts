@@ -1268,7 +1268,11 @@ export class SessionManager {
 	#beginLifecycleMutation(): Disposable {
 		this.#assertLifecycleMutationAllowed();
 		this.#activeLifecycleMutations++;
-		return { [Symbol.dispose]: () => { this.#activeLifecycleMutations--; } };
+		return {
+			[Symbol.dispose]: () => {
+				this.#activeLifecycleMutations--;
+			},
+		};
 	}
 
 	/**
@@ -1286,15 +1290,24 @@ export class SessionManager {
 				return;
 			}
 			if (!options.spoolRoot) throw new Error("Buffered persistence requires an explicit tmpfs spoolRoot.");
-			if (!(this.#storage instanceof FileSessionStorage)) throw new Error("Buffered persistence requires file session storage.");
+			if (!(this.#storage instanceof FileSessionStorage))
+				throw new Error("Buffered persistence requires file session storage.");
 			if (this.#released || this.#atomicEntryBatch || this.#sessionFileRelocating) {
 				throw new Error("Cannot enter buffered persistence during release, atomic commit, or relocation.");
 			}
 			const spool = new PersistenceBuffer(options.spoolRoot);
 			this.#persistenceBuffer = {
-				spool, storage: this.#storage, blobs: this.#blobs, writer: this.#writer,
-				tail: this.#diskTail, expectedSize: this.#expectedDiskSize, flushing: false, recaps: [], activePayloadWrites: 0,
-				modelUsage: [], generation: 0,
+				spool,
+				storage: this.#storage,
+				blobs: this.#blobs,
+				writer: this.#writer,
+				tail: this.#diskTail,
+				expectedSize: this.#expectedDiskSize,
+				flushing: false,
+				recaps: [],
+				activePayloadWrites: 0,
+				modelUsage: [],
+				generation: 0,
 			};
 			this.#persistenceMode = "buffered";
 			this.#diskEpoch++;
@@ -1330,20 +1343,31 @@ export class SessionManager {
 	}
 
 	getPersistenceStatus(): {
-		mode: "buffered" | "durable"; pending: boolean; flushing: boolean; error?: string; spoolRoot?: string; journalStamp?: string;
+		mode: "buffered" | "durable";
+		pending: boolean;
+		flushing: boolean;
+		error?: string;
+		spoolRoot?: string;
+		journalStamp?: string;
 	} {
 		const buffer = this.#persistenceBuffer;
 		const journalStamp = buffer ? undefined : this.#currentJournalReceipt()?.stamp;
 		return {
 			mode: this.#persistenceMode,
-			pending: !!buffer && (!buffer.lastFlushed || buffer.activePayloadWrites > 0 || buffer.recaps.length > 0 ||
-				buffer.modelUsage.length > 0 || buffer.spool.revision !== buffer.lastFlushed.revision ||
-				!this.#journalBodyIsCurrent(buffer.lastFlushed.stamp)),
+			pending:
+				!!buffer &&
+				(!buffer.lastFlushed ||
+					buffer.activePayloadWrites > 0 ||
+					buffer.recaps.length > 0 ||
+					buffer.modelUsage.length > 0 ||
+					buffer.spool.revision !== buffer.lastFlushed.revision ||
+					!this.#journalBodyIsCurrent(buffer.lastFlushed.stamp)),
 			flushing: buffer?.flushing ?? false,
 			...(buffer ? { spoolRoot: buffer.spool.root } : {}),
 			...(journalStamp ? { journalStamp } : {}),
 			...((buffer?.error ?? (buffer ? this.#diskFailure?.message : undefined))
-				? { error: buffer?.error ?? this.#diskFailure?.message } : {}),
+				? { error: buffer?.error ?? this.#diskFailure?.message }
+				: {}),
 		};
 	}
 
@@ -1357,7 +1381,8 @@ export class SessionManager {
 			return;
 		}
 		buffer.modelUsage.push({
-			storage, dbPath: storage.getDatabasePath(),
+			storage,
+			dbPath: storage.getDatabasePath(),
 			record: { modelKey, lastUsedAt: Math.floor(Date.now() / 1000) },
 		});
 	}
@@ -1413,8 +1438,13 @@ export class SessionManager {
 		const epoch = this.#diskEpoch;
 		const validate = () => {
 			this.#assertLifecycleMutationAllowed();
-			if (this.#released || this.#sessionId !== sessionId || this.#sessionFile !== sessionFile ||
-				this.#diskEpoch !== epoch || this.#persistenceBuffer) {
+			if (
+				this.#released ||
+				this.#sessionId !== sessionId ||
+				this.#sessionFile !== sessionFile ||
+				this.#diskEpoch !== epoch ||
+				this.#persistenceBuffer
+			) {
 				throw this.#pendingDurabilityError("Session changed during durable preparation.");
 			}
 		};
@@ -1424,7 +1454,8 @@ export class SessionManager {
 	}
 
 	#requireDurablePersistence(): void {
-		if (this.#persistenceBuffer) throw new Error("Durable session operation unavailable while persistence is buffered or pending.");
+		if (this.#persistenceBuffer)
+			throw new Error("Durable session operation unavailable while persistence is buffered or pending.");
 	}
 
 	#queueBufferedFlush(allowBuffered = false): void {
@@ -1432,11 +1463,17 @@ export class SessionManager {
 		if (!buffer || (!allowBuffered && this.#persistenceMode !== "durable")) return;
 		// A pre-hold duplicate request must not start another snapshot after the
 		// exact buffered body was acknowledged. Durable restoration still runs.
-		if (this.#lifecycleMutationHold && this.#persistenceMode === "buffered" &&
-			!buffer.preparation && buffer.lastFlushed && buffer.activePayloadWrites === 0 &&
-			buffer.recaps.length === 0 && buffer.modelUsage.length === 0 &&
+		if (
+			this.#lifecycleMutationHold &&
+			this.#persistenceMode === "buffered" &&
+			!buffer.preparation &&
+			buffer.lastFlushed &&
+			buffer.activePayloadWrites === 0 &&
+			buffer.recaps.length === 0 &&
+			buffer.modelUsage.length === 0 &&
 			buffer.spool.revision === buffer.lastFlushed.revision &&
-			this.#journalBodyIsCurrent(buffer.lastFlushed.stamp)) {
+			this.#journalBodyIsCurrent(buffer.lastFlushed.stamp)
+		) {
 			buffer.flushRequested = false;
 			return;
 		}
@@ -1449,7 +1486,9 @@ export class SessionManager {
 		// Native synchronous publish fences run in an isolated worker.
 		// Control acknowledgement never waits on a disk syscall.
 		const generation = buffer.generation;
-		setTimeout(() => { void this.#flushBufferedSnapshot(buffer, generation); }, 0);
+		setTimeout(() => {
+			void this.#flushBufferedSnapshot(buffer, generation);
+		}, 0);
 	}
 
 	async #flushBufferedSnapshot(buffer: BufferedPersistenceState, generation: number): Promise<void> {
@@ -1458,8 +1497,12 @@ export class SessionManager {
 		const epoch = this.#diskEpoch;
 		// A tmpfs rewrite or rebuffer can supersede restoration, but cannot undo
 		// a worker's durable commit to this exact session/backend.
-		const ownsBuffer = () => this.#persistenceBuffer === buffer && this.#sessionId === sessionId &&
-			this.#sessionFile === sessionFile && this.#storage === buffer.spool.storage && !this.#released;
+		const ownsBuffer = () =>
+			this.#persistenceBuffer === buffer &&
+			this.#sessionId === sessionId &&
+			this.#sessionFile === sessionFile &&
+			this.#storage === buffer.spool.storage &&
+			!this.#released;
 		const isCurrent = () => ownsBuffer() && this.#diskEpoch === epoch && buffer.generation === generation;
 		let failed = false;
 		try {
@@ -1480,7 +1523,7 @@ export class SessionManager {
 			const modelUsageBatches = new Map<string, StoredModelUsageRecord[]>();
 			for (const usage of modelUsage) {
 				let records = modelUsageBatches.get(usage.dbPath);
-				if (!records) modelUsageBatches.set(usage.dbPath, records = []);
+				if (!records) modelUsageBatches.set(usage.dbPath, (records = []));
 				records.push(usage.record);
 			}
 			const draft = buffer.spool.draft;
@@ -1511,15 +1554,29 @@ export class SessionManager {
 				if (event.data.error) reject(new Error(event.data.error));
 				else resolve(event.data.identity);
 			};
-			worker.onerror = event => { worker.terminate(); reject(new Error(event.message)); };
-			worker.addEventListener("close", () => reject(new Error("Persistence flush worker exited before acknowledgement")));
+			worker.onerror = event => {
+				worker.terminate();
+				reject(new Error(event.message));
+			};
+			worker.addEventListener("close", () =>
+				reject(new Error("Persistence flush worker exited before acknowledgement")),
+			);
 			const payloads: [string, string][] = [[buffer.spool.blobs, getBlobsDir()]];
 			if (artifacts) payloads.push([buffer.spool.artifacts, artifacts]);
-			worker.postMessage({ file: sessionFile, lines: body.lines,
-				expectedSize: buffer.expectedSize, payloads, auxiliary, deletions,
+			worker.postMessage({
+				file: sessionFile,
+				lines: body.lines,
+				expectedSize: buffer.expectedSize,
+				payloads,
+				auxiliary,
+				deletions,
 				draftFile: artifacts ? path.join(artifacts, "draft.txt") : undefined,
-				sessionId, cwd: this.#cwd, title: this.#header.origin ? undefined : this.#sessionName, recaps,
-				modelUsage: [...modelUsageBatches] });
+				sessionId,
+				cwd: this.#cwd,
+				title: this.#header.origin ? undefined : this.#sessionName,
+				recaps,
+				modelUsage: [...modelUsageBatches],
+			});
 			const identity = await promise;
 			if (!isCurrent()) return;
 			if (!identity) throw new Error("Persistence flush worker did not acknowledge the committed journal.");
@@ -1531,10 +1588,15 @@ export class SessionManager {
 			if (buffer.spool.draft === draft) buffer.spool.draft = undefined;
 			buffer.lastFlushed = { stamp, revision };
 			await this.#diskTail;
-			if (isCurrent() && (this.#persistenceMode === "durable" || buffer.preparation) &&
+			if (
+				isCurrent() &&
+				(this.#persistenceMode === "durable" || buffer.preparation) &&
 				buffer.spool.revision === revision &&
-				buffer.activePayloadWrites === 0 && buffer.recaps.length === 0 && buffer.modelUsage.length === 0 &&
-				this.#journalBodyIsCurrent(stamp)) {
+				buffer.activePayloadWrites === 0 &&
+				buffer.recaps.length === 0 &&
+				buffer.modelUsage.length === 0 &&
+				this.#journalBodyIsCurrent(stamp)
+			) {
 				this.#closeWriterEventually(); // tmpfs writer only
 				this.#storage = buffer.storage;
 				this.#blobs = buffer.blobs;
@@ -1566,8 +1628,10 @@ export class SessionManager {
 			buffer.flushing = false;
 			// One bounded snapshot at a time. Failure keeps all RAM/tmpfs records
 			// and requires another durable request, never an unbounded retry loop.
-			if (ownsBuffer() && (buffer.flushRequested || buffer.preparation ||
-				(!failed && buffer.generation === generation))) {
+			if (
+				ownsBuffer() &&
+				(buffer.flushRequested || buffer.preparation || (!failed && buffer.generation === generation))
+			) {
 				this.#queueBufferedFlush(buffer.flushRequested || !!buffer.preparation);
 			}
 		}
@@ -1657,9 +1721,10 @@ export class SessionManager {
 		// The storage also checks that the path still holds this session: if
 		// another session was moved onto it, the claim fails and the next write
 		// moves this session to a sibling instead of appending into that journal.
-		const release = sessionFile === this.#requiredLeaseFile && this.#storage instanceof FileSessionStorage
-			? this.#storage.claimSession(sessionId, sessionFile, true)
-			: this.#storage.claimSession(sessionId, sessionFile);
+		const release =
+			sessionFile === this.#requiredLeaseFile && this.#storage instanceof FileSessionStorage
+				? this.#storage.claimSession(sessionId, sessionFile, true)
+				: this.#storage.claimSession(sessionId, sessionFile);
 		this.#sessionClaim = { sessionId, release: release ?? undefined };
 	}
 
@@ -1816,7 +1881,8 @@ export class SessionManager {
 	#moveOffSessionFile(reason: SessionPersistenceNotice["reason"]): string {
 		this.#assertLifecycleMutationAllowed();
 		const from = this.#sessionFile as string;
-		if (from === this.#requiredLeaseFile) throw new Error(`Cannot continue writing the required journal ${from}: ${reason}`);
+		if (from === this.#requiredLeaseFile)
+			throw new Error(`Cannot continue writing the required journal ${from}: ${reason}`);
 		const previousSessionId = this.#sessionId;
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
@@ -2036,8 +2102,11 @@ export class SessionManager {
 		const body = this.#serializeBody();
 		let identity: SessionStorageIdentity | undefined;
 		const options = {
-			expectedSize: this.#expectedDiskSize, commitGuard,
-			onCommit: (committed: SessionStorageIdentity) => { identity = committed; },
+			expectedSize: this.#expectedDiskSize,
+			commitGuard,
+			onCommit: (committed: SessionStorageIdentity) => {
+				identity = committed;
+			},
 		};
 		try {
 			await (this.#storage.writeLinesAtomic
@@ -2092,12 +2161,22 @@ export class SessionManager {
 	/** The pending suffix may extend only the exact previously attested inherited journal. */
 	#journalAppendStamp(entry: SessionEntry): string | undefined {
 		const state = this.#journalCommitted;
-		if (!state || this.#diskFailure || this.#released || !this.#fileIsCurrent || this.#rewriteRequired ||
-			state.sessionFile !== this.#sessionFile || state.sessionId !== this.#sessionId ||
-			state.entries.deref() !== this.#entries || this.#entries.at(-1) !== entry ||
-			state.entryCount !== this.#entries.length - 1 || state.lastEntry?.deref() !== this.#entries.at(-2) ||
+		if (
+			!state ||
+			this.#diskFailure ||
+			this.#released ||
+			!this.#fileIsCurrent ||
+			this.#rewriteRequired ||
+			state.sessionFile !== this.#sessionFile ||
+			state.sessionId !== this.#sessionId ||
+			state.entries.deref() !== this.#entries ||
+			this.#entries.at(-1) !== entry ||
+			state.entryCount !== this.#entries.length - 1 ||
+			state.lastEntry?.deref() !== this.#entries.at(-2) ||
 			state.revision !== this.#bodyRevision ||
-			state.prefix !== this.#titleSlotLine() + this.#lineFor(this.#header)) return undefined;
+			state.prefix !== this.#titleSlotLine() + this.#lineFor(this.#header)
+		)
+			return undefined;
 		return state.receipt.stamp;
 	}
 
@@ -2122,15 +2201,19 @@ export class SessionManager {
 	}
 
 	#journalBodyIsCurrent(stamp: SessionBodyStamp): boolean {
-		return stamp.entries === this.#entries &&
+		return (
+			stamp.entries === this.#entries &&
 			stamp.entryCount === this.#entries.length &&
 			stamp.lastEntry === this.#entries.at(-1) &&
 			stamp.revision === this.#bodyRevision &&
-			stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header);
+			stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header)
+		);
 	}
 
 	#recordJournalIdentity(
-		body: SessionBodyStamp, identity?: SessionStorageIdentity, target = this.#sessionFile,
+		body: SessionBodyStamp,
+		identity?: SessionStorageIdentity,
+		target = this.#sessionFile,
 		kind: CommittedJournalState["kind"] = "write",
 	): void {
 		if (this.#persistenceBuffer) return;
@@ -2142,10 +2225,14 @@ export class SessionManager {
 			this.#journalCommitted = {
 				kind,
 				receipt: Object.freeze({ stamp: identity.stamp }),
-				sessionFile: target, sessionId: this.#sessionId, leafId: this.#index.leafId(),
-				entries: new WeakRef(body.entries), entryCount: body.entryCount,
+				sessionFile: target,
+				sessionId: this.#sessionId,
+				leafId: this.#index.leafId(),
+				entries: new WeakRef(body.entries),
+				entryCount: body.entryCount,
 				...(body.lastEntry ? { lastEntry: new WeakRef(body.lastEntry) } : {}),
-				revision: body.revision, prefix: body.prefix,
+				revision: body.revision,
+				prefix: body.prefix,
 			};
 		}
 		// A trusted loaded baseline is not our own successful commit and must not announce one.
@@ -2159,9 +2246,10 @@ export class SessionManager {
 			for (const listener of this.#journalCommitObservers) {
 				try {
 					const pending = listener();
-					if (pending) void Promise.resolve(pending).catch(error => {
-						logger.warn("Journal commit observer failed", { error: String(error) });
-					});
+					if (pending)
+						void Promise.resolve(pending).catch(error => {
+							logger.warn("Journal commit observer failed", { error: String(error) });
+						});
 				} catch (error) {
 					logger.warn("Journal commit observer failed", { error: String(error) });
 				}
@@ -2172,13 +2260,24 @@ export class SessionManager {
 	#currentJournalReceipt(): JournalPersistenceReceipt | undefined {
 		if (this.#persistenceBuffer) return undefined;
 		const state = this.#journalCommitted;
-		if (!state || !this.#persist || this.#released || this.#diskFailure ||
-			!this.#fileIsCurrent || this.#rewriteRequired || this.#atomicEntryBatch ||
-			state.sessionFile !== this.#sessionFile || state.sessionId !== this.#sessionId ||
-			state.leafId !== this.#index.leafId() || state.entries.deref() !== this.#entries ||
-			state.entryCount !== this.#entries.length || state.lastEntry?.deref() !== this.#entries.at(-1) ||
+		if (
+			!state ||
+			!this.#persist ||
+			this.#released ||
+			this.#diskFailure ||
+			!this.#fileIsCurrent ||
+			this.#rewriteRequired ||
+			this.#atomicEntryBatch ||
+			state.sessionFile !== this.#sessionFile ||
+			state.sessionId !== this.#sessionId ||
+			state.leafId !== this.#index.leafId() ||
+			state.entries.deref() !== this.#entries ||
+			state.entryCount !== this.#entries.length ||
+			state.lastEntry?.deref() !== this.#entries.at(-1) ||
 			state.revision !== this.#bodyRevision ||
-			state.prefix !== this.#titleSlotLine() + this.#lineFor(this.#header)) return undefined;
+			state.prefix !== this.#titleSlotLine() + this.#lineFor(this.#header)
+		)
+			return undefined;
 		return state.receipt;
 	}
 
@@ -2196,7 +2295,9 @@ export class SessionManager {
 	/** Notifications are outside the writer tail; listeners may await the read-only barrier. */
 	onJournalCommitted(listener: () => void | Promise<void>): () => void {
 		this.#journalCommitObservers.add(listener);
-		return () => { this.#journalCommitObservers.delete(listener); };
+		return () => {
+			this.#journalCommitObservers.delete(listener);
+		};
 	}
 
 	/**
@@ -2323,7 +2424,9 @@ export class SessionManager {
 					identity = undefined;
 					const options = {
 						expectedSize: this.#expectedDiskSize,
-						onCommit: (committed: SessionStorageIdentity) => { identity = committed; },
+						onCommit: (committed: SessionStorageIdentity) => {
+							identity = committed;
+						},
 					};
 					if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 					else this.#storage.writeTextSync(targetPath, body.lines.join(""), options);
@@ -2459,7 +2562,9 @@ export class SessionManager {
 				const options = {
 					expectedSize: this.#expectedDiskSize,
 					commitGuard: () => !this.#released && this.#diskEpoch === epoch,
-					onCommit: (committed: SessionStorageIdentity) => { identity = committed; },
+					onCommit: (committed: SessionStorageIdentity) => {
+						identity = committed;
+					},
 				};
 				try {
 					await (this.#storage.writeLinesAtomic
@@ -2600,7 +2705,9 @@ export class SessionManager {
 			const stamp = this.#journalBodyStamp();
 			const expectedStamp = this.#journalAppendStamp(entry);
 			let identity: SessionStorageIdentity | undefined;
-			const onCommit = (committed: SessionStorageIdentity) => { identity = committed; };
+			const onCommit = (committed: SessionStorageIdentity) => {
+				identity = committed;
+			};
 			if (writer.appendSync && !this.#storage.defersSyncPublish) {
 				writer.appendSync(line, onCommit, expectedStamp);
 				this.#recordDurableAppend(line, stamp, identity);
@@ -2627,7 +2734,11 @@ export class SessionManager {
 		}
 	}
 
-	async #persistTitleChangeEntry(entry: TitleChangeEntry, update: SessionTitleUpdate, expectedStamp: string | undefined): Promise<void> {
+	async #persistTitleChangeEntry(
+		entry: TitleChangeEntry,
+		update: SessionTitleUpdate,
+		expectedStamp: string | undefined,
+	): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#diskFailure) {
 			this.#fileIsCurrent = false;
@@ -2672,7 +2783,9 @@ export class SessionManager {
 				if (!sessionFile) return;
 				try {
 					let identity: SessionStorageIdentity | undefined;
-					const onCommit = (committed: SessionStorageIdentity) => { identity = committed; };
+					const onCommit = (committed: SessionStorageIdentity) => {
+						identity = committed;
+					};
 					await this.#appendWriter().append(line, onCommit, expectedStamp);
 					// The suffix is committed, but title metadata is not yet published.
 					this.#recordDurableAppend(line, stamp);
@@ -2949,9 +3062,18 @@ export class SessionManager {
 	async putBlob(data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> {
 		using _mutation = this.#beginLifecycleMutation();
 		const buffer = this.#persistenceBuffer;
-		if (buffer) { buffer.activePayloadWrites++; buffer.spool.revision++; }
-		try { return await this.#blobs.put(data, options); }
-		finally { if (buffer) { buffer.activePayloadWrites--; buffer.spool.revision++; } }
+		if (buffer) {
+			buffer.activePayloadWrites++;
+			buffer.spool.revision++;
+		}
+		try {
+			return await this.#blobs.put(data, options);
+		} finally {
+			if (buffer) {
+				buffer.activePayloadWrites--;
+				buffer.spool.revision++;
+			}
+		}
 	}
 
 	/** Synchronous variant of {@link putBlob} for rebuild-only render paths. */
@@ -3113,7 +3235,6 @@ export class SessionManager {
 			);
 		}
 
-
 		const { entries: fileEntries, titleSlot } = loaded;
 		if (fileEntries.length === 0 && options?.throwIfMissing) {
 			throw new Error(
@@ -3126,9 +3247,8 @@ export class SessionManager {
 		validate();
 		const header = fileEntries[0] as SessionHeader | undefined;
 		const headerCwd = header?.cwd ? path.resolve(header.cwd) : undefined;
-		const adoptHeaderCwd = headerCwd && headerCwd !== path.resolve(this.#cwd)
-			? await directoryIsEnterable(headerCwd)
-			: false;
+		const adoptHeaderCwd =
+			headerCwd && headerCwd !== path.resolve(this.#cwd) ? await directoryIsEnterable(headerCwd) : false;
 		validate();
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
@@ -3147,7 +3267,6 @@ export class SessionManager {
 			this.#fileIsCurrent = true;
 			return;
 		}
-
 
 		// Adopt the loaded session's working directory only when it is verifiably
 		// accessible. Sessions live in a dir keyed by their cwd, so resuming a
@@ -3215,7 +3334,12 @@ export class SessionManager {
 		if (options?.drop !== true) {
 			const sessionId = this.#sessionId;
 			await this.ensureOnDisk();
-			if (this.#released || this.#persistenceBuffer || this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) {
+			if (
+				this.#released ||
+				this.#persistenceBuffer ||
+				this.#sessionId !== sessionId ||
+				this.#sessionFile !== sessionFile
+			) {
 				throw this.#pendingDurabilityError("New session changed before its durable acknowledgement.");
 			}
 		}
@@ -3287,7 +3411,12 @@ export class SessionManager {
 		const newSessionFile = this.#sessionFile;
 		const sessionId = this.#sessionId;
 		await this.#rewriteAtomically();
-		if (this.#released || this.#persistenceBuffer || this.#sessionId !== sessionId || this.#sessionFile !== newSessionFile) {
+		if (
+			this.#released ||
+			this.#persistenceBuffer ||
+			this.#sessionId !== sessionId ||
+			this.#sessionFile !== newSessionFile
+		) {
 			throw this.#pendingDurabilityError("Fork changed before its durable acknowledgement.");
 		}
 		return { oldSessionFile, newSessionFile };
@@ -3653,7 +3782,12 @@ export class SessionManager {
 	assertCompactionCanPersist(): void {
 		this.#assertLifecycleMutationAllowed();
 		this.#requireDurablePersistence();
-		if (!this.#persist || this.#released || !(this.#storage instanceof FileSessionStorage) || !this.isSessionConfirmedOnDisk()) {
+		if (
+			!this.#persist ||
+			this.#released ||
+			!(this.#storage instanceof FileSessionStorage) ||
+			!this.isSessionConfirmedOnDisk()
+		) {
 			throw new Error("Durable compaction requires a session persisted to durable storage with file sync support");
 		}
 	}
@@ -3665,8 +3799,11 @@ export class SessionManager {
 		this.assertCompactionCanPersist();
 		const receipt = this.#currentJournalReceipt();
 		if (
-			!receipt || sessionId !== this.#sessionId || !this.#sessionFile ||
-			!(this.#storage instanceof FileSessionStorage) || this.getEntry(entryId)?.type !== "compaction"
+			!receipt ||
+			sessionId !== this.#sessionId ||
+			!this.#sessionFile ||
+			!(this.#storage instanceof FileSessionStorage) ||
+			this.getEntry(entryId)?.type !== "compaction"
 		) {
 			throw new Error("Cannot sync an unattested compaction checkpoint");
 		}
@@ -4125,9 +4262,18 @@ export class SessionManager {
 		using _mutation = this.#beginLifecycleMutation();
 		if (this.#released) return undefined;
 		const buffer = this.#persistenceBuffer;
-		if (buffer) { buffer.activePayloadWrites++; buffer.spool.revision++; }
-		try { return await this.#artifactManagerForSession().save(content); }
-		finally { if (buffer) { buffer.activePayloadWrites--; buffer.spool.revision++; } }
+		if (buffer) {
+			buffer.activePayloadWrites++;
+			buffer.spool.revision++;
+		}
+		try {
+			return await this.#artifactManagerForSession().save(content);
+		} finally {
+			if (buffer) {
+				buffer.activePayloadWrites--;
+				buffer.spool.revision++;
+			}
+		}
 	}
 
 	async getArtifactPath(id: string): Promise<string | null> {
@@ -4144,7 +4290,11 @@ export class SessionManager {
 			buffer.activePayloadWrites++;
 			try {
 				if (text.length === 0) {
-					try { await this.#storage.unlink(draftPath); } catch (error) { if (!isEnoent(error)) throw error; }
+					try {
+						await this.#storage.unlink(draftPath);
+					} catch (error) {
+						if (!isEnoent(error)) throw error;
+					}
 				} else await this.#storage.writeText(draftPath, text);
 			} finally {
 				buffer.activePayloadWrites--;
@@ -4323,9 +4473,16 @@ export class SessionManager {
 		// Keep the recent-sessions title index current so welcome-screen lookups
 		// never have to content-scan this session's file. Another client's session
 		// stays out: the picker lists indexed titles without reading the header.
-		if (!startedBuffered && !this.#persistenceBuffer && !this.#released &&
-			this.#sessionId === sessionId && this.#sessionFile === sessionFile &&
-			this.#persist && this.#storage instanceof FileSessionStorage && !this.#header.origin) {
+		if (
+			!startedBuffered &&
+			!this.#persistenceBuffer &&
+			!this.#released &&
+			this.#sessionId === sessionId &&
+			this.#sessionFile === sessionFile &&
+			this.#persist &&
+			this.#storage instanceof FileSessionStorage &&
+			!this.#header.origin
+		) {
 			recordSessionTitle(this.#sessionId, title);
 		}
 
@@ -4525,7 +4682,12 @@ export class SessionManager {
 	 * @param role Optional role (default: "default")
 	 * @param resolvedModelIsFallback Whether this transition selected a retry-fallback model
 	 */
-	appendModelChange(model: string, role?: string, resolvedModelIsFallback = false, source?: "explicit" | "role"): string {
+	appendModelChange(
+		model: string,
+		role?: string,
+		resolvedModelIsFallback = false,
+		source?: "explicit" | "role",
+	): string {
 		const entry: ModelChangeEntry = {
 			type: "model_change",
 			...this.#freshEntryFields(),
@@ -5342,13 +5504,15 @@ export class SessionManager {
 		filePath: string,
 		sessionDir: string | undefined,
 		storage: SessionStorage,
-		options: {
-			initialCwd?: string;
-			parentSession?: string;
-			suppressBreadcrumb?: boolean;
-			throwIfMissing?: boolean;
-			leasedSessionId?: string;
-		} | undefined,
+		options:
+			| {
+					initialCwd?: string;
+					parentSession?: string;
+					suppressBreadcrumb?: boolean;
+					throwIfMissing?: boolean;
+					leasedSessionId?: string;
+			  }
+			| undefined,
 	): Promise<SessionManager> {
 		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
 		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
@@ -5376,7 +5540,10 @@ export class SessionManager {
 		const loaded = options?.throwIfMissing
 			? await loadSessionFile(filePath, storage, { throwIfMissing: true })
 			: probed;
-		if (options?.leasedSessionId !== undefined && (header?.id !== options.leasedSessionId || loaded.entries[0]?.id !== options.leasedSessionId)) {
+		if (
+			options?.leasedSessionId !== undefined &&
+			(header?.id !== options.leasedSessionId || loaded.entries[0]?.id !== options.leasedSessionId)
+		) {
 			throw new Error(`Journal identity changed while acquiring its writer lease: ${filePath}`);
 		}
 		await manager.#setSessionFile(filePath, loaded, {

@@ -2,7 +2,9 @@ import { beforeAll, expect, it } from "bun:test";
 import { createStartupStatusLine } from "../src/status-line/startup";
 import { initTheme } from "../src/theme";
 
-beforeAll(async () => { await initTheme(); });
+beforeAll(async () => {
+	await initTheme();
+});
 
 it("keeps fallback visible in ANSI and native composer facts even when hook statuses are disabled", () => {
 	const line = createStartupStatusLine({

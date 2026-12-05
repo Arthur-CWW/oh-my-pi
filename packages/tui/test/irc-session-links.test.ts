@@ -42,16 +42,21 @@ function nativeLinks(view: unknown): Link[] {
 }
 
 function terminalLinks(text: string): Link[] {
-	return [...text.matchAll(/\x1b\]8;[^;]*;([^\x1b\x07]+)(?:\x1b\\|\x07)([\s\S]*?)\x1b\]8;;(?:\x1b\\|\x07)/g)]
-		.map(match => ({ href: match[1]!, label: Bun.stripANSI(match[2]!) }));
+	return [...text.matchAll(/\x1b\]8;[^;]*;([^\x1b\x07]+)(?:\x1b\\|\x07)([\s\S]*?)\x1b\]8;;(?:\x1b\\|\x07)/g)].map(
+		match => ({ href: match[1]!, label: Bun.stripANSI(match[2]!) }),
+	);
 }
 
 function describeCard(card: Component): unknown {
 	return (card as Component & { describe(): unknown }).describe();
 }
 
-beforeAll(async () => { await initTheme(); });
-afterEach(() => { applyHyperlinkSetting("auto"); });
+beforeAll(async () => {
+	await initTheme();
+});
+afterEach(() => {
+	applyHyperlinkSetting("auto");
+});
 
 describe("captured IRC sender identities stay presentation-only", () => {
 	captureTest(`requires complete real incoming records (${skipReason})`, () => {
@@ -73,14 +78,18 @@ describe("captured IRC sender identities stay presentation-only", () => {
 				expect(typeof link.label).toBe("string");
 				expect(link.href.startsWith("arthur://tern/session/")).toBe(true);
 			}
-			expect(new Set(record.details.senderLinks.map(link => link.href)).size).toBe(record.details.senderLinks.length);
+			expect(new Set(record.details.senderLinks.map(link => link.href)).size).toBe(
+				record.details.senderLinks.length,
+			);
 		}
 	});
 
 	captureTest(`retains distinct captured identities when their visible labels collide (${skipReason})`, () => {
 		applyHyperlinkSetting("always");
 		const original = structuredClone(records);
-		const capturedLinks = [...new Map(records.flatMap(record => record.details.senderLinks).map(link => [link.href, link])).values()];
+		const capturedLinks = [
+			...new Map(records.flatMap(record => record.details.senderLinks).map(link => [link.href, link])).values(),
+		];
 		expect(capturedLinks.length).toBeGreaterThan(1);
 		const base = records.find(record => typeof record.details.id === "string")!;
 		expect(base).toBeDefined();
@@ -103,7 +112,9 @@ describe("captured IRC sender identities stay presentation-only", () => {
 			expect(terminalLinks(card.render(4096)[0]!)).toEqual(record.details.senderLinks);
 			expect(nativeLinks(describeCard(card))).toEqual(record.details.senderLinks);
 			expect(objects(describeCard(card)).some(node => node.k === "elapsed")).toBe(true);
-			expect(JSON.stringify(objects(describeCard(card)))).toContain(JSON.stringify(record.details.message).slice(1, -1));
+			expect(JSON.stringify(objects(describeCard(card)))).toContain(
+				JSON.stringify(record.details.message).slice(1, -1),
+			);
 			const fullCard = card.render(4096).join("\n");
 			expanded = false;
 			const collapsedCard = card.render(4096).join("\n");
@@ -115,7 +126,8 @@ describe("captured IRC sender identities stay presentation-only", () => {
 			expect(nativeLinks(describeCard(card))).toEqual([]);
 			const off = card.render(4096).join("\n");
 			expect(off).not.toContain("\x1b]8;");
-			for (const link of record.details.senderLinks) expect(Bun.stripANSI(off.split("\n")[0]!)).toContain(link.label);
+			for (const link of record.details.senderLinks)
+				expect(Bun.stripANSI(off.split("\n")[0]!)).toContain(link.label);
 			expect(record).toEqual(original);
 		}
 	});

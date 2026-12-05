@@ -11,7 +11,13 @@ import {
 	syncTranscriptIndex,
 	transcriptSessionIds,
 } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
-import { getConfigRootDir, getSessionsDir, getTranscriptIndexDbPath, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import {
+	getConfigRootDir,
+	getSessionsDir,
+	getTranscriptIndexDbPath,
+	removeSyncWithRetries,
+	setAgentDir,
+} from "@oh-my-pi/pi-utils";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 let root: string;
@@ -138,17 +144,27 @@ it("indexes Antigravity thinking, display cards, and raw ACP activity without co
 	fs.writeFileSync(
 		file,
 		header("agy") +
-			line(message("assistant", [
-				{ type: "thinking", thinking: "reasoningmarker" },
-				{
-					type: "displayTool",
-					name: "read",
-					arguments: { path: "argumentmarker" },
-					result: { content: [{ type: "text", text: "cardmarker" }] },
-				},
-			], "antigravity-cli")) +
+			line(
+				message(
+					"assistant",
+					[
+						{ type: "thinking", thinking: "reasoningmarker" },
+						{
+							type: "displayTool",
+							name: "read",
+							arguments: { path: "argumentmarker" },
+							result: { content: [{ type: "text", text: "cardmarker" }] },
+						},
+					],
+					"antigravity-cli",
+				),
+			) +
 			line({ type: "custom_message", customType: "omp-agy-action", details: { result: "legacycardmarker" } }) +
-			line({ type: "custom", customType: "omp-agy-acp-update", data: { sessionUpdate: "plan", entries: ["planmarker"] } }) +
+			line({
+				type: "custom",
+				customType: "omp-agy-acp-update",
+				data: { sessionUpdate: "plan", entries: ["planmarker"] },
+			}) +
 			line({ type: "custom", customType: "private", data: { text: "privatemarker" } }),
 	);
 	await syncTranscriptIndex();

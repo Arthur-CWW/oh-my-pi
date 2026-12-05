@@ -1543,47 +1543,51 @@ async function runLoopBody(
 				try {
 					if (agentPauseGate.paused) await waitForProcessPause(config, signal);
 					message = await agentPauseGate.runOperation(
-						() => streamAssistantResponse(
-							currentContext,
-							config,
-							signal,
-							stream,
-							telemetry,
-							invokeAgentSpan,
-							stepCounter,
-							streamFn,
-							harmonyRetryAttempt,
-							hostToolChoice,
-							softRequirementState.forcedToolChoice,
-							preparedProviderCall,
-							() => {
-								if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
-								emitTurnInputs();
-								inputsEmitted = true;
-							},
-							message => {
-								const finalToolCalls = message.content.filter(
-									(content): content is Extract<AssistantMessage["content"][number], { type: "toolCall" }> =>
-										content.type === "toolCall" &&
-										(content as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
-								);
-								if (
-									finalToolCalls.length === 0 ||
-									(message.stopReason !== "toolUse" && message.stopReason !== "stop") ||
-									isDeadlineExceeded(config.deadline)
-								) {
-									return false;
-								}
-								const softGateActive =
-									softRequiredTool !== undefined && !hardToolChoiceBlocks(config.toolChoice, softRequiredTool);
-								return (
-									!softGateActive ||
-									finalToolCalls.every(
-										toolCall => softSatisfies?.(toolCall) ?? toolCall.name === softRequiredTool,
-									)
-								);
-							},
-						),
+						() =>
+							streamAssistantResponse(
+								currentContext,
+								config,
+								signal,
+								stream,
+								telemetry,
+								invokeAgentSpan,
+								stepCounter,
+								streamFn,
+								harmonyRetryAttempt,
+								hostToolChoice,
+								softRequirementState.forcedToolChoice,
+								preparedProviderCall,
+								() => {
+									if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
+									emitTurnInputs();
+									inputsEmitted = true;
+								},
+								message => {
+									const finalToolCalls = message.content.filter(
+										(
+											content,
+										): content is Extract<AssistantMessage["content"][number], { type: "toolCall" }> =>
+											content.type === "toolCall" &&
+											(content as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
+									);
+									if (
+										finalToolCalls.length === 0 ||
+										(message.stopReason !== "toolUse" && message.stopReason !== "stop") ||
+										isDeadlineExceeded(config.deadline)
+									) {
+										return false;
+									}
+									const softGateActive =
+										softRequiredTool !== undefined &&
+										!hardToolChoiceBlocks(config.toolChoice, softRequiredTool);
+									return (
+										!softGateActive ||
+										finalToolCalls.every(
+											toolCall => softSatisfies?.(toolCall) ?? toolCall.name === softRequiredTool,
+										)
+									);
+								},
+							),
 						signal,
 					);
 					harmonyRetryAttempt = 0;

@@ -8,7 +8,8 @@ import * as path from "node:path";
 // Only read-only canonical config/auth locators cross into the isolated child.
 const live = process.env.OMP_ISOLATION_LIVE === "1";
 const configFile = process.env.OMP_ISOLATION_CONFIG ?? path.join(os.homedir(), ".omp/agent/testing.yml");
-const authAgentDir = process.env.OMP_ISOLATION_AUTH_AGENT_DIR ??
+const authAgentDir =
+	process.env.OMP_ISOLATION_AUTH_AGENT_DIR ??
 	path.join(process.env.XDG_DATA_HOME ?? path.join(os.homedir(), ".local/share"), "omp");
 
 async function releaseScenario(followup: boolean, signalExit = false): Promise<void> {
@@ -117,45 +118,90 @@ async function releaseScenario(followup: boolean, signalExit = false): Promise<v
 			}
 		`;
 		const env: Record<string, string> = {
-			PATH: process.env.PATH ?? "", HOME: root, TEST_ROOT: root, TMPDIR: root,
-			XDG_CONFIG_HOME: path.join(root, "config"), XDG_DATA_HOME: path.join(root, "data"),
-			XDG_STATE_HOME: path.join(root, "state"), XDG_CACHE_HOME: path.join(root, "cache"),
-			PI_CODING_AGENT_DIR: path.join(root, "agent"), PI_CONFIG_FILES: "", OMP_PROFILE: "",
+			PATH: process.env.PATH ?? "",
+			HOME: root,
+			TEST_ROOT: root,
+			TMPDIR: root,
+			XDG_CONFIG_HOME: path.join(root, "config"),
+			XDG_DATA_HOME: path.join(root, "data"),
+			XDG_STATE_HOME: path.join(root, "state"),
+			XDG_CACHE_HOME: path.join(root, "cache"),
+			PI_CODING_AGENT_DIR: path.join(root, "agent"),
+			PI_CONFIG_FILES: "",
+			OMP_PROFILE: "",
 			OMP_WORKTREE_DIR: path.join(root, "slots"),
-			OMP_ISOLATION_CONFIG: configFile, OMP_ISOLATION_AUTH_AGENT_DIR: authAgentDir,
-			GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "Isolation test",
-			GIT_AUTHOR_EMAIL: "isolation@example.invalid", GIT_COMMITTER_NAME: "Isolation test", GIT_COMMITTER_EMAIL: "isolation@example.invalid",
-			OTEL_SDK_DISABLED: "true", TERM: "dumb",
+			OMP_ISOLATION_CONFIG: configFile,
+			OMP_ISOLATION_AUTH_AGENT_DIR: authAgentDir,
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_CONFIG_GLOBAL: "/dev/null",
+			GIT_AUTHOR_NAME: "Isolation test",
+			GIT_AUTHOR_EMAIL: "isolation@example.invalid",
+			GIT_COMMITTER_NAME: "Isolation test",
+			GIT_COMMITTER_EMAIL: "isolation@example.invalid",
+			OTEL_SDK_DISABLED: "true",
+			TERM: "dumb",
 		};
 		for (const key of ["LD_LIBRARY_PATH", "NIX_SSL_CERT_FILE", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"]) {
 			if (process.env[key]) env[key] = process.env[key]!;
 		}
 		const child = Bun.spawn([process.execPath, "--no-env-file", "-e", code], {
-			cwd: path.resolve(import.meta.dir, "../.."), env, stdout: "pipe", stderr: "pipe", stdin: "ignore",
+			cwd: path.resolve(import.meta.dir, "../.."),
+			env,
+			stdout: "pipe",
+			stderr: "pipe",
+			stdin: "ignore",
 		});
-		const [out, err, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+		const [out, err, exit] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
 		const expectedExit = signalExit ? 129 : 0;
 		expect({ exit, failure: exit === expectedExit ? "" : out + err }).toEqual({ exit: expectedExit, failure: "" });
 		if (signalExit) {
 			const worktree = await fs.readFile(path.join(root, "release-started"), "utf8");
-			expect(await fs.stat(worktree).then(() => true, () => false)).toBe(false);
-			const captured = Bun.spawnSync(["git", "-C", path.join(root, "source"), "show", "omp/task/RealRelease:task.txt"]);
+			expect(
+				await fs.stat(worktree).then(
+					() => true,
+					() => false,
+				),
+			).toBe(false);
+			const captured = Bun.spawnSync([
+				"git",
+				"-C",
+				path.join(root, "source"),
+				"show",
+				"omp/task/RealRelease:task.txt",
+			]);
 			expect(captured.exitCode, captured.stderr.toString()).toBe(0);
 			expect(captured.stdout.toString()).toBe("follow-up\n");
 			expect(await fs.readFile(path.join(root, "source", "base.txt"), "utf8")).toBe("base\n");
 		}
-	} finally { await fs.rm(root, { recursive: true, force: true }); }
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
 }
 
-test.skipIf(!live)("unchanged release preserves branch identity and publishes captured bytes before IRC wakes (needs OMP_ISOLATION_LIVE=1)", async () => {
-	await releaseScenario(false);
-}, 180_000);
+test.skipIf(!live)(
+	"unchanged release preserves branch identity and publishes captured bytes before IRC wakes (needs OMP_ISOLATION_LIVE=1)",
+	async () => {
+		await releaseScenario(false);
+	},
+	180_000,
+);
 
-test.skipIf(!live)("release recaptures follow-up bytes without changing the source checkout (needs OMP_ISOLATION_LIVE=1)", async () => {
-	await releaseScenario(true);
-}, 180_000);
+test.skipIf(!live)(
+	"release recaptures follow-up bytes without changing the source checkout (needs OMP_ISOLATION_LIVE=1)",
+	async () => {
+		await releaseScenario(true);
+	},
+	180_000,
+);
 
-test.skipIf(!live)("SIGHUP joins timed-out owner cleanup until the registered sandbox is removed (needs OMP_ISOLATION_LIVE=1)", async () => {
-	await releaseScenario(true, true);
-}, 180_000);
-
+test.skipIf(!live)(
+	"SIGHUP joins timed-out owner cleanup until the registered sandbox is removed (needs OMP_ISOLATION_LIVE=1)",
+	async () => {
+		await releaseScenario(true, true);
+	},
+	180_000,
+);

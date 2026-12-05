@@ -857,7 +857,9 @@ export class ExtensionRunner {
 	markToolCallEmitted(toolCallId: string, toolName: string, result: ToolCallEventResult = {}): void {
 		const key = `${toolCallId}:${toolName}`;
 		if (!this.#emittedToolCalls.has(key) && this.#emittedToolCalls.size >= 512) {
-			throw new Error("Too many pending tool calls; refusing dispatch without discarding approved replacement state");
+			throw new Error(
+				"Too many pending tool calls; refusing dispatch without discarding approved replacement state",
+			);
 		}
 		this.#emittedToolCalls.set(key, result);
 		const token = this.#loopToolCalls.get(key);
@@ -876,7 +878,9 @@ export class ExtensionRunner {
 	markLoopToolCall(toolCallId: string, toolName: string): object {
 		const key = `${toolCallId}:${toolName}`;
 		if (!this.#loopToolCalls.has(key) && this.#loopToolCalls.size >= 512) {
-			throw new Error("Too many pending tool calls; refusing dispatch without discarding approved replacement state");
+			throw new Error(
+				"Too many pending tool calls; refusing dispatch without discarding approved replacement state",
+			);
 		}
 		let token = this.#loopToolCalls.get(key);
 		if (!token) {
@@ -1132,9 +1136,11 @@ export class ExtensionRunner {
 		this.#abortFn = contextActions.abort;
 		this.#hasPendingMessagesFn = contextActions.hasPendingMessages;
 		this.#shutdownHandler = contextActions.shutdown;
-		this.#restartHandler = contextActions.restart ?? (async () => {
-			throw new Error("Restart is only available in interactive mode");
-		});
+		this.#restartHandler =
+			contextActions.restart ??
+			(async () => {
+				throw new Error("Restart is only available in interactive mode");
+			});
 		if (contextActions.resolvePlanReview) this.#resolvePlanReviewFn = contextActions.resolvePlanReview;
 		if (contextActions.getPendingPlanReview) this.#getPendingPlanReviewFn = contextActions.getPendingPlanReview;
 		if (contextActions.openPlanReview) this.#openPlanReviewFn = contextActions.openPlanReview;
@@ -1300,7 +1306,9 @@ export class ExtensionRunner {
 	}
 
 	/** The first valid action wins; subsequent handlers observe but cannot replace it. */
-	async emitIdleCompactionDecision(event: IdleCompactionDecisionEvent): Promise<IdleCompactionDecisionEventResult | undefined> {
+	async emitIdleCompactionDecision(
+		event: IdleCompactionDecisionEvent,
+	): Promise<IdleCompactionDecisionEventResult | undefined> {
 		let decision = selectIdleCompactionDecision(undefined, event);
 		for (const ext of this.extensions) {
 			const handlers = ext.handlers.get(event.type);
@@ -1308,7 +1316,11 @@ export class ExtensionRunner {
 			const ctx = this.createContext();
 			for (const handler of handlers) {
 				const result = (await this.#runHandlerWithTimeout(
-					handler, { ...event, ...decision }, ctx, ext, handlerTimeoutForEvent(event.type),
+					handler,
+					{ ...event, ...decision },
+					ctx,
+					ext,
+					handlerTimeoutForEvent(event.type),
 				)) as IdleCompactionDecisionEventResult | undefined;
 				decision = selectIdleCompactionDecision(decision, result);
 			}
@@ -2120,18 +2132,27 @@ export class ExtensionRunner {
 		const prepareTaskDetach = this.#prepareTaskDetachFn;
 		const acquireControlResponseHold = this.#acquireControlResponseHoldFn;
 		const getTaskDetachSource = this.#getTaskDetachSourceFn;
-		const detachManager = prepareTaskDetach || acquireControlResponseHold || getTaskDetachSource ?
-			this.sessionManager : undefined;
+		const detachManager =
+			prepareTaskDetach || acquireControlResponseHold || getTaskDetachSource ? this.sessionManager : undefined;
 		const detachSessionId = detachManager?.getSessionId();
 		const detachSessionFile = detachManager?.getSessionFile();
-		const getContextTaskDetachSource = getTaskDetachSource ? () => {
-			if (this.#getTaskDetachSourceFn !== getTaskDetachSource || this.sessionManager !== detachManager ||
-				detachManager?.getSessionId() !== detachSessionId ||
-				detachManager?.getSessionFile() !== detachSessionFile) {
-				return { kind: "unleased" as const, sessionId: detachSessionId ?? "", sessionFile: detachSessionFile };
-			}
-			return getTaskDetachSource();
-		} : undefined;
+		const getContextTaskDetachSource = getTaskDetachSource
+			? () => {
+					if (
+						this.#getTaskDetachSourceFn !== getTaskDetachSource ||
+						this.sessionManager !== detachManager ||
+						detachManager?.getSessionId() !== detachSessionId ||
+						detachManager?.getSessionFile() !== detachSessionFile
+					) {
+						return {
+							kind: "unleased" as const,
+							sessionId: detachSessionId ?? "",
+							sessionFile: detachSessionFile,
+						};
+					}
+					return getTaskDetachSource();
+				}
+			: undefined;
 		const sendUserMessage = (text: string, options?: SendUserMessageOptions): void => {
 			void this.runtime.sendUserMessage(text, options);
 		};
@@ -2146,8 +2167,11 @@ export class ExtensionRunner {
 			getContextUsage: () => this.#getContextUsageFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			compactWithResult: async instructionsOrOptions =>
-				this.#compactWithResultFn?.(instructionsOrOptions) ??
-				{ compacted: false, durable: false, error: "Compaction results are not available in this runtime" },
+				this.#compactWithResultFn?.(instructionsOrOptions) ?? {
+					compacted: false,
+					durable: false,
+					error: "Compaction results are not available in this runtime",
+				},
 			measureModelAdmission: model => {
 				if (!this.#measureModelAdmissionFn) throw new Error("Model admission is not available in this runtime");
 				return this.#measureModelAdmissionFn(model);
@@ -2182,17 +2206,20 @@ export class ExtensionRunner {
 			},
 			getSystemPrompt: () => this.#getSystemPromptFn(),
 			awaitJournalPersistence: () => {
-				if (!this.#awaitJournalPersistenceFn) throw new Error("Journal persistence is not available in this runtime");
+				if (!this.#awaitJournalPersistenceFn)
+					throw new Error("Journal persistence is not available in this runtime");
 				return this.#awaitJournalPersistenceFn();
 			},
 			...(prepareTaskDetach
 				? {
 						prepareTaskDetach: async (assertCurrent: () => void) => {
 							const assertDetachCurrent = () => {
-								if (this.#prepareTaskDetachFn !== prepareTaskDetach ||
+								if (
+									this.#prepareTaskDetachFn !== prepareTaskDetach ||
 									this.sessionManager !== detachManager ||
 									detachManager?.getSessionId() !== detachSessionId ||
-									detachManager?.getSessionFile() !== detachSessionFile) {
+									detachManager?.getSessionFile() !== detachSessionFile
+								) {
 									throw Object.assign(new Error("Task detach context changed; retry."), {
 										code: "pending-durability",
 									});
@@ -2214,15 +2241,21 @@ export class ExtensionRunner {
 					}
 				: {}),
 			...(getContextTaskDetachSource
-				? { get taskDetachSource() { return getContextTaskDetachSource(); } }
+				? {
+						get taskDetachSource() {
+							return getContextTaskDetachSource();
+						},
+					}
 				: {}),
 			...(acquireControlResponseHold
 				? {
 						acquireControlResponseHold: () => {
-							if (this.#acquireControlResponseHoldFn !== acquireControlResponseHold ||
+							if (
+								this.#acquireControlResponseHoldFn !== acquireControlResponseHold ||
 								this.sessionManager !== detachManager ||
 								detachManager?.getSessionId() !== detachSessionId ||
-								detachManager?.getSessionFile() !== detachSessionFile) {
+								detachManager?.getSessionFile() !== detachSessionFile
+							) {
 								throw Object.assign(new Error("Control response context changed."), {
 									code: "pending-response",
 								});
@@ -2375,7 +2408,9 @@ export class ExtensionRunner {
 								// The existing callback returns the promise without awaiting it:
 								// only the handler's synchronous prefix is attributed.
 								pushLoopPhase(
-									event.type === "before_provider_request" ? "extension.before-provider-request" : "extension.handler",
+									event.type === "before_provider_request"
+										? "extension.before-provider-request"
+										: "extension.handler",
 								);
 								try {
 									return handler(
@@ -2899,7 +2934,13 @@ export class ExtensionRunner {
 
 		for (const ext of this.extensions) {
 			for (const handler of ext.handlers.get("input") ?? []) {
-				const event: InputEvent = { type: "input", text: currentText, images: currentImages, source, ...(delivery && { delivery }) };
+				const event: InputEvent = {
+					type: "input",
+					text: currentText,
+					images: currentImages,
+					source,
+					...(delivery && { delivery }),
+				};
 				const result = (await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs)) as
 					| InputEventResult
 					| undefined;
@@ -3086,7 +3127,11 @@ export class ExtensionRunner {
 	}
 
 	/** Final-wire observers run fail-closed, each with its own immutable event. */
-	async emitProviderRequestSnapshot(snapshot: ProviderRequestSnapshot, model?: Model, signal?: AbortSignal): Promise<void> {
+	async emitProviderRequestSnapshot(
+		snapshot: ProviderRequestSnapshot,
+		model?: Model,
+		signal?: AbortSignal,
+	): Promise<void> {
 		if (!this.hasHandlers("provider_request_snapshot")) return;
 		const ctx = this.createContext(model);
 		for (const ext of this.extensions) {
@@ -3097,8 +3142,17 @@ export class ExtensionRunner {
 					type: "provider_request_snapshot" as const,
 					...(snapshot.authIdentity ? { authIdentity: Object.freeze({ ...snapshot.authIdentity }) } : {}),
 				});
-				await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs,
-					(_kind, message) => { throw new Error(`provider_request_snapshot guard failed: ${message}`); }, signal);
+				await this.#runHandlerWithTimeout(
+					handler,
+					event,
+					ctx,
+					ext,
+					extensionHandlerTimeoutMs,
+					(_kind, message) => {
+						throw new Error(`provider_request_snapshot guard failed: ${message}`);
+					},
+					signal,
+				);
 				signal?.throwIfAborted();
 			}
 		}
@@ -3113,9 +3167,14 @@ export class ExtensionRunner {
 				const event = Object.freeze({
 					...finished,
 					type: "provider_request_finished" as const,
-					...(finished.usage ? { usage: Object.freeze({
-						...finished.usage, cost: Object.freeze({ ...finished.usage.cost }),
-					}) } : {}),
+					...(finished.usage
+						? {
+								usage: Object.freeze({
+									...finished.usage,
+									cost: Object.freeze({ ...finished.usage.cost }),
+								}),
+							}
+						: {}),
 				});
 				await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs);
 			}

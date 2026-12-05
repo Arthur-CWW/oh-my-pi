@@ -1013,7 +1013,9 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			id: scope.id,
 			label: scope.label,
 			icon: scope.icon,
-			count: scope.status ? refs.filter(ref => ref.observation?.status !== "unconfirmed" && ref.status === scope.status).length : refs.length,
+			count: scope.status
+				? refs.filter(ref => ref.observation?.status !== "unconfirmed" && ref.status === scope.status).length
+				: refs.length,
 		}));
 	}
 
@@ -1365,7 +1367,10 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const label = [
 			statusGlyphSpan(ref.status),
 			span(" "),
-			span(sanitizeDisplaySingleLine(ref.observation ? ref.displayName : ref.id), selected ? "accent strong" : "strong"),
+			span(
+				sanitizeDisplaySingleLine(ref.observation ? ref.displayName : ref.id),
+				selected ? "accent strong" : "strong",
+			),
 		];
 		if (showParent && ref.parentId && ref.parentId !== MAIN_AGENT_ID) {
 			label.push(span(`  ↳ ${sanitizeDisplaySingleLine(ref.parentId)}`, "dim"));

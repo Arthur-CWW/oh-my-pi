@@ -136,7 +136,8 @@ describe("opt-in synchronous breadcrumbs", () => {
 	it("reports advancing immediates with a stalled interval and the last exited span", async () => {
 		using root = TempDir.createSync("@omp-diag-starvation-");
 		const file = root.join("trace.jsonl");
-		const child = launch(`
+		const child = launch(
+			`
 			// Suppress only this thread's interval. The independent worker still beats.
 			// Dynamic import is required to install the timer shim before module initialization.
 			globalThis.setInterval = () => ({ unref() {} });
@@ -145,7 +146,10 @@ describe("opt-in synchronous breadcrumbs", () => {
 			diagnosticExit("omp.test.last", started);
 			// Real platform timers/worker scheduling are the integration behavior under test.
 			await Bun.sleep(3200);
-		`, true, file);
+		`,
+			true,
+			file,
+		);
 		try {
 			expect(await child.exited).toBe(0);
 			const recorded = events(file);
@@ -156,13 +160,17 @@ describe("opt-in synchronous breadcrumbs", () => {
 			expect(starvation?.lastSpanExited).toBe("omp.test.last");
 			expect(starvation?.threadId).toBe(0);
 			expect(recorded.every(event => Number.isInteger(event.threadId))).toBe(true);
-		} finally { if (child.exitCode === null) child.kill("SIGKILL"); }
+		} finally {
+			if (child.exitCode === null) child.kill("SIGKILL");
+		}
 	}, 6000);
 
 	it("aggregates subagent enters once per second and closes WebSocket batches after microtask probes", async () => {
 		using root = TempDir.createSync("@omp-diag-count-");
 		const file = root.join("trace.jsonl");
-		expect(await launch(`
+		expect(
+			await launch(
+				`
 			import { diagnosticEnter, diagnosticExit, diagnosticWebSocketMessage } from ${JSON.stringify(diagnostics)};
 			for (let i = 0; i < 3; i++) {
 				const start = diagnosticEnter("omp.subagent:Child");
@@ -171,7 +179,11 @@ describe("opt-in synchronous breadcrumbs", () => {
 			}
 			// A real 1 s worker/main interval, not fake time, drives this integration record.
 			await Bun.sleep(1200);
-		`, true, file).exited).toBe(0);
+		`,
+				true,
+				file,
+			).exited,
+		).toBe(0);
 		const recorded = events(file);
 		expect(recorded.find(event => event.ev === "count" && event.name === "omp.subagent:Child")?.count).toBe(3);
 		const batch = recorded.find(event => event.ev === "exit" && event.name === "omp.websocket.batch");

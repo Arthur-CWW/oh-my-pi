@@ -18,7 +18,9 @@ if (diff.exitCode) throw new Error("Cannot enumerate changed packages");
 const changed = diff.stdout.toString().split("\0").filter(Boolean);
 const packages = new Set(changed.flatMap(file => /^packages\/([^/]+)\//.exec(file)?.[1] ?? []));
 const all = changed.some(file => /^(?:bun\.(?:lock|json)|bunfig\.toml|package\.json|tsconfig[^/]*\.json)$/.test(file));
-const dirList = all ? [...new Bun.Glob("packages/*/package.json").scanSync({ cwd: root })].map(file => file.split("/")[1]) : [...packages];
+const dirList = all
+	? [...new Bun.Glob("packages/*/package.json").scanSync({ cwd: root })].map(file => file.split("/")[1])
+	: [...packages];
 
 async function run(args: string[], options: { cwd?: string; env?: Record<string, string> } = {}) {
 	console.log(`pre-push: ${args.slice(1).join(" ")}`);
@@ -29,23 +31,34 @@ async function run(args: string[], options: { cwd?: string; env?: Record<string,
 const start = performance.now();
 if (dirList.length > 0) {
 	const minimum = (await Bun.file(path.join(root, "packages/coding-agent/package.json")).json()).engines.bun;
-	if (!Bun.semver.satisfies(Bun.version, minimum)) throw new Error(`Load this checkout's Bun toolchain (${minimum}) before running land`);
+	if (!Bun.semver.satisfies(Bun.version, minimum))
+		throw new Error(`Load this checkout's Bun toolchain (${minimum}) before running land`);
 	await run([process.execPath, "install", "--frozen-lockfile", "--ignore-scripts"]);
-	const checks = await Promise.allSettled(dirList.map(async name => {
-		const cwd = path.join(root, "packages", name);
-		const manifest = await readFile(path.join(cwd, "package.json"), "utf8").catch(error => {
-			if (error.code !== "ENOENT") throw error;
-		});
-		if (manifest && JSON.parse(manifest).scripts?.["check:types"]) {
-			await run([process.execPath, "run", "check:types"], { cwd });
-		}
-	}));
-	const failures = checks.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+	const checks = await Promise.allSettled(
+		dirList.map(async name => {
+			const cwd = path.join(root, "packages", name);
+			const manifest = await readFile(path.join(cwd, "package.json"), "utf8").catch(error => {
+				if (error.code !== "ENOENT") throw error;
+			});
+			if (manifest && JSON.parse(manifest).scripts?.["check:types"]) {
+				await run([process.execPath, "run", "check:types"], { cwd });
+			}
+		}),
+	);
+	const failures = checks.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
 	if (failures.length > 0) throw new AggregateError(failures, "Package typecheck failed");
 }
 
-if (all || changed.some(file => /^(?:packages\/(?:coding-agent|natives)\/|crates\/|scripts\/ci-pre-push\.ts$)/.test(file))) {
-	const tests = ["sdk-extension-restart", "reload-plugins-mcp", "provider-model-overrides", "extension-durable-compaction"];
+if (
+	all ||
+	changed.some(file => /^(?:packages\/(?:coding-agent|natives)\/|crates\/|scripts\/ci-pre-push\.ts$)/.test(file))
+) {
+	const tests = [
+		"sdk-extension-restart",
+		"reload-plugins-mcp",
+		"provider-model-overrides",
+		"extension-durable-compaction",
+	];
 	// SDK suites can initialize process-global settings. A scratch HOME alone
 	// does not isolate those from another suite in the same bun test process.
 	for (const name of tests) {

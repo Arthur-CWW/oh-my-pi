@@ -210,59 +210,79 @@ describe("agent bridging across subagent workers", () => {
 		} finally {
 			await remote.finishLifecycleAdmission(reservation, false);
 		}
-		expect((await awaitRejection(remote.assertLifecycleAdmission({ requireIdle: true }, reservation))).message).toContain("reservation changed");
+		expect(
+			(await awaitRejection(remote.assertLifecycleAdmission({ requireIdle: true }, reservation))).message,
+		).toContain("reservation changed");
 		await probe.appendJournal("Lifecycle", "accepted-after-lifecycle-rollback");
 		expect(await probe.flushJournal("Lifecycle")).toBeString();
 		expect(await persistedJournal("Lifecycle")).toContain("accepted-after-lifecycle-rollback");
-		expect(remote.messages.some(message =>
-			message.role === "user" && typeof message.content === "string" && message.content.startsWith("refused"),
-		)).toBe(false);
+		expect(
+			remote.messages.some(
+				message =>
+					message.role === "user" && typeof message.content === "string" && message.content.startsWith("refused"),
+			),
+		).toBe(false);
 
 		const committed = await remote.reserveLifecycleAdmission(options);
 		await remote.finishLifecycleAdmission(committed, true);
 		expect(await probe.disposed(key)).toBe(true);
-		expect((await awaitRejection(remote.prompt("refused after commit"))).message).toMatch(/Session is closing|is gone: disposed/);
-		expect((await awaitRejection(probe.prompt("Lifecycle", "refused at committed home"))).message).toContain("Session is closing");
+		expect((await awaitRejection(remote.prompt("refused after commit"))).message).toMatch(
+			/Session is closing|is gone: disposed/,
+		);
+		expect((await awaitRejection(probe.prompt("Lifecycle", "refused at committed home"))).message).toContain(
+			"Session is closing",
+		);
 	});
 
-	it.skipIf(process.platform === "win32")("leaves a worker running genuine POSIX FIFO-backed bash live when idle admission fails", async () => {
-		const root = await nativeTestRoot();
-		const fifo = root.join("release-bash");
-		const ready = root.join("bash-ready");
-		const made = Bun.spawnSync(["mkfifo", fifo]);
-		expect(made.exitCode, made.stderr.toString()).toBe(0);
-		// Keep one real reader open so cleanup's small release write cannot
-		// block forever if the child fails before reaching its own FIFO read.
-		const release = fs.openSync(fifo, fs.constants.O_RDWR);
-		cleanups.push(() => fs.closeSync(release));
-		const { probe } = await startWorker();
-		const key = await probe.openNative("BusyLifecycle", root.join("worker"));
-		const remote = mirrorOf(liveRef("BusyLifecycle").session);
-		const script = `printf ready > ${JSON.stringify(ready)}; IFS= read -r release < ${JSON.stringify(fifo)}; printf native-bash-completed`;
-		const execution: { outcome?: { output: string } | { error: unknown } } = {};
-		const bash = probe.executeNativeBash("BusyLifecycle", `/bin/sh -c ${JSON.stringify(script)}`).then(
-			output => { execution.outcome = { output }; },
-			error => { execution.outcome = { error }; },
-		);
-		try {
-			await waitFor(() => {
-				if (execution.outcome && "error" in execution.outcome) throw execution.outcome.error;
-				return fs.existsSync(ready);
-			});
-			expect((await awaitRejection(remote.assertLifecycleAdmission({ requireIdle: true }))).name).toBe("SessionBusyError");
-			expect((await awaitRejection(remote.reserveLifecycleAdmission({ requireIdle: true }))).name).toBe("SessionBusyError");
-			expect(await probe.disposed(key)).toBe(false);
-		} finally {
-			fs.writeSync(release, "continue\n");
-			await bash;
-			if (!execution.outcome) throw new Error("Native bash did not settle");
-			if ("error" in execution.outcome) throw execution.outcome.error;
-			expect(execution.outcome.output).toContain("native-bash-completed");
-		}
-		await probe.appendJournal("BusyLifecycle", "accepted-after-native-bash");
-		expect(await probe.flushJournal("BusyLifecycle")).toBeString();
-		expect(await persistedJournal("BusyLifecycle")).toContain("accepted-after-native-bash");
-	});
+	it.skipIf(process.platform === "win32")(
+		"leaves a worker running genuine POSIX FIFO-backed bash live when idle admission fails",
+		async () => {
+			const root = await nativeTestRoot();
+			const fifo = root.join("release-bash");
+			const ready = root.join("bash-ready");
+			const made = Bun.spawnSync(["mkfifo", fifo]);
+			expect(made.exitCode, made.stderr.toString()).toBe(0);
+			// Keep one real reader open so cleanup's small release write cannot
+			// block forever if the child fails before reaching its own FIFO read.
+			const release = fs.openSync(fifo, fs.constants.O_RDWR);
+			cleanups.push(() => fs.closeSync(release));
+			const { probe } = await startWorker();
+			const key = await probe.openNative("BusyLifecycle", root.join("worker"));
+			const remote = mirrorOf(liveRef("BusyLifecycle").session);
+			const script = `printf ready > ${JSON.stringify(ready)}; IFS= read -r release < ${JSON.stringify(fifo)}; printf native-bash-completed`;
+			const execution: { outcome?: { output: string } | { error: unknown } } = {};
+			const bash = probe.executeNativeBash("BusyLifecycle", `/bin/sh -c ${JSON.stringify(script)}`).then(
+				output => {
+					execution.outcome = { output };
+				},
+				error => {
+					execution.outcome = { error };
+				},
+			);
+			try {
+				await waitFor(() => {
+					if (execution.outcome && "error" in execution.outcome) throw execution.outcome.error;
+					return fs.existsSync(ready);
+				});
+				expect((await awaitRejection(remote.assertLifecycleAdmission({ requireIdle: true }))).name).toBe(
+					"SessionBusyError",
+				);
+				expect((await awaitRejection(remote.reserveLifecycleAdmission({ requireIdle: true }))).name).toBe(
+					"SessionBusyError",
+				);
+				expect(await probe.disposed(key)).toBe(false);
+			} finally {
+				fs.writeSync(release, "continue\n");
+				await bash;
+				if (!execution.outcome) throw new Error("Native bash did not settle");
+				if ("error" in execution.outcome) throw execution.outcome.error;
+				expect(execution.outcome.output).toContain("native-bash-completed");
+			}
+			await probe.appendJournal("BusyLifecycle", "accepted-after-native-bash");
+			expect(await probe.flushJournal("BusyLifecycle")).toBeString();
+			expect(await persistedJournal("BusyLifecycle")).toContain("accepted-after-native-bash");
+		},
+	);
 
 	it("awaits worker admission while the worker synchronously checks root jobs, without blocking their owner", async () => {
 		const root = await nativeTestRoot();
@@ -291,7 +311,9 @@ describe("agent bridging across subagent workers", () => {
 		expect(jobs.getRunningJobs().map(running => running.id)).toContain(id);
 		// The worker's native idle assertion synchronously queries this real
 		// manager on main. A main-thread callSync would deadlock that callback.
-		expect((await awaitRejection(remote.reserveLifecycleAdmission({ requireIdle: true }))).name).toBe("SessionBusyError");
+		expect((await awaitRejection(remote.reserveLifecycleAdmission({ requireIdle: true }))).name).toBe(
+			"SessionBusyError",
+		);
 		expect((await awaitRejection(Promise.resolve().then(() => main.acceptRestart()))).name).toBe("SessionBusyError");
 		expect(main.isDisposed).toBe(false);
 		expect(await probe.disposed(key)).toBe(false);
@@ -302,73 +324,90 @@ describe("agent bridging across subagent workers", () => {
 		await main.acceptRestart();
 		expect(main.isDisposed).toBe(true);
 		expect(await probe.disposed(key)).toBe(true);
-		expect((await awaitRejection(remote.prompt("must not outlive accepted restart"))).message).toMatch(/Session is closing|is gone: disposed/);
+		expect((await awaitRejection(remote.prompt("must not outlive accepted restart"))).message).toMatch(
+			/Session is closing|is gone: disposed/,
+		);
 	});
 
-	it.skipIf(!preparedShutdown)("freezes real worker journals through synchronous prepared acceptance and releases abandoned or graceful leases", async () => {
-		const root = await nativeTestRoot();
-		const { probe } = await startWorker();
-		const key = await probe.openNative("PreparedWorker", root.join("worker"));
-		const remote = mirrorOf(liveRef("PreparedWorker").session);
-		await probe.appendJournal("PreparedWorker", "initial-worker-journal");
-		expect(await probe.flushJournal("PreparedWorker")).toBeString();
-		const manager = SessionManager.create(root.path(), root.join("main"));
-		manager.appendMessage({ role: "user", content: "Preserve these real persisted sessions", timestamp: Date.now() });
-		const main = await nativeMainSession("Main", manager);
-		main.setPreparedShutdownHandler(preparedShutdown);
-		await manager.ensureOnDisk();
-		await manager.flush();
-		expect(manager.getPersistenceStatus().journalStamp).toBeString();
-		const prepare = main.distress.prepareShutdown;
-		if (!prepare) throw new Error("preloaded native prepared shutdown unavailable");
-
-		const abandoned = await prepare({ graceful: true });
-		try {
-			expect((await awaitRejection(remote.prompt("refused while reversible preparation holds ingress"))).name).toBe("SessionBusyError");
-			expect((await awaitRejection(probe.appendJournal("PreparedWorker", "refused-abandoned-mutation"))).message).toContain("lifecycle reservation");
-			// Main must remain writable for the close audit while worker proofs
-			// are already protected against independent home-thread appends.
-			manager.appendCustomEntry("abandoned-main-close-audit", { worker: key });
-			await manager.flush();
-		} finally {
-			await abandoned.rollback();
-		}
-		await probe.appendJournal("PreparedWorker", "accepted-after-prepared-rollback");
-		expect(await probe.flushJournal("PreparedWorker")).toBeString();
-		expect(await persistedJournal("PreparedWorker")).toContain("accepted-after-prepared-rollback");
-		expect(main.isDisposed).toBe(false);
-
-		const close = await prepare({ graceful: true });
-		let committed = false;
-		try {
-			manager.appendCustomEntry("accepted-main-close-audit", { worker: key });
-			await manager.flush();
-			await close.prepareCommit();
-			expect(close.assertCurrent!()).toBeUndefined();
-			// Deliberately cross another real worker round trip after the async
-			// validation; its immutable proof must still protect the sync fence.
-			expect((await awaitRejection(probe.appendJournal("PreparedWorker", "refused-final-mutation"))).message).toContain("lifecycle reservation");
-			expect(close.assertCurrent!()).toBeUndefined();
-			expect(close()).toBeUndefined();
-			committed = true;
-			expect(main.isDisposed).toBe(true);
-			await main.waitForLifecycleAdmissionCommit();
-			expect(await probe.disposed(key)).toBe(true);
-			expect((await awaitRejection(remote.prompt("refused after synchronous prepared acceptance"))).message).toMatch(/Session is closing|is gone: disposed/);
-			// Graceful close releases only journal immutability after the remote
-			// commit barrier; ordinary native cleanup still owns its final tail.
-			await probe.appendJournal("PreparedWorker", "ordinary-graceful-cleanup-tail");
+	it.skipIf(!preparedShutdown)(
+		"freezes real worker journals through synchronous prepared acceptance and releases abandoned or graceful leases",
+		async () => {
+			const root = await nativeTestRoot();
+			const { probe } = await startWorker();
+			const key = await probe.openNative("PreparedWorker", root.join("worker"));
+			const remote = mirrorOf(liveRef("PreparedWorker").session);
+			await probe.appendJournal("PreparedWorker", "initial-worker-journal");
 			expect(await probe.flushJournal("PreparedWorker")).toBeString();
-			const types = await probe.journalCustomTypes("PreparedWorker");
-			expect(types).toContain("ordinary-graceful-cleanup-tail");
-			expect(types).not.toContain("refused-abandoned-mutation");
-			expect(types).not.toContain("refused-final-mutation");
-			await remote.dispose();
-		} finally {
-			if (!committed) await close.rollback();
-			else await main.waitForLifecycleAdmissionCommit();
-		}
-	});
+			const manager = SessionManager.create(root.path(), root.join("main"));
+			manager.appendMessage({
+				role: "user",
+				content: "Preserve these real persisted sessions",
+				timestamp: Date.now(),
+			});
+			const main = await nativeMainSession("Main", manager);
+			main.setPreparedShutdownHandler(preparedShutdown);
+			await manager.ensureOnDisk();
+			await manager.flush();
+			expect(manager.getPersistenceStatus().journalStamp).toBeString();
+			const prepare = main.distress.prepareShutdown;
+			if (!prepare) throw new Error("preloaded native prepared shutdown unavailable");
+
+			const abandoned = await prepare({ graceful: true });
+			try {
+				expect(
+					(await awaitRejection(remote.prompt("refused while reversible preparation holds ingress"))).name,
+				).toBe("SessionBusyError");
+				expect(
+					(await awaitRejection(probe.appendJournal("PreparedWorker", "refused-abandoned-mutation"))).message,
+				).toContain("lifecycle reservation");
+				// Main must remain writable for the close audit while worker proofs
+				// are already protected against independent home-thread appends.
+				manager.appendCustomEntry("abandoned-main-close-audit", { worker: key });
+				await manager.flush();
+			} finally {
+				await abandoned.rollback();
+			}
+			await probe.appendJournal("PreparedWorker", "accepted-after-prepared-rollback");
+			expect(await probe.flushJournal("PreparedWorker")).toBeString();
+			expect(await persistedJournal("PreparedWorker")).toContain("accepted-after-prepared-rollback");
+			expect(main.isDisposed).toBe(false);
+
+			const close = await prepare({ graceful: true });
+			let committed = false;
+			try {
+				manager.appendCustomEntry("accepted-main-close-audit", { worker: key });
+				await manager.flush();
+				await close.prepareCommit();
+				expect(close.assertCurrent!()).toBeUndefined();
+				// Deliberately cross another real worker round trip after the async
+				// validation; its immutable proof must still protect the sync fence.
+				expect(
+					(await awaitRejection(probe.appendJournal("PreparedWorker", "refused-final-mutation"))).message,
+				).toContain("lifecycle reservation");
+				expect(close.assertCurrent!()).toBeUndefined();
+				expect(close()).toBeUndefined();
+				committed = true;
+				expect(main.isDisposed).toBe(true);
+				await main.waitForLifecycleAdmissionCommit();
+				expect(await probe.disposed(key)).toBe(true);
+				expect(
+					(await awaitRejection(remote.prompt("refused after synchronous prepared acceptance"))).message,
+				).toMatch(/Session is closing|is gone: disposed/);
+				// Graceful close releases only journal immutability after the remote
+				// commit barrier; ordinary native cleanup still owns its final tail.
+				await probe.appendJournal("PreparedWorker", "ordinary-graceful-cleanup-tail");
+				expect(await probe.flushJournal("PreparedWorker")).toBeString();
+				const types = await probe.journalCustomTypes("PreparedWorker");
+				expect(types).toContain("ordinary-graceful-cleanup-tail");
+				expect(types).not.toContain("refused-abandoned-mutation");
+				expect(types).not.toContain("refused-final-mutation");
+				await remote.dispose();
+			} finally {
+				if (!committed) await close.rollback();
+				else await main.waitForLifecycleAdmissionCommit();
+			}
+		},
+	);
 
 	it("retains a worker's exact adoption while a home-only control response refuses retirement", async () => {
 		const root = await nativeTestRoot();
@@ -381,7 +420,9 @@ describe("agent bridging across subagent workers", () => {
 		await probe.holdControlResponse("RetainedLifecycle");
 		try {
 			await lifecycle.park("RetainedLifecycle");
-			expect(await awaitRejection(lifecycle.release("RetainedLifecycle", ref))).toMatchObject({ code: "pending-durability" });
+			expect(await awaitRejection(lifecycle.release("RetainedLifecycle", ref))).toMatchObject({
+				code: "pending-durability",
+			});
 			expect(liveRef("RetainedLifecycle")).toBe(ref);
 			expect(ref.session).toBe(remote);
 			expect(lifecycle.has("RetainedLifecycle", ref)).toBe(true);
@@ -404,15 +445,26 @@ describe("agent bridging across subagent workers", () => {
 		expect(await remote.getPendingTaskDetach()).toBe(false);
 		await probe.holdControlResponse("HeldLifecycle");
 		let settled = false;
-		const waiting = remote.waitForTaskDetach().then(() => { settled = true; });
+		const waiting = remote.waitForTaskDetach().then(() => {
+			settled = true;
+		});
 		try {
 			// No run-state or message event publishes this hold to the mirror.
 			expect(remote.isStreaming).toBe(false);
 			expect(await remote.getPendingTaskDetach()).toBe(true);
-			expect(await awaitRejection(remote.assertLifecycleAdmission({ requireIdle: true }))).toMatchObject({ code: "pending-durability" });
-			expect(await awaitRejection(remote.reserveLifecycleAdmission({ requireIdle: true }))).toMatchObject({ code: "pending-durability" });
-			expect((await awaitRejection(remote.beginDispose())).message).toBe("Admitted control responses are still pending.");
-			const reservation = await remote.reserveLifecycleAdmission({ requireIdle: true, allowControlResponseHold: true });
+			expect(await awaitRejection(remote.assertLifecycleAdmission({ requireIdle: true }))).toMatchObject({
+				code: "pending-durability",
+			});
+			expect(await awaitRejection(remote.reserveLifecycleAdmission({ requireIdle: true }))).toMatchObject({
+				code: "pending-durability",
+			});
+			expect((await awaitRejection(remote.beginDispose())).message).toBe(
+				"Admitted control responses are still pending.",
+			);
+			const reservation = await remote.reserveLifecycleAdmission({
+				requireIdle: true,
+				allowControlResponseHold: true,
+			});
 			await remote.finishLifecycleAdmission(reservation, false);
 			// A later round trip to the same worker lets any prematurely resolved
 			// wait reply arrive without relying on a wall-clock delay.
@@ -428,7 +480,9 @@ describe("agent bridging across subagent workers", () => {
 		expect(await probe.flushJournal("HeldLifecycle")).toBeString();
 		expect(await persistedJournal("HeldLifecycle")).toContain("accepted-after-control-response");
 		await remote.beginDispose();
-		expect((await awaitRejection(remote.prompt("refused after ordinary beginDispose"))).message).toMatch(/Session is closing|is gone: disposed/);
+		expect((await awaitRejection(remote.prompt("refused after ordinary beginDispose"))).message).toMatch(
+			/Session is closing|is gone: disposed/,
+		);
 	});
 
 	it("republishes the message mirror after a history rewrite that keeps both endpoints", async () => {
@@ -555,7 +609,9 @@ describe("agent bridging across subagent workers", () => {
 		expect(session.finishLifecycleAdmission(committed, true)).toBeUndefined();
 		expect(session.isDisposed).toBe(true);
 		expect(session.beginDispose()).toBeUndefined();
-		expect((await awaitRejection(session.prompt("refused immediately after local commit"))).message).toContain("Session is closing");
+		expect((await awaitRejection(session.prompt("refused immediately after local commit"))).message).toContain(
+			"Session is closing",
+		);
 	});
 
 	it("routes peer lifecycle holds and reservations back to the main home rather than the peer snapshot", async () => {
@@ -563,15 +619,24 @@ describe("agent bridging across subagent workers", () => {
 		const { probe } = await startWorker();
 		const main = await nativeMainSession("Main", SessionManager.create(root.path(), root.join("main")));
 		AgentRegistry.global().register({
-			id: "Main", displayName: "Main", kind: "main", session: main, sessionFile: main.sessionFile ?? null, status: "idle",
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			session: main,
+			sessionFile: main.sessionFile ?? null,
+			status: "idle",
 		});
 		expect(await probe.peerPendingTaskDetach("Main")).toBe(false);
 		const release = main.acquireControlResponseHold();
 		let settled = false;
-		const waiting = probe.peerWaitForTaskDetach("Main").then(() => { settled = true; });
+		const waiting = probe.peerWaitForTaskDetach("Main").then(() => {
+			settled = true;
+		});
 		try {
 			expect(await probe.peerPendingTaskDetach("Main")).toBe(true);
-			expect(await awaitRejection(probe.peerReserveLifecycleAdmission("Main"))).toMatchObject({ code: "pending-durability" });
+			expect(await awaitRejection(probe.peerReserveLifecycleAdmission("Main"))).toMatchObject({
+				code: "pending-durability",
+			});
 			await probe.peer("Main");
 			expect(settled).toBe(false);
 		} finally {
@@ -595,7 +660,9 @@ describe("agent bridging across subagent workers", () => {
 		const committed = await probe.peerReserveLifecycleAdmission("Main");
 		await probe.peerFinishLifecycleAdmission("Main", committed, true);
 		expect(main.isDisposed).toBe(true);
-		expect((await awaitRejection(probe.peerPrompt("Main", "refused after peer commit"))).message).toContain("Session is closing");
+		expect((await awaitRejection(probe.peerPrompt("Main", "refused after peer commit"))).message).toContain(
+			"Session is closing",
+		);
 	});
 
 	it("routes worker-to-worker lifecycle checks asynchronously through main without trusting peer mirrors", async () => {
@@ -606,14 +673,20 @@ describe("agent bridging across subagent workers", () => {
 		await home.holdControlResponse("WorkerPeerLifecycle");
 		try {
 			expect(await peer.peerPendingTaskDetach("WorkerPeerLifecycle")).toBe(true);
-			expect(await awaitRejection(peer.peerReserveLifecycleAdmission("WorkerPeerLifecycle"))).toMatchObject({ code: "pending-durability" });
+			expect(await awaitRejection(peer.peerReserveLifecycleAdmission("WorkerPeerLifecycle"))).toMatchObject({
+				code: "pending-durability",
+			});
 		} finally {
 			await home.releaseControlResponse("WorkerPeerLifecycle");
 		}
 		const token = await peer.peerReserveLifecycleAdmission("WorkerPeerLifecycle");
 		try {
-			expect((await awaitRejection(home.prompt("WorkerPeerLifecycle", "refused at remote peer home"))).name).toBe("SessionBusyError");
-			expect((await awaitRejection(peer.peerPrompt("WorkerPeerLifecycle", "refused through two links"))).name).toBe("SessionBusyError");
+			expect((await awaitRejection(home.prompt("WorkerPeerLifecycle", "refused at remote peer home"))).name).toBe(
+				"SessionBusyError",
+			);
+			expect((await awaitRejection(peer.peerPrompt("WorkerPeerLifecycle", "refused through two links"))).name).toBe(
+				"SessionBusyError",
+			);
 			expect(await home.disposed(key)).toBe(false);
 		} finally {
 			await peer.peerFinishLifecycleAdmission("WorkerPeerLifecycle", token, false);

@@ -33,7 +33,8 @@ export const cfgTaskIsolationEnabled = register({
 		tab: "tasks",
 		group: "Isolation",
 		label: "Allow Isolated Subagents",
-		description: "Allow repository-backed per-task isolation with `isolated: true`; tasks without it run in the shared checkout",
+		description:
+			"Allow repository-backed per-task isolation with `isolated: true`; tasks without it run in the shared checkout",
 	},
 });
 
@@ -381,9 +382,11 @@ export const cfgTaskExtensionWorkerRoles = register({
 
 /** Operator and live settings can narrow the standard agent types; neither can add new types. */
 export function isExtensionWorkerAgentAllowed(settings: Settings, agent: string): boolean {
-	return extensionWorkerAgentTypes.includes(agent) &&
+	return (
+		extensionWorkerAgentTypes.includes(agent) &&
 		cfgTaskExtensionWorkerRoles.get(settings.grantAuthority()).includes(agent) &&
-		cfgTaskExtensionWorkerRoles.get(settings).includes(agent);
+		cfgTaskExtensionWorkerRoles.get(settings).includes(agent)
+	);
 }
 
 export const cfgTaskPerCallModel = register({

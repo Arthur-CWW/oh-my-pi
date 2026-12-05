@@ -188,7 +188,9 @@ export class IrcBus implements IrcBusApi {
 	async send({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
 		const senderLinks = readIrcSenderLinks(msg.senderLinks) ?? localIrcSenderLinks(msg.from, this.#registry);
 		const message: IrcMessage = {
-			...msg, id: Snowflake.next(), ts: Date.now(),
+			...msg,
+			id: Snowflake.next(),
+			ts: Date.now(),
 			...(senderLinks ? { senderLinks } : {}),
 		};
 		// Taken before delivery: a reply sent while this message is still being
@@ -288,7 +290,11 @@ export class IrcBus implements IrcBusApi {
 
 	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
 		const diagnosticData = diagnosticEnabled
-			? { agent: message.to, queueDepth: this.#mailboxes.get(message.to)?.length ?? 0, waiters: this.#waiters.get(message.to)?.length ?? 0 }
+			? {
+					agent: message.to,
+					queueDepth: this.#mailboxes.get(message.to)?.length ?? 0,
+					waiters: this.#waiters.get(message.to)?.length ?? 0,
+				}
 			: undefined;
 		const admissionStart = diagnosticEnter("omp.bus.admit", diagnosticData);
 		try {
@@ -545,7 +551,9 @@ export class IrcBus implements IrcBusApi {
 			content: `[IRC \`${message.from}\` → \`${message.to}\`]\n\n${message.body}`,
 			display: true,
 			details: {
-				from: message.from, to: message.to, body: message.body,
+				from: message.from,
+				to: message.to,
+				body: message.body,
 				...(message.senderLinks ? { senderLinks: message.senderLinks } : {}),
 			},
 			attribution: "agent",

@@ -30,7 +30,4 @@ export interface ScheduleTreeNavigationOptions {
 }
 
 /** Handler for `ctx.navigateTree()` — navigates the session tree. */
-export type NavigateTreeHandler = (
-	targetId: string,
-	options?: NavigateTreeOptions,
-) => Promise<{ cancelled: boolean }>;
+export type NavigateTreeHandler = (targetId: string, options?: NavigateTreeOptions) => Promise<{ cancelled: boolean }>;

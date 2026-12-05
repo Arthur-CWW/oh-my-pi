@@ -422,8 +422,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				// Yield so a same-tick ensureLive/hub-send can cancel before we
 				// commit to dispose. Deterministic with Promise microtasks; no timers.
 				await Promise.resolve();
-				const isCurrent = () => !cancelled && this.#registry.get(id) === ref &&
-					ref.session === session && this.#adopted.get(id) === adopted;
+				const isCurrent = () =>
+					!cancelled &&
+					this.#registry.get(id) === ref &&
+					ref.session === session &&
+					this.#adopted.get(id) === adopted;
 				if (!isCurrent()) return;
 				if (await session.getPendingTaskDetach()) {
 					if (isCurrent()) this.#armTimer(id, adopted);
@@ -787,7 +790,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				try {
 					await session?.dispose(options?.dispose);
 				} catch (error) {
-					logger.warn("AgentLifecycleManager.release: superseded session dispose failed", { id, error: String(error) });
+					logger.warn("AgentLifecycleManager.release: superseded session dispose failed", {
+						id,
+						error: String(error),
+					});
 				}
 			}
 		}
@@ -877,9 +883,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const session = ref.session;
 		const check = {};
 		adopted.timerCheck = check;
-		const isCurrent = () => !this.#disposed && adopted.timerCheck === check &&
-			this.#adopted.get(id) === adopted && this.#registry.get(id) === ref &&
-			ref.session === session && ref.status === "idle";
+		const isCurrent = () =>
+			!this.#disposed &&
+			adopted.timerCheck === check &&
+			this.#adopted.get(id) === adopted &&
+			this.#registry.get(id) === ref &&
+			ref.session === session &&
+			ref.status === "idle";
 		void (async () => {
 			const pending = session ? await session.getPendingTaskDetach() : false;
 			if (!isCurrent()) return;

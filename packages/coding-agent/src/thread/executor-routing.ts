@@ -218,11 +218,16 @@ export async function revivePersistedPlaced(
 		: await pool.acquire();
 	try {
 		if (!placement.worker) return await reviveHere(spec, expected);
-		return await placement.worker.link.call("revivePersisted", {
-			...spec,
-			getParentTaskDetachSource: spec.getParentTaskDetachSource && rpcSync(spec.getParentTaskDetachSource),
-			getParentTaskWorkspaceLifetime: spec.getParentTaskWorkspaceLifetime && rpcSync(spec.getParentTaskWorkspaceLifetime),
-		}, expected);
+		return await placement.worker.link.call(
+			"revivePersisted",
+			{
+				...spec,
+				getParentTaskDetachSource: spec.getParentTaskDetachSource && rpcSync(spec.getParentTaskDetachSource),
+				getParentTaskWorkspaceLifetime:
+					spec.getParentTaskWorkspaceLifetime && rpcSync(spec.getParentTaskWorkspaceLifetime),
+			},
+			expected,
+		);
 	} finally {
 		// A worker-homed revived session's open mirror retains its worker from here on.
 		placement.release();

@@ -27,27 +27,51 @@ it("replaces tool results in its admitted transition without rewriting the origi
 	assistant.stopReason = "toolUse";
 	const target = manager.appendMessage(assistant);
 	const result = (id: string, text: string): ToolResultMessage => ({
-		role: "toolResult", toolCallId: id, toolName: "read",
-		content: [{ type: "text", text }], isError: false, timestamp: 2,
+		role: "toolResult",
+		toolCallId: id,
+		toolName: "read",
+		content: [{ type: "text", text }],
+		isError: false,
+		timestamp: 2,
 	});
 	manager.appendMessage(result("first", "old first"));
 	manager.appendMessage(result("second", "old second"));
 	const original = manager.getEntries().map(entry => [entry.id, JSON.stringify(entry)] as const);
 	const oldLeaf = manager.getLeafId();
 	const session = new AgentSession({
-		agent: new Agent({ initialState: { model, systemPrompt: ["branch proof"], tools: [], messages: manager.buildSessionContext().messages } }),
-		sessionManager: manager, settings: Settings.isolated(), modelRegistry: registry, memoryEnabled: false,
+		agent: new Agent({
+			initialState: {
+				model,
+				systemPrompt: ["branch proof"],
+				tools: [],
+				messages: manager.buildSessionContext().messages,
+			},
+		}),
+		sessionManager: manager,
+		settings: Settings.isolated(),
+		modelRegistry: registry,
+		memoryEnabled: false,
 	});
 	try {
-		await expect(session.navigateTree(target, { summarize: false, replaceToolResults: [result("first", "incomplete")] })).rejects.toThrow("exactly match");
+		await expect(
+			session.navigateTree(target, { summarize: false, replaceToolResults: [result("first", "incomplete")] }),
+		).rejects.toThrow("exactly match");
 		expect(manager.getLeafId()).toBe(oldLeaf);
 		expect(manager.getEntries().map(entry => [entry.id, JSON.stringify(entry)] as const)).toEqual(original);
-		await session.navigateTree(target, { summarize: false, replaceToolResults: [result("second", "new second"), result("first", "new first")] });
+		await session.navigateTree(target, {
+			summarize: false,
+			replaceToolResults: [result("second", "new second"), result("first", "new first")],
+		});
 		for (const [id, encoded] of original) expect(JSON.stringify(manager.getEntry(id))).toBe(encoded);
 		expect(manager.getLeafId()).not.toBe(oldLeaf);
-		const results = manager.getBranch().flatMap(entry => entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []);
+		const results = manager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []));
 		expect(results.map(message => message.toolCallId)).toEqual(["first", "second"]);
-		expect(results.map(message => message.content)).toEqual([[{ type: "text", text: "new first" }], [{ type: "text", text: "new second" }]]);
+		expect(results.map(message => message.content)).toEqual([
+			[{ type: "text", text: "new first" }],
+			[{ type: "text", text: "new second" }],
+		]);
 		expect(session.model?.id).toBe(model.id);
 		expect(session.model?.provider).toBe(model.provider);
 	} finally {

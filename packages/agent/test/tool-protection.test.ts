@@ -124,7 +124,10 @@ describe("conditional tool-result protection", () => {
 		expect((rules.message as ToolResultMessage).prunedAt).toBeUndefined();
 		expect((ranged.message as ToolResultMessage).prunedAt).toBeUndefined();
 		expect(typeof (lookalike.message as ToolResultMessage).prunedAt).toBe("number");
-		const regions = collectShakeRegions(entries.slice(0, 4), tokenizer, { ...AGGRESSIVE_SHAKE_CONFIG, protectTokens: 0 });
+		const regions = collectShakeRegions(entries.slice(0, 4), tokenizer, {
+			...AGGRESSIVE_SHAKE_CONFIG,
+			protectTokens: 0,
+		});
 		expect(regions).toHaveLength(0);
 	});
 });

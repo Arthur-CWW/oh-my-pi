@@ -15,13 +15,16 @@ export function readIrcSenderLinks(value: unknown): IrcSenderLink[] | undefined 
 	const links: IrcSenderLink[] = [];
 	for (const entry of value) {
 		if (
-			!entry || typeof entry !== "object" ||
-			typeof entry.label !== "string" || !entry.label.trim() ||
+			!entry ||
+			typeof entry !== "object" ||
+			typeof entry.label !== "string" ||
+			!entry.label.trim() ||
 			typeof entry.href !== "string" ||
 			!entry.href.startsWith("arthur://tern/session/") ||
 			entry.href.length === "arthur://tern/session/".length ||
 			/[\x00-\x1f\x7f]/.test(entry.label + entry.href)
-		) return undefined;
+		)
+			return undefined;
 		links.push({ label: entry.label, href: entry.href });
 	}
 	return links;

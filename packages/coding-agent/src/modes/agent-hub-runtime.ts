@@ -59,17 +59,23 @@ export function createAgentHubRuntime(
 	const journal = options.remote ? undefined : options.sessionManager;
 	const observed = journal && new ObservedAgents(journal);
 	return {
-		registry: observed && journal ? {
-			list: () => [...registry.list(), ...observed.rows.values()],
-			get: id => registry.get(id) ?? observed.rows.get(id),
-			onChange(listener) {
-				const offRegistry = registry.onChange(listener);
-				const offJournal = journal.onCustomEntry(OBSERVED_AGENT_ENTRY, () => {
-					if (observed.refresh()) listener();
-				});
-				return () => { offRegistry(); offJournal(); };
-			},
-		} : registry,
+		registry:
+			observed && journal
+				? {
+						list: () => [...registry.list(), ...observed.rows.values()],
+						get: id => registry.get(id) ?? observed.rows.get(id),
+						onChange(listener) {
+							const offRegistry = registry.onChange(listener);
+							const offJournal = journal.onCustomEntry(OBSERVED_AGENT_ENTRY, () => {
+								if (observed.refresh()) listener();
+							});
+							return () => {
+								offRegistry();
+								offJournal();
+							};
+						},
+					}
+				: registry,
 		// Local roster only: a collab guest mirrors the host's registry, whose
 		// transcript paths never sit under the guest's replica session.
 		inSession:

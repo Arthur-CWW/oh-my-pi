@@ -28,7 +28,8 @@ export function readRestartInterruptions(branch: readonly SessionEntry[]): Resta
 		if (entry.customType !== RESTART_INTERRUPTION_ENTRY || !restartInterruption.allows(entry.data)) continue;
 		result ??= { pending: reviewed ? undefined : entry.data, children: new Map() };
 		for (const child of entry.data.children) {
-			if (!result.children.has(child.id)) result.children.set(child.id, { sessionId: child.sessionId, at: entry.timestamp });
+			if (!result.children.has(child.id))
+				result.children.set(child.id, { sessionId: child.sessionId, at: entry.timestamp });
 		}
 	}
 	return result;
@@ -81,8 +82,15 @@ function isSessionFile(value: unknown): value is string {
 	// SessionManager also supports explicitly named files; identity comes from
 	// the journal, not a filename suffix. Keep this lexical and preserve exact
 	// path equality without resolving symlinks or reading durable state.
-	return typeof value === "string" && value.length > 0 && value.length <= 4096 && !value.includes("\0") &&
-		path.isAbsolute(value) && path.normalize(value) === value && path.basename(value).length > 0;
+	return (
+		typeof value === "string" &&
+		value.length > 0 &&
+		value.length <= 4096 &&
+		!value.includes("\0") &&
+		path.isAbsolute(value) &&
+		path.normalize(value) === value &&
+		path.basename(value).length > 0
+	);
 }
 
 /**
@@ -121,8 +129,13 @@ export function createRestartHandoff(intentId: string, sessionId: string, sessio
 export function consumeRestartRecovery(sessionId: string, sessionFile?: string): RestartRecoveryReceipt | undefined {
 	const serialized = inheritedHandoff;
 	inheritedHandoff = undefined;
-	if (serialized === undefined || serialized.length > 8192 || !isSessionId(sessionId) ||
-		(sessionFile !== undefined && !isSessionFile(sessionFile))) return undefined;
+	if (
+		serialized === undefined ||
+		serialized.length > 8192 ||
+		!isSessionId(sessionId) ||
+		(sessionFile !== undefined && !isSessionFile(sessionFile))
+	)
+		return undefined;
 	let handoff: unknown;
 	try {
 		handoff = JSON.parse(serialized);

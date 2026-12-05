@@ -217,9 +217,11 @@ export function isTranscriptIndexFresh(maxAgeMs: number): boolean {
 	const db = openTranscriptIndex();
 	if (!db) return false;
 	try {
-		const synced = db.query<{ value: number }, [number]>(
-			"SELECT value FROM meta WHERE key = 'synced_at' AND (SELECT value FROM meta WHERE key = 'projection_version') = ?",
-		).get(TRANSCRIPT_INDEX_VERSION);
+		const synced = db
+			.query<{ value: number }, [number]>(
+				"SELECT value FROM meta WHERE key = 'synced_at' AND (SELECT value FROM meta WHERE key = 'projection_version') = ?",
+			)
+			.get(TRANSCRIPT_INDEX_VERSION);
 		return synced !== null && Date.now() - synced.value < maxAgeMs;
 	} catch (error) {
 		logger.debug("Transcript index query failed", { error: String(error) });
@@ -247,7 +249,9 @@ export async function syncTranscriptIndex(options: TranscriptSyncOptions = {}): 
 		if (version?.value !== TRANSCRIPT_INDEX_VERSION) {
 			db.transaction(() => {
 				db.run("DELETE FROM messages; DELETE FROM files; DELETE FROM meta WHERE key = 'synced_at';");
-				db.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('projection_version', ?)", [TRANSCRIPT_INDEX_VERSION]);
+				db.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('projection_version', ?)", [
+					TRANSCRIPT_INDEX_VERSION,
+				]);
 			})();
 		}
 		const known = new Map<string, IndexedFile>();
@@ -400,7 +404,8 @@ function readChunk(lines: Uint8Array): Chunk {
 				data.sessionUpdate !== "tool_call_update" &&
 				data.sessionUpdate !== "plan" &&
 				data.sessionUpdate !== "plan_update"
-			) continue;
+			)
+				continue;
 			chunk.rows.push({ role: "assistant", at: timestamp(entry.timestamp), text: JSON.stringify(data) });
 		} else if (kind === "session" && !chunk.header) {
 			const header = SessionHeader(parseLine(line));

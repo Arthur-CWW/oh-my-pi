@@ -29,7 +29,10 @@ export function startPowerAssertion(
 ): PowerAssertionHandle | undefined {
 	if (powerBackendUnavailable) return undefined;
 	const retryCount = failedAcquisitions;
-	const started = diagnosticEnter("omp.power.assert", diagnosticEnabled ? { operation: "acquire", retryCount } : undefined);
+	const started = diagnosticEnter(
+		"omp.power.assert",
+		diagnosticEnabled ? { operation: "acquire", retryCount } : undefined,
+	);
 	let errorCode: string | number | null = null;
 	try {
 		const assertion = start(options);
@@ -39,9 +42,12 @@ export function startPowerAssertion(
 		const message = error instanceof Error ? error.message : String(error);
 		failedAcquisitions++;
 		const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
-		errorCode = typeof code === "string" || typeof code === "number"
-			? code
-			: message.startsWith(POWER_BACKEND_UNAVAILABLE_CODE) ? "PowerBackendUnavailable" : "unknown";
+		errorCode =
+			typeof code === "string" || typeof code === "number"
+				? code
+				: message.startsWith(POWER_BACKEND_UNAVAILABLE_CODE)
+					? "PowerBackendUnavailable"
+					: "unknown";
 		if (message.startsWith(POWER_BACKEND_UNAVAILABLE_CODE)) {
 			powerBackendUnavailable = true;
 			logger.debug("Power assertion backend unavailable; sleep prevention disabled", { error: message });
@@ -50,7 +56,11 @@ export function startPowerAssertion(
 		logger.warn("Failed to acquire power assertion", { error: String(error) });
 		return undefined;
 	} finally {
-		diagnosticExit("omp.power.assert", started, diagnosticEnabled ? { operation: "acquire", retryCount, errorCode } : undefined);
+		diagnosticExit(
+			"omp.power.assert",
+			started,
+			diagnosticEnabled ? { operation: "acquire", retryCount, errorCode } : undefined,
+		);
 	}
 }
 

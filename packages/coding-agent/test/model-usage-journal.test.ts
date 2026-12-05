@@ -53,7 +53,11 @@ describe("journalAntigravityCancellation", () => {
 		expect(manager.getLeafId()).toBe(first);
 		expect(journaled(manager)).toMatchObject([
 			{ parentId: first, model: model.id, stopReason: "aborted", usage: USAGE },
-			{ parentId: successor, stopReason: "aborted", errorMessage: "Antigravity CLI did not report cancelled prompt usage" },
+			{
+				parentId: successor,
+				stopReason: "aborted",
+				errorMessage: "Antigravity CLI did not report cancelled prompt usage",
+			},
 		]);
 		expect(manager.getUsageStatistics()).toMatchObject({ totalTokens: 320, input: 300, output: 20, cost: 0.003 });
 	});

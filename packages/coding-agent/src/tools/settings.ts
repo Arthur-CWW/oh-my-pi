@@ -1151,7 +1151,11 @@ export const cfgToolsCommandDocs = register({
 				description: "Inline built-in help; MCP and extension help on demand.",
 			},
 			{ value: "catalog", label: "Catalog Only", description: "List every command; run `--help` on demand." },
-			{ value: "families", label: "Families Only", description: "Group command families; read help://commands for summaries." },
+			{
+				value: "families",
+				label: "Families Only",
+				description: "Group command families; read help://commands for summaries.",
+			},
 		],
 	},
 });

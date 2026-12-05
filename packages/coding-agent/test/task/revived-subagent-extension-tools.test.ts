@@ -262,14 +262,28 @@ it("prepares an explicit-prompt child’s owner wake, but queues peers and owner
 		expect(AgentRegistry.global().get(AGENT_ID)?.status).toBe("parked");
 		const revived = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
 		const prior = run.requests.length;
-		for (const [from, progress] of [["OutsidePeer", false], ["Main", true]] as const) {
-			expect(await revived.deliverIrcMessage({ id: from, from, to: AGENT_ID, body: `note from ${from}`, ts: 1, progress }))
-				.toBe("injected");
+		for (const [from, progress] of [
+			["OutsidePeer", false],
+			["Main", true],
+		] as const) {
+			expect(
+				await revived.deliverIrcMessage({
+					id: from,
+					from,
+					to: AGENT_ID,
+					body: `note from ${from}`,
+					ts: 1,
+					progress,
+				}),
+			).toBe("injected");
 		}
 		await revived.waitForIdle();
 		expect(run.requests).toHaveLength(prior);
-		expect(revived.sessionManager.getBranch().filter(entry => entry.type === "custom" && entry.customType === "agent-trigger:queued"))
-			.toHaveLength(2);
+		expect(
+			revived.sessionManager
+				.getBranch()
+				.filter(entry => entry.type === "custom" && entry.customType === "agent-trigger:queued"),
+		).toHaveLength(2);
 
 		const wake = await run.wake(revived);
 		expect(wake.tools).toContain("late_tool");

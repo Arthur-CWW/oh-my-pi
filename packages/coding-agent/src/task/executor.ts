@@ -6,7 +6,12 @@
  * progress tracking.
  */
 
-import { diagnosticEnabled, diagnosticEnter, diagnosticExit, diagnosticQueueMicrotask } from "@oh-my-pi/pi-utils/diagnostics";
+import {
+	diagnosticEnabled,
+	diagnosticEnter,
+	diagnosticExit,
+	diagnosticQueueMicrotask,
+} from "@oh-my-pi/pi-utils/diagnostics";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
@@ -3837,7 +3842,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// enqueue its delivery without reserving an execution slot.
 				const messageResult =
 					(requestedWake || userPrompted || ownerPrompted) &&
-					!usesYield(options.outputSchema) && result?.outputPath !== undefined;
+					!usesYield(options.outputSchema) &&
+					result?.outputPath !== undefined;
 				if (messageResult && !wakeJob && ownerId && session.asyncJobManager && result) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					try {
@@ -3970,7 +3976,9 @@ async function finalizeSubagentLifecycleNow(args: FinalizeSubagentLifecycleArgs)
 						cleanupDeadlineAt: undefined,
 						// The original hold continuation owns cleanup discovered by its
 						// retry too; callers may already have snapshotted that promise.
-						onCleanupDeferred: cleanup => { cleanups.push(cleanup); },
+						onCleanupDeferred: cleanup => {
+							cleanups.push(cleanup);
+						},
 					});
 					await Promise.allSettled(cleanups);
 				} while (args.session.hasPendingTaskDetach);
@@ -3983,9 +3991,12 @@ async function finalizeSubagentLifecycleNow(args: FinalizeSubagentLifecycleArgs)
 			// Keep the held session's isolation/job cleanup attached to its actual
 			// continuation, rather than letting runSubagent's finally retire it.
 			args.onCleanupDeferred?.(completion);
-			void completion.catch(error => logger.warn("Deferred task-detach lifecycle cleanup failed", {
-				id: args.id, error: String(error),
-			}));
+			void completion.catch(error =>
+				logger.warn("Deferred task-detach lifecycle cleanup failed", {
+					id: args.id,
+					error: String(error),
+				}),
+			);
 		}
 		if (
 			args.session.isTaskDetachStopped &&
@@ -4706,9 +4717,12 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 					settings: capture.settings.parent,
 					agentName: capture.agentName,
 					agentModel: capture.agentModel,
-					spawnPattern: capture.perCallModel && options.model
-						? formatModelStringWithRouting(options.model)
-						: capture.modelSelection.kind === "spawn" ? capture.modelSelection.pattern : undefined,
+					spawnPattern:
+						capture.perCallModel && options.model
+							? formatModelStringWithRouting(options.model)
+							: capture.modelSelection.kind === "spawn"
+								? capture.modelSelection.pattern
+								: undefined,
 					sessionLocalModel,
 					modelRegistry: options.modelRegistry!,
 					sessionId: id,
@@ -4723,10 +4737,13 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 					modelPatternDefaultFallbackChain: undefined,
 					// A later thinking change is session-local; otherwise the current role's
 					// explicit effort replaces the spawn-time initial effort.
-					thinkingLevel: !sessionLocalModel && capture.modelSelection.kind === "role" &&
+					thinkingLevel:
+						!sessionLocalModel &&
+						capture.modelSelection.kind === "role" &&
 						reopened.getBranch().filter(entry => entry.type === "thinking_level_change").length <= 1 &&
 						selection.explicitThinkingLevel
-						? selection.thinkingLevel : undefined,
+							? selection.thinkingLevel
+							: undefined,
 					oauthAccountPools: Object.hasOwn(agentAccountPools, capture.agentName)
 						? agentAccountPools[capture.agentName]
 						: undefined,
@@ -4735,7 +4752,12 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 					const lastModel = reopened.getBranch().findLast(entry => entry.type === "model_change");
 					const currentModel = formatModelStringWithRouting(selection.model);
 					if (lastModel?.type !== "model_change" || lastModel.model !== currentModel) {
-						reopened.appendModelChange(currentModel, lastModel?.type === "model_change" ? lastModel.role : undefined, false, "role");
+						reopened.appendModelChange(
+							currentModel,
+							lastModel?.type === "model_change" ? lastModel.role : undefined,
+							false,
+							"role",
+						);
 					}
 				}
 			} catch (error) {
@@ -5295,12 +5317,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const perCallModelGrants = options.perCallModelGrants;
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const unconditionalPattern = perCallModelGrants || inheritedModel
-				? undefined
-				: resolveAgentPrewalkPattern({
-						settingsOverride: cfgTaskAgentPrewalk.get(settings)[agent.name],
-						agentPrewalk: resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings)),
-					});
+			const unconditionalPattern =
+				perCallModelGrants || inheritedModel
+					? undefined
+					: resolveAgentPrewalkPattern({
+							settingsOverride: cfgTaskAgentPrewalk.get(settings)[agent.name],
+							agentPrewalk: resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings)),
+						});
 			const autoEntry =
 				unconditionalPattern === undefined && !perCallModelGrants && !inheritedModel && !restrictToolNames
 					? cfgTaskAgentPrewalkAuto.get(settings)[agent.name]?.trim()
@@ -5390,7 +5413,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					...(perCallModelGrants || inheritedModel || allowedProvider !== undefined
 						? {
 								assertDispatchModel: (dispatchModel: Model) => {
-									if (inheritedModel && formatModelStringWithRouting(dispatchModel) !== formatModelStringWithRouting(inheritedModel)) {
+									if (
+										inheritedModel &&
+										formatModelStringWithRouting(dispatchModel) !==
+											formatModelStringWithRouting(inheritedModel)
+									) {
 										throw new Error("This worker must dispatch on its inherited parent model.");
 									}
 									if (allowedProvider !== undefined && dispatchModel.provider !== allowedProvider) {
@@ -5592,9 +5619,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					sessionFile,
 					spec: sessionSpec,
 					perCallModel: perCallModelGrants !== undefined,
-					modelSelection: options.modelSelection ?? (modelOverride !== undefined
-						? { kind: "spawn", pattern: modelOverride }
-						: { kind: "role" }),
+					modelSelection:
+						options.modelSelection ??
+						(modelOverride !== undefined ? { kind: "spawn", pattern: modelOverride } : { kind: "role" }),
 					agentModel: agent.model,
 					parentActiveModelPattern: options.parentActiveModelPattern,
 					settings: captureSubagentSettings(settings, subagentSettings),
@@ -5650,9 +5677,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				mountedTools: session.getMountedToolCommandNames(),
 				agent: agent.name,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
-				modelSelection: options.modelSelection ?? (modelOverride !== undefined
-					? { kind: "spawn", pattern: modelOverride }
-					: { kind: "role" }),
+				modelSelection:
+					options.modelSelection ??
+					(modelOverride !== undefined ? { kind: "spawn", pattern: modelOverride } : { kind: "role" }),
 				resolvedModel: progress.resolvedModel,
 				modelSource: options.modelRoute,
 				...(perCallModelGrants

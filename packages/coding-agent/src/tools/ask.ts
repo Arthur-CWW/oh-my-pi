@@ -450,7 +450,9 @@ function remoteForm(form: HtmlForm, html: string) {
 		if (field.kind !== "choice") return [];
 		const enabled = field.options.flatMap((option, index) => (option.disabled ? [] : [index]));
 		const labels = disambiguateDisplayLabels(
-			enabled.map(index => spansText(field.options[index]!.label).replace(/\s+/g, " ").trim() || field.options[index]!.value),
+			enabled.map(
+				index => spansText(field.options[index]!.label).replace(/\s+/g, " ").trim() || field.options[index]!.value,
+			),
 			[],
 		);
 		return enabled.map((index, row) => ({ index, label: labels[row]! }));
@@ -463,7 +465,8 @@ function remoteForm(form: HtmlForm, html: string) {
 		'input[type="password" i], input[disabled]:not([type="radio" i]):not([type="checkbox" i]), textarea[disabled], select[disabled], fieldset[disabled], optgroup[disabled]',
 	);
 	const names = fields.map(field => field.name);
-	const ambiguousNames = new Set([...names, ...form.hidden.map(([name]) => name)]).size !== names.length + form.hidden.length;
+	const ambiguousNames =
+		new Set([...names, ...form.hidden.map(([name]) => name)]).size !== names.length + form.hidden.length;
 	return {
 		questions: fields.map((field, index) => ({
 			id: field.name,
@@ -475,7 +478,8 @@ function remoteForm(form: HtmlForm, html: string) {
 			required: field.required,
 		})),
 		validate(answer: RemoteAskAnswer): { data: HtmlFormData; answeredBy: string } {
-			if (unsupported) throw new Error("This form contains password or unsupported disabled controls; answer it locally");
+			if (unsupported)
+				throw new Error("This form contains password or unsupported disabled controls; answer it locally");
 			if (ambiguousNames) throw new Error("This form repeats a field name; answer it locally");
 			if (!isRecord(answer) || typeof answer.answeredBy !== "string" || !answer.answeredBy.trim()) {
 				throw new Error("A remote answer must name who answered");
@@ -486,9 +490,12 @@ function remoteForm(form: HtmlForm, html: string) {
 			const data = defaultFormData(form);
 			fields.forEach((field, index) => {
 				const response = answer.answers[index];
-				if (!isRecord(response) || !Array.isArray(response.selectedOptions) ||
+				if (
+					!isRecord(response) ||
+					!Array.isArray(response.selectedOptions) ||
 					!response.selectedOptions.every(label => typeof label === "string") ||
-					(response.customInput !== undefined && typeof response.customInput !== "string")) {
+					(response.customInput !== undefined && typeof response.customInput !== "string")
+				) {
 					throw new Error(`${field.name}: expected selectedOptions and optional customInput text`);
 				}
 				const selected = response.selectedOptions as string[];
@@ -724,7 +731,9 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 							timeout,
 							signal: dialogSignal,
 							acceptImages: true,
-							onAbandon: partial => { given = partial; },
+							onAbandon: partial => {
+								given = partial;
+							},
 						}),
 					);
 				} else {

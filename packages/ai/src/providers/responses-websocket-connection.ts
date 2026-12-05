@@ -321,7 +321,9 @@ export class ResponsesWebSocketConnection {
 			const diagnosticHost = diagnosticEnabled ? new URL(this.#options.url).hostname : "";
 			socket.onmessage = diagnosticEnabled
 				? event =>
-						diagnosticWebSocketMessage("provider.responses", diagnosticHost, () => this.#handleMessage(event.data))
+						diagnosticWebSocketMessage("provider.responses", diagnosticHost, () =>
+							this.#handleMessage(event.data),
+						)
 				: event => this.#handleMessage(event.data);
 		} catch (error) {
 			this.#retire(

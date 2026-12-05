@@ -54,7 +54,10 @@ describe("AgentSession turn started by a triggered custom message", () => {
 			agent,
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
-			modelRegistry: { getApiKey: async () => "test-key", requiresExplicitUserPrompt: () => explicitPromptOnly } as never,
+			modelRegistry: {
+				getApiKey: async () => "test-key",
+				requiresExplicitUserPrompt: () => explicitPromptOnly,
+			} as never,
 			extensionRunner: {
 				hasHandlers: (type: string) => type === "before_agent_start",
 				getNativeTool: () => undefined,
@@ -99,30 +102,50 @@ describe("AgentSession turn started by a triggered custom message", () => {
 	it("journals bounded advisor context without starting an explicit-prompt provider turn", async () => {
 		const { session, systemPrompts, hookCalls } = createSession(async () => ({ systemPrompt: [OVERRIDE] }), true);
 		const content = "a".repeat(5000);
-		expect(await session.sendCustomMessage({ customType: "advisor", content, display: true }, { triggerTurn: true })).toBe(false);
+		expect(
+			await session.sendCustomMessage({ customType: "advisor", content, display: true }, { triggerTurn: true }),
+		).toBe(false);
 		await session.waitForIdle();
 		expect(systemPrompts).toEqual([]);
 		expect(hookCalls()).toBe(0);
-		expect(session.sessionManager.getBranch()).toContainEqual(expect.objectContaining({
-			type: "custom", customType: "agent-trigger:queued", data: { label: "advisor", content: content.slice(0, 4096) },
-		}));
+		expect(session.sessionManager.getBranch()).toContainEqual(
+			expect.objectContaining({
+				type: "custom",
+				customType: "agent-trigger:queued",
+				data: { label: "advisor", content: content.slice(0, 4096) },
+			}),
+		);
 	});
 
 	it("shows a deferred async result without starting an explicit-prompt provider turn", async () => {
 		const { session, systemPrompts } = createSession(async () => ({ systemPrompt: [OVERRIDE] }), true);
 		const content = "Background Task finished";
 		const details = { jobs: [{ jobId: "Scout", type: "task", status: "completed" }] };
-		await session.sendCustomMessage({ customType: "async-result", content, display: true, details }, { triggerTurn: true });
+		await session.sendCustomMessage(
+			{ customType: "async-result", content, display: true, details },
+			{ triggerTurn: true },
+		);
 		await session.waitForIdle();
 
 		expect(systemPrompts).toEqual([]);
 		const branch = session.sessionManager.getBranch();
-		expect(branch).toContainEqual(expect.objectContaining({
-			type: "custom", customType: "agent-trigger:queued", data: { label: "async-result", content },
-		}));
-		expect(branch).toContainEqual(expect.objectContaining({
-			type: "custom_message", customType: "async-result", content, display: true, details, excludeFromContext: true,
-		}));
+		expect(branch).toContainEqual(
+			expect.objectContaining({
+				type: "custom",
+				customType: "agent-trigger:queued",
+				data: { label: "async-result", content },
+			}),
+		);
+		expect(branch).toContainEqual(
+			expect.objectContaining({
+				type: "custom_message",
+				customType: "async-result",
+				content,
+				display: true,
+				details,
+				excludeFromContext: true,
+			}),
+		);
 	});
 
 	it("keeps the message without a turn when abort cancels its preparation", async () => {

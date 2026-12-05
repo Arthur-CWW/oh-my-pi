@@ -445,7 +445,10 @@ function preflightPerCallModel(
 			`Per-call model conflicts with the user's \`^model:level\` tag for agent "${agent.name}". Omit model to use the tagged model and effort.`,
 		);
 	}
-	const problem = invalidModelSelectorReason(selector, "The call", { settings, invocationKind: request.invocationKind });
+	const problem = invalidModelSelectorReason(selector, "The call", {
+		settings,
+		invocationKind: request.invocationKind,
+	});
 	if (problem) fail(problem);
 	return captureExactModelGrant(request.session, selector as string, agent, parentModelPattern);
 }
@@ -585,7 +588,10 @@ export async function resolveEffectiveSubagentPolicy(
 		);
 	}
 	if (request.extensionWorker && (agent.source === "project" || sessionAgents.includes(agent))) {
-		throw new StructuredSubagentError("preflight", `Worker agent type "${agentName}" requires a user or bundled definition.`);
+		throw new StructuredSubagentError(
+			"preflight",
+			`Worker agent type "${agentName}" requires a user or bundled definition.`,
+		);
 	}
 	const effectiveAgent = planMode ? createPlanModeAgent(agent) : agent;
 	// An agent declaring `structured: true` keeps its result contract when the caller opts out (`task.structured` off).
@@ -654,10 +660,13 @@ export async function resolveEffectiveSubagentPolicy(
 	// model is already one exact selector and stays literal, never a role alias.
 	const inherited = typeof request.extensionWorker === "object" ? request.extensionWorker : undefined;
 	const exactSelector = inherited ? formatModelStringWithRouting(inherited.model) : perCallSelector?.trim();
-	const { patterns: modelOverride, role: modelRole, explicit: modelSelectionExplicit } =
-		exactSelector === undefined
-			? resolveAgentModelSelection(modelResolution)
-			: { patterns: [exactSelector], role: undefined, explicit: true };
+	const {
+		patterns: modelOverride,
+		role: modelRole,
+		explicit: modelSelectionExplicit,
+	} = exactSelector === undefined
+		? resolveAgentModelSelection(modelResolution)
+		: { patterns: [exactSelector], role: undefined, explicit: true };
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
 	if (isIsolated && !isolationEnabled) {
@@ -674,9 +683,8 @@ export async function resolveEffectiveSubagentPolicy(
 		modelOverride,
 		modelRole,
 		modelSelectionExplicit,
-		modelSelection: request.model !== undefined || inherited
-			? { kind: "spawn", pattern: modelOverride }
-			: { kind: "role" },
+		modelSelection:
+			request.model !== undefined || inherited ? { kind: "spawn", pattern: modelOverride } : { kind: "role" },
 		modelRoute: modelRole
 			? `@${modelRole} (${request.session.settings.getModelRoleSourceDescription(modelRole)}): ${modelOverride.join(", ")}`
 			: modelSelectionExplicit
@@ -930,7 +938,6 @@ async function loadPlanReference(
 		sessionLocalProtocolOptions(request.session),
 	);
 }
-
 
 function buildFailureResult(
 	request: StructuredSubagentRequest,

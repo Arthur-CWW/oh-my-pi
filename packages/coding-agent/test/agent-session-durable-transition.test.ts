@@ -13,8 +13,11 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 
 const hasTmpfs = (() => {
-	try { return Number(fs.statfsSync("/dev/shm").type) === 0x01021994; }
-	catch { return false; }
+	try {
+		return Number(fs.statfsSync("/dev/shm").type) === 0x01021994;
+	} catch {
+		return false;
+	}
 })();
 
 // A real FIFO reader receives the complete artifact, but cannot finish until the
@@ -35,8 +38,11 @@ async function within<T>(promise: Promise<T>, description: string, milliseconds 
 	// Watchdog only: this scenario measures the production deadline while a
 	// native worker is blocked in a real FIFO; fake clocks cannot advance it.
 	const timer = setTimeout(() => timeout.reject(new Error(`Timed out: ${description}`)), milliseconds);
-	try { return await Promise.race([promise, timeout.promise]); }
-	finally { clearTimeout(timer); }
+	try {
+		return await Promise.race([promise, timeout.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 // Invariants: structural transitions preserve the old live conversation until
@@ -87,12 +93,8 @@ describe.skipIf(!hasTmpfs)("SDK durable structural transitions (requires verifie
 			settings: fixtureSettings,
 		});
 		const available = modelRegistry.getAvailable("all");
-		const model = available.find(candidate =>
-			candidate.provider === "local" && candidate.id === "falcon-h1-90m",
-		);
-		const nextModel = available.find(candidate =>
-			candidate.provider === "local" && candidate.id === "lfm2.5-230m",
-		);
+		const model = available.find(candidate => candidate.provider === "local" && candidate.id === "falcon-h1-90m");
+		const nextModel = available.find(candidate => candidate.provider === "local" && candidate.id === "lfm2.5-230m");
 		if (!model || !nextModel) throw new Error("Expected bundled keyless local tiny models");
 		({ session } = await createAgentSession({
 			cwd,
@@ -137,8 +139,9 @@ describe.skipIf(!hasTmpfs)("SDK durable structural transitions (requires verifie
 		try {
 			// A failed setup hook may still own asynchronous SDK construction.
 			// Join it before closing resources or restoring process-wide paths.
-			try { await setup; }
-			finally {
+			try {
+				await setup;
+			} finally {
 				for (const writer of writers.splice(0)) {
 					writer.kill();
 					await writer.exited;
@@ -178,13 +181,16 @@ describe.skipIf(!hasTmpfs)("SDK durable structural transitions (requires verifie
 	}
 
 	async function waitForWorker(): Promise<void> {
-		await within((async () => {
-			while (manager.getPersistenceStatus().flushing) {
-				const turn = Promise.withResolvers<void>();
-				setImmediate(turn.resolve);
-				await turn.promise;
-			}
-		})(), "isolated filesystem worker completion");
+		await within(
+			(async () => {
+				while (manager.getPersistenceStatus().flushing) {
+					const turn = Promise.withResolvers<void>();
+					setImmediate(turn.resolve);
+					await turn.promise;
+				}
+			})(),
+			"isolated filesystem worker completion",
+		);
 	}
 
 	async function blockArtifactRead(): Promise<{ opened: Promise<void>; release: () => Promise<void> }> {
@@ -201,7 +207,9 @@ describe.skipIf(!hasTmpfs)("SDK durable structural transitions (requires verifie
 		const fifo = Bun.spawnSync(["mkfifo", destination]);
 		expect(fifo.exitCode).toBe(0);
 		const writer = Bun.spawn([process.execPath, "-e", fifoWriterProgram, destination, content], {
-			stdin: "pipe", stdout: "pipe", stderr: "pipe",
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
 		});
 		writers.push(writer);
 		let writerOpened = false;
@@ -211,7 +219,9 @@ describe.skipIf(!hasTmpfs)("SDK durable structural transitions (requires verifie
 				const ready = await within(reader.read(), "flush worker opening real artifact FIFO");
 				expect(new TextDecoder().decode(ready.value)).toBe("opened\n");
 				writerOpened = true;
-			} finally { reader.releaseLock(); }
+			} finally {
+				reader.releaseLock();
+			}
 		})();
 		return {
 			opened,
@@ -248,7 +258,9 @@ describe.skipIf(!hasTmpfs)("SDK durable structural transitions (requires verifie
 		try {
 			expect(reopenedOriginal.getSessionId()).toBe(oldId);
 			expect(reopenedOriginal.buildSessionContext().messages).toEqual(messages);
-		} finally { await reopenedOriginal.close(); }
+		} finally {
+			await reopenedOriginal.close();
+		}
 		await manager.flush();
 		const current = await loadSessionFile(file());
 		const expected = transition === "new" ? [] : messages;
@@ -258,7 +270,9 @@ describe.skipIf(!hasTmpfs)("SDK durable structural transitions (requires verifie
 		try {
 			expect(reopenedCurrent.getSessionId()).toBe(manager.getSessionId());
 			expect(reopenedCurrent.buildSessionContext().messages).toEqual(expected);
-		} finally { await reopenedCurrent.close(); }
+		} finally {
+			await reopenedCurrent.close();
+		}
 	}
 
 	for (const transition of ["new", "fork"] as const) {
@@ -362,7 +376,10 @@ describe.skipIf(!hasTmpfs)("SDK durable structural transitions (requires verifie
 				}
 				await waitForWorker();
 				expect(controls.getPersistenceStatus()).toMatchObject({
-					mode: "buffered", pending: true, flushing: false, spoolRoot: pendingSpool,
+					mode: "buffered",
+					pending: true,
+					flushing: false,
+					spoolRoot: pendingSpool,
 				});
 				expect(fs.existsSync(pendingSpool)).toBe(true);
 				expect(manager.getSessionId()).toBe(oldId);
@@ -387,7 +404,8 @@ describe.skipIf(!hasTmpfs)("SDK durable structural transitions (requires verifie
 				} catch (error) {
 					throw new Error(
 						`Explicit SDK ${transition} retry after ${interruption} failed: ${JSON.stringify({
-							before: beforeRetry, after: retryState(),
+							before: beforeRetry,
+							after: retryState(),
 						})}`,
 						{ cause: error },
 					);

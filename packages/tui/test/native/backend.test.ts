@@ -321,7 +321,16 @@ describe("native backend", () => {
 		expect(document.focus).toBeNull();
 
 		// The retained tree can lose descendants while the external editor runs.
-		expect(document.applyFrame({ sf: surface, s: 999, ops: [["del", id], ["del", liveId]] })).toEqual([]);
+		expect(
+			document.applyFrame({
+				sf: surface,
+				s: 999,
+				ops: [
+					["del", id],
+					["del", liveId],
+				],
+			}),
+		).toEqual([]);
 		live.current = md("live after");
 		const sent = h.frames.length;
 		h.tui.start();

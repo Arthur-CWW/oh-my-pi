@@ -65,13 +65,22 @@ describe("StatusNotice native links", () => {
 		let undone = false;
 		const message = `Rewound ${uriHyperlink("omp://session/rewound", "session")}`;
 		const notice = new StatusNotice(message, {
-			action: { act: "undo", label: "Undo", run: () => { undone = true; } },
+			action: {
+				act: "undo",
+				label: "Undo",
+				run: () => {
+					undone = true;
+				},
+			},
 		});
 		const action = notice.describe();
 		expect(action.k).toBe("toast");
 		if (action.k !== "toast") throw new Error("Expected actionable toast");
 		expect(action.p).toEqual({
-			text: "Rewound session", action: "undo", label: "Undo", role: "omp.toast.status",
+			text: "Rewound session",
+			action: "undo",
+			label: "Undo",
+			role: "omp.toast.status",
 		});
 		notice.handleNativeEvent({ type: "action", key: "", act: "undo", mods: [] });
 		expect(undone).toBe(true);

@@ -273,16 +273,23 @@ export class AgentTranscriptViewer implements Component {
 			if (observation !== this.#observation) {
 				this.#observation = observation;
 				const { source, prompt, activity, progress, result } = observation;
-				this.#rebuild([{
-					type: "custom_message", customType: "observed-agent-transcript", id: ref.id, parentId: null,
-					timestamp: new Date(ref.lastActivity).toISOString(), display: true, excludeFromContext: true,
-					content: [
-						`**Prompt**\n\n${prompt ?? "Not reported by the provider."}`,
-						`**${sanitizeErrorLine(source, NATIVE_LINE_WIDTH)} activity**\n\nObserved at ${new Date(ref.createdAt).toISOString()}\n\n${activity}`,
-						`**Steps**\n\n${progress ?? "No child steps reported by the provider."}`,
-						`**Result**\n\n${result ?? "No child result reported by the provider."}`,
-					].join("\n\n"),
-				}]);
+				this.#rebuild([
+					{
+						type: "custom_message",
+						customType: "observed-agent-transcript",
+						id: ref.id,
+						parentId: null,
+						timestamp: new Date(ref.lastActivity).toISOString(),
+						display: true,
+						excludeFromContext: true,
+						content: [
+							`**Prompt**\n\n${prompt ?? "Not reported by the provider."}`,
+							`**${sanitizeErrorLine(source, NATIVE_LINE_WIDTH)} activity**\n\nObserved at ${new Date(ref.createdAt).toISOString()}\n\n${activity}`,
+							`**Steps**\n\n${progress ?? "No child steps reported by the provider."}`,
+							`**Result**\n\n${result ?? "No child result reported by the provider."}`,
+						].join("\n\n"),
+					},
+				]);
 			}
 			return;
 		}
@@ -694,7 +701,9 @@ export class AgentTranscriptViewer implements Component {
 			ref?.status,
 			ref?.kind,
 			ref?.parentId,
-			ref?.observation ? [ref.displayName, ref.observation.source, ref.observation.status, ref.lastActivity] : undefined,
+			ref?.observation
+				? [ref.displayName, ref.observation.source, ref.observation.status, ref.lastActivity]
+				: undefined,
 			this.#model,
 			notice,
 			placeholder,
@@ -711,7 +720,9 @@ export class AgentTranscriptViewer implements Component {
 		if (ref) {
 			const kindTag = ref.observation
 				? `${sanitizeErrorLine(ref.observation.source, NATIVE_LINE_WIDTH)} ${theme.sep.dot} read-only`
-				: ref.parentId ? `${ref.kind} ${theme.sep.dot} of ${ref.parentId}` : ref.kind;
+				: ref.parentId
+					? `${ref.kind} ${theme.sep.dot} of ${ref.parentId}`
+					: ref.kind;
 			const meta: NativeChild[] = [
 				text([span(id, "strong")]),
 				node("badge", { text: ref.observation?.status ?? ref.status, tone: STATUS_TONE[ref.status] }),
@@ -804,9 +815,9 @@ export class AgentTranscriptViewer implements Component {
 
 		const headerLines = ref?.observation
 			? [
-				theme.fg("accent", `Agent Hub ${theme.sep.dot} ${sanitizeErrorLine(ref.displayName, chromeWidth)}`),
-				`${ref.observation.status === "unconfirmed" ? theme.fg("muted", "unconfirmed") : statusBadge(ref.status)} ${theme.fg("dim", `${sanitizeErrorLine(ref.observation.source, chromeWidth)} ${theme.sep.dot} read-only`)}`,
-			]
+					theme.fg("accent", `Agent Hub ${theme.sep.dot} ${sanitizeErrorLine(ref.displayName, chromeWidth)}`),
+					`${ref.observation.status === "unconfirmed" ? theme.fg("muted", "unconfirmed") : statusBadge(ref.status)} ${theme.fg("dim", `${sanitizeErrorLine(ref.observation.source, chromeWidth)} ${theme.sep.dot} read-only`)}`,
+				]
 			: this.#headerLines(ref?.status, ref?.kind, ref?.parentId);
 		const footerLines = this.#footerLines();
 		const noticeLine = this.#notice

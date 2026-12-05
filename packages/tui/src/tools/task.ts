@@ -1906,7 +1906,13 @@ function describeProgressAgent(progress: AgentProgress, state: AgentDescribeStat
 	const { nowMs } = state;
 	const running = progress.status === "running";
 	const status: TspAgentProps["status"] =
-		progress.status === "completed" ? (progress.observed ? "idle" : "done") : progress.status === "failed" ? "failed" : progress.status;
+		progress.status === "completed"
+			? progress.observed
+				? "idle"
+				: "done"
+			: progress.status === "failed"
+				? "failed"
+				: progress.status;
 	const tool =
 		running && progress.currentTool
 			? {
@@ -1921,8 +1927,13 @@ function describeProgressAgent(progress: AgentProgress, state: AgentDescribeStat
 	const summary = taskSummary(progress.description || progress.assignment || progress.task);
 	// The agent's own stage line (from its completion probe) rides beside the task while it runs.
 	const stage = progress.observed
-		? [progress.observed.activity, running && progress.observed.output ? taskSummary(progress.observed.output) : ""].filter(Boolean).map(plainText).join(" · ")
-		: running && progress.stage ? plainText(progress.stage) : "";
+		? [progress.observed.activity, running && progress.observed.output ? taskSummary(progress.observed.output) : ""]
+				.filter(Boolean)
+				.map(plainText)
+				.join(" · ")
+		: running && progress.stage
+			? plainText(progress.stage)
+			: "";
 	const assignment = describeAssignment(progress.assignment ?? progress.task);
 	const retry =
 		running && progress.retryState
@@ -1943,15 +1954,18 @@ function describeProgressAgent(progress: AgentProgress, state: AgentDescribeStat
 			model: progress.resolvedModelIdentity ?? progress.resolvedModel,
 			thinking: thinkingToken(progress.resolvedThinkingLevel),
 			tool,
-			stats: progress.observed ? undefined : {
-				tools: progress.toolCount || undefined,
-				requests: progress.requests || undefined,
-				tokens: progress.tokens || undefined,
-				...contextStats(progress.contextTokens, progress.contextWindow),
-				done: running && progress.completionPercent !== undefined ? progress.completionPercent / 100 : undefined,
-				cost: progress.cost > 0 ? progress.cost : undefined,
-				...(running ? { age: runningAge(progress, nowMs) } : { took: progress.durationMs }),
-			},
+			stats: progress.observed
+				? undefined
+				: {
+						tools: progress.toolCount || undefined,
+						requests: progress.requests || undefined,
+						tokens: progress.tokens || undefined,
+						...contextStats(progress.contextTokens, progress.contextWindow),
+						done:
+							running && progress.completionPercent !== undefined ? progress.completionPercent / 100 : undefined,
+						cost: progress.cost > 0 ? progress.cost : undefined,
+						...(running ? { age: runningAge(progress, nowMs) } : { took: progress.durationMs }),
+					},
 			retry,
 			badges: agentBadges(state.background, undefined),
 			depth: depth > 0 ? depth : undefined,
@@ -1962,7 +1976,10 @@ function describeProgressAgent(progress: AgentProgress, state: AgentDescribeStat
 		[
 			assignment,
 			progress.observed?.output || progress.observed?.progress
-				? text([span(plainText(progress.observed.output ?? progress.observed.progress ?? ""), "muted")], { wrap: "word", role: "omp.task.output" })
+				? text([span(plainText(progress.observed.output ?? progress.observed.progress ?? ""), "muted")], {
+						wrap: "word",
+						role: "omp.task.output",
+					})
 				: undefined,
 			progress.resolvedModelRoute ? noteText(progress.resolvedModelRoute, "dim") : undefined,
 			!running && progress.retryFailure

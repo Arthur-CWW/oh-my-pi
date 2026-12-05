@@ -86,8 +86,12 @@ setInterval(() => parentPort.postMessage(null), 100);
 				const now = performance.now();
 				if (now - lastTickAt >= 2500 && now - lastReportAt >= 1000) {
 					append("starvation", "omp.starvation", undefined, {
-						mainTick: Atomics.load(mainTicks, 0), immediateTurn, microtaskTurn, microtaskDepth,
-						stalledMs: now - lastTickAt, lastSpanExited,
+						mainTick: Atomics.load(mainTicks, 0),
+						immediateTurn,
+						microtaskTurn,
+						microtaskDepth,
+						stalledMs: now - lastTickAt,
+						lastSpanExited,
 					});
 					reportCounts();
 					lastReportAt = now;
@@ -146,7 +150,10 @@ export function diagnosticRecord(name: string, data: DiagnosticFields): void {
  * Never self-rearms: an instrumentation probe cannot sustain a microtask checkpoint.
  */
 export function diagnosticQueueMicrotask(name: string, callback: () => void, queueDepth = 1): void {
-	if (!diagnosticEnabled) { queueMicrotask(callback); return; }
+	if (!diagnosticEnabled) {
+		queueMicrotask(callback);
+		return;
+	}
 	microtaskDepth++;
 	if (mainCounters) Atomics.store(mainCounters, 3, microtaskDepth);
 	queueMicrotask(() => {
@@ -154,7 +161,9 @@ export function diagnosticQueueMicrotask(name: string, callback: () => void, que
 		if (mainCounters) Atomics.store(mainCounters, 2, microtaskTurn);
 		const data = { queueDepth, microtaskTurn, microtaskDepth };
 		const started = diagnosticEnter(name, data);
-		try { callback(); } finally {
+		try {
+			callback();
+		} finally {
 			microtaskDepth--;
 			if (mainCounters) Atomics.store(mainCounters, 3, microtaskDepth);
 			diagnosticExit(name, started, data);
@@ -177,8 +186,11 @@ export function diagnosticWebSocketMessage<T>(purpose: string, host: string, cal
 		setImmediate(() => {
 			websocketBatches!.delete(key);
 			diagnosticExit("omp.websocket.batch", current.started, {
-				purpose, host, messages: current.messages,
-				microtaskTurns: microtaskTurn - current.microtaskTurn, microtaskDepth,
+				purpose,
+				host,
+				messages: current.messages,
+				microtaskTurns: microtaskTurn - current.microtaskTurn,
+				microtaskDepth,
 			});
 		}).unref();
 		diagnosticQueueMicrotask("omp.microtask.probe", () => {});
@@ -186,5 +198,9 @@ export function diagnosticWebSocketMessage<T>(purpose: string, host: string, cal
 	batch.messages++;
 	const data = { purpose, host, messages: batch.messages };
 	const started = diagnosticEnter("omp.websocket.message", data);
-	try { return callback(); } finally { diagnosticExit("omp.websocket.message", started, data); }
+	try {
+		return callback();
+	} finally {
+		diagnosticExit("omp.websocket.message", started, data);
+	}
 }

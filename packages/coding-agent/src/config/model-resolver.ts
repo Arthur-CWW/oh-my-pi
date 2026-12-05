@@ -2447,7 +2447,8 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 
 	const requested = cliProvider ? `${cliProvider}/${cliModel}` : cliModel;
 	const selector = remapProviderModelSelector(requested, providerModelOverrides(settings));
-	const scoped = selector === requested ? { ...options, cliModel } : { ...options, cliProvider: undefined, cliModel: selector };
+	const scoped =
+		selector === requested ? { ...options, cliModel } : { ...options, cliProvider: undefined, cliModel: selector };
 	const scope: CliModelScope = {
 		all: modelRegistry.getAll(),
 		available: preferredModels ?? modelRegistry.getAvailable(),

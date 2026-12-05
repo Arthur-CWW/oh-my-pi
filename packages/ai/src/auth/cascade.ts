@@ -442,7 +442,10 @@ export class KeyCascade implements KeysApi {
 		} else if (affinity.isRestricted(provider, sessionId)) {
 			return undefined;
 		}
-		const authorized = this.#retainAuthorization(unchanged, credential?.type === "oauth" ? credential.expires : undefined);
+		const authorized = this.#retainAuthorization(
+			unchanged,
+			credential?.type === "oauth" ? credential.expires : undefined,
+		);
 		return withinPreparationDeadline(preparationDeadline) ? authorized : undefined;
 	}
 
@@ -499,10 +502,7 @@ export class KeyCascade implements KeysApi {
 		const generation = pool.generation;
 		const deadline = performance.now() + (expiresAt - now);
 		const authorized = (): boolean =>
-			pool.generation === generation &&
-			Date.now() < expiresAt &&
-			performance.now() < deadline &&
-			unchanged();
+			pool.generation === generation && Date.now() < expiresAt && performance.now() < deadline && unchanged();
 		return authorized() ? authorized : undefined;
 	}
 

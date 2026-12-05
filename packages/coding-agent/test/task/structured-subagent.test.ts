@@ -20,7 +20,10 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentCompactionThresholdOverride } from "@oh-my-pi/pi-coding-agent/config/compaction-threshold";
-import type { BeforeSubagentSpawnEvent, TurnWorkerUpdate } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type {
+	BeforeSubagentSpawnEvent,
+	TurnWorkerUpdate,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import {
 	artifactsDirsFromRegistry,
 	resetRegisteredArtifactDirsForTests,
@@ -51,7 +54,11 @@ import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, TempDir } f
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { cfgTaskAgentModelOverrides, cfgTaskEnableEffort, cfgTaskExtensionWorkerRoles } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgTaskAgentModelOverrides,
+	cfgTaskEnableEffort,
+	cfgTaskExtensionWorkerRoles,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
 
 const AGENT: AgentDefinition = {
 	name: "worker",
@@ -162,9 +169,20 @@ describe("structured subagent primitive", () => {
 			const model = agent === "scout" ? "mock/other" : "mock/target";
 			const row = { ...result(), id: options.id, agent, resolvedModel: model };
 			options.onProgress?.({
-				index: 0, id: row.id, agent, agentSource: "bundled", task: row.task, status: "running",
-				resolvedModel: model, recentTools: [], recentOutput: [], toolCount: 0, requests: 0, tokens: 0,
-				cost: 0, durationMs: 0,
+				index: 0,
+				id: row.id,
+				agent,
+				agentSource: "bundled",
+				task: row.task,
+				status: "running",
+				resolvedModel: model,
+				recentTools: [],
+				recentOutput: [],
+				toolCount: 0,
+				requests: 0,
+				tokens: 0,
+				cost: 0,
+				durationMs: 0,
 			});
 			return row;
 		});
@@ -173,45 +191,86 @@ describe("structured subagent primitive", () => {
 			{ name: "task", description: "Core implementation" },
 			{ name: "scout", description: "Read-only discovery" },
 		]);
-		await expect(workers.delegate("daybreak", { task: "Do not spawn" })).rejects.toThrow('Worker agent type "daybreak" is not authorized');
+		await expect(workers.delegate("daybreak", { task: "Do not spawn" })).rejects.toThrow(
+			'Worker agent type "daybreak" is not authorized',
+		);
 		expect(run).not.toHaveBeenCalled();
-		for (const [agent, model] of [["scout", "mock/other"], ["task", "mock/target"]] as const) {
+		for (const [agent, model] of [
+			["scout", "mock/other"],
+			["task", "mock/target"],
+		] as const) {
 			const updates: TurnWorkerUpdate[] = [];
 			const name = agent === "scout" ? "FindTarget" : "ImplementTarget";
-			const id = await workers.delegate(agent, {
-				name, context: "# Goal\nInspect the target.", task: "Inspect the target.", solutionSpace: "Inspect only.",
-			}, update => updates.push(update));
+			const id = await workers.delegate(
+				agent,
+				{
+					name,
+					context: "# Goal\nInspect the target.",
+					task: "Inspect the target.",
+					solutionSpace: "Inspect only.",
+				},
+				update => updates.push(update),
+			);
 			expect(await workers.result(id)).toEqual({ status: "completed", text: result().output });
 			expect(run.mock.lastCall?.[0]).toMatchObject({
-				id: name, agent: { name: agent }, modelOverride: [model], context: "# Goal\nInspect the target.",
+				id: name,
+				agent: { name: agent },
+				modelOverride: [model],
+				context: "# Goal\nInspect the target.",
 			});
 			expect(updates).toEqual([
 				expect.objectContaining({ id, status: "queued" }),
-				expect.objectContaining({ id, result: expect.objectContaining({ details: expect.objectContaining({
-					progress: [expect.objectContaining({ agent, resolvedModel: model })],
-				}) }) }),
-				expect.objectContaining({ id, status: "completed", result: expect.objectContaining({ details: expect.objectContaining({
-					results: [expect.objectContaining({ agent, resolvedModel: model })],
-				}) }) }),
+				expect.objectContaining({
+					id,
+					result: expect.objectContaining({
+						details: expect.objectContaining({
+							progress: [expect.objectContaining({ agent, resolvedModel: model })],
+						}),
+					}),
+				}),
+				expect.objectContaining({
+					id,
+					status: "completed",
+					result: expect.objectContaining({
+						details: expect.objectContaining({
+							results: [expect.objectContaining({ agent, resolvedModel: model })],
+						}),
+					}),
+				}),
 			]);
 		}
 		const journalEntry = { customType: "provider-account", data: { account: "test-profile" } };
 		expect(workers.supportsUnrestrictedModelInheritance).toBe(true);
 		const started = run.mock.calls.length;
-		await expect(workers.delegate("scout", { name: "RestrictedScout", task: "Run a native-preapproved shell command: pwd." },
-			undefined, { requiresUnrestrictedTools: true, journalEntry })).rejects.toThrow("restricted tool policy");
+		await expect(
+			workers.delegate(
+				"scout",
+				{ name: "RestrictedScout", task: "Run a native-preapproved shell command: pwd." },
+				undefined,
+				{ requiresUnrestrictedTools: true, journalEntry },
+			),
+		).rejects.toThrow("restricted tool policy");
 		expect(run.mock.calls).toHaveLength(started);
-		const inherited = await workers.delegate("scout", { name: "InheritedScout", task: "Inspect the target." }, undefined, { journalEntry });
+		const inherited = await workers.delegate(
+			"scout",
+			{ name: "InheritedScout", task: "Inspect the target." },
+			undefined,
+			{ journalEntry },
+		);
 		await workers.result(inherited);
 		expect(run.mock.lastCall?.[0]).toMatchObject({
-			id: "InheritedScout", modelOverride: ["mock/inherited-parent"],
+			id: "InheritedScout",
+			modelOverride: ["mock/inherited-parent"],
 			inheritedWorkerRoute: { model: parentModel, journalEntry },
 		});
 	});
 
 	it("does not let project or session settings widen the operator's worker allowlist", async () => {
 		const operator = Settings.isolated({ "task.extensionWorkerRoles": ["worker", "daybreak", "lead", "m1"] });
-		const settings = operator.overlay({ "task.extensionWorkerRoles": ["worker", "scout", "daybreak", "lead", "m1"] }, { derived: true });
+		const settings = operator.overlay(
+			{ "task.extensionWorkerRoles": ["worker", "scout", "daybreak", "lead", "m1"] },
+			{ derived: true },
+		);
 		const owner = session({ settings });
 		const agents = [AGENT, ...["scout", "daybreak", "lead", "m1"].map(name => ({ ...AGENT, name }))];
 		const workers = TaskTool.withAgents(owner, agents).openTurnWorkers(new AbortController().signal, () => true)!;
@@ -230,9 +289,9 @@ describe("structured subagent primitive", () => {
 		await expect(resolveEffectiveSubagentPolicy(request({ extensionWorker: true }))).rejects.toThrow(
 			"requires a user or bundled definition",
 		);
-		await expect(resolveEffectiveSubagentPolicy(request({ extensionWorker: true, model: "mock/other" }))).rejects.toThrow(
-			"configured model",
-		);
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ extensionWorker: true, model: "mock/other" })),
+		).rejects.toThrow("configured model");
 	});
 
 	it("resolves user-tagged model agents for task and eval but rejects untagged names", async () => {
@@ -500,18 +559,34 @@ describe("structured subagent primitive", () => {
 			process.env.OMP_WORKTREE_DIR = path.join(root, "worktrees");
 			const owner = session({ cwd: root, settings, sessionAgents: agents });
 			for (const [index, agent] of agents.entries()) {
-				const policy = await resolveEffectiveSubagentPolicy(request({ session: owner, agent: agent.name, effort: "hi" }));
+				const policy = await resolveEffectiveSubagentPolicy(
+					request({ session: owner, agent: agent.name, effort: "hi" }),
+				);
 				expect(policy.effort).toBe(index === 0 ? undefined : "hi");
 				let child: AgentSession | undefined;
 				try {
 					({ session: child } = await createAgentSession({
-						cwd: root, agentDir: path.join(root, "agent"), settings, authStorage, model,
+						cwd: root,
+						agentDir: path.join(root, "agent"),
+						settings,
+						authStorage,
+						model,
 						sessionManager: SessionManager.inMemory(root),
 						thinkingLevel: policy.effectiveAgent.thinkingLevel,
 						thinkingLevelCeiling: policy.effort === undefined ? undefined : Effort.Low,
-						cacheWarming: "off", toolNames: [], restrictToolNames: true, spawns: "",
-						enableLsp: false, enableMCP: false, enableIrc: false, disableExtensionDiscovery: true,
-						skills: [], rules: [], contextFiles: [], promptTemplates: [], slashCommands: [],
+						cacheWarming: "off",
+						toolNames: [],
+						restrictToolNames: true,
+						spawns: "",
+						enableLsp: false,
+						enableMCP: false,
+						enableIrc: false,
+						disableExtensionDiscovery: true,
+						skills: [],
+						rules: [],
+						contextFiles: [],
+						promptTemplates: [],
+						slashCommands: [],
 					}));
 					expect(child.thinkingLevel).toBe(index === 0 ? Effort.High : Effort.Low);
 					// A public session control must not escape the ordinary task's ceiling.
@@ -1129,9 +1204,7 @@ describe("structured subagent primitive", () => {
 		} as unknown as ToolSession["agentOutputManager"];
 		const before = (await fs.readdir(os.tmpdir())).filter(name => name.startsWith("omp-task-")).sort();
 
-		await expect(runStructuredSubagent(request({ session: failingSession }))).rejects.toThrow(
-			"allocate failed",
-		);
+		await expect(runStructuredSubagent(request({ session: failingSession }))).rejects.toThrow("allocate failed");
 
 		const after = (await fs.readdir(os.tmpdir())).filter(name => name.startsWith("omp-task-")).sort();
 		expect(after).toEqual(before);

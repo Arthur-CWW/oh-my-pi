@@ -84,8 +84,17 @@ describe("native task", () => {
 			["running", "Invocation in progress", "running"],
 			["completed", "Invocation finished; child outcome not reported", "idle"],
 		] as const) {
-			const details: TaskToolDetails = { projectAgentsDir: null, results: [], totalDurationMs: 0,
-				progress: [progress("Reader", { status, observed: { activity, output: status === "running" ? "Reading context" : undefined } })] };
+			const details: TaskToolDetails = {
+				projectAgentsDir: null,
+				results: [],
+				totalDurationMs: 0,
+				progress: [
+					progress("Reader", {
+						status,
+						observed: { activity, output: status === "running" ? "Reading context" : undefined },
+					}),
+				],
+			};
 			const view = taskToolRenderer.describeResult({ content: [], details }, opts);
 			const agent = nodes(view?.body).find(n => n.k === "agent")!;
 			expect(agent.p).toMatchObject({ name: "Reader", status: expected });
@@ -93,8 +102,17 @@ describe("native task", () => {
 			if (status === "running") expect(JSON.stringify(agent)).toContain("Reading context");
 			expect(JSON.stringify(agent)).not.toContain("(no output)");
 		}
-		const details: TaskToolDetails = { projectAgentsDir: null, results: [], totalDurationMs: 0,
-			progress: [progress("Reader", { status: "completed", observed: { activity: "Invocation completed", output: "Real ACP result" } })] };
+		const details: TaskToolDetails = {
+			projectAgentsDir: null,
+			results: [],
+			totalDurationMs: 0,
+			progress: [
+				progress("Reader", {
+					status: "completed",
+					observed: { activity: "Invocation completed", output: "Real ACP result" },
+				}),
+			],
+		};
 		const view = taskToolRenderer.describeResult({ content: [], details }, { ...opts, expanded: true });
 		expect(JSON.stringify(view)).toContain("Real ACP result");
 	});

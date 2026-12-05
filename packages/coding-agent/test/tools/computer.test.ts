@@ -2355,7 +2355,9 @@ describe("computer worker round trips", () => {
 				[windowFixture, blank("50"), blank("51"), blank("52"), { ...blank("53"), title: "Inbox" }],
 				'"404"',
 			);
-			expect(message.split("\n")).toContain('- Notes: 53 "Inbox" [onscreen], 50 "" [onscreen], 51 "" [onscreen], 1 more');
+			expect(message.split("\n")).toContain(
+				'- Notes: 53 "Inbox" [onscreen], 50 "" [onscreen], 51 "" [onscreen], 1 more',
+			);
 		});
 
 		it("bounds the listing on a desktop with many apps and long titles", async () => {

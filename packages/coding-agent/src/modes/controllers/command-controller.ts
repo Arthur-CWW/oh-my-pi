@@ -2385,7 +2385,8 @@ export class CommandController {
 			if (inView()) this.ctx.showError(`Compaction failed: ${result.error}`);
 		}
 		// A plan approval may switch models before queued input can dispatch.
-		if (beforeFlush) await beforeFlush(result.aborted ? "cancelled" : result.compacted && !result.error ? "ok" : "failed");
+		if (beforeFlush)
+			await beforeFlush(result.aborted ? "cancelled" : result.compacted && !result.error ? "ok" : "failed");
 		if (!background) await this.ctx.flushCompactionQueue({ willRetry: false });
 		if (fenceFailure) throw fenceFailure.error;
 		return result;

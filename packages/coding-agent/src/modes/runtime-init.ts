@@ -7,7 +7,11 @@
  * caller-supplied hooks.
  */
 import { toError } from "@oh-my-pi/pi-utils";
-import { runExtensionCompact, runExtensionCompactWithResult, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
+import {
+	runExtensionCompact,
+	runExtensionCompactWithResult,
+	runExtensionSetModel,
+} from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
 import type { AgentSession } from "../session/agent-session";

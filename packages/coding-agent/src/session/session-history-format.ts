@@ -660,7 +660,11 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 				const custom = msg as CustomMessage | HookMessage;
 				if (custom.role === "custom" && custom.excludeFromContext) {
 					if (opts?.includeAgyActivity && custom.customType === "omp-agy-action" && custom.details !== undefined) {
-						lines.push(contentToText(custom.content), boundedFencedToolContext(JSON.stringify(custom.details, null, 2), "json").content, "");
+						lines.push(
+							contentToText(custom.content),
+							boundedFencedToolContext(JSON.stringify(custom.details, null, 2), "json").content,
+							"",
+						);
 						lastWatchedLabel = undefined;
 					}
 					break;

@@ -192,21 +192,26 @@ export async function installJsPackages(options: InstallJsPackagesOptions): Prom
 			// Use a fresh Bun process: the host resolver may cache an earlier missing package.
 			try {
 				const expected = JSON.stringify(packageNames);
-				const verification = await ptree.exec([
-					bun, "--eval",
-					`for (const name of ${expected}) Bun.resolveSync(name, ${JSON.stringify(environment.root)}); console.log(${JSON.stringify(expected)});`,
-				], {
-					env: { ...Bun.env, BUN_BE_BUN: "1" },
-					signal: options.signal,
-					allowNonZero: true,
-					stderr: "full",
-				});
+				const verification = await ptree.exec(
+					[
+						bun,
+						"--eval",
+						`for (const name of ${expected}) Bun.resolveSync(name, ${JSON.stringify(environment.root)}); console.log(${JSON.stringify(expected)});`,
+					],
+					{
+						env: { ...Bun.env, BUN_BE_BUN: "1" },
+						signal: options.signal,
+						allowNonZero: true,
+						stderr: "full",
+					},
+				);
 				if (!verification.ok || verification.stdout.trim() !== expected) {
 					throw new ToolError(
 						`Bun add exited successfully, but requested packages ${packages.join(", ")} could not be verified as resolvable from the ${environment.description}. ` +
 							"Any existing retained JS worker was not restarted. " +
 							"Lifecycle scripts are disabled; prepare packages requiring native builds/postinstall explicitly outside eval.\n" +
-							([verification.stdout.trimEnd(), verification.stderr.trimEnd()].filter(Boolean).join("\n") || "The Bun resolver produced no confirmation."),
+							([verification.stdout.trimEnd(), verification.stderr.trimEnd()].filter(Boolean).join("\n") ||
+								"The Bun resolver produced no confirmation."),
 					);
 				}
 			} catch (error) {

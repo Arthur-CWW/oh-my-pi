@@ -370,7 +370,8 @@ export async function retainIsolationWorkspace(
 ): Promise<RetainedWorkspace> {
 	const baseDir = path.dirname(isolationDir);
 	// Registered workspaces cannot be renamed without repairing their admin pointers.
-	if (await Bun.file(path.join(baseDir, REPOSITORY_ISOLATION_FILE)).exists()) return { dir: isolationDir, sidecarOk: true };
+	if (await Bun.file(path.join(baseDir, REPOSITORY_ISOLATION_FILE)).exists())
+		return { dir: isolationDir, sidecarOk: true };
 	const needsSidecar = backend !== undefined && needsNativeTeardown(backend);
 	let sidecarOk = !needsSidecar;
 	if (needsSidecar && backend !== undefined) {
@@ -594,7 +595,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		if (relativeCwd === ".." || relativeCwd.startsWith(`..${path.sep}`) || path.isAbsolute(relativeCwd)) {
 			throw new Error("Task cwd is outside its repository");
 		}
-		const runChanges = workspace.repositoryKind === "jj" ? undefined : await trackChanges(workspace, opts.context.repoRoot);
+		const runChanges =
+			workspace.repositoryKind === "jj" ? undefined : await trackChanges(workspace, opts.context.repoRoot);
 		changes = runChanges;
 		const result = await runSubprocess({
 			...opts.baseOptions,
@@ -626,11 +628,22 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		if (!runChanges) {
 			try {
 				const recovery = await saveRepositoryIsolation(isolationDir);
-				return rememberAgentArtifacts({ ...result, patchPath: path.join(recovery, "changes.patch"),
-					error: [result.error, `Jujutsu task changes saved at ${recovery}; automatic Git merge is unavailable. Apply changes.patch in the source jj workspace or restore the recorded commit.`].filter(Boolean).join("\n") });
+				return rememberAgentArtifacts({
+					...result,
+					patchPath: path.join(recovery, "changes.patch"),
+					error: [
+						result.error,
+						`Jujutsu task changes saved at ${recovery}; automatic Git merge is unavailable. Apply changes.patch in the source jj workspace or restore the recorded commit.`,
+					]
+						.filter(Boolean)
+						.join("\n"),
+				});
 			} catch (error) {
 				retainWorkspace = true;
-				return rememberAgentArtifacts({ ...result, error: `Jujutsu capture failed; workspace retained at ${isolationDir}: ${String(error)}` });
+				return rememberAgentArtifacts({
+					...result,
+					error: `Jujutsu capture failed; workspace retained at ${isolationDir}: ${String(error)}`,
+				});
 			}
 		}
 		if (opts.mergeMode === "branch" && result.exitCode === 0) {
@@ -754,18 +767,26 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		) {
 			if (deferredCleanup) {
 				const expectedRef = AgentRegistry.global().get(opts.agentId);
-				trackLateCleanup(deferredCleanup.then(async () => {
-					// Pending detach may transfer this handle to the lifecycle only
-					// after its explicit durability retry. Recheck that exact owner,
-					// not the pre-retry absence of an adoption or a reused agent id.
-					if (releasePromise || retainWorkspace ||
-						(opts.baseOptions.keepAlive !== false && expectedRef &&
-							AgentLifecycleManager.global().has(opts.agentId, expectedRef))) return;
-					await cleanupHandle();
-				}), {
-					agentId: opts.agentId,
-					resource: "isolation",
-				});
+				trackLateCleanup(
+					deferredCleanup.then(async () => {
+						// Pending detach may transfer this handle to the lifecycle only
+						// after its explicit durability retry. Recheck that exact owner,
+						// not the pre-retry absence of an adoption or a reused agent id.
+						if (
+							releasePromise ||
+							retainWorkspace ||
+							(opts.baseOptions.keepAlive !== false &&
+								expectedRef &&
+								AgentLifecycleManager.global().has(opts.agentId, expectedRef))
+						)
+							return;
+						await cleanupHandle();
+					}),
+					{
+						agentId: opts.agentId,
+						resource: "isolation",
+					},
+				);
 			} else {
 				await cleanupHandle();
 			}

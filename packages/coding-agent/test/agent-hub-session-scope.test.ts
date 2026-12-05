@@ -141,7 +141,12 @@ describe("Agent Hub session scope", () => {
 		sessionManager.appendCustomEntry("omp-observed-agent", start);
 		const ref = hub.registry.list()[0]!;
 		expect(ref).toMatchObject({ session: null, observation: start });
-		sessionManager.appendCustomEntry("omp-observed-agent", { ...start, status: "idle", activity: "Done", result: "OK" });
+		sessionManager.appendCustomEntry("omp-observed-agent", {
+			...start,
+			status: "idle",
+			activity: "Done",
+			result: "OK",
+		});
 		expect(changes).toEqual(["running", "idle"]);
 		expect(hub.registry.get(ref.id)).toBe(ref);
 		expect(registry.list()).toEqual([]);
@@ -163,7 +168,11 @@ describe("Agent Hub session scope", () => {
 		};
 		sessionManager.appendCustomEntry("omp-observed-agent", snapshot);
 		const ref = runtime.registry.list()[0]!;
-		sessionManager.appendCustomEntry("omp-observed-agent", { ...snapshot, status: "unconfirmed", activity: "Awaiting confirmation" });
+		sessionManager.appendCustomEntry("omp-observed-agent", {
+			...snapshot,
+			status: "unconfirmed",
+			activity: "Awaiting confirmation",
+		});
 		expect(runtime.registry.list()).toHaveLength(1);
 		expect(runtime.registry.list()[0]).toBe(ref);
 		expect(ref).toMatchObject({ observation: { status: "unconfirmed" } });

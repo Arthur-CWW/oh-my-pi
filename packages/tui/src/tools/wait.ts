@@ -798,32 +798,33 @@ export function createIrcMessageCard(
 		return lines.map(line => truncateToWidth(line, width, Ellipsis.Unicode));
 	});
 	// Terminal-local collapse owns expansion; only hyperlink policy changes this node.
-	const describeCard = () => cardNode(
-		{
-			role: `omp.irc.${card.kind}`,
-			tone: "info",
-			head: [
-				...(card.kind === "incoming"
-					? [span(`IRC ${uiTheme.nav.back} `, "toolTitle strong"), ...senderSpans(from, card.senderLinks)]
-					: card.kind === "relay"
-						? [
-								span("IRC ", "toolTitle strong"),
-								...senderSpans(from, card.senderLinks),
-								span(` ${uiTheme.nav.selected} ${plainText(card.to?.trim() || "?")}`, "toolTitle strong"),
-							]
-						: [span(plainText(title()), "toolTitle strong")]),
-				...meta.filter(part => part !== age).map(part => span(` ${part}`, "muted")),
-			],
-			collapsible: body.trim().length > 0,
-			preview: { lines: 3 },
-		},
-		compact([
-			card.timestamp
-				? row([elapsed(Date.now() - card.timestamp), text([span("ago", "dim")])], { gap: "xs" })
-				: undefined,
-			body.trim() ? md(body) : undefined,
-		]),
-	);
+	const describeCard = () =>
+		cardNode(
+			{
+				role: `omp.irc.${card.kind}`,
+				tone: "info",
+				head: [
+					...(card.kind === "incoming"
+						? [span(`IRC ${uiTheme.nav.back} `, "toolTitle strong"), ...senderSpans(from, card.senderLinks)]
+						: card.kind === "relay"
+							? [
+									span("IRC ", "toolTitle strong"),
+									...senderSpans(from, card.senderLinks),
+									span(` ${uiTheme.nav.selected} ${plainText(card.to?.trim() || "?")}`, "toolTitle strong"),
+								]
+							: [span(plainText(title()), "toolTitle strong")]),
+					...meta.filter(part => part !== age).map(part => span(` ${part}`, "muted")),
+				],
+				collapsible: body.trim().length > 0,
+				preview: { lines: 3 },
+			},
+			compact([
+				card.timestamp
+					? row([elapsed(Date.now() - card.timestamp), text([span("ago", "dim")])], { gap: "xs" })
+					: undefined,
+				body.trim() ? md(body) : undefined,
+			]),
+		);
 	let described = describeCard();
 	let nativeLinksEnabled = isNativeLinkEnabled();
 	let vtLinksEnabled = isHyperlinkEnabled();
@@ -943,18 +944,22 @@ export const waitToolRenderer = {
 		options: RenderResultOptions,
 	): NativeToolView | undefined {
 		const tray = options.tray === true;
-		return waitResultMemo.get(result, [options.isPartial, tray, widgetStamp(result.details?.jobs), isNativeLinkEnabled()], () => {
-			if (result.isError) return errorView("Wait", resultText(result));
-			const details = result.details;
-			if (details?.interrupted) {
-				return {
-					head: toolHead("Wait", "interrupted by message"),
-					tone: "info",
-					inline: true,
-				};
-			}
-			return describeJobsResult(result, options.isPartial, tray);
-		});
+		return waitResultMemo.get(
+			result,
+			[options.isPartial, tray, widgetStamp(result.details?.jobs), isNativeLinkEnabled()],
+			() => {
+				if (result.isError) return errorView("Wait", resultText(result));
+				const details = result.details;
+				if (details?.interrupted) {
+					return {
+						head: toolHead("Wait", "interrupted by message"),
+						tone: "info",
+						inline: true,
+					};
+				}
+				return describeJobsResult(result, options.isPartial, tray);
+			},
+		);
 	},
 	renderResult(
 		result: {

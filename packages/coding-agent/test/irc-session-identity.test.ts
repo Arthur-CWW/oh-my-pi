@@ -34,20 +34,39 @@ async function scenario(run: (registry: AgentRegistry, bus: IrcBus, sessions: Ag
 			const manager = SessionManager.inMemory(cwd);
 			try {
 				const { session } = await createAgentSession({
-					cwd, agentDir: cwd, authStorage, modelRegistry, agentId: id,
-					taskDepth: index, parentAgentId: index ? MAIN_AGENT_ID : undefined,
+					cwd,
+					agentDir: cwd,
+					authStorage,
+					modelRegistry,
+					agentId: id,
+					taskDepth: index,
+					parentAgentId: index ? MAIN_AGENT_ID : undefined,
 					settings: Settings.isolated({ "compaction.enabled": false }),
-					model: getBundledModel("openai", "gpt-4o"), sessionManager: manager,
-					disableExtensionDiscovery: true, extensions: [], customTools: [],
-					skills: [], rules: [], promptTemplates: [], slashCommands: [],
-					enableMCP: false, enableLsp: false, enableIrc: false, skipPythonPreflight: true,
-					toolNames: [], restrictToolNames: true, preservePrompt: false,
+					model: getBundledModel("openai", "gpt-4o"),
+					sessionManager: manager,
+					disableExtensionDiscovery: true,
+					extensions: [],
+					customTools: [],
+					skills: [],
+					rules: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMCP: false,
+					enableLsp: false,
+					enableIrc: false,
+					skipPythonPreflight: true,
+					toolNames: [],
+					restrictToolNames: true,
+					preservePrompt: false,
 				});
 				sessions.push(session);
 				registry.register({
-					id, displayName: index ? "Identity child" : "Identity root",
-					kind: index ? "sub" : "main", parentId: index ? MAIN_AGENT_ID : undefined,
-					session, status: "running",
+					id,
+					displayName: index ? "Identity child" : "Identity root",
+					kind: index ? "sub" : "main",
+					parentId: index ? MAIN_AGENT_ID : undefined,
+					session,
+					status: "running",
 				});
 			} catch (error) {
 				await manager.close();
@@ -91,33 +110,73 @@ async function consume(bus: IrcBus, input: Omit<IrcMessage, "id" | "ts">): Promi
 }
 
 describe("IRC exact session identity through real SDK sessions", () => {
-	it("anchors Main and full child paths to Main's journal without changing consumed messages", () => scenario(async (registry, bus, [main, child]) => {
-		const root = main.sessionManager.getSessionId();
-		const childJournal = child.sessionManager.getSessionId();
-		expect(root).not.toBe(childJournal);
-		const mainMessage = await consume(bus, { from: MAIN_AGENT_ID, to: CHILD_ID, body: "Inspect the root identity." });
-		expect(mainMessage.senderLinks).toEqual([{ label: MAIN_AGENT_ID, href: `arthur://tern/session/${encodeURIComponent(root)}` }]);
-		const childMessage = await consume(bus, { from: CHILD_ID, to: MAIN_AGENT_ID, body: "The nested child has replied." });
-		expect(childMessage.senderLinks).toEqual([{ label: CHILD_ID, href: `arthur://tern/session/${encodeURIComponent(`${root}.${CHILD_ID}`)}` }]);
-		expect(childMessage.senderLinks?.[0].href).not.toContain(childJournal);
-		expect(localIrcSenderLinks(CHILD_ID, registry)).toEqual(childMessage.senderLinks);
-	}), 60_000);
+	it(
+		"anchors Main and full child paths to Main's journal without changing consumed messages",
+		() =>
+			scenario(async (registry, bus, [main, child]) => {
+				const root = main.sessionManager.getSessionId();
+				const childJournal = child.sessionManager.getSessionId();
+				expect(root).not.toBe(childJournal);
+				const mainMessage = await consume(bus, {
+					from: MAIN_AGENT_ID,
+					to: CHILD_ID,
+					body: "Inspect the root identity.",
+				});
+				expect(mainMessage.senderLinks).toEqual([
+					{ label: MAIN_AGENT_ID, href: `arthur://tern/session/${encodeURIComponent(root)}` },
+				]);
+				const childMessage = await consume(bus, {
+					from: CHILD_ID,
+					to: MAIN_AGENT_ID,
+					body: "The nested child has replied.",
+				});
+				expect(childMessage.senderLinks).toEqual([
+					{ label: CHILD_ID, href: `arthur://tern/session/${encodeURIComponent(`${root}.${CHILD_ID}`)}` },
+				]);
+				expect(childMessage.senderLinks?.[0].href).not.toContain(childJournal);
+				expect(localIrcSenderLinks(CHILD_ID, registry)).toEqual(childMessage.senderLinks);
+			}),
+		60_000,
+	);
 
-	it("preserves an explicit historical sender target instead of retargeting to the local root", () => scenario(async (_registry, bus, [main]) => {
-		const historicalRoot = crypto.randomUUID();
-		expect(historicalRoot).not.toBe(main.sessionManager.getSessionId());
-		const senderLinks = [{ label: CHILD_ID, href: `arthur://tern/session/${historicalRoot}.${CHILD_ID}` }];
-		const received = await consume(bus, { from: CHILD_ID, to: MAIN_AGENT_ID, body: "Historical sender context.", senderLinks });
-		expect(received.senderLinks).toEqual(senderLinks);
-	}), 60_000);
+	it(
+		"preserves an explicit historical sender target instead of retargeting to the local root",
+		() =>
+			scenario(async (_registry, bus, [main]) => {
+				const historicalRoot = crypto.randomUUID();
+				expect(historicalRoot).not.toBe(main.sessionManager.getSessionId());
+				const senderLinks = [{ label: CHILD_ID, href: `arthur://tern/session/${historicalRoot}.${CHILD_ID}` }];
+				const received = await consume(bus, {
+					from: CHILD_ID,
+					to: MAIN_AGENT_ID,
+					body: "Historical sender context.",
+					senderLinks,
+				});
+				expect(received.senderLinks).toEqual(senderLinks);
+			}),
+		60_000,
+	);
 
-	it("omits Main and child links when the authoritative root is absent rather than guessing", () => scenario(async (registry, bus) => {
-		registry.unregister(MAIN_AGENT_ID);
-		expect(localIrcSenderLinks(MAIN_AGENT_ID, registry)).toBeUndefined();
-		expect(localIrcSenderLinks(CHILD_ID, registry)).toBeUndefined();
-		const mainMessage = await consume(bus, { from: MAIN_AGENT_ID, to: CHILD_ID, body: "No registered root namespace." });
-		expect(mainMessage.senderLinks).toBeUndefined();
-		const childMessage = await consume(bus, { from: CHILD_ID, to: CHILD_ID, body: "A child journal is not a root fallback." });
-		expect(childMessage.senderLinks).toBeUndefined();
-	}), 60_000);
+	it(
+		"omits Main and child links when the authoritative root is absent rather than guessing",
+		() =>
+			scenario(async (registry, bus) => {
+				registry.unregister(MAIN_AGENT_ID);
+				expect(localIrcSenderLinks(MAIN_AGENT_ID, registry)).toBeUndefined();
+				expect(localIrcSenderLinks(CHILD_ID, registry)).toBeUndefined();
+				const mainMessage = await consume(bus, {
+					from: MAIN_AGENT_ID,
+					to: CHILD_ID,
+					body: "No registered root namespace.",
+				});
+				expect(mainMessage.senderLinks).toBeUndefined();
+				const childMessage = await consume(bus, {
+					from: CHILD_ID,
+					to: CHILD_ID,
+					body: "A child journal is not a root fallback.",
+				});
+				expect(childMessage.senderLinks).toBeUndefined();
+			}),
+		60_000,
+	);
 });

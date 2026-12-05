@@ -285,14 +285,13 @@ export async function applyDirenvPreflight(
 		return { command: withPrefix(command), env: applyShellEnvironment(command, cwd, opts.callerEnv) };
 	}
 	// The caller's explicit env still wins over direnv-provided values.
-	const mergedEnv = applyShellEnvironment(command, cwd, { ...direnvDiff.set, ...opts.callerEnv }, direnvDiff.unset) ?? {};
+	const mergedEnv =
+		applyShellEnvironment(command, cwd, { ...direnvDiff.set, ...opts.callerEnv }, direnvDiff.unset) ?? {};
 	// direnv can also *remove* inherited variables (a `.envrc` doing
 	// `unset AWS_PROFILE`). An env overlay can only add/override, so prepend a
 	// real `unset` for those — unless the caller re-supplied the same var
 	// explicitly, in which case the caller wins.
-	const direnvUnsets = direnvDiff.unset.filter(
-		name => !(name in mergedEnv) && SAFE_ENV_NAME.test(name),
-	);
+	const direnvUnsets = direnvDiff.unset.filter(name => !(name in mergedEnv) && SAFE_ENV_NAME.test(name));
 	const unsetPrefix = direnvUnsets.length > 0 ? `unset -v ${direnvUnsets.join(" ")}; ` : "";
 	return { command: `${unsetPrefix}${withPrefix(command)}`, env: mergedEnv };
 }

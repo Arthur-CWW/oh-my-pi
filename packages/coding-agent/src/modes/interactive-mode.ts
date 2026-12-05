@@ -388,7 +388,12 @@ import {
 	getRunningSubagentBadgeRegistry,
 } from "@oh-my-pi/pi-tui/overlays/running-subagent-badge";
 import { type ObservableSession, SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
-import { createSessionTeardown, decodeComposerDraft, encodeComposerDraft, type SessionTeardown } from "./session-teardown";
+import {
+	createSessionTeardown,
+	decodeComposerDraft,
+	encodeComposerDraft,
+	type SessionTeardown,
+} from "./session-teardown";
 import { sanitizeStatusText } from "@oh-my-pi/pi-tui/chrome/shared";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "./skill-command";
 import { clearMermaidCache } from "@oh-my-pi/pi-tui/theme/mermaid-cache";
@@ -2110,7 +2115,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		activity.isComposing = this.editor.getText().trim() !== "";
 		target.enableIdleMaintenance({
 			isBlocked: () => !activity.ready || activity.target !== target || activity.isComposing,
-			blockedReason: () => activity.isComposing ? "draft" : "busy",
+			blockedReason: () => (activity.isComposing ? "draft" : "busy"),
 			scheduledTurn: () => activity.scheduledTurn?.(target) === true,
 			// Delivered only while unblocked, so `target` is the session on screen.
 			onRecap: recap => activity.presentRecap?.(recap),
@@ -2769,7 +2774,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		// `Settings.instance` is the disk-backed singleton; passing it explicitly
 		// guarantees the decision persists even when the prompt is triggered
 		// from a subagent whose own `Settings` is an in-memory snapshot.
-		setAutoQaConsentHandler(report => this.session.waitForUser(() => this.#promptAutoQaConsent(report)), Settings.instance);
+		setAutoQaConsentHandler(
+			report => this.session.waitForUser(() => this.#promptAutoQaConsent(report)),
+			Settings.instance,
+		);
 		// Same wiring for cfg:// writes: every settings change the agent makes is
 		// confirmed here, and `/save` persists to disk. Subagents and headless
 		// sessions are refused by the handler before reaching this host. Changes
@@ -2980,14 +2988,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.ui.requestRender();
 		};
 		syncModelFallback();
-		this.#eventBusUnsubscribers.push(this.session.subscribe(event => {
-			if (
-				event.type === "retry_fallback_applied" ||
-				event.type === "retry_fallback_succeeded" ||
-				event.type === "model_changed" ||
-				event.type === "agent_end"
-			) syncModelFallback();
-		}));
+		this.#eventBusUnsubscribers.push(
+			this.session.subscribe(event => {
+				if (
+					event.type === "retry_fallback_applied" ||
+					event.type === "retry_fallback_succeeded" ||
+					event.type === "model_changed" ||
+					event.type === "agent_end"
+				)
+					syncModelFallback();
+			}),
+		);
 		// Seeds the border, the status-line `vim` segment, and the cursor shape in one call.
 		// Deliberately here rather than beside #applyVimMode in the constructor: that runs before
 		// #focusController exists, which updateEditorBorderColor dereferences.
@@ -3025,7 +3036,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Advertise prepared close only once its synchronous host admission can
 		// succeed; exposing it earlier could mutate an audit before refusing.
 		if (preparedShutdown) {
-			this.session.setPreparedShutdownHandler(() => this.requestPreparedShutdown(), () => this.canShutdown());
+			this.session.setPreparedShutdownHandler(
+				() => this.requestPreparedShutdown(),
+				() => this.canShutdown(),
+			);
 		}
 		// The startup composer is already visible. Commit the complete runtime
 		// tree before session_start hooks/reconciliation continue; renderNow keeps

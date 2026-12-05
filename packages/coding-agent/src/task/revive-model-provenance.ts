@@ -11,15 +11,23 @@ export function getExplicitReviveModel(manager: SessionManager): string | undefi
 			const data = entry.data;
 			if (typeof data !== "object" || data === null) continue;
 			const audit = data as { action?: unknown; applied?: unknown; after?: { model?: unknown } };
-			if (audit.action === "set" && Array.isArray(audit.applied) &&
+			if (
+				audit.action === "set" &&
+				Array.isArray(audit.applied) &&
 				audit.applied.some(value => typeof value === "string" && value.startsWith("model=")) &&
-				typeof audit.after?.model === "string") {
+				typeof audit.after?.model === "string"
+			) {
 				auditedModel ??= audit.after.model;
 			}
 			continue;
 		}
 		if (entry.type !== "model_change") continue;
-		if (entry.resolvedModelIsFallback || entry.role === EPHEMERAL_MODEL_CHANGE_ROLE || entry.role === PREWALK_MODEL_CHANGE_ROLE) continue;
+		if (
+			entry.resolvedModelIsFallback ||
+			entry.role === EPHEMERAL_MODEL_CHANGE_ROLE ||
+			entry.role === PREWALK_MODEL_CHANGE_ROLE
+		)
+			continue;
 		if (entry.source === "explicit" || entry.role === "temporary" || auditedModel === entry.model) {
 			return entry.model;
 		}

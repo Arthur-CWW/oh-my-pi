@@ -882,13 +882,15 @@ export interface ExtensionDistressAPI {
 	bindRestartIntent(intentId: string): void;
 	/** Admission evidence only, never completion; true once ordinary restart closes new-work gates. */
 	isRestartIntentAccepted(intentId: string): boolean;
-	getRestartRecovery(): {
-		intentId: string;
-		sessionId: string;
-		handoffId: string;
-		sourceBootId: string;
-		recoveredBootId: string;
-	} | undefined;
+	getRestartRecovery():
+		| {
+				intentId: string;
+				sessionId: string;
+				handoffId: string;
+				sourceBootId: string;
+				recoveredBootId: string;
+		  }
+		| undefined;
 	pause(): boolean;
 	resume(): number | undefined;
 	waitForQuiescence(signal?: AbortSignal): Promise<void>;
@@ -981,13 +983,15 @@ export interface ExtensionContext {
 	/** Read-only model query facade: list / current / resolve / family. */
 	models: ExtensionModelQuery;
 	/** Tool policy for external runtimes. The host's implicit yolo default does not authorize bypass. */
-	getToolApprovalState?(): {
-		explicitAutoApprove: boolean;
-		userPolicies: Readonly<Record<string, unknown>>;
-		restricted: boolean;
-		/** Check a specific call against the enabled tool and its normal approval policy, without running it. */
-		allowsUnattendedToolCall?: (name: string, args: unknown) => boolean;
-	} | undefined;
+	getToolApprovalState?():
+		| {
+				explicitAutoApprove: boolean;
+				userPolicies: Readonly<Record<string, unknown>>;
+				restricted: boolean;
+				/** Check a specific call against the enabled tool and its normal approval policy, without running it. */
+				allowsUnattendedToolCall?: (name: string, args: unknown) => boolean;
+		  }
+		| undefined;
 	/** Whether the agent is idle (not streaming) */
 	isIdle(): boolean;
 	/** Abort the current agent operation */
@@ -2038,7 +2042,10 @@ export type BeforeProviderRequestEventResult = unknown;
 export type { ToolCallEventResult } from "../shared-events";
 
 /** Outcome of a composer submission held by the transport. */
-export type HeldComposerOutcome = boolean | { delivered: Pick<InputEvent, "text" | "images"> } | { unconfirmed: string };
+export type HeldComposerOutcome =
+	| boolean
+	| { delivered: Pick<InputEvent, "text" | "images"> }
+	| { unconfirmed: string };
 
 /** Result from input event handler */
 export interface InputEventResult {
@@ -2242,7 +2249,10 @@ export interface ExtensionAPI {
 	): void;
 	on(event: "session_shutdown", handler: ExtensionHandler<SessionShutdownEvent>): void;
 	on(event: "session_before_tree", handler: ExtensionHandler<SessionBeforeTreeEvent, SessionBeforeTreeResult>): void;
-	on(event: "session_before_recovery", handler: ExtensionHandler<SessionBeforeRecoveryEvent, SessionBeforeRecoveryResult>): void;
+	on(
+		event: "session_before_recovery",
+		handler: ExtensionHandler<SessionBeforeRecoveryEvent, SessionBeforeRecoveryResult>,
+	): void;
 	on(event: "session_tree", handler: ExtensionHandler<SessionTreeEvent>): void;
 	on(event: "context", handler: ExtensionHandler<ContextEvent, ContextEventResult>): void;
 	on(

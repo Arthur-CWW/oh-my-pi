@@ -22,7 +22,12 @@ describe("adaptive git-status polling", () => {
 	});
 
 	test("cheap work retains a 10s floor and expensive work cannot exceed 5min", () => {
-		for (const [duration, cooldown] of [[0, 10_000], [500, 10_000], [30_000, 300_000], [90_000, 300_000]]) {
+		for (const [duration, cooldown] of [
+			[0, 10_000],
+			[500, 10_000],
+			[30_000, 300_000],
+			[90_000, 300_000],
+		]) {
 			const policy = new GitStatusPolicy();
 			expect(policy.start("repo", startedAt)).toBe(true);
 			const end = startedAt + duration;

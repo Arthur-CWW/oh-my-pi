@@ -650,7 +650,8 @@ function formatEmbeddedContextLabel(ctx: SegmentContext, percent: number): strin
 
 /** Gap width the embedded gauge needs for its labels; unknown usage shows the window label alone. */
 function embeddedContextGaugeMinWidth(ctx: SegmentContext): number {
-	const percentWidth = ctx.contextPercent === null ? 0 : formatEmbeddedContextLabel(ctx, ctx.contextPercent).length + 2;
+	const percentWidth =
+		ctx.contextPercent === null ? 0 : formatEmbeddedContextLabel(ctx, ctx.contextPercent).length + 2;
 	return percentWidth + formatNumber(ctx.contextWindow).length + 2;
 }
 
@@ -3327,9 +3328,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		// handling, so the gauge must reserve enough room for both labels. Without
 		// this budget a long path/session title can leave a one-cell gap: the
 		// context segment is gone, and the gauge silently omits its labels too.
-		const embeddedContextWidth = embedContext
-			? embeddedContextGaugeMinWidth(ctx)
-			: 0;
+		const embeddedContextWidth = embedContext ? embeddedContextGaugeMinWidth(ctx) : 0;
 		const minimumGapWidth = (): number => {
 			if (!embeddedContextWidth) return left.length > 0 && right.length > 0 ? 1 : 0;
 			// If the labels cannot coexist with the last surviving segment, fall
@@ -3508,7 +3507,8 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		// past the window label — `──200K─120%` with the percent in error color.
 		const percentOverflow = pct !== null && pct > 100;
 		if (embedContext) {
-			const candidatePercent = pct === null ? "" : formatEmbeddedContextLabel(ctx, percentOverflow ? pct : clampedPct);
+			const candidatePercent =
+				pct === null ? "" : formatEmbeddedContextLabel(ctx, percentOverflow ? pct : clampedPct);
 			const candidateWindow = formatNumber(ctx.contextWindow);
 			if (gapWidth >= (candidatePercent ? candidatePercent.length + 2 : 0) + candidateWindow.length + 2) {
 				percentLabel = candidatePercent;
@@ -3915,9 +3915,17 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			});
 		}
 		if (this.#modelFallbackStatus) {
-			facts.unshift(describeSeg("model-fallback", {
-				role: "omp.composer.fact", priority: PINNED_NATIVE_PRIORITY,
-			}, { spans: [span(sanitizeStatusText(this.#modelFallbackStatus))] }, dim));
+			facts.unshift(
+				describeSeg(
+					"model-fallback",
+					{
+						role: "omp.composer.fact",
+						priority: PINNED_NATIVE_PRIORITY,
+					},
+					{ spans: [span(sanitizeStatusText(this.#modelFallbackStatus))] },
+					dim,
+				),
+			);
 		}
 
 		const pct = ctx.contextPercent;
@@ -3968,9 +3976,10 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				...(pct === null
 					? {}
 					: {
-							label: ctx.session.state.model?.api === "antigravity-acp"
-								? `${formatNumber(ctx.contextTokens)} (${Math.round(pct)}%)`
-								: `${Math.round(pct)}%`,
+							label:
+								ctx.session.state.model?.api === "antigravity-acp"
+									? `${formatNumber(ctx.contextTokens)} (${Math.round(pct)}%)`
+									: `${Math.round(pct)}%`,
 						}),
 				...(window > 0 ? { total: formatNumber(window) } : {}),
 				title: lines.join("\n"),

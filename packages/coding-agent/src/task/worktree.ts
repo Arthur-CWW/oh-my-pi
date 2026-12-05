@@ -387,7 +387,7 @@ export async function captureDeltaPatch(isolationDir: string, baseline: Worktree
 		const sourceDir = path.join(sourceRoot, relativePath);
 		if (!(await hasGitEntry(isolatedDir))) continue;
 		const destination = (await hasGitEntry(sourceDir)) ? sourceDir : sourceRoot;
-		if (await realCommonDir(isolatedDir) !== await realCommonDir(destination)) {
+		if ((await realCommonDir(isolatedDir)) !== (await realCommonDir(destination))) {
 			await vcs.copyGitObjects(isolatedDir, destination);
 		}
 	}
@@ -897,7 +897,7 @@ export async function commitToBranch(
 		// Shared-store tasks already own these objects. Publish the rescue ref
 		// before capturing leftover WIP; independent callers still import objects
 		// through the original bounded fetch path. Neither route changes source HEAD/index.
-		if (await realCommonDir(isolationDir) === await realCommonDir(repoRoot)) {
+		if ((await realCommonDir(isolationDir)) === (await realCommonDir(repoRoot))) {
 			await repo.createBranch(branchName, isolationHead, true);
 		} else {
 			await repo.fetch(isolationDir, "HEAD", `refs/heads/${branchName}`, GIT_NETWORK_TIMEOUT_MS);

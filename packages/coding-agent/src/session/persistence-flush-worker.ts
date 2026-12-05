@@ -25,8 +25,9 @@ interface FlushRequest {
 /** Never silently replace an unrelated artifact; identical retries are harmless. */
 async function copyPayloads(source: string, destination: string, draftFile?: string): Promise<void> {
 	let entries: Dirent[];
-	try { entries = await fs.readdir(source, { withFileTypes: true }); }
-	catch (error) {
+	try {
+		entries = await fs.readdir(source, { withFileTypes: true });
+	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw error;
 	}
@@ -70,12 +71,17 @@ const handle = async (message: unknown): Promise<void> => {
 		const storage = new FileSessionStorage();
 		for (const [destination, content] of request.auxiliary) await storage.writeTextAtomic(destination, content);
 		for (const destination of request.deletions) {
-			try { await fs.unlink(destination); }
-			catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+			try {
+				await fs.unlink(destination);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
 		}
 		await storage.writeLinesAtomic(request.file, request.lines, {
 			expectedSize: request.expectedSize,
-			onCommit: committed => { identity = committed; },
+			onCommit: committed => {
+				identity = committed;
+			},
 		});
 		if (request.title !== undefined) recordSessionTitle(request.sessionId, request.title);
 		recordSessionRecapsStrict(request.sessionId, request.cwd, request.recaps);

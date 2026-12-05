@@ -353,9 +353,7 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 	it("refreshes owner and worker model history after isolated persistence writes", async () => {
 		const databasePath = path.join(tmp, "agent.db");
 		const storage = await AgentStorage.open(databasePath);
-		storage.recordModelUsageBatch([
-			{ modelKey: "fixture/model", lastUsedAt: Math.floor(Date.now() / 1000) - 1 },
-		]);
+		storage.recordModelUsageBatch([{ modelKey: "fixture/model", lastUsedAt: Math.floor(Date.now() / 1000) - 1 }]);
 		const probe = await startWorker();
 		expect(await probe("storage-buffered-model-usage", Settings.isolated({}, { storage }))).toEqual({
 			databasePath,

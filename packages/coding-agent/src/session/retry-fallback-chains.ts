@@ -253,9 +253,8 @@ export function reconcilePersistedRetryFallbackRole(
 	modelRole: string | undefined,
 ): void {
 	const configuredChains = cfgRetryFallbackChains.get(liveSettings);
-	const chain = (modelRole !== undefined ? configuredChains?.[modelRole] : undefined)
-		?? configuredChains?.default
-		?? [];
+	const chain =
+		(modelRole !== undefined ? configuredChains?.[modelRole] : undefined) ?? configuredChains?.default ?? [];
 	// Match spawn's filtering, including selectors not resolved until discovery.
 	const disabledProviders = new Set(cfgDisabledProviders.get(liveSettings));
 	const liveChain = chain.filter(entry => {

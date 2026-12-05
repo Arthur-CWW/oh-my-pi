@@ -148,20 +148,18 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 			signal,
 			onUpdate,
 		});
-		const provenance = (context as (AgentToolContext & {
-			[mountedCommandProvenance]?: MountedCommandProvenance;
-		}) | undefined)?.[mountedCommandProvenance];
+		const provenance = (
+			context as
+				| (AgentToolContext & {
+						[mountedCommandProvenance]?: MountedCommandProvenance;
+				  })
+				| undefined
+		)?.[mountedCommandProvenance];
 		const scopedContext = Object.create(extensionContext) as typeof extensionContext;
 		if (provenance?.toolCallId === toolCallId && provenance.toolName === this.registeredTool.definition.name) {
 			Object.defineProperty(scopedContext, "mountedCommand", { value: provenance, enumerable: true });
 		}
-		return this.registeredTool.definition.execute(
-			toolCallId,
-			params,
-			signal,
-			onUpdate,
-			scopedContext,
-		);
+		return this.registeredTool.definition.execute(toolCallId, params, signal, onUpdate, scopedContext);
 	}
 }
 
@@ -369,7 +367,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				// input passed to `execute` (handler-owned; not re-normalized). Skipped for `computer`
 				// tool calls, whose event input is a synthetic {actions,pendingSafetyChecks} view
 				// (see toolEventArgs) rather than the real execution params.
-				if (callResult?.input !== undefined && !replacementExecute && context?.toolCall?.providerMetadata?.type !== "computer") {
+				if (
+					callResult?.input !== undefined &&
+					!replacementExecute &&
+					context?.toolCall?.providerMetadata?.type !== "computer"
+				) {
 					effectiveParams = callResult.input as typeof params;
 				}
 			} catch (err) {
@@ -565,13 +567,15 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// trigger. `sdk.ts` wraps the whole tool registry with this class whenever
 			// a runner exists.
 			result = await this.runner.runScoped(() =>
-				withFileMutationSession(this.runner.sessionId, () => withShellEnvironment(shellEnv, () => {
-					if (replacementExecute) {
-						signal?.throwIfAborted();
-						return replacementExecute() as Promise<AgentToolResult<TDetails, TParameters>>;
-					}
-					return this.tool.execute(toolCallId, effectiveParams, signal, onUpdate, context);
-				})),
+				withFileMutationSession(this.runner.sessionId, () =>
+					withShellEnvironment(shellEnv, () => {
+						if (replacementExecute) {
+							signal?.throwIfAborted();
+							return replacementExecute() as Promise<AgentToolResult<TDetails, TParameters>>;
+						}
+						return this.tool.execute(toolCallId, effectiveParams, signal, onUpdate, context);
+					}),
+				),
 			);
 		} catch (err) {
 			executionError = toError(err);

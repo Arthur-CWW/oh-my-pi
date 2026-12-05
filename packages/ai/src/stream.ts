@@ -857,9 +857,9 @@ function withResolvedModelHeaders<TApi extends Api>(
 }
 
 /** Pair request activity with one logical terminal, outside credential/provider retries. */
-function withRequestFinished<O extends Pick<StreamOptions, "onPayload" | "onRequestSnapshot" | "onRequestFinished" | "requestPurpose" | "signal">>(
-	model: Model<Api>, options: O, run: (options: O) => AssistantMessageEventStream,
-): AssistantMessageEventStream {
+function withRequestFinished<
+	O extends Pick<StreamOptions, "onPayload" | "onRequestSnapshot" | "onRequestFinished" | "requestPurpose" | "signal">,
+>(model: Model<Api>, options: O, run: (options: O) => AssistantMessageEventStream): AssistantMessageEventStream {
 	const notify = options.onRequestFinished;
 	if (!notify) return run(options);
 	const outer = new AssistantMessageEventStream();
@@ -895,13 +895,19 @@ function withRequestFinished<O extends Pick<StreamOptions, "onPayload" | "onRequ
 			failure = error;
 		}
 		try {
-			await notify(Object.freeze({
-				purpose: options.requestPurpose ?? "agent",
-				preparationId: message?.requestPreparationId ?? preparationId,
-				requestId: message?.requestSnapshotId ?? requestId,
-				stopReason: message?.stopReason ?? (options.signal?.aborted ? "aborted" : "error"),
-				...(message ? { usage: Object.freeze({ ...message.usage, cost: Object.freeze({ ...message.usage.cost }) }) } : {}),
-			}), model, options.signal);
+			await notify(
+				Object.freeze({
+					purpose: options.requestPurpose ?? "agent",
+					preparationId: message?.requestPreparationId ?? preparationId,
+					requestId: message?.requestSnapshotId ?? requestId,
+					stopReason: message?.stopReason ?? (options.signal?.aborted ? "aborted" : "error"),
+					...(message
+						? { usage: Object.freeze({ ...message.usage, cost: Object.freeze({ ...message.usage.cost }) }) }
+						: {}),
+				}),
+				model,
+				options.signal,
+			);
 		} catch (error) {
 			failure ??= error;
 		}
@@ -923,7 +929,8 @@ export function stream<TApi extends Api>(
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
-	if (options?.onRequestFinished) return withRequestFinished(model, options, tracked => stream(model, context, tracked));
+	if (options?.onRequestFinished)
+		return withRequestFinished(model, options, tracked => stream(model, context, tracked));
 	if (model.resolveHeaders) {
 		return withResolvedModelHeaders(model, options?.signal, resolvedModel => stream(resolvedModel, context, options));
 	}
@@ -1283,7 +1290,8 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	if (options?.onRequestFinished) return withRequestFinished(model, options, tracked => streamSimple(model, context, tracked));
+	if (options?.onRequestFinished)
+		return withRequestFinished(model, options, tracked => streamSimple(model, context, tracked));
 	let sessionOptions = withInferenceSessionId(options);
 	if (sessionOptions.onPayload) {
 		const onPayload = sessionOptions.onPayload;

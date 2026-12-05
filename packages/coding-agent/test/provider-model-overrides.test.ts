@@ -6,14 +6,27 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "../src/config/model-registry";
-import { resolveAgentModelSelection, resolveCliModel, resolveModelOverride, resolveModelScope, resolveRoutedModelSelector } from "../src/config/model-resolver";
+import {
+	resolveAgentModelSelection,
+	resolveCliModel,
+	resolveModelOverride,
+	resolveModelScope,
+	resolveRoutedModelSelector,
+} from "../src/config/model-resolver";
 import { providerModelOverrides, remapProviderModelSelector } from "../src/config/provider-model-overrides";
 import { Settings } from "../src/config/settings";
 
 const replacementSpec = {
-	id: "override-destination", name: "Override destination", api: "openai-completions" as const, provider: "openai" as const,
-	baseUrl: "https://example.invalid/v1", reasoning: true, input: ["text" as const],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1048576, maxTokens: 262144,
+	id: "override-destination",
+	name: "Override destination",
+	api: "openai-completions" as const,
+	provider: "openai" as const,
+	baseUrl: "https://example.invalid/v1",
+	reasoning: true,
+	input: ["text" as const],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1048576,
+	maxTokens: 262144,
 };
 const replacement = buildModel(replacementSpec);
 const target = `${replacement.provider}/${replacement.id}`;
@@ -39,7 +52,12 @@ test("bundled explicit agents, strict revive selectors, CLI and glob scope share
 			expect(resolved.model?.provider).toBe(replacement.provider);
 			expect(resolved.thinkingLevel).toBe(effort);
 		}
-		const cli = resolveCliModel({ cliProvider: "anthropic", cliModel: `old-opus:${effort}`, modelRegistry: registry, settings });
+		const cli = resolveCliModel({
+			cliProvider: "anthropic",
+			cliModel: `old-opus:${effort}`,
+			modelRegistry: registry,
+			settings,
+		});
 		expect(cli.model?.id).toBe(replacement.id);
 		expect(cli.thinkingLevel).toBe(effort);
 	}
@@ -55,7 +73,12 @@ test("literal registry restore remaps removed models without absorbing effort as
 		const settings = Settings.isolated({ providerModelOverrides: overrides });
 		expect(providerModelOverrides(settings)).toEqual(overrides);
 		const registry = new ModelRegistry(auth, path.join(root, "models.yml"), { settings });
-		registry.registerProvider(replacement.provider, { api: replacement.api, baseUrl: replacement.baseUrl, apiKey: "test-key", models: [replacementSpec] });
+		registry.registerProvider(replacement.provider, {
+			api: replacement.api,
+			baseUrl: replacement.baseUrl,
+			apiKey: "test-key",
+			models: [replacementSpec],
+		});
 		expect(registry.find("anthropic", "removed-opus")?.id).toBe(replacement.id);
 		for (const effort of [ThinkingLevel.High, ThinkingLevel.XHigh]) {
 			const restored = resolveRoutedModelSelector(registry, `anthropic/removed-opus:${effort}`);

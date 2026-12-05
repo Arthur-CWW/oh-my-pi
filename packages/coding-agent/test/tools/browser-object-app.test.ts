@@ -25,10 +25,18 @@ for (const key of ["cdp_url", "cdpUrl"]) {
 	test(`refuses object app and gives the exact CDP call (${key})`, async () => {
 		const { prelude, context } = browserHost();
 		const endpoint = "https://cdp.example.test:9443/endpoint?lease=a%2Fb";
-		await expect(prelude.invoke({
-			action: "open", name: "leased", url: "about:blank", target: "chosen",
-			app: { [key]: endpoint, target: "do-not-override" },
-		}, context)).rejects.toThrow(
+		await expect(
+			prelude.invoke(
+				{
+					action: "open",
+					name: "leased",
+					url: "about:blank",
+					target: "chosen",
+					app: { [key]: endpoint, target: "do-not-override" },
+				},
+				context,
+			),
+		).rejects.toThrow(
 			'Use this corrected CDP URL call instead: await browser.open({"name":"leased","url":"about:blank","target":"chosen","app":"https://cdp.example.test:9443/endpoint?lease=a%2Fb"});',
 		);
 	});
@@ -36,8 +44,9 @@ for (const key of ["cdp_url", "cdpUrl"]) {
 
 test("gives the exact targets call and preserves an object selector's explicit target", async () => {
 	const { prelude, context } = browserHost();
-	await expect(prelude.invoke({ action: "targets", app: { cdp_url: "http://127.0.0.1:9222", target: "page-7" } }, context))
-		.rejects.toThrow('await browser.targets({"app":"http://127.0.0.1:9222","target":"page-7"});');
+	await expect(
+		prelude.invoke({ action: "targets", app: { cdp_url: "http://127.0.0.1:9222", target: "page-7" } }, context),
+	).rejects.toThrow('await browser.targets({"app":"http://127.0.0.1:9222","target":"page-7"});');
 });
 
 test("does not silently discard an unrecognized object selector", async () => {

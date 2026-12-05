@@ -46,11 +46,11 @@ it.skipIf(process.platform !== "linux")(
 				`process.on("exit", () => writeFileSync(${JSON.stringify(cleanupMarker)}, "cleanup ran"));`,
 				// A live handle must not defeat the native exit, and a response which
 				// completes during the grace must not be lost to immediate termination.
-				'setInterval(() => {}, 1000);',
-				'const admittedAt = performance.now();',
+				"setInterval(() => {}, 1000);",
+				"const admittedAt = performance.now();",
 				'process.stdout.write("accepted\\n");',
 				'process.on("exit", () => process.stdout.write("unexpected JS exit\\n"));',
-				'preparedShutdown();',
+				"preparedShutdown();",
 				'setTimeout(() => process.stdout.write(JSON.stringify({ graceElapsedMs: performance.now() - admittedAt }) + "\\n"), 100);',
 			].join("\n");
 			const child = Bun.spawn([process.execPath, "--eval", script], {

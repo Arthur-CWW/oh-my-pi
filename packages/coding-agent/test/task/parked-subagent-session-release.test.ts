@@ -114,10 +114,11 @@ async function runKeptAliveSubagent(fail = false): Promise<{ release(): void; cl
 	const modelRegistry = new ModelRegistry(authStorage);
 	const mock = createMockModel({
 		handler: context =>
-			fail ? { stopReason: "error", errorMessage: "Terminal worker provider error" }
-			: (context.tools ?? []).some(tool => tool.name === "yield")
-				? { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] }
-				: { content: ["label"] },
+			fail
+				? { stopReason: "error", errorMessage: "Terminal worker provider error" }
+				: (context.tools ?? []).some(tool => tool.name === "yield")
+					? { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] }
+					: { content: ["label"] },
 	});
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	const availableSpy = vi
@@ -172,7 +173,9 @@ async function runKeptAliveSubagent(fail = false): Promise<{ release(): void; cl
 it("parks failed tasks without waiting for the idle TTL", async () => {
 	const run = await runKeptAliveSubagent(true);
 	try {
-		expect(AgentRegistry.global().get(AGENT_ID)).toMatchObject({ status: "parked", session: null,
+		expect(AgentRegistry.global().get(AGENT_ID)).toMatchObject({
+			status: "parked",
+			session: null,
 			sessionFile: expect.stringContaining(`${AGENT_ID}.jsonl`),
 		});
 		if (process.platform === "linux") {

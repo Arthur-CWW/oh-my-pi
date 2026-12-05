@@ -51,13 +51,15 @@ export class DisplayToolCard extends ToolExecutionComponent {
 		const previous = this.#frame;
 		this.#frame = frame;
 		if (previous?.locations !== frame.locations || previous?.cwd !== frame.cwd) {
-			this.setDisplayLocationLinks(frame.locations?.map(location => {
-				const { path: file, line } = location;
-				const absolute = path.isAbsolute(file) ? file : frame.cwd ? path.resolve(frame.cwd, file) : undefined;
-				const href = absolute ? tryFileUri(absolute, { line }) : undefined;
-				const label = displayPath(absolute ?? file) + (line !== undefined ? `:${line}` : "");
-				return text([span(label, "path", href ? { href } : undefined)]);
-			}));
+			this.setDisplayLocationLinks(
+				frame.locations?.map(location => {
+					const { path: file, line } = location;
+					const absolute = path.isAbsolute(file) ? file : frame.cwd ? path.resolve(frame.cwd, file) : undefined;
+					const href = absolute ? tryFileUri(absolute, { line }) : undefined;
+					const label = displayPath(absolute ?? file) + (line !== undefined ? `:${line}` : "");
+					return text([span(label, "path", href ? { href } : undefined)]);
+				}),
+			);
 		}
 		if (previous && previous.arguments !== frame.arguments) this.updateArgs(frame.arguments);
 		if (frame.status === "completed") {

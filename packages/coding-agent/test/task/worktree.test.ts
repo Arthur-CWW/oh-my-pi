@@ -91,7 +91,6 @@ describe("worktree isolation helpers", () => {
 		expect(parseIsolationBackend("rcopy")).toBe(natives.IsoBackendKind.Rcopy);
 	});
 
-
 	// Regression for #8939: baseline capture buffered every untracked byte into
 	// one in-memory string, so a multi-GB working tree OOM'd and trapped the
 	// whole host at isolated-task spawn. captureRepoBaseline now stats untracked
@@ -251,8 +250,11 @@ describe("worktree isolation helpers", () => {
 				const sourceHead = await runGit(repo, ["rev-parse", "HEAD"]);
 				const handle = await ensureIsolation(repo, "x".repeat(1000), natives.IsoBackendKind.Btrfs);
 				expect((await fs.stat(path.join(handle.mergedDir, ".git"))).isFile()).toBe(true);
-				expect(await fs.realpath(await runGit(handle.mergedDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])))
-					.toBe(await fs.realpath(await runGit(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])));
+				expect(
+					await fs.realpath(
+						await runGit(handle.mergedDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+					),
+				).toBe(await fs.realpath(await runGit(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])));
 				expect(await runGit(repo, ["worktree", "list", "--porcelain"])).toContain(`worktree ${handle.mergedDir}\n`);
 				await fs.writeFile(path.join(handle.mergedDir, "only-in-task.txt"), "task\n");
 				await cleanupIsolation(handle);
@@ -592,7 +594,9 @@ describe("getRepoRoot", () => {
 	it("rejects directories outside a supported repository", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-norepo-"));
 		tempDirs.push(dir);
-		await expect(getRepoRoot(dir)).rejects.toThrow("Repository-backed task isolation requires a Git checkout or Git-backed jj workspace.");
+		await expect(getRepoRoot(dir)).rejects.toThrow(
+			"Repository-backed task isolation requires a Git checkout or Git-backed jj workspace.",
+		);
 	});
 
 	it("stops at the nearest real pure-jj boundary inside an unrelated Git checkout", async () => {
@@ -928,8 +932,11 @@ describe("detachGitDir", () => {
 				const source = path.join(wt, relative);
 				expect((await fs.stat(path.join(target, ".git"))).isFile()).toBe(true);
 				expect(await runGit(target, ["status", "--porcelain=v1"])).toBe("");
-				expect(await fs.realpath(await runGit(target, ["rev-parse", "--path-format=absolute", "--git-common-dir"])))
-					.toBe(await fs.realpath(await runGit(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"])));
+				expect(
+					await fs.realpath(await runGit(target, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
+				).toBe(
+					await fs.realpath(await runGit(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
+				);
 			}
 			await fs.writeFile(path.join(nested, "leaf.txt"), "isolated\n");
 			await runGit(nested, ["commit", "-q", "-am", "isolated leaf"]);
@@ -946,7 +953,9 @@ describe("detachGitDir", () => {
 			expect(await runGit(wt, ["status", "--porcelain=v1"])).toBe(sourceStatus);
 			expect(await runGit(path.join(wt, "packages/module"), ["cat-file", "-t", moduleCommit])).toBe("commit");
 			expect(await runGit(path.join(wt, "packages/module/nested"), ["cat-file", "-t", leafCommit])).toBe("commit");
-			const merged = await mergeTaskBranches(wt, [{ branchName: committed.branchName, taskId: "recursive-submodule-pin", baseSha: sourceHead }]);
+			const merged = await mergeTaskBranches(wt, [
+				{ branchName: committed.branchName, taskId: "recursive-submodule-pin", baseSha: sourceHead },
+			]);
 			expect(merged.merged).toContain(committed.branchName);
 			expect(await runGit(wt, ["ls-tree", "HEAD", "packages/module"])).toContain(moduleCommit);
 		} finally {

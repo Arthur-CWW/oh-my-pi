@@ -53,11 +53,14 @@ describe("destination availability notice policy", () => {
 		expect(toolNoticeDelta(known, policy.reconcile(known, source, 0))).toEqual(emptyDelta);
 		const shown = policy.reconcile(known, source, 5_000);
 		expect(toolNoticeDelta(known, shown)).toEqual({
-			added: ["browser"], removed: ["computer"], changed: [],
+			added: ["browser"],
+			removed: ["computer"],
+			changed: [],
 		});
 		const restored = resume(source, shown);
-		expect(toolNoticeDelta(restored, new ToolAvailabilityDebounce().reconcile(restored, source, 0)))
-			.toEqual(emptyDelta);
+		expect(toolNoticeDelta(restored, new ToolAvailabilityDebounce().reconcile(restored, source, 0))).toEqual(
+			emptyDelta,
+		);
 	});
 
 	it("does not announce a transient loss/recovery or its later stable original state", () => {
@@ -69,8 +72,9 @@ describe("destination availability notice policy", () => {
 			{ tools: source, now: 5_000 },
 			{ tools: source, now: 50_000 },
 		];
-		expect(observations.map(({ tools, now }) => toolNoticeDelta(source, policy.reconcile(source, tools, now))))
-			.toEqual(observations.map(() => emptyDelta));
+		expect(
+			observations.map(({ tools, now }) => toolNoticeDelta(source, policy.reconcile(source, tools, now))),
+		).toEqual(observations.map(() => emptyDelta));
 	});
 
 	it("restarts the quiet window for roster events between prompt observations", () => {
@@ -82,7 +86,9 @@ describe("destination availability notice policy", () => {
 		expect(toolNoticeDelta(source, policy.reconcile(source, destination, 8_000))).toEqual(emptyDelta);
 		expect(toolNoticeDelta(source, policy.reconcile(source, destination, 12_999))).toEqual(emptyDelta);
 		expect(toolNoticeDelta(source, policy.reconcile(source, destination, 13_000))).toEqual({
-			added: ["computer"], removed: ["browser"], changed: [],
+			added: ["computer"],
+			removed: ["browser"],
+			changed: [],
 		});
 	});
 
@@ -97,7 +103,11 @@ describe("destination availability notice policy", () => {
 	it("reconciles schema changes immediately without committing deferred membership", () => {
 		const policy = new ToolAvailabilityDebounce();
 		const current = toolNoticeState([
-			{ name: "read", description: "Read files with line ranges", parameters: { type: "object", properties: {} } as never },
+			{
+				name: "read",
+				description: "Read files with line ranges",
+				parameters: { type: "object", properties: {} } as never,
+			},
 			...schemas.slice(1, 2),
 		]);
 		const shown = policy.reconcile(source, current, 0);
@@ -108,14 +118,22 @@ describe("destination availability notice policy", () => {
 		expect(Object.keys(known).sort()).toEqual(["browser", "eval", "read"]);
 		expect(toolNoticeDelta(known, policy.reconcile(known, current, 1))).toEqual(emptyDelta);
 		expect(toolNoticeDelta(known, policy.reconcile(known, current, 5_000))).toEqual({
-			added: [], removed: ["browser"], changed: [],
+			added: [],
+			removed: ["browser"],
+			changed: [],
 		});
 	});
 
 	it("replays legacy deltas without re-announcing their tools or forgetting unrelated tools", () => {
-		const known = replayToolNotice(source, {
-			added: ["computer"], removed: ["browser"], changed: ["read"],
-		}, destination);
+		const known = replayToolNotice(
+			source,
+			{
+				added: ["computer"],
+				removed: ["browser"],
+				changed: ["read"],
+			},
+			destination,
+		);
 		expect(toolNoticeDelta(known, destination)).toEqual(emptyDelta);
 	});
 });

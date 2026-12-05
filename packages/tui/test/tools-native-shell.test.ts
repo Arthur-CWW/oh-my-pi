@@ -899,7 +899,13 @@ describe("bash call still streaming", () => {
 	it("links late provider locations in both native tool layouts", () => {
 		const ui = { requestRender: () => {}, requestComponentRender: () => {}, resetDisplay: () => {} };
 		const cwd = os.tmpdir();
-		const frame: DisplayToolContent = { type: "displayTool", id: "locations", name: "Inspect", cwd, status: "running" };
+		const frame: DisplayToolContent = {
+			type: "displayTool",
+			id: "locations",
+			name: "Inspect",
+			cwd,
+			status: "running",
+		};
 		const tool = new DisplayToolCard(frame, ui, false);
 		try {
 			tool.sync(frame);

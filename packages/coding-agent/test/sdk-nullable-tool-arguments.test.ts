@@ -22,19 +22,38 @@ test("extension tools distinguish explicit nullable values from omission", async
 		const registry = new ModelRegistry(auth, join(root, "models.yml"), { settings });
 		const observed: unknown[] = [];
 		({ session } = await createAgentSession({
-			cwd: root, agentDir: join(root, "agent"), authStorage: auth, modelRegistry: registry,
-			model: getBundledModel("openai", "gpt-4o")!, sessionManager: SessionManager.inMemory(root),
-			settings, toolNames: [], disableExtensionDiscovery: true, enableMCP: false, enableLsp: false,
-			enableIrc: false, skipPythonPreflight: true, cacheWarming: "off",
-			skills: [], rules: [], contextFiles: [], promptTemplates: [], slashCommands: [],
-			extensions: [pi => pi.registerTool({
-				name: "nullable_regression", label: "nullable regression", description: "Test nullable arguments",
-				parameters: Type.Object({ hmrPath: Type.Optional(Type.Union([Type.String(), Type.Null()])) }),
-				execute: async (_id, args) => {
-					observed.push(args.hmrPath);
-					return { content: [{ type: "text", text: "ok" }], details: undefined };
-				},
-			})],
+			cwd: root,
+			agentDir: join(root, "agent"),
+			authStorage: auth,
+			modelRegistry: registry,
+			model: getBundledModel("openai", "gpt-4o")!,
+			sessionManager: SessionManager.inMemory(root),
+			settings,
+			toolNames: [],
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			enableIrc: false,
+			skipPythonPreflight: true,
+			cacheWarming: "off",
+			skills: [],
+			rules: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			extensions: [
+				pi =>
+					pi.registerTool({
+						name: "nullable_regression",
+						label: "nullable regression",
+						description: "Test nullable arguments",
+						parameters: Type.Object({ hmrPath: Type.Optional(Type.Union([Type.String(), Type.Null()])) }),
+						execute: async (_id, args) => {
+							observed.push(args.hmrPath);
+							return { content: [{ type: "text", text: "ok" }], details: undefined };
+						},
+					}),
+			],
 		}));
 		const tool = session.getToolByName("nullable_regression")!;
 		for (const args of [{ hmrPath: null }, {}, { hmrPath: "/hmr" }]) {

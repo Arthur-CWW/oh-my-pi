@@ -287,12 +287,18 @@ beforeEach(async () => {
 		worker: {
 			initTimeoutMs: 60_000,
 			entry: new URL("../fixtures/task-source-worker.ts", import.meta.url),
-			services: [...THREAD_SERVICES, {
-				name: "task-source-probe",
-				globals: (): TaskSourceProbeGlobals => ({
-					ready: (probe, spawn) => { taskSourceProbe = probe; spawnWorkerChild = spawn; },
-				}),
-			}],
+			services: [
+				...THREAD_SERVICES,
+				{
+					name: "task-source-probe",
+					globals: (): TaskSourceProbeGlobals => ({
+						ready: (probe, spawn) => {
+							taskSourceProbe = probe;
+							spawnWorkerChild = spawn;
+						},
+					}),
+				},
+			],
 		},
 	});
 	setSubagentWorkerPoolForTests(pool);
@@ -356,59 +362,96 @@ function rootSession(): AgentSession {
 }
 
 describe("subagent runs routed into pooled workers", () => {
-	it("authenticates an ordinary worker child's lease on main and revokes it when its parent is disposed", async () => {
-		const manager = SessionManager.create(cwd, path.join(root, "root-sessions"));
-		manager.appendMessage({ role: "user", content: "Retained parent", timestamp: Date.now() });
-		await manager.ensureOnDisk();
-		const options: CreateAgentSessionOptions = {
-			cwd, sessionManager: manager, settings, authStorage, modelRegistry,
-			agentId: MAIN_AGENT_ID, bindProcessState: false, modelPattern: MODEL,
-			agentRegistry: new AgentRegistry(),
-			enableMCP: false, enableLsp: false, enableIrc: false,
-			disableExtensionDiscovery: true, skipPythonPreflight: true,
-			cacheWarming: "off", toolNames: [], contextFiles: [], rules: [], skills: [],
-		};
-		await authorizeCliTaskWorkspace(options, manager);
-		const { session: parent } = await createAgentSession(options);
-		cleanups.push(() => parent.dispose());
-		expect(parent.getTaskWorkspaceLifetime()).toBe("caller-retained");
-		const result = await runSubprocess(runOptions("Leased", "ping", {
-			sessionFile: manager.getSessionFile(), persistArtifacts: true, keepAlive: true,
-			parentAgentId: MAIN_AGENT_ID,
-			getParentTaskDetachSource: () => parent.getTaskDetachSource(),
-			getParentTaskWorkspaceLifetime: () => parent.getTaskWorkspaceLifetime(),
-		}));
-		expect(result.error).toBeUndefined();
-		mirrorOf(AgentRegistry.global().get("Leased")?.session);
-		expect((await taskSourceProbe("Leased")).kind).toBe("stable-persisted");
-		await AgentLifecycleManager.global().park("Leased");
-		const parked = AgentRegistry.global().get("Leased")!;
-		const coldReviver = await createPersistedSubagentReviverFactory({
-			session: parent, authStorage, modelRegistry, settings, enableLsp: false, eventBus,
-		})(parked);
-		if (!coldReviver) throw new Error("Expected persisted cold reviver");
-		mirrorOf(await coldReviver(parked));
-		expect((await taskSourceProbe("Leased")).kind).toBe("stable-persisted");
-		const nested = await spawnWorkerChild("Leased", runOptions("Nested", "ping", {
-			parentAgentId: "Leased", persistArtifacts: true, keepAlive: true, taskDepth: 1,
-		}));
-		expect(nested.error).toBeUndefined();
-		expect((await taskSourceProbe("Nested")).kind).toBe("stable-persisted");
-		await AgentLifecycleManager.global().park("Nested");
-		const nestedRef = AgentRegistry.global().get("Nested")!;
-		const nestedReviver = await createPersistedSubagentReviverFactory({
-			session: parent, authStorage, modelRegistry, settings, enableLsp: false, eventBus,
-		})(nestedRef);
-		if (!nestedReviver) throw new Error("Expected nested cold reviver");
-		const nestedMirror = mirrorOf(await nestedReviver(nestedRef));
-		expect(nestedMirror.home).toBe(mirrorOf(AgentRegistry.global().get("Leased")?.session).home);
-		expect((await taskSourceProbe("Nested")).kind).toBe("stable-persisted");
-		// Native retirement revokes authority before top-level teardown cascades to children.
-		parent.beginDispose();
-		expect(parent.isDisposed).toBe(true);
-		expect((await taskSourceProbe("Leased")).kind).toBe("unleased");
-		expect((await taskSourceProbe("Nested")).kind).toBe("unleased");
-	}, TEST_TIMEOUT_MS);
+	it(
+		"authenticates an ordinary worker child's lease on main and revokes it when its parent is disposed",
+		async () => {
+			const manager = SessionManager.create(cwd, path.join(root, "root-sessions"));
+			manager.appendMessage({ role: "user", content: "Retained parent", timestamp: Date.now() });
+			await manager.ensureOnDisk();
+			const options: CreateAgentSessionOptions = {
+				cwd,
+				sessionManager: manager,
+				settings,
+				authStorage,
+				modelRegistry,
+				agentId: MAIN_AGENT_ID,
+				bindProcessState: false,
+				modelPattern: MODEL,
+				agentRegistry: new AgentRegistry(),
+				enableMCP: false,
+				enableLsp: false,
+				enableIrc: false,
+				disableExtensionDiscovery: true,
+				skipPythonPreflight: true,
+				cacheWarming: "off",
+				toolNames: [],
+				contextFiles: [],
+				rules: [],
+				skills: [],
+			};
+			await authorizeCliTaskWorkspace(options, manager);
+			const { session: parent } = await createAgentSession(options);
+			cleanups.push(() => parent.dispose());
+			expect(parent.getTaskWorkspaceLifetime()).toBe("caller-retained");
+			const result = await runSubprocess(
+				runOptions("Leased", "ping", {
+					sessionFile: manager.getSessionFile(),
+					persistArtifacts: true,
+					keepAlive: true,
+					parentAgentId: MAIN_AGENT_ID,
+					getParentTaskDetachSource: () => parent.getTaskDetachSource(),
+					getParentTaskWorkspaceLifetime: () => parent.getTaskWorkspaceLifetime(),
+				}),
+			);
+			expect(result.error).toBeUndefined();
+			mirrorOf(AgentRegistry.global().get("Leased")?.session);
+			expect((await taskSourceProbe("Leased")).kind).toBe("stable-persisted");
+			await AgentLifecycleManager.global().park("Leased");
+			const parked = AgentRegistry.global().get("Leased")!;
+			const coldReviver = await createPersistedSubagentReviverFactory({
+				session: parent,
+				authStorage,
+				modelRegistry,
+				settings,
+				enableLsp: false,
+				eventBus,
+			})(parked);
+			if (!coldReviver) throw new Error("Expected persisted cold reviver");
+			mirrorOf(await coldReviver(parked));
+			expect((await taskSourceProbe("Leased")).kind).toBe("stable-persisted");
+			const nested = await spawnWorkerChild(
+				"Leased",
+				runOptions("Nested", "ping", {
+					parentAgentId: "Leased",
+					persistArtifacts: true,
+					keepAlive: true,
+					taskDepth: 1,
+				}),
+			);
+			expect(nested.error).toBeUndefined();
+			expect((await taskSourceProbe("Nested")).kind).toBe("stable-persisted");
+			await AgentLifecycleManager.global().park("Nested");
+			const nestedRef = AgentRegistry.global().get("Nested")!;
+			const nestedReviver = await createPersistedSubagentReviverFactory({
+				session: parent,
+				authStorage,
+				modelRegistry,
+				settings,
+				enableLsp: false,
+				eventBus,
+			})(nestedRef);
+			if (!nestedReviver) throw new Error("Expected nested cold reviver");
+			const nestedMirror = mirrorOf(await nestedReviver(nestedRef));
+			expect(nestedMirror.home).toBe(mirrorOf(AgentRegistry.global().get("Leased")?.session).home);
+			expect((await taskSourceProbe("Nested")).kind).toBe("stable-persisted");
+			// Native retirement revokes authority before top-level teardown cascades to children.
+			parent.beginDispose();
+			expect(parent.isDisposed).toBe(true);
+			expect((await taskSourceProbe("Leased")).kind).toBe("unleased");
+			expect((await taskSourceProbe("Nested")).kind).toBe("unleased");
+		},
+		TEST_TIMEOUT_MS,
+	);
 
 	it(
 		"warms a worker with a throwaway session sealed off from main, then runs subagents there",

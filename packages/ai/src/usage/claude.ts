@@ -72,7 +72,6 @@ export function claudeReportCoversSharedGates(report: UsageReport): boolean {
 	);
 }
 
-
 interface ClaudeUsageBucket {
 	utilization?: number;
 	resets_at?: string;
@@ -238,7 +237,6 @@ function extractUsageIdentity(payload: ClaudeUsageResponse): { accountId?: strin
 	return { accountId, email };
 }
 
-
 const CLAUDE_ORGANIZATION_PLANS: Readonly<Record<string, string>> = {
 	claude_max: "Max",
 	claude_pro: "Pro",
@@ -259,7 +257,6 @@ export function claudeProfilePlan(profile: unknown): string | undefined {
 	if (maxMultiplier) return `Max ${maxMultiplier.toLowerCase()}`;
 	return typeof type === "string" ? CLAUDE_ORGANIZATION_PLANS[type.toLowerCase()] : undefined;
 }
-
 
 function buildUsageAmount(utilization: number | undefined): UsageAmount | undefined {
 	if (utilization === undefined) return undefined;
@@ -509,24 +506,35 @@ async function fetchClaudeUsage(params: UsageFetchParams, _ctx: UsageFetchContex
 	let nextAllowedAt: number | undefined;
 	let lastFailure: unknown;
 	const unavailable = (reason: string): UsageReport => ({
-		provider: "anthropic", fetchedAt, limits: [],
-		notes: [`Anthropic usage unavailable (${reason}); owner snapshot ${fetchedAt ? `${Math.max(0, now - fetchedAt)}ms old` : "missing"}.`],
+		provider: "anthropic",
+		fetchedAt,
+		limits: [],
+		notes: [
+			`Anthropic usage unavailable (${reason}); owner snapshot ${fetchedAt ? `${Math.max(0, now - fetchedAt)}ms old` : "missing"}.`,
+		],
 		metadata: {
-			source: "daemon-snapshot", availability: "unavailable", reason,
-			snapshotFetchedAt: fetchedAt || null, snapshotAgeMs: fetchedAt ? Math.max(0, now - fetchedAt) : null,
-			snapshotTtlMs: SNAPSHOT_TTL_MS, nextAllowedAt, lastFailure,
+			source: "daemon-snapshot",
+			availability: "unavailable",
+			reason,
+			snapshotFetchedAt: fetchedAt || null,
+			snapshotAgeMs: fetchedAt ? Math.max(0, now - fetchedAt) : null,
+			snapshotTtlMs: SNAPSHOT_TTL_MS,
+			nextAllowedAt,
+			lastFailure,
 		},
 	});
 	try {
 		params.signal?.throwIfAborted();
 		// Reading this file never refreshes the daemon or contacts Anthropic.
-		const path = process.env.OMP_ANTHROPIC_USAGE_SNAPSHOT ??
-			join(homedir(), "state/codex-reset-daemon/claude-state.json");
+		const path =
+			process.env.OMP_ANTHROPIC_USAGE_SNAPSHOT ?? join(homedir(), "state/codex-reset-daemon/claude-state.json");
 		const state = daemonStateSchema.assert(JSON.parse(await readFile(path, "utf8")));
 		const { accountId, email, orgId } = params.credential;
-		const matches = state.accounts.filter(account => accountId ?
-			account.key === accountId || account.usageReport?.metadata?.accountId === accountId :
-			email !== undefined && account.email.toLowerCase() === email.toLowerCase());
+		const matches = state.accounts.filter(account =>
+			accountId
+				? account.key === accountId || account.usageReport?.metadata?.accountId === accountId
+				: email !== undefined && account.email.toLowerCase() === email.toLowerCase(),
+		);
 		if (matches.length !== 1) return unavailable("identity_not_reported");
 		const account = matches[0]!;
 		const report = account.usageReport;
@@ -534,15 +542,20 @@ async function fetchClaudeUsage(params: UsageFetchParams, _ctx: UsageFetchContex
 		nextAllowedAt = account.nextAllowedAt;
 		lastFailure = account.lastFailure;
 		if (account.credentialHealth !== "healthy" || account.error || lastFailure) return unavailable("source_failed");
-		if (!report || report.provider !== "anthropic" || report.fetchedAt !== fetchedAt) return unavailable("missing_report");
+		if (!report || report.provider !== "anthropic" || report.fetchedAt !== fetchedAt)
+			return unavailable("missing_report");
 		if (orgId !== undefined && report.metadata?.orgId !== orgId) return unavailable("organization_not_reported");
 		if (!Number.isFinite(fetchedAt) || fetchedAt <= 0 || fetchedAt > now || now - fetchedAt > SNAPSHOT_TTL_MS)
 			return unavailable("stale");
 		return {
 			...report,
 			metadata: {
-				...report.metadata, source: "daemon-snapshot", availability: "available",
-				snapshotFetchedAt: fetchedAt, snapshotAgeMs: now - fetchedAt, snapshotTtlMs: SNAPSHOT_TTL_MS,
+				...report.metadata,
+				source: "daemon-snapshot",
+				availability: "available",
+				snapshotFetchedAt: fetchedAt,
+				snapshotAgeMs: now - fetchedAt,
+				snapshotTtlMs: SNAPSHOT_TTL_MS,
 				nextAllowedAt,
 			},
 		};

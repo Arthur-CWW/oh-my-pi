@@ -176,7 +176,12 @@ describe("restoreSession (omp --restore)", () => {
 			});
 			expect(restoreTurn).not.toHaveBeenCalled();
 			const child = AgentRegistry.global().get("Cut");
-			expect(child).toMatchObject({ status: "parked", session: null, sessionFile: childFile, history: { interruptedByRestart: true } });
+			expect(child).toMatchObject({
+				status: "parked",
+				session: null,
+				sessionFile: childFile,
+				history: { interruptedByRestart: true },
+			});
 			expect(isResumable(child)).toBe(true);
 			expect(manager.getJob("Cut")).toBeUndefined();
 			expect(await Bun.file(childFile).text()).toBe(original);

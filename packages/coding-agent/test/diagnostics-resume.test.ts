@@ -6,7 +6,11 @@ it("pairs coarse journal replay, rebuild, hub and power phases with detail disab
 	using root = TempDir.createSync("@omp-resume-diagnostics-");
 	const file = root.join("trace.jsonl");
 	const source = new URL("../src/", import.meta.url).href;
-	const child = Bun.spawn([process.execPath, "-e", `
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"-e",
+			`
 		import { SessionManager } from ${JSON.stringify(`${source}session/session-manager.ts`)};
 		import { AgentRegistry } from ${JSON.stringify(`${source}registry/agent-registry.ts`)};
 		import { startPowerAssertion } from ${JSON.stringify(`${source}session/power-assertion-backend.ts`)};
@@ -32,14 +36,28 @@ it("pairs coarse journal replay, rebuild, hub and power phases with detail disab
 			const assertion = startPowerAssertion({ idle: true, display: false, system: false, user: false, reason: "OMP diagnostic test" });
 			assertion?.stop();
 		} finally { await reopened.close(); }
-	`], {
-		env: { ...process.env, HOME: root.path(), XDG_STATE_HOME: root.join("state"), XDG_CONFIG_HOME: root.join("config"),
-			OMP_DIAG: "1", OMP_DIAG_DETAIL: "0", OMP_DIAG_FILE: file },
-		stdout: "pipe", stderr: "pipe",
-	});
+	`,
+		],
+		{
+			env: {
+				...process.env,
+				HOME: root.path(),
+				XDG_STATE_HOME: root.join("state"),
+				XDG_CONFIG_HOME: root.join("config"),
+				OMP_DIAG: "1",
+				OMP_DIAG_DETAIL: "0",
+				OMP_DIAG_FILE: file,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		},
+	);
 	const stderr = await new Response(child.stderr).text();
 	expect(await child.exited, stderr).toBe(0);
-	const events = readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line));
+	const events = readFileSync(file, "utf8")
+		.trim()
+		.split("\n")
+		.map(line => JSON.parse(line));
 	for (const name of ["omp.task.open", "omp.task.replay", "omp.task.rebuild", "omp.hub.update", "omp.power.assert"]) {
 		const matching = events.filter(event => event.name === name);
 		expect(matching.filter(event => event.ev === "enter").length, name).toBeGreaterThan(0);

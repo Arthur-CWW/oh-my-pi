@@ -208,8 +208,10 @@ const probe: AgentsProbe = {
 		await manager.flush();
 		return manager.getPersistenceStatus().journalStamp;
 	},
-	journalCustomTypes: async id => local(id).sessionManager.getEntries().flatMap(entry =>
-		entry.type === "custom" ? [entry.customType] : []),
+	journalCustomTypes: async id =>
+		local(id)
+			.sessionManager.getEntries()
+			.flatMap(entry => (entry.type === "custom" ? [entry.customType] : [])),
 	prompt: async (id, text) => {
 		await local(id).prompt(text);
 	},
@@ -345,7 +347,12 @@ const probeService: ThreadService = {
 	},
 };
 
-const services: readonly ThreadService[] = [identityThreadService, agentsThreadService, asyncJobsThreadService, probeService];
+const services: readonly ThreadService[] = [
+	identityThreadService,
+	agentsThreadService,
+	asyncJobsThreadService,
+	probeService,
+];
 
 function isInit(value: unknown): value is SubagentWorkerInit {
 	return (

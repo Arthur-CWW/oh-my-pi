@@ -491,7 +491,12 @@ export class CollabGuestLink {
 
 	sendPrompt(text: string, images?: ImageContent[], followUp = false): void {
 		if (this.#rejectReadOnly()) return;
-		this.#socket?.send({ t: "prompt", text, images: images?.length ? images : undefined, followUp: followUp || undefined });
+		this.#socket?.send({
+			t: "prompt",
+			text,
+			images: images?.length ? images : undefined,
+			followUp: followUp || undefined,
+		});
 	}
 
 	sendAbort(): void {

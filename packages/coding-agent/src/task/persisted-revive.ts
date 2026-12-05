@@ -267,13 +267,17 @@ export function createPersistedSubagentReviverFactory(
 				subagentEventBus: ctx.subagentEventBus,
 				preservePrompt: ctx.session.preservePrompt,
 				getParentTaskDetachSource: () => {
-					const parent = ref.parentId === (ctx.session.getAgentId?.() ?? MAIN_AGENT_ID)
-						? ctx.session : registry.get(ref.parentId ?? "")?.session;
+					const parent =
+						ref.parentId === (ctx.session.getAgentId?.() ?? MAIN_AGENT_ID)
+							? ctx.session
+							: registry.get(ref.parentId ?? "")?.session;
 					return parent && isLocalAgentSession(parent) ? parent.getTaskDetachSource?.() : undefined;
 				},
 				getParentTaskWorkspaceLifetime: () => {
-					const parent = ref.parentId === (ctx.session.getAgentId?.() ?? MAIN_AGENT_ID)
-						? ctx.session : registry.get(ref.parentId ?? "")?.session;
+					const parent =
+						ref.parentId === (ctx.session.getAgentId?.() ?? MAIN_AGENT_ID)
+							? ctx.session
+							: registry.get(ref.parentId ?? "")?.session;
 					return parent && isLocalAgentSession(parent) ? parent.getTaskWorkspaceLifetime?.() : undefined;
 				},
 			};
@@ -300,7 +304,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	}
 }
 
-async function revivePersistedSubagentUntraced(spec: PersistedReviveSpec, expectedRef: AgentRef): Promise<AgentSession> {
+async function revivePersistedSubagentUntraced(
+	spec: PersistedReviveSpec,
+	expectedRef: AgentRef,
+): Promise<AgentSession> {
 	const ref = { id: spec.id, displayName: spec.displayName, parentId: spec.parentId };
 	const { sessionFile, taskDepth } = spec;
 	const registry = AgentRegistry.global();
@@ -454,8 +461,12 @@ async function revivePersistedSubagentUntraced(spec: PersistedReviveSpec, expect
 	// Keep the original primary, but retry policy belongs to the live owner.
 	if (init.retryFallback) {
 		reconcilePersistedRetryFallbackRole(
-			subagentSettings, spec.settings, spec.modelRegistry,
-			subagentRetryFallbackRole(ref.id), init.retryFallback, init.modelRole,
+			subagentSettings,
+			spec.settings,
+			spec.modelRegistry,
+			subagentRetryFallbackRole(ref.id),
+			init.retryFallback,
+			init.modelRole,
 		);
 	}
 	// Account pools are owner policy, like the extension roots below: take the
@@ -472,9 +483,13 @@ async function revivePersistedSubagentUntraced(spec: PersistedReviveSpec, expect
 			const configuredAgent = init.agent
 				? getAgent(
 						[
-							...(await discoverAgents(
-								discoverySession.sessionManager.getCwd(), undefined, discoverySession.effectiveExtensionRoots,
-							)).agents,
+							...(
+								await discoverAgents(
+									discoverySession.sessionManager.getCwd(),
+									undefined,
+									discoverySession.effectiveExtensionRoots,
+								)
+							).agents,
 							...(parentSession?.getSessionAgents() ?? []),
 						],
 						init.agent,
@@ -488,7 +503,9 @@ async function revivePersistedSubagentUntraced(spec: PersistedReviveSpec, expect
 				sessionLocalModel: getExplicitReviveModel(reopened),
 				modelRegistry: spec.modelRegistry,
 				sessionId: reopened.getSessionId(),
-				parentActiveModelPattern: parentSession?.model ? formatModelStringWithRouting(parentSession.model) : undefined,
+				parentActiveModelPattern: parentSession?.model
+					? formatModelStringWithRouting(parentSession.model)
+					: undefined,
 			});
 		} catch (error) {
 			await reopened.close();
@@ -519,12 +536,17 @@ async function revivePersistedSubagentUntraced(spec: PersistedReviveSpec, expect
 			subagentEventBus: spec.subagentEventBus,
 			modelRegistry: spec.modelRegistry,
 			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
-			...(revivedModel ? {
-				model: revivedModel.model,
-				thinkingLevel: !getExplicitReviveModel(reopened) &&
-					reopened.getBranch().filter(entry => entry.type === "thinking_level_change").length <= 1 &&
-					revivedModel.explicitThinkingLevel ? revivedModel.thinkingLevel : undefined,
-			} : {}),
+			...(revivedModel
+				? {
+						model: revivedModel.model,
+						thinkingLevel:
+							!getExplicitReviveModel(reopened) &&
+							reopened.getBranch().filter(entry => entry.type === "thinking_level_change").length <= 1 &&
+							revivedModel.explicitThinkingLevel
+								? revivedModel.thinkingLevel
+								: undefined,
+					}
+				: {}),
 			settings: subagentSettings,
 			sessionManager: reopened,
 			preservePrompt,
@@ -586,14 +608,19 @@ async function revivePersistedSubagentUntraced(spec: PersistedReviveSpec, expect
 		// read is available. A remote root is authenticated by main's capability.
 		const localParent = parentSession && isLocalAgentSession(parentSession) ? parentSession : undefined;
 		const getParentTaskDetachSource = localParent
-			? () => localParent.getTaskDetachSource?.() : spec.getParentTaskDetachSource;
-		const authority = createTaskFactoryAuthority({
-			persistArtifacts: true,
-			sessionFile: parentSession?.sessionManager.getSessionFile?.(),
-			getParentTaskDetachSource,
-			getParentTaskWorkspaceLifetime: localParent
-				? () => localParent.getTaskWorkspaceLifetime?.() : spec.getParentTaskWorkspaceLifetime,
-		}, sessionFile);
+			? () => localParent.getTaskDetachSource?.()
+			: spec.getParentTaskDetachSource;
+		const authority = createTaskFactoryAuthority(
+			{
+				persistArtifacts: true,
+				sessionFile: parentSession?.sessionManager.getSessionFile?.(),
+				getParentTaskDetachSource,
+				getParentTaskWorkspaceLifetime: localParent
+					? () => localParent.getTaskWorkspaceLifetime?.()
+					: spec.getParentTaskWorkspaceLifetime,
+			},
+			sessionFile,
+		);
 		await bindTaskFactoryAuthority(sessionOptions, authority, reopened);
 		({ session } = await createAgentSession(sessionOptions));
 		if (revivedModel?.model && !getExplicitReviveModel(reopened)) {

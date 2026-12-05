@@ -129,7 +129,13 @@ describe("ExtensionRunner", () => {
 				return undefined;
 			},
 		]);
-		const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, tempDir.path(), sessionManager, modelRegistry);
+		const runner = new ExtensionRunner(
+			loaded.extensions,
+			loaded.runtime,
+			tempDir.path(),
+			sessionManager,
+			modelRegistry,
+		);
 		resetLoopPhaseWindow(0, () => now);
 		try {
 			const pending = runner.emitBeforeProviderRequest({ kept: true }, "agent");
@@ -5528,7 +5534,9 @@ describe("ExtensionRunner", () => {
 		});
 
 		it("isolates in-place tool-result rewrites while retaining graph aliases and host-object fallback", async () => {
-			await Bun.write(path.join(extensionsDir, "rewrite.ts"), `
+			await Bun.write(
+				path.join(extensionsDir, "rewrite.ts"),
+				`
 				export default function(pi) {
 					pi.on("context", ({ messages }) => {
 						const result = messages[1];
@@ -5537,9 +5545,16 @@ describe("ExtensionRunner", () => {
 						result.details.date?.setUTCFullYear(2027);
 					});
 				}
-			`);
+			`,
+			);
 			const result = await loadTestExtensions();
-			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir.path(), sessionManager, modelRegistry);
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
 			const history = toolLoopStep("toolu_1", 2);
 			const toolResult = history[1];
 			if (toolResult?.role !== "toolResult") throw new Error("Expected tool result");
@@ -5550,7 +5565,8 @@ describe("ExtensionRunner", () => {
 				expect(rewritten).toMatchObject({
 					content: [{ type: "text", text: "result toolu_1 visible" }],
 					details: {
-						left: { text: "original updated" }, right: { text: "original updated" },
+						left: { text: "original updated" },
+						right: { text: "original updated" },
 						date: date ? new Date("2027-01-01T00:00:00Z") : undefined,
 					},
 				});

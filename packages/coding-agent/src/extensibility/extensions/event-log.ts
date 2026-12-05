@@ -70,7 +70,16 @@ async function append(identity: SessionIdentity, payload: Payload): Promise<void
 			dayDir = { day, ready };
 		}
 		const [, processStartToken] = await Promise.all([dayDir.ready, (startToken ??= readStartToken())]);
-		const line = JSON.stringify({ ts, host, pid, processStartedAt, processStartToken, release, ...identity, ...payload });
+		const line = JSON.stringify({
+			ts,
+			host,
+			pid,
+			processStartedAt,
+			processStartToken,
+			release,
+			...identity,
+			...payload,
+		});
 		await fs.appendFile(path.join(dir, fileName), `${line}\n`, { mode: 0o600 });
 	} catch {
 		// This is best-effort telemetry, never a prerequisite for running a turn.
@@ -115,12 +124,16 @@ export function createEventLogExtension(pi: ExtensionAPI): void {
 		if (message.role !== "assistant") return;
 		const turn = identity(ctx);
 		await start(turn);
-		const account = message.providerAccount ?? (message.credentialId === undefined ? null : String(message.credentialId));
+		const account =
+			message.providerAccount ?? (message.credentialId === undefined ? null : String(message.credentialId));
 		const { provider, model } = message;
 		if (current?.sessionId === turn.sessionId && current.provider === provider && account !== null) {
 			current = { ...current, account };
 		}
-		await append({ sessionId: turn.sessionId, provider, model, account }, { type: "TurnFinished", outcome: outcome(message) });
+		await append(
+			{ sessionId: turn.sessionId, provider, model, account },
+			{ type: "TurnFinished", outcome: outcome(message) },
+		);
 	});
 	pi.on("tool_execution_end", async ({ toolName, toolCallId, isError }, ctx) => {
 		const toolIdentity = identity(ctx);

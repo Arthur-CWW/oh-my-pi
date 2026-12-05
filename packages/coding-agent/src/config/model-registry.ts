@@ -4211,7 +4211,8 @@ export class ModelRegistry {
 		preparationDeadline: number,
 	): Promise<{ model: Model<Api>; authorized: () => boolean } | undefined> {
 		const assertPreparing = () => {
-			if (performance.now() >= preparationDeadline) throw new Error("Model preparation exceeded its shared deadline.");
+			if (performance.now() >= preparationDeadline)
+				throw new Error("Model preparation exceeded its shared deadline.");
 		};
 		assertPreparing();
 		if (this.#isProviderDisabled(model.provider)) return undefined;
@@ -4221,11 +4222,16 @@ export class ModelRegistry {
 		assertPreparing();
 		const authorization = keyless
 			? this.authStorage.keys.prepareKeylessAuthorization(target.provider, sessionId, preparationDeadline)
-			: await this.authStorage.keys.prepareAuthorization(target.provider, sessionId, {
-					baseUrl: target.baseUrl,
-					modelId: target.id,
-					accountIds: target.accountAccess && Object.keys(target.accountAccess),
-				}, preparationDeadline);
+			: await this.authStorage.keys.prepareAuthorization(
+					target.provider,
+					sessionId,
+					{
+						baseUrl: target.baseUrl,
+						modelId: target.id,
+						accountIds: target.accountAccess && Object.keys(target.accountAccess),
+					},
+					preparationDeadline,
+				);
 		assertPreparing();
 		if (!authorization) return undefined;
 		// Validate command-backed headers in normal mode, but do not publish their
@@ -4481,9 +4487,12 @@ export class ModelRegistry {
 	/** Whether the registered adapter for this model requires an operator prompt. */
 	requiresExplicitUserPrompt(model: Pick<Model<Api>, "provider" | "api"> | undefined): boolean {
 		if (!model) return false;
-		return this.#runtimeRegistrations.findLast(({ name, config }) =>
-			name === model.provider && config.api === model.api && config.requiresExplicitUserPrompt !== undefined,
-		)?.config.requiresExplicitUserPrompt === true;
+		return (
+			this.#runtimeRegistrations.findLast(
+				({ name, config }) =>
+					name === model.provider && config.api === model.api && config.requiresExplicitUserPrompt !== undefined,
+			)?.config.requiresExplicitUserPrompt === true
+		);
 	}
 
 	/**
@@ -4800,7 +4809,9 @@ export class ModelRegistry {
 	/** Normalize with live lookup in normal mode; later clearing is a Map delete only. */
 	prepareSuppressedSelectorClear(selector: string): () => void {
 		const normalized = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
-		return () => { this.#suppressedSelectors.delete(normalized); };
+		return () => {
+			this.#suppressedSelectors.delete(normalized);
+		};
 	}
 
 	/**

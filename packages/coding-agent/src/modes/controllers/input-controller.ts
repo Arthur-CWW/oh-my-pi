@@ -1216,9 +1216,10 @@ export class InputController {
 				this.ctx.editor.pendingImageLinks.length > 0 ? [...this.ctx.editor.pendingImageLinks] : undefined;
 			let hasInputImages = (inputImages?.length ?? 0) > 0;
 			const submittedImages = inputImages;
-			const admitHeld = !this.ctx.collabGuest && (runner?.hasHandlers("input") || this.ctx.session.hasPendingDeferredExtensions)
-				? this.ctx.session.captureHeldComposerFollowUp?.()
-				: undefined;
+			const admitHeld =
+				!this.ctx.collabGuest && (runner?.hasHandlers("input") || this.ctx.session.hasPendingDeferredExtensions)
+					? this.ctx.session.captureHeldComposerFollowUp?.()
+					: undefined;
 
 			// Input hooks pass in submission order with the follow-up key's (see `#submissionHookOrder`):
 			// `/queue` placement behind a queued `/compact` must follow the order the user sent them.
@@ -1228,11 +1229,15 @@ export class InputController {
 			try {
 				await earlier;
 				// A startup-deferred extension's input hook must see the first submission.
-				if (!this.ctx.collabGuest && this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
+				if (!this.ctx.collabGuest && this.ctx.session.hasPendingDeferredExtensions)
+					await this.ctx.session.loadDeferredExtensions();
 				if (!this.ctx.collabGuest && this.ctx.session.extensionRunner?.hasHandlers("input")) {
 					let detached = false;
 					const input = await this.#runInputHandlers(
-						text, { text: rawText, images: inputImages, imageLinks: inputImageLinks }, admitHeld, "steer",
+						text,
+						{ text: rawText, images: inputImages, imageLinks: inputImageLinks },
+						admitHeld,
+						"steer",
 						() => {
 							detached = true;
 							this.#dropSubmittedPending(inputImages);
@@ -1936,7 +1941,10 @@ export class InputController {
 		// left in the queue keep theirs so their delivery echo is still recognized
 		// as local and does not blank the editor the dequeue just restored to.
 		this.ctx.locallySubmittedUserSignatures.delete(`${popped.text}\u0000${popped.images?.length ?? 0}`);
-		this.#restoreEntriesToEditor([popped], { queued: this.#restoresAsQueued(popped), expandedDraft: popped.heldComposer });
+		this.#restoreEntriesToEditor([popped], {
+			queued: this.#restoresAsQueued(popped),
+			expandedDraft: popped.heldComposer,
+		});
 		this.ctx.showStatus("Restored last queued message to editor");
 	}
 
@@ -2224,9 +2232,10 @@ export class InputController {
 		// same draft, and later typing belongs to the next submission.
 		this.ctx.editor.clearDraft();
 		const runner = this.ctx.session.extensionRunner;
-		const admitHeld = !this.ctx.collabGuest && (runner?.hasHandlers("input") || this.ctx.session.hasPendingDeferredExtensions)
-			? this.ctx.session.captureHeldComposerFollowUp?.()
-			: undefined;
+		const admitHeld =
+			!this.ctx.collabGuest && (runner?.hasHandlers("input") || this.ctx.session.hasPendingDeferredExtensions)
+				? this.ctx.session.captureHeldComposerFollowUp?.()
+				: undefined;
 		// The conversation this was sent in; a queued `/compact` must not land in another one.
 		const origin = conversationPosition(this.ctx.sessionManager);
 		// Until this submission reaches the session (`prompt()` admits it synchronously) or finishes
@@ -2245,10 +2254,16 @@ export class InputController {
 			this.#submissionHookOrder = hooksDone.promise;
 			try {
 				await earlier;
-				if (!this.ctx.collabGuest && this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
+				if (!this.ctx.collabGuest && this.ctx.session.hasPendingDeferredExtensions)
+					await this.ctx.session.loadDeferredExtensions();
 				if (!this.ctx.collabGuest && this.ctx.session.extensionRunner?.hasHandlers("input")) {
 					try {
-						const input = await this.#runInputHandlers(text, { text: rawText, images, imageLinks }, admitHeld, "followUp");
+						const input = await this.#runInputHandlers(
+							text,
+							{ text: rawText, images, imageLinks },
+							admitHeld,
+							"followUp",
+						);
 						if (!input) return;
 						({ text, images, imageLinks } = input);
 					} catch (error) {
@@ -2331,7 +2346,11 @@ export class InputController {
 			const guest = this.ctx.collabGuest;
 			if (guest.readOnly || text.startsWith("/") || text.startsWith("!") || parsePythonCommandInput(text)) {
 				restoreSideDraft.restore();
-				this.ctx.showStatus(guest.readOnly ? "This collab link is read-only — prompting is disabled" : "Commands are host-only during a collab session");
+				this.ctx.showStatus(
+					guest.readOnly
+						? "This collab link is read-only — prompting is disabled"
+						: "Commands are host-only during a collab session",
+				);
 				return;
 			}
 			guest.sendPrompt(text, images, true);
@@ -2516,7 +2535,9 @@ export class InputController {
 		} else {
 			queuedText = entries.map(e => e.text).join("\n\n");
 		}
-		const current = options?.currentText ?? (options?.expandedDraft ? this.ctx.editor.getExpandedText() : this.ctx.editor.getText());
+		const current =
+			options?.currentText ??
+			(options?.expandedDraft ? this.ctx.editor.getExpandedText() : this.ctx.editor.getText());
 		const queuedDraft = options?.queued ? (current.trim() ? parseQueueShorthand(current) : "") : undefined;
 		const combinedText =
 			queuedDraft === undefined

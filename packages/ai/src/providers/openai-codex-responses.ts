@@ -1537,7 +1537,11 @@ async function openInitialCodexEventStream(
 	try {
 		return await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	} catch (error) {
-		if (typeof options?.codexAccessPrograms === "string" || !dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)) throw error;
+		if (
+			typeof options?.codexAccessPrograms === "string" ||
+			!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)
+		)
+			throw error;
 		return openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	}
 }
@@ -3262,15 +3266,33 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				} catch (error) {
 					const decision = codexCyberDecision(error instanceof Error ? error : String(error), model.id);
 					if (decision === "reauth") {
-						throw new Error(`hardware-key re-auth needed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+						throw new Error(
+							`hardware-key re-auth needed: ${error instanceof Error ? error.message : String(error)}`,
+							{ cause: error },
+						);
 					}
-					if (decision !== "daybreak" || output.cyberRouting || options?.signal?.aborted || output.content.length > 0) throw error;
+					if (
+						decision !== "daybreak" ||
+						output.cyberRouting ||
+						options?.signal?.aborted ||
+						output.content.length > 0
+					)
+						throw error;
 					// Freeze the final wire request, including payload-hook edits. A replay
 					// must not rebuild/reword the input or run a stateful payload hook twice.
 					// SSE replaces only the WebSocket envelope, not its input/response chain.
-					const replay: RequestBody = { ...(requestContext.rawRequestDump.body as RequestBody), model: "gpt-6-sol", access_programs: { cyber: "daybreak_blue" }, stream: true };
+					const replay: RequestBody = {
+						...(requestContext.rawRequestDump.body as RequestBody),
+						model: "gpt-6-sol",
+						access_programs: { cyber: "daybreak_blue" },
+						stream: true,
+					};
 					delete replay.type;
-					output.cyberRouting = { from: model.id, to: "gpt-6-sol", reason: error instanceof Error ? error.message : String(error) };
+					output.cyberRouting = {
+						from: model.id,
+						to: "gpt-6-sol",
+						reason: error instanceof Error ? error.message : String(error),
+					};
 					model = { ...model, id: "gpt-6-sol", requestModelId: "gpt-6-sol" };
 					options = { ...options, codexAccessPrograms: "daybreak_blue", onPayload: undefined };
 					requestContext.transformedBody = replay;

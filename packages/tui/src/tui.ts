@@ -2873,31 +2873,31 @@ export class TUI extends Container {
 			: undefined;
 		const started = diagnosticEnter("omp.pump.render.schedule", diagnosticData);
 		try {
-		this.#renderScope = undefined;
-		if (force) {
-			this.#prepareForcedRender(options?.clearScrollback === true);
-			this.#renderRequested = true;
-			const session = this.#renderSession;
-			this.#renderScheduler.scheduleImmediate(() => {
-				if (session !== this.#renderSession || this.#stopped || !this.#renderRequested) {
-					return;
-				}
-				this.#renderRequested = false;
-				this.#executeRender();
-			});
-			return;
-		}
-		// A render while a keystroke's latch is set rides the fixed input cadence: an animation frame
-		// parked further out under the `tui.maxFps` ceiling is replaced by one the keystroke can ride.
-		// Input listeners (scroll wheel, toggles) and focused components alike request through here.
-		if (this.#inputRenderPending && this.#renderTimer && !this.#nativeLive) {
-			this.#renderTimer.cancel();
-			this.#renderTimer = undefined;
-			this.#renderRequested = true;
-			this.#scheduleRender();
-			return;
-		}
-		this.#requestOrdinaryRender();
+			this.#renderScope = undefined;
+			if (force) {
+				this.#prepareForcedRender(options?.clearScrollback === true);
+				this.#renderRequested = true;
+				const session = this.#renderSession;
+				this.#renderScheduler.scheduleImmediate(() => {
+					if (session !== this.#renderSession || this.#stopped || !this.#renderRequested) {
+						return;
+					}
+					this.#renderRequested = false;
+					this.#executeRender();
+				});
+				return;
+			}
+			// A render while a keystroke's latch is set rides the fixed input cadence: an animation frame
+			// parked further out under the `tui.maxFps` ceiling is replaced by one the keystroke can ride.
+			// Input listeners (scroll wheel, toggles) and focused components alike request through here.
+			if (this.#inputRenderPending && this.#renderTimer && !this.#nativeLive) {
+				this.#renderTimer.cancel();
+				this.#renderTimer = undefined;
+				this.#renderRequested = true;
+				this.#scheduleRender();
+				return;
+			}
+			this.#requestOrdinaryRender();
 		} finally {
 			diagnosticExit("omp.pump.render.schedule", started, diagnosticData);
 		}

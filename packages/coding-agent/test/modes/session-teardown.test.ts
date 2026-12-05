@@ -4,8 +4,16 @@ import { postmortem } from "@oh-my-pi/pi-utils";
 import { createSessionTeardown, decodeComposerDraft, encodeComposerDraft } from "../../src/modes/session-teardown";
 
 it("round-trips draft attachments and their chip links in the shutdown sidecar", () => {
-	const image = tagImageAttachmentSource({ type: "image", mimeType: "image/png", data: "YQ==" }, "local://shot.png", "image");
-	const draft = { text: " old [Image #2] \n\nnew [Image #1]", images: [image, image], imageLinks: [undefined, "local://chip.png"] };
+	const image = tagImageAttachmentSource(
+		{ type: "image", mimeType: "image/png", data: "YQ==" },
+		"local://shot.png",
+		"image",
+	);
+	const draft = {
+		text: " old [Image #2] \n\nnew [Image #1]",
+		images: [image, image],
+		imageLinks: [undefined, "local://chip.png"],
+	};
 	const restored = decodeComposerDraft(encodeComposerDraft(draft));
 	expect(restored?.text).toBe(draft.text);
 	expect(restored?.imageLinks).toEqual(draft.imageLinks);

@@ -47,17 +47,24 @@ async function makeSession(onShutdown?: () => Promise<void>): Promise<SessionFix
 	const modelRegistry = new ModelRegistry(auth);
 	const settings = Settings.isolated();
 	const entered = Promise.withResolvers<void>();
-	const loaded = onShutdown ? await bindPreparedExtensions([{
-		path: import.meta.path,
-		resolvedPath: import.meta.path,
-		error: null,
-		factory: pi => {
-			pi.on("session_shutdown", async () => {
-				entered.resolve();
-				await onShutdown();
-			});
-		},
-	}], cwd) : undefined;
+	const loaded = onShutdown
+		? await bindPreparedExtensions(
+				[
+					{
+						path: import.meta.path,
+						resolvedPath: import.meta.path,
+						error: null,
+						factory: pi => {
+							pi.on("session_shutdown", async () => {
+								entered.resolve();
+								await onShutdown();
+							});
+						},
+					},
+				],
+				cwd,
+			)
+		: undefined;
 	const session = new AgentSession({
 		agent: new Agent({ initialState: { systemPrompt: ["Lifecycle resources"], tools: [] }, convertToLlm }),
 		sessionManager: manager,
@@ -65,7 +72,9 @@ async function makeSession(onShutdown?: () => Promise<void>): Promise<SessionFix
 		modelRegistry,
 		agentId: Bun.randomUUIDv7(),
 		agentKind: "sub",
-		extensionRunner: loaded ? new ExtensionRunner(loaded.extensions, loaded.runtime, cwd, manager, modelRegistry) : undefined,
+		extensionRunner: loaded
+			? new ExtensionRunner(loaded.extensions, loaded.runtime, cwd, manager, modelRegistry)
+			: undefined,
 	});
 	const fixture = { session, manager, auth, shutdownEntered: entered.promise };
 	fixtures.push(fixture);
@@ -81,14 +90,19 @@ async function makeJournalAt(file: string, source?: string): Promise<void> {
 	}
 	try {
 		const journal = await SessionManager.forkFrom(source, caseRoot.path(), path.dirname(file), undefined, {
-			sessionFile: file, copyArtifacts: false,
+			sessionFile: file,
+			copyArtifacts: false,
 		});
 		try {
 			journal.appendSessionInit({ systemPrompt: ["Lifecycle replay"], task: "work", tools: [] });
 			await journal.ensureOnDisk();
 			await journal.flush();
-		} finally { await journal.close(); }
-	} finally { await seed?.close(); }
+		} finally {
+			await journal.close();
+		}
+	} finally {
+		await seed?.close();
+	}
 }
 
 async function makeWrappedSession(id: string, file: string): Promise<SessionFixture> {
@@ -96,14 +110,33 @@ async function makeWrappedSession(id: string, file: string): Promise<SessionFixt
 	const auth = await AuthStorage.create(":memory:");
 	const entered = Promise.withResolvers<void>();
 	const created = await createAgentSession({
-		cwd: caseRoot.path(), agentDir: caseRoot.path(), sessionManager: manager, authStorage: auth,
-		model: getBundledModel("openai", "gpt-4o"), modelRegistry: new ModelRegistry(auth),
+		cwd: caseRoot.path(),
+		agentDir: caseRoot.path(),
+		sessionManager: manager,
+		authStorage: auth,
+		model: getBundledModel("openai", "gpt-4o"),
+		modelRegistry: new ModelRegistry(auth),
 		settings: Settings.isolated({ "providers.cacheWarming": "off", "compaction.enabled": false }),
-		agentId: id, parentTaskPrefix: id, taskDepth: 1,
-		extensions: [pi => { pi.on("session_shutdown", () => entered.resolve()); }],
-		disableExtensionDiscovery: true, enableMCP: false, enableLsp: false, enableIrc: false,
-		skipPythonPreflight: true, toolNames: [], skills: [], rules: [], contextFiles: [],
-		promptTemplates: [], slashCommands: [], preloadedCustomToolPaths: [],
+		agentId: id,
+		parentTaskPrefix: id,
+		taskDepth: 1,
+		extensions: [
+			pi => {
+				pi.on("session_shutdown", () => entered.resolve());
+			},
+		],
+		disableExtensionDiscovery: true,
+		enableMCP: false,
+		enableLsp: false,
+		enableIrc: false,
+		skipPythonPreflight: true,
+		toolNames: [],
+		skills: [],
+		rules: [],
+		contextFiles: [],
+		promptTemplates: [],
+		slashCommands: [],
+		preloadedCustomToolPaths: [],
 	});
 	const fixture = { session: created.session, manager, auth, shutdownEntered: entered.promise };
 	fixtures.push(fixture);
@@ -137,7 +170,6 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 	return { promise: gate.promise, resolve: gate.resolve };
 }
 
-
 async function until(check: () => boolean): Promise<void> {
 	const deadline = performance.now() + 5_000;
 	while (!check()) {
@@ -166,9 +198,14 @@ describe("AgentLifecycleManager", () => {
 		try {
 			await lifecycle.dispose(Date.now() + 5_000);
 			for (const fixture of fixtures.splice(0)) {
-				try { await fixture.session.dispose(); }
-				catch (error) { if (!fixture.expectedDisposalFailure) throw error; }
-				finally { await fixture.manager.close(); fixture.auth.close(); }
+				try {
+					await fixture.session.dispose();
+				} catch (error) {
+					if (!fixture.expectedDisposalFailure) throw error;
+				} finally {
+					await fixture.manager.close();
+					fixture.auth.close();
+				}
 			}
 		} finally {
 			AgentLifecycleManager.resetGlobalForTests();
@@ -179,7 +216,11 @@ describe("AgentLifecycleManager", () => {
 		}
 	});
 
-	function registerIdleSub(id: string, session: AgentSession | null, sessionFile: string | null = path.join(caseRoot.path(), `${id}.jsonl`)) {
+	function registerIdleSub(
+		id: string,
+		session: AgentSession | null,
+		sessionFile: string | null = path.join(caseRoot.path(), `${id}.jsonl`),
+	) {
 		return registry.register({ id, displayName: "task", kind: "sub", session, sessionFile, status: "idle" });
 	}
 
@@ -956,7 +997,9 @@ describe("AgentLifecycleManager", () => {
 	it("dispose failure still leaves the agent parked and detached", async () => {
 		const stub = await makeSession();
 		stub.expectedDisposalFailure = true;
-		stub.session.addDisposer(() => { unlinkSync(path.join(caseRoot.path(), "absent-cleanup-file")); });
+		stub.session.addDisposer(() => {
+			unlinkSync(path.join(caseRoot.path(), "absent-cleanup-file"));
+		});
 		registerIdleSub("Park-FailDispose", stub.session, "/tmp/Park-FailDispose.jsonl");
 		lifecycle.adopt("Park-FailDispose", {
 			idleTtlMs: 0,
@@ -1196,11 +1239,14 @@ describe("AgentLifecycleManager", () => {
 			expect(ref.session).toBeNull();
 			expect(fixture.session.isDisposed).toBe(true);
 			expect(await Bun.file(`${workerSessionFile}.tombstone`).exists()).toBe(true);
-		} finally { unsubscribe(); }
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	it("tombstone release disposes the detached session when sidecar persistence fails", async () => {
-		if (process.getuid?.() === 0) throw new Error("Real permission-failure coverage requires an unprivileged test user");
+		if (process.getuid?.() === 0)
+			throw new Error("Real permission-failure coverage requires an unprivileged test user");
 		const directory = path.join(caseRoot.path(), "denied-sidecar");
 		await fsp.mkdir(directory);
 		const workerSessionFile = path.join(directory, "Persist-Failure.jsonl");
@@ -1210,8 +1256,12 @@ describe("AgentLifecycleManager", () => {
 		if (!ref || ref.session !== fixture.session) throw new Error("The real SDK did not register its exact session");
 		await fsp.chmod(directory, 0o500);
 		try {
-			await expect(lifecycle.release("Persist-Failure", ref, { tombstone: true })).rejects.toMatchObject({ code: "EACCES" });
-		} finally { await fsp.chmod(directory, 0o700); }
+			await expect(lifecycle.release("Persist-Failure", ref, { tombstone: true })).rejects.toMatchObject({
+				code: "EACCES",
+			});
+		} finally {
+			await fsp.chmod(directory, 0o700);
+		}
 		expect(fixture.session.isDisposed).toBe(true);
 		expect(registry.get("Persist-Failure")).toMatchObject({ status: "aborted", session: null });
 	});

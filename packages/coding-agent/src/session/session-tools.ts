@@ -235,7 +235,12 @@ interface SessionToolsOptions {
 	reconcileSettingsGatedTools?: (isBuiltIn: (name: string) => boolean) => Promise<SettingsGatedToolDelta>;
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	/** Resolves durable discovery inputs for the exact prompt roster being prepared. */
-	prepareModelControlInputs?: (toolNames: string[], tools: Map<string, AgentTool>, deadline: number, toolCommands: ToolCommandState | undefined) => Promise<void>;
+	prepareModelControlInputs?: (
+		toolNames: string[],
+		tools: Map<string, AgentTool>,
+		deadline: number,
+		toolCommands: ToolCommandState | undefined,
+	) => Promise<void>;
 	runPreparedModelChange?: <T>(operation: () => Promise<T>) => Promise<T>;
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
 	/**
@@ -1093,16 +1098,18 @@ export class SessionTools {
 	runToolRegistryMutation<T>(mutation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
 		if (this.#toolRegistryMutationScope.getStore()) return untilAborted(signal, mutation);
 		this.#toolRegistryMutationPending++;
-		const serialized = this.#toolRegistryMutationTail.then(() => {
-			signal?.throwIfAborted();
-			if (!this.#preparedModelChangeScope.getStore()) {
-				this.#toolInputGeneration++;
-				this.#preparedToolInputGeneration = undefined;
-			}
-			return this.#toolRegistryMutationScope.run(true, mutation);
-		}).finally(() => {
-			this.#toolRegistryMutationPending--;
-		});
+		const serialized = this.#toolRegistryMutationTail
+			.then(() => {
+				signal?.throwIfAborted();
+				if (!this.#preparedModelChangeScope.getStore()) {
+					this.#toolInputGeneration++;
+					this.#preparedToolInputGeneration = undefined;
+				}
+				return this.#toolRegistryMutationScope.run(true, mutation);
+			})
+			.finally(() => {
+				this.#toolRegistryMutationPending--;
+			});
 		const operation = untilAborted(signal, serialized);
 		this.#toolRegistryMutationTail = serialized.then(
 			() => undefined,
@@ -1143,12 +1150,14 @@ export class SessionTools {
 		if (!runPrepared || this.#preparedToolInputGeneration !== this.#toolInputGeneration) {
 			return Promise.reject(new Error("Tool inputs are not prepared"));
 		}
-		return this.#preparedModelChangeScope.run(true, () => this.runToolRegistryMutation(() => {
-			if (this.#preparedToolInputGeneration !== this.#toolInputGeneration) {
-				throw new Error("Tool inputs are not prepared");
-			}
-			return runPrepared(operation);
-		}));
+		return this.#preparedModelChangeScope.run(true, () =>
+			this.runToolRegistryMutation(() => {
+				if (this.#preparedToolInputGeneration !== this.#toolInputGeneration) {
+					throw new Error("Tool inputs are not prepared");
+				}
+				return runPrepared(operation);
+			}),
+		);
 	}
 
 	/** Names of every registered tool. */
@@ -1587,11 +1596,20 @@ export class SessionTools {
 			allowsUnattendedToolCall: (name: string, args: unknown): boolean => {
 				const tool = this.#toolRegistry.get(name);
 				if (!tool || !this.getEnabledToolNames().includes(name)) return false;
-				const { approvalMode, userPolicies } = resolveApprovalFromContext({ settings, autoApprove: this.#autoApprove });
-				return resolveApproval(tool, args, approvalMode, userPolicies,
-					getApprovalGrants(settings.getAgentDir(), sessionManager.getSessionId()),
-					approvalRestrictions(settings, sessionManager.getCwd()),
-				).policy === "allow";
+				const { approvalMode, userPolicies } = resolveApprovalFromContext({
+					settings,
+					autoApprove: this.#autoApprove,
+				});
+				return (
+					resolveApproval(
+						tool,
+						args,
+						approvalMode,
+						userPolicies,
+						getApprovalGrants(settings.getAgentDir(), sessionManager.getSessionId()),
+						approvalRestrictions(settings, sessionManager.getCwd()),
+					).policy === "allow"
+				);
 			},
 		};
 	}
@@ -2225,7 +2243,8 @@ export class SessionTools {
 				changedSources: changedSources.length > 0 ? changedSources.join(", ") : undefined,
 				availabilityChanged: added.length + removed.length > 0,
 				environment: environmentChanged ? environment : undefined,
-				removedLines: environmentChanged && lines.removedLines.length > 0 ? lines.removedLines.join("\n") : undefined,
+				removedLines:
+					environmentChanged && lines.removedLines.length > 0 ? lines.removedLines.join("\n") : undefined,
 				addedLines: environmentChanged && lines.addedLines.length > 0 ? lines.addedLines.join("\n") : undefined,
 			}),
 			details: {
@@ -2262,7 +2281,9 @@ export class SessionTools {
 			? this.#host.sessionManager.getSessionInit()?.promptSnapshot
 			: undefined;
 		const known = new Map(
-			(snapshot?.evalPreludeNames ?? this.#promptSurface.evalPreludes.map(definition => definition.name)).map(name => [name, snapshot?.systemPrompt.join("\n\n") ?? base]),
+			(snapshot?.evalPreludeNames ?? this.#promptSurface.evalPreludes.map(definition => definition.name)).map(
+				name => [name, snapshot?.systemPrompt.join("\n\n") ?? base],
+			),
 		);
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "custom" || message.customType !== EVAL_PRELUDE_NOTICE_MESSAGE_TYPE) continue;
@@ -2597,9 +2618,13 @@ export class SessionTools {
 				role: "custom",
 				customType: TOOL_COMMAND_MOUNT_NOTICE_MESSAGE_TYPE,
 				content: prompt.render(toolCommandMountNoticePrompt, {
-					added, removed, docs,
-					directory: cfgToolsCommandDocs.get(this.#host.settings) === "families" && addedNames.length > 0
-						? toolCommandFamilyDirectory(addedNames) : "",
+					added,
+					removed,
+					docs,
+					directory:
+						cfgToolsCommandDocs.get(this.#host.settings) === "families" && addedNames.length > 0
+							? toolCommandFamilyDirectory(addedNames)
+							: "",
 				}),
 				details: { added: addedNames, removed: removedNames },
 				attribution: "agent",

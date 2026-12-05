@@ -2424,7 +2424,9 @@ const streamAnthropicOnce = (
 				const replacementPayload = transport
 					? undefined
 					: await options?.onPayload?.(nextParams, model, options?.signal, {
-							authIdentity, preparationId, inputContext: preparedContext,
+							authIdentity,
+							preparationId,
+							inputContext: preparedContext,
 						});
 				if (replacementPayload !== undefined) {
 					nextParams = replacementPayload as typeof nextParams;
@@ -2839,15 +2841,21 @@ const streamAnthropicOnce = (
 					...createSdkStreamRequestOptions(requestSignal, requestTimeoutMs),
 					maxRetries: 0,
 					...(requestHeaders ? { headers: requestHeaders } : {}),
-					onRequestSnapshot: async (body: string, headers: Readonly<Record<string, string>>, requestId: string, transport: Readonly<{ contentEncoding: "identity" | "gzip"; bodySha256: string; bodyBytes: number }>) => {
-						if (diagnosticEnabled) diagnosticRecord("omp.provider-wire", {
-							provider: model.provider,
-							model: model.id,
-							preparationId,
-							requestId,
-							bodySha256: transport.bodySha256,
-							bodyBytes: transport.bodyBytes,
-						});
+					onRequestSnapshot: async (
+						body: string,
+						headers: Readonly<Record<string, string>>,
+						requestId: string,
+						transport: Readonly<{ contentEncoding: "identity" | "gzip"; bodySha256: string; bodyBytes: number }>,
+					) => {
+						if (diagnosticEnabled)
+							diagnosticRecord("omp.provider-wire", {
+								provider: model.provider,
+								model: model.id,
+								preparationId,
+								requestId,
+								bodySha256: transport.bodySha256,
+								bodyBytes: transport.bodyBytes,
+							});
 						const authIdentity = resolveRequestAuthIdentity(
 							{ defaultHeaders: { ...headers }, isOAuthToken: false, apiKey: null, maxRetries: 0 },
 							options,
@@ -2855,14 +2863,20 @@ const streamAnthropicOnce = (
 						const observedAt = Date.now();
 						requestSnapshotAt = observedAt;
 						const snapshot = Object.freeze({
-							body, transport, requestId, preparationId, observedAt,
+							body,
+							transport,
+							requestId,
+							preparationId,
+							observedAt,
 							purpose: options?.requestPurpose ?? "agent",
 							...(authIdentity ? { authIdentity: Object.freeze(authIdentity) } : {}),
 						});
 						await options?.onRequestSnapshot?.(snapshot, model, requestSignal);
 						requestSignal.throwIfAborted();
 					},
-					onAcceptedRequest: (requestId: string) => { acceptedProviderRequestId = requestId; },
+					onAcceptedRequest: (requestId: string) => {
+						acceptedProviderRequestId = requestId;
+					},
 				};
 				if (options?.prewarm) {
 					// The body the real request would send, under the same client, auth and
@@ -3480,7 +3494,11 @@ const streamAnthropicOnce = (
 							kind: "output",
 						});
 					}
-					if (options?.requestPurpose !== "cache-warm" && acceptedProviderRequestId && requestSnapshotAt !== undefined) {
+					if (
+						options?.requestPurpose !== "cache-warm" &&
+						acceptedProviderRequestId &&
+						requestSnapshotAt !== undefined
+					) {
 						output.requestSnapshotId = acceptedProviderRequestId;
 						output.requestSnapshotAt = requestSnapshotAt;
 					}
@@ -4004,15 +4022,16 @@ const streamAnthropicOnce = (
 					providerSessionState.cacheControlOptionsUnsupported = true;
 				}
 			}
-			if (diagnosticEnabled) diagnosticRecord("omp.provider-usage", {
-				provider: sourceModel.provider,
-				model: sourceModel.id,
-				preparationId: output.requestPreparationId ?? "",
-				input: output.usage.input,
-				output: output.usage.output,
-				cacheRead: output.usage.cacheRead,
-				cacheWrite: output.usage.cacheWrite,
-			});
+			if (diagnosticEnabled)
+				diagnosticRecord("omp.provider-usage", {
+					provider: sourceModel.provider,
+					model: sourceModel.id,
+					preparationId: output.requestPreparationId ?? "",
+					input: output.usage.input,
+					output: output.usage.output,
+					cacheRead: output.usage.cacheRead,
+					cacheWrite: output.usage.cacheWrite,
+				});
 			stream.push({
 				type: "done",
 				reason: output.stopReason,
@@ -4283,7 +4302,9 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		const attested = oauthToken ? wrapFetchForCch(compressed) : compressed;
 		return model.provider === "github-copilot"
 			? wrapFetchForCopilotFallback(
-					attested, true, resolveCopilotRequestIdentity(headers),
+					attested,
+					true,
+					resolveCopilotRequestIdentity(headers),
 					copilotCacheKey ?? getCopilotIntegrationCacheKey(apiKey, baseUrl),
 					copilotCacheSnapshot,
 				)
@@ -4467,9 +4488,10 @@ function resolveRequestAuthIdentity(
 	const headers = clientOptions.defaultHeaders ?? {};
 	const authorization = getHeaderCaseInsensitive(headers, "authorization");
 	const explicitKey = getHeaderCaseInsensitive(headers, "x-api-key");
-	const bearer = authorization !== undefined
-		? /^Bearer\s+(.+)$/i.exec(authorization)?.[1]
-		: clientOptions.authToken ?? undefined;
+	const bearer =
+		authorization !== undefined
+			? /^Bearer\s+(.+)$/i.exec(authorization)?.[1]
+			: (clientOptions.authToken ?? undefined);
 	// Ambiguous dual authentication and opaque custom schemes cannot prove an identity.
 	const key = explicitKey ?? clientOptions.apiKey ?? undefined;
 	if ((authorization !== undefined && !bearer) || (bearer && key)) return undefined;

@@ -48,9 +48,9 @@ describe("shouldDeferPruneRewrite", () => {
 	});
 
 	it("does not stall when the clock steps backwards", () => {
-		expect(
-			shouldDeferPruneRewrite({ transcriptBytes: big, lastRewriteAt: 10_000, now: 5_000, tokensSaved: 1 }),
-		).toBe(false);
+		expect(shouldDeferPruneRewrite({ transcriptBytes: big, lastRewriteAt: 10_000, now: 5_000, tokensSaved: 1 })).toBe(
+			false,
+		);
 	});
 
 	it("always persists a pass that frees at least the force floor", () => {

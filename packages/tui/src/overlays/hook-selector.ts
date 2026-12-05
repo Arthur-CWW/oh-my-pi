@@ -652,8 +652,13 @@ export class HookSelectorComponent extends OverlayPanel {
 			this.#onTimeoutResetCallback?.();
 		}
 
-		if (this.#detailView && (matchesKey(keyData, "pageUp") || matchesKey(keyData, "pageDown") ||
-			matchesKey(keyData, "home") || matchesKey(keyData, "end"))) {
+		if (
+			this.#detailView &&
+			(matchesKey(keyData, "pageUp") ||
+				matchesKey(keyData, "pageDown") ||
+				matchesKey(keyData, "home") ||
+				matchesKey(keyData, "end"))
+		) {
 			this.#detailView.handleScrollKey(keyData);
 			return;
 		}

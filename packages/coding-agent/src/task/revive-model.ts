@@ -24,11 +24,17 @@ export async function resolveReviveModel(options: {
 		activeModelPattern: parentActiveModelPattern,
 	});
 	const resolved = await resolveModelOverrideWithAuthFallback(
-		selection.patterns, parentActiveModelPattern, modelRegistry, settings, sessionId,
+		selection.patterns,
+		parentActiveModelPattern,
+		modelRegistry,
+		settings,
+		sessionId,
 		{ allowParentFallback: false },
 	);
 	if (!resolved.model) {
-		throw new Error(`Cannot revive subagent "${sessionId}": model ${JSON.stringify(selection.patterns)} is unavailable. Check the selector, disabled providers and provider credentials; refusing to substitute the parent/default model.`);
+		throw new Error(
+			`Cannot revive subagent "${sessionId}": model ${JSON.stringify(selection.patterns)} is unavailable. Check the selector, disabled providers and provider credentials; refusing to substitute the parent/default model.`,
+		);
 	}
 	return { ...resolved, model: resolved.model, role: selection.role, patterns: selection.patterns };
 }

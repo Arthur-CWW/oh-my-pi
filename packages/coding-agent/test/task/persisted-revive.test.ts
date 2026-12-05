@@ -228,9 +228,11 @@ interface ReviveOwnerOptions {
 
 function createFactory(cwd: string, eventBus?: EventBus, owner: ReviveOwnerOptions = {}) {
 	const authStorage = owner.authStorage ?? owner.modelRegistry?.authStorage ?? defaultAuthStorage;
-	const settings = owner.settings ?? Settings.isolated({
-		modelRoles: { default: "anthropic/claude-sonnet-4-5", "review-fast": "anthropic/claude-haiku-4-5" },
-	});
+	const settings =
+		owner.settings ??
+		Settings.isolated({
+			modelRoles: { default: "anthropic/claude-sonnet-4-5", "review-fast": "anthropic/claude-haiku-4-5" },
+		});
 	const modelRegistry =
 		owner.modelRegistry ?? new ModelRegistry(authStorage, path.join(cwd, "models.yml"), { settings });
 	const parentSession = {
@@ -702,7 +704,10 @@ describe("persisted subagent revival", () => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
 		const highOnly = perCallModelFixture("mock-high-only", [Effort.High]);
 		const disposed: boolean[] = [];
-		const settings = Settings.isolated({ "task.maxEffort": "low", modelRoles: { default: "mock/mock-high-only", review: "mock/mock-high-only" } });
+		const settings = Settings.isolated({
+			"task.maxEffort": "low",
+			modelRoles: { default: "mock/mock-high-only", review: "mock/mock-high-only" },
+		});
 		let options: CreateAgentSessionOptions | undefined;
 		let sessionModel: typeof highOnly | undefined = highOnly;
 		const create = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async created => {
@@ -1355,7 +1360,9 @@ describe("persisted subagent revival", () => {
 		const cwd = makeTempDir("@pi-nested-advisor-revive-");
 		// What spawn persists for `@advisor:high` under a parent subagent whose advisor role is Sonnet.
 		const sessionFile = await createPersistedSession(cwd, undefined, undefined, "anthropic/claude-sonnet-4-5:high");
-		const rootSettings = Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-4-5", advisor: "anthropic/claude-haiku-4-5" } });
+		const rootSettings = Settings.isolated({
+			modelRoles: { default: "anthropic/claude-sonnet-4-5", advisor: "anthropic/claude-haiku-4-5" },
+		});
 		let captured: Settings | undefined;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			captured = options?.settings;
@@ -1434,7 +1441,6 @@ describe("persisted subagent revival", () => {
 
 		expect(capturedOptions?.model?.id).toBe("claude-sonnet-4-5");
 	});
-
 
 	it("installs an IRC wake monitor that emits cold-revive lifecycle frames on the shared bus", async () => {
 		AgentRegistry.resetGlobalForTests();
@@ -1944,10 +1950,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		return { session, requests, toolRequests };
 	}
 
-	const spawnResponses = (): MockResponse[] => [
-		{ content: ["done"] },
-		{ content: ["done"] },
-	];
+	const spawnResponses = (): MockResponse[] => [{ content: ["done"] }, { content: ["done"] }];
 
 	/** Spawns through runSubprocess on a real session, then returns its live session and requests. */
 	async function spawn(
@@ -1979,7 +1982,13 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		});
 		const result = await executorModule.runSubprocess({
 			cwd,
-			agent: { name: "task", description: "test", systemPrompt: "charter", source: "bundled", model: ["anthropic/claude-sonnet-4-5"] },
+			agent: {
+				name: "task",
+				description: "test",
+				systemPrompt: "charter",
+				source: "bundled",
+				model: ["anthropic/claude-sonnet-4-5"],
+			},
 			task: "do work",
 			index: 0,
 			id: "prompt-blocks",
@@ -2286,7 +2295,13 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		});
 		const result = await executorModule.runSubprocess({
 			cwd,
-			agent: { name: "task", description: "test", systemPrompt: "charter", source: "bundled", model: ["anthropic/claude-sonnet-4-5"] },
+			agent: {
+				name: "task",
+				description: "test",
+				systemPrompt: "charter",
+				source: "bundled",
+				model: ["anthropic/claude-sonnet-4-5"],
+			},
 			task: "do work",
 			index: 0,
 			id: "prompt-blocks",
@@ -2403,10 +2418,12 @@ describe("buildWakeRelayBody", () => {
 					return text;
 				}
 			}
-			await expect(SessionManager.open(sessionFile, undefined, new DeleteAfterSnapshotStorage(), {
-				suppressBreadcrumb: true,
-				throwIfMissing: true,
-			})).rejects.toThrow(/ENOENT/);
+			await expect(
+				SessionManager.open(sessionFile, undefined, new DeleteAfterSnapshotStorage(), {
+					suppressBreadcrumb: true,
+					throwIfMissing: true,
+				}),
+			).rejects.toThrow(/ENOENT/);
 			// Fail closed without minting: the missing path stays missing.
 			expect(await Bun.file(sessionFile).exists()).toBe(false);
 		});

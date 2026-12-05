@@ -2531,7 +2531,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			? savedRole
 			: `subagent:${options.agentId ?? options.parentTaskPrefix ?? sessionManager.getSessionId()}`;
 		reconcilePersistedRetryFallbackRole(
-			settings, settings, modelRegistry, retryRole, sourceInit.retryFallback, sourceInit.modelRole,
+			settings,
+			settings,
+			modelRegistry,
+			retryRole,
+			sourceInit.retryFallback,
+			sourceInit.modelRole,
 		);
 	}
 	const modelMatchPreferences = getModelMatchPreferences(settings);
@@ -2960,11 +2965,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			getTaskDetachSource: () => session?.getTaskDetachSource(),
-			getTaskWorkspaceLifetime: createTaskWorkspaceLifetimeGetter(
-				sessionManager,
-				() => session,
-				options,
-			),
+			getTaskWorkspaceLifetime: createTaskWorkspaceLifetimeGetter(sessionManager, () => session, options),
 			sessionManager,
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
 			getEvalSessionId: () => session?.getEvalSessionId() ?? defaultEvalSessionId(toolSession),
@@ -3054,7 +3055,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getWorkPoolYieldItems: () => session?.getWorkPoolYieldItems() ?? [],
 			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),
 			reportExtensionTaskUpdate: (toolCallId, partialResult) =>
-				agent?.emitExternalEvent({ type: "tool_execution_update", toolCallId, toolName: "task", args: undefined, partialResult }),
+				agent?.emitExternalEvent({
+					type: "tool_execution_update",
+					toolCallId,
+					toolName: "task",
+					args: undefined,
+					partialResult,
+				}),
 			getCallContext: (toolCallId, source) => {
 				const messages = session?.messages ?? [];
 				return buildCallContext(messages, toolCallId, source, resolveToolCallIntent(messages, toolCallId));
@@ -4694,10 +4701,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}>();
 		let preparedPromptInputs: PreparedPromptInputs | undefined;
 		let promptInputGeneration = 0;
-		const promptInputKey = () => JSON.stringify([
-			settings.revision, promptInputGeneration, sessionManager.getCwd(),
-			sessionManager.getAdditionalDirectories(),
-		]);
+		const promptInputKey = () =>
+			JSON.stringify([
+				settings.revision,
+				promptInputGeneration,
+				sessionManager.getCwd(),
+				sessionManager.getAdditionalDirectories(),
+			]);
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
 			tools,
@@ -4782,14 +4792,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const normalMemoryBackend = !cached && !restrictToolNames ? await resolveMemoryBackend(settings) : undefined;
 			checkDeadline();
 			const memoryBackend = cached ? cached.memoryBackend : normalMemoryBackend;
-			const memoryInstructions = cached ? cached.memoryInstructions
+			const memoryInstructions = cached
+				? cached.memoryInstructions
 				: normalMemoryBackend
-					? await normalMemoryBackend.buildDeveloperInstructions(agentDir, sessionManager.getCwd(), settings, session)
+					? await normalMemoryBackend.buildDeveloperInstructions(
+							agentDir,
+							sessionManager.getCwd(),
+							settings,
+							session,
+						)
 					: undefined;
 			checkDeadline();
 			const inputs: PreparedPromptInputs = cached ?? {
-				key: inputKeyAtStart, contextFiles, rulebookRules, alwaysApplyRules,
-				activeRepoContext, memoryBackend, memoryInstructions,
+				key: inputKeyAtStart,
+				contextFiles,
+				rulebookRules,
+				alwaysApplyRules,
+				activeRepoContext,
+				memoryBackend,
+				memoryInstructions,
 			};
 			if (scope?.preparing) scope.inputs = inputs;
 			// Advisors get the same memory block (sharpshooter decisions, mnemopi/
@@ -5718,7 +5739,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					onRequestSnapshot: streamOptions?.onRequestSnapshot ?? onRequestSnapshot,
 					onRequestFinished: streamOptions?.onRequestFinished ?? onRequestFinished,
 					onPayload: async (payload, payloadModel, signal, metadata) => {
-						const replaced = await (streamOptions?.onPayload ?? onPayload)(payload, payloadModel, signal, metadata);
+						const replaced = await (streamOptions?.onPayload ?? onPayload)(
+							payload,
+							payloadModel,
+							signal,
+							metadata,
+						);
 						let effective = replaced === undefined ? payload : replaced;
 						if (wirePrefix && replaySnapshot) {
 							effective = applyProviderPromptPrefix(effective, wirePrefix, streamModel.api);
@@ -6145,7 +6171,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			transformContext,
 			transformProviderContext,
 			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
-			taskSourceAuthority: cwd === sessionManager.getCwd() ? getTaskSourceAuthority(options, sessionManager) : undefined,
+			taskSourceAuthority:
+				cwd === sessionManager.getCwd() ? getTaskSourceAuthority(options, sessionManager) : undefined,
 			onPayload,
 			onRequestSnapshot,
 			onRequestFinished,
@@ -6212,9 +6239,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			recordModelFallback(sessionManager, {
 				from,
 				to: formatModelStringWithRouting(model),
-				reason: modelFallbackMessage ?? (startupRestoreFallback
-					? "Startup could not restore the preferred saved model"
-					: "Startup selected a configured retry fallback"),
+				reason:
+					modelFallbackMessage ??
+					(startupRestoreFallback
+						? "Startup could not restore the preferred saved model"
+						: "Startup selected a configured retry fallback"),
 			});
 		}
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
@@ -6678,8 +6707,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			sessionManager,
 			sourceSession.getTaskDetachSource(),
 			sourceOwner,
-			() => !sourceSession.isDisposed && agentRegistry.get(resolvedAgentId) === sourceOwner &&
-				sourceOwner.session === sourceSession && sourceOwner.sessionFile === sessionManager.getSessionFile(),
+			() =>
+				!sourceSession.isDisposed &&
+				agentRegistry.get(resolvedAgentId) === sourceOwner &&
+				sourceOwner.session === sourceSession &&
+				sourceOwner.sessionFile === sessionManager.getSessionFile(),
 		);
 		// MCP notification bridge cleanup — assigned when the bridge is wired below,
 		// invoked from the dispose wrapper AND registered as a postmortem so both

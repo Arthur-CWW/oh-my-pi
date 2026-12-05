@@ -18,22 +18,25 @@ const probeService: ThreadService = {
 	name: "task-source-probe",
 	boot(value) {
 		const globals = value as TaskSourceProbeGlobals;
-		globals.ready(async id => {
-			const session = AgentRegistry.global().get(id)?.session;
-			if (!session || !isLocalAgentSession(session) || session.isDisposed) {
-				throw new Error(`No live local session ${id}`);
-			}
-			return { ...session.getTaskDetachSource() };
-		}, async (parentId, options) => {
-			const parent = AgentRegistry.global().get(parentId)?.session;
-			if (!parent || !isLocalAgentSession(parent)) throw new Error(`No local parent ${parentId}`);
-			return runSubprocess({
-				...options,
-				sessionFile: parent.sessionManager.getSessionFile(),
-				getParentTaskDetachSource: () => parent.getTaskDetachSource(),
-				getParentTaskWorkspaceLifetime: () => parent.getTaskWorkspaceLifetime(),
-			});
-		});
+		globals.ready(
+			async id => {
+				const session = AgentRegistry.global().get(id)?.session;
+				if (!session || !isLocalAgentSession(session) || session.isDisposed) {
+					throw new Error(`No live local session ${id}`);
+				}
+				return { ...session.getTaskDetachSource() };
+			},
+			async (parentId, options) => {
+				const parent = AgentRegistry.global().get(parentId)?.session;
+				if (!parent || !isLocalAgentSession(parent)) throw new Error(`No local parent ${parentId}`);
+				return runSubprocess({
+					...options,
+					sessionFile: parent.sessionManager.getSessionFile(),
+					getParentTaskDetachSource: () => parent.getTaskDetachSource(),
+					getParentTaskWorkspaceLifetime: () => parent.getTaskWorkspaceLifetime(),
+				});
+			},
+		);
 	},
 };
 (THREAD_SERVICES as ThreadService[]).push(probeService);

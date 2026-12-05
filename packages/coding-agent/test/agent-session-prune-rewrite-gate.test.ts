@@ -160,10 +160,12 @@ describe("AgentSession per-turn prune rewrite gate", () => {
 			assistant([{ type: "text", text: "Nothing in B." }]),
 		]);
 		expect(liveText("call-b")).toBe(USELESS_TEXT);
-		const deferred = sessionManager.getBranch().find(
-			entry => entry.type === "message" &&
-				entry.message.role === "toolResult" && entry.message.toolCallId === "call-b",
-		);
+		const deferred = sessionManager
+			.getBranch()
+			.find(
+				entry =>
+					entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "call-b",
+			);
 		expect(deferred?.type === "message" ? deferred.message : undefined).toMatchObject({
 			content: [{ type: "text", text: USELESS_TEXT }],
 			prunedAt: undefined,
@@ -171,7 +173,8 @@ describe("AgentSession per-turn prune rewrite gate", () => {
 
 		// Integration boundary: SessionMaintenance reads the platform clock alongside
 		// native journal timestamps; replacing that clock would bypass this admission.
-		const intervalMs = ((sessionManager.persistedTranscriptBytes ?? transcriptBytes) / PRUNE_REWRITE_BYTES_PER_SECOND) * 1000;
+		const intervalMs =
+			((sessionManager.persistedTranscriptBytes ?? transcriptBytes) / PRUNE_REWRITE_BYTES_PER_SECOND) * 1000;
 		await Bun.sleep(Math.ceil(intervalMs) + 100);
 		await commitTurn([assistant([{ type: "text", text: "Moving on." }])]);
 		expect(liveText("call-b")).toBe(USELESS_NOTICE);
@@ -190,6 +193,6 @@ describe("AgentSession per-turn prune rewrite gate", () => {
 			.map(message => textOf(message));
 		expect(rebuilt).toEqual([liveText("call-a"), liveText("call-b")]);
 		await reloaded.close();
-	// The real-clock wait alone is ~6 s (1.5 MB at 256 KiB/s), above bun's 5 s default.
+		// The real-clock wait alone is ~6 s (1.5 MB at 256 KiB/s), above bun's 5 s default.
 	}, 30_000);
 });

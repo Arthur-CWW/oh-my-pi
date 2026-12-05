@@ -12,9 +12,20 @@
  * carry subsystem-specific message types — lives in the per-subsystem
  * `types.ts` files and is documented there.
  */
-import { type AgentMessage, type AgentToolResult, isNonBlankContext, joinAdditionalContext } from "@oh-my-pi/pi-agent-core";
+import {
+	type AgentMessage,
+	type AgentToolResult,
+	isNonBlankContext,
+	joinAdditionalContext,
+} from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation, CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, AssistantRetryRecovery, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	AssistantRetryRecovery,
+	ImageContent,
+	TextContent,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai";
 import type { Rule } from "../capability/rule";
 import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
 import type { GoalModeState } from "../goals/state";
@@ -411,7 +422,12 @@ export interface ToolCallEventResult {
  * result short-circuits the caller, discarding everything collected so far.
  */
 export function accumulateToolCallResult(
-	aggregated: { input?: Record<string, unknown>; execute?: ToolCallEventResult["execute"]; shellEnv?: ToolCallEventResult["shellEnv"]; additionalContext: string[] },
+	aggregated: {
+		input?: Record<string, unknown>;
+		execute?: ToolCallEventResult["execute"];
+		shellEnv?: ToolCallEventResult["shellEnv"];
+		additionalContext: string[];
+	},
 	handlerResult: ToolCallEventResult,
 ): void {
 	if (isNonBlankContext(handlerResult.additionalContext)) {
@@ -434,12 +450,24 @@ export function accumulateToolCallResult(
  */
 export function buildAggregatedToolCallResult(
 	result: ToolCallEventResult | undefined,
-	aggregated: { input?: Record<string, unknown>; execute?: ToolCallEventResult["execute"]; shellEnv?: ToolCallEventResult["shellEnv"]; additionalContext: string[] },
+	aggregated: {
+		input?: Record<string, unknown>;
+		execute?: ToolCallEventResult["execute"];
+		shellEnv?: ToolCallEventResult["shellEnv"];
+		additionalContext: string[];
+	},
 ): ToolCallEventResult | undefined {
 	const { input, execute, shellEnv } = aggregated;
 	const additionalContext = joinAdditionalContext(aggregated.additionalContext);
-	if (additionalContext === undefined && input === undefined && execute === undefined && shellEnv === undefined) return result;
-	const { additionalContext: _dropped, input: _droppedInput, execute: _droppedExecute, shellEnv: _droppedShellEnv, ...controlResult } = result ?? {};
+	if (additionalContext === undefined && input === undefined && execute === undefined && shellEnv === undefined)
+		return result;
+	const {
+		additionalContext: _dropped,
+		input: _droppedInput,
+		execute: _droppedExecute,
+		shellEnv: _droppedShellEnv,
+		...controlResult
+	} = result ?? {};
 	return {
 		...controlResult,
 		...(input !== undefined ? { input } : {}),

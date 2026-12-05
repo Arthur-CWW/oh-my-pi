@@ -209,7 +209,9 @@ describe("queued user delivery policy", () => {
 		const acknowledgement = Promise.withResolvers<{ unconfirmed: string }>();
 		const restore = vi.fn();
 		const notices: string[] = [];
-		session.subscribe(event => { if (event.type === "notice") notices.push(event.message); });
+		session.subscribe(event => {
+			if (event.type === "notice") notices.push(event.message);
+		});
 		const snapshot = { text: "  possibly delivered  " };
 		expect(session.captureHeldComposerFollowUp()(snapshot, acknowledgement.promise, restore)).toBe(true);
 		acknowledgement.resolve({ unconfirmed: "No acknowledgement; the steer may have arrived." });

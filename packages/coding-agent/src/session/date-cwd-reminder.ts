@@ -270,7 +270,8 @@ export class DateCwdReminderInjector {
 		const controls: DateCwdReminderSnapshot["controls"] = [];
 		for (const [key, injection] of state.injections) {
 			const index = indexes.get(key);
-			if (index !== undefined) injections.push({ index, digest: messageDigest(messages[index]!), reminder: injection.reminder });
+			if (index !== undefined)
+				injections.push({ index, digest: messageDigest(messages[index]!), reminder: injection.reminder });
 		}
 		for (const { anchor, message } of state.controls) {
 			const index = indexes.get(anchor);

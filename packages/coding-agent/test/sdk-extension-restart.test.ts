@@ -16,7 +16,9 @@ import { AgentRegistry, type AgentRef } from "../src/registry/agent-registry";
 // Invariants: refusal preserves work; acceptance closes admission synchronously;
 // child work counts even when its parent is idle. Real SDK sessions and real
 // shell processes exercise the production guards without provider calls/mocks.
-async function scenario(run: (sessions: AgentSession[], register: (session: AgentSession, parentId?: string) => AgentRef) => Promise<void>) {
+async function scenario(
+	run: (sessions: AgentSession[], register: (session: AgentSession, parentId?: string) => AgentRef) => Promise<void>,
+) {
 	const dir = TempDir.createSync(path.join(tmpdir(), "omp-restart-admission-"));
 	const cwd = dir.path();
 	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -31,16 +33,30 @@ async function scenario(run: (sessions: AgentSession[], register: (session: Agen
 			const manager = SessionManager.inMemory(cwd);
 			try {
 				const { session } = await createAgentSession({
-					cwd, agentDir: cwd, authStorage, modelRegistry,
+					cwd,
+					agentDir: cwd,
+					authStorage,
+					modelRegistry,
 					agentId: `restart-${path.basename(cwd)}-${i}`,
 					taskDepth: i,
 					parentAgentId: i ? `restart-${path.basename(cwd)}-0` : undefined,
 					settings: Settings.isolated({ "compaction.enabled": false }),
-					model: getBundledModel("openai", "gpt-4o"), sessionManager: manager,
-					disableExtensionDiscovery: true, extensions: [], customTools: [],
-					skills: [], rules: [], promptTemplates: [], slashCommands: [],
-					enableMCP: false, enableLsp: false, enableIrc: false, skipPythonPreflight: true,
-					toolNames: [], restrictToolNames: true, preservePrompt: false,
+					model: getBundledModel("openai", "gpt-4o"),
+					sessionManager: manager,
+					disableExtensionDiscovery: true,
+					extensions: [],
+					customTools: [],
+					skills: [],
+					rules: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMCP: false,
+					enableLsp: false,
+					enableIrc: false,
+					skipPythonPreflight: true,
+					toolNames: [],
+					restrictToolNames: true,
+					preservePrompt: false,
 				});
 				sessions.push(session);
 			} catch (error) {
@@ -51,8 +67,11 @@ async function scenario(run: (sessions: AgentSession[], register: (session: Agen
 		await run(sessions, (session, parentId) => {
 			const ref = AgentRegistry.global().register({
 				id: `restart-${path.basename(cwd)}-${refs.length}`,
-				displayName: "Restart admission regression", kind: parentId ? "sub" : "main",
-				parentId, session, status: "running",
+				displayName: "Restart admission regression",
+				kind: parentId ? "sub" : "main",
+				parentId,
+				session,
+				status: "running",
 			});
 			refs.push(ref);
 			return ref;
@@ -71,49 +90,71 @@ async function scenario(run: (sessions: AgentSession[], register: (session: Agen
 
 async function runningBash(session: AgentSession) {
 	let ready!: () => void;
-	const started = new Promise<void>(resolve => { ready = resolve; });
+	const started = new Promise<void>(resolve => {
+		ready = resolve;
+	});
 	let output = "";
 	const result = session.executeBash("printf restart-ready; sleep 0.3; printf restart-completed", chunk => {
 		output += chunk;
 		if (output.includes("restart-ready")) ready();
 	});
-	await Promise.race([started, result.then(() => { throw new Error("Bash exited before readiness"); })]);
+	await Promise.race([
+		started,
+		result.then(() => {
+			throw new Error("Bash exited before readiness");
+		}),
+	]);
 	return { result, output: () => output };
 }
 
 describe("restart admission through the production SDK", () => {
-	it("refuses a live shell without disposing or interrupting its output", () => scenario(async ([session]) => {
-		const bash = await runningBash(session);
-		expect(() => session.acceptRestart()).toThrow();
-		expect(session.isDisposed).toBe(false);
-		await bash.result;
-		expect(bash.output()).toContain("restart-completed");
-		session.acceptRestart();
-		expect(session.isDisposed).toBe(true);
-	}), 60_000);
+	it(
+		"refuses a live shell without disposing or interrupting its output",
+		() =>
+			scenario(async ([session]) => {
+				const bash = await runningBash(session);
+				expect(() => session.acceptRestart()).toThrow();
+				expect(session.isDisposed).toBe(false);
+				await bash.result;
+				expect(bash.output()).toContain("restart-completed");
+				session.acceptRestart();
+				expect(session.isDisposed).toBe(true);
+			}),
+		60_000,
+	);
 
-	it("closes prompt and shell admission before a forced restart can yield to response flushing", () => scenario(async ([session]) => {
-		const bash = await runningBash(session);
-		session.acceptRestart({ force: true });
-		expect(session.isDisposed).toBe(true);
-		await expect(session.prompt("This must never reach a provider")).rejects.toThrow();
-		await expect(Promise.resolve().then(() => session.executeBash("printf should-not-run"))).rejects.toThrow();
-		expect(() => session.acceptRestart({ force: true })).toThrow();
-		await bash.result;
-	}), 60_000);
+	it(
+		"closes prompt and shell admission before a forced restart can yield to response flushing",
+		() =>
+			scenario(async ([session]) => {
+				const bash = await runningBash(session);
+				session.acceptRestart({ force: true });
+				expect(session.isDisposed).toBe(true);
+				await expect(session.prompt("This must never reach a provider")).rejects.toThrow();
+				await expect(Promise.resolve().then(() => session.executeBash("printf should-not-run"))).rejects.toThrow();
+				expect(() => session.acceptRestart({ force: true })).toThrow();
+				await bash.result;
+			}),
+		60_000,
+	);
 
-	it("refuses an idle parent's restart while a real registered child is executing", () => scenario(async ([parent, child], register) => {
-		const root = register(parent);
-		const ref = register(child, root.id);
-		const bash = await runningBash(child);
-		expect(() => child.acceptRestart({ force: true })).toThrow("main agent");
-		expect(() => parent.acceptRestart()).toThrow();
-		expect(parent.isDisposed).toBe(false);
-		await bash.result;
-		AgentRegistry.global().unregister(ref.id, ref);
-		parent.acceptRestart();
-		expect(parent.isDisposed).toBe(true);
-	}), 60_000);
+	it(
+		"refuses an idle parent's restart while a real registered child is executing",
+		() =>
+			scenario(async ([parent, child], register) => {
+				const root = register(parent);
+				const ref = register(child, root.id);
+				const bash = await runningBash(child);
+				expect(() => child.acceptRestart({ force: true })).toThrow("main agent");
+				expect(() => parent.acceptRestart()).toThrow();
+				expect(parent.isDisposed).toBe(false);
+				await bash.result;
+				AgentRegistry.global().unregister(ref.id, ref);
+				parent.acceptRestart();
+				expect(parent.isDisposed).toBe(true);
+			}),
+		60_000,
+	);
 });
 
 it("executes the currently selected profile generation with inherited cwd and environment", async () => {
@@ -139,10 +180,15 @@ it("executes the currently selected profile generation with inherited cwd and en
 		await unlink(profile);
 		await symlink(path.join(home, "selected"), profile);
 		const child = Bun.spawn(cmd, {
-			cwd: home, env: { ...process.env, RESTART_PROOF: "inherited" }, stdout: "pipe", stderr: "pipe",
+			cwd: home,
+			env: { ...process.env, RESTART_PROOF: "inherited" },
+			stdout: "pipe",
+			stderr: "pipe",
 		});
 		const [output, stderr, exitCode] = await Promise.all([
-			new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
 		]);
 		expect(exitCode, stderr).toBe(0);
 		expect(output.trim().split("\n")).toEqual(["selected", home, "inherited"]);
@@ -168,12 +214,17 @@ it("exec replacement preserves changed environment without putting its values in
 	const env = { ...process.env };
 	delete env.RESTART_EXEC_SECRET;
 	const child = Bun.spawn([process.execPath, "-e", entrypoint], {
-		env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+		env,
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
 	});
 	child.stdin.write(secret);
 	child.stdin.end();
 	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
 	]);
 	expect(exitCode, stderr).toBe(0);
 	const result = JSON.parse(stdout);

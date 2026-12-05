@@ -35,12 +35,15 @@ export class HelpProtocolHandler implements ProtocolHandler {
 		if (!target) throw new ToolError(`Invalid help:// URL: ${url.href}. Use help://<tool>/<topic>.`);
 		const { tool, topic } = target;
 		if (!tool) throw new ToolError("help:// needs a tool and topic: use help://<tool>/<topic>.");
-		const content = tool === "commands" && session.toolCommands
-			? toolCommandEntries(session.toolCommands)
-					.filter(entry => topic === null || entry.name.startsWith(topic))
-					.map(entry => `${entry.name} — ${entry.summary}`)
-					.join("\n")
-			: topic === null ? this.#listTopics(session, tool) : this.#topic(session, tool, topic);
+		const content =
+			tool === "commands" && session.toolCommands
+				? toolCommandEntries(session.toolCommands)
+						.filter(entry => topic === null || entry.name.startsWith(topic))
+						.map(entry => `${entry.name} — ${entry.summary}`)
+						.join("\n")
+				: topic === null
+					? this.#listTopics(session, tool)
+					: this.#topic(session, tool, topic);
 		return { url: url.href, content, contentType: "text/plain", size: Buffer.byteLength(content) };
 	}
 

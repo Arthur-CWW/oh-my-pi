@@ -153,7 +153,9 @@ it.skipIf(process.platform === "win32")("never restores a strict re-exec without
 	try {
 		expect(args.restore).toBe(true);
 		expect(isSessionLeaseHeld(id)).toBeNull();
-		await expect(createSessionManager(args, cwd, Settings.isolated())).rejects.toThrow("Cannot acquire the writer lease");
+		await expect(createSessionManager(args, cwd, Settings.isolated())).rejects.toThrow(
+			"Cannot acquire the writer lease",
+		);
 		expect(await Bun.file(file).text()).toBe(original);
 	} finally {
 		if (previous === undefined) delete process.env.PI_TEST_SESSION_OWNERS_DIR;

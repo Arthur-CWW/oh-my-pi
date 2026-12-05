@@ -664,7 +664,8 @@ export class ExtensionUiController {
 						ui: uiContext,
 						hasUI: true,
 						compact: instructionsOrOptions => runExtensionCompact(this.ctx.session, instructionsOrOptions),
-						compactWithResult: instructionsOrOptions => this.ctx.executeCompactionWithResult(instructionsOrOptions, false),
+						compactWithResult: instructionsOrOptions =>
+							this.ctx.executeCompactionWithResult(instructionsOrOptions, false),
 					});
 				} catch (err) {
 					this.showToolError(registeredTool.definition.name, err instanceof Error ? err.message : String(err));

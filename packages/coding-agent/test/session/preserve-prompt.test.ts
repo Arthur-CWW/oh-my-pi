@@ -385,7 +385,8 @@ describe("preserved provider prefix", () => {
 			const revive = await factory(ref);
 			if (!revive) throw new Error("Persisted child was unexpectedly transcript-only");
 			const child = await revive(ref);
-			if (!(child instanceof AgentSession)) throw new Error("Expected local cold revival for request-boundary inspection");
+			if (!(child instanceof AgentSession))
+				throw new Error("Expected local cold revival for request-boundary inspection");
 			sessions.push(child);
 			let prepared: Context | undefined;
 			child.agent.setBeforeModelCall(context => {

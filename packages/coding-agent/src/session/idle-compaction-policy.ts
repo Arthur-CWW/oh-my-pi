@@ -13,8 +13,11 @@ export function getIdleCompactionDeadline(
 	// catalog metadata happens to include a finite prompt-cache lifetime.
 	if (provider === "openai" || provider === "openai-codex") return undefined;
 	if (
-		ttlMs === undefined || !Number.isFinite(ttlMs) || ttlMs <= 0 ||
-		!Number.isFinite(lastRequestAt) || !Number.isFinite(nativeTouchedAt)
+		ttlMs === undefined ||
+		!Number.isFinite(ttlMs) ||
+		ttlMs <= 0 ||
+		!Number.isFinite(lastRequestAt) ||
+		!Number.isFinite(nativeTouchedAt)
 	) {
 		return undefined;
 	}
@@ -70,10 +73,13 @@ export function getIdleCompactionRequest(
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
 		if (message.role !== "assistant" || message.provider !== provider || message.model !== model) continue;
-		if (message.stopReason !== "stop" && message.stopReason !== "length" && message.stopReason !== "toolUse") continue;
+		if (message.stopReason !== "stop" && message.stopReason !== "length" && message.stopReason !== "toolUse")
+			continue;
 		if (
-			typeof message.requestSnapshotId === "string" && message.requestSnapshotId.length > 0 &&
-			typeof message.requestSnapshotAt === "number" && Number.isFinite(message.requestSnapshotAt)
+			typeof message.requestSnapshotId === "string" &&
+			message.requestSnapshotId.length > 0 &&
+			typeof message.requestSnapshotAt === "number" &&
+			Number.isFinite(message.requestSnapshotAt)
 		) {
 			return { lastRequestAt: message.requestSnapshotAt, lastRequestSnapshotId: message.requestSnapshotId };
 		}

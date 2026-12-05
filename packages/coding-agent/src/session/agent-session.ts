@@ -354,7 +354,12 @@ import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
 import type { VibeModeState } from "../vibe/state";
 import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
-import { type AgentSessionHandle, type AgentViewSession, type LifecycleAdmissionOptions, isLocalAgentSession } from "./agent-session-handle";
+import {
+	type AgentSessionHandle,
+	type AgentViewSession,
+	type LifecycleAdmissionOptions,
+	isLocalAgentSession,
+} from "./agent-session-handle";
 import {
 	asyncJobSnapshot,
 	asyncJobTree,
@@ -1828,9 +1833,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  the agent responds to the peer. Skip only when a queued steer/follow-up will itself drive a
 	 *  resume turn whose aside poll already consumes these (no double-wake). */
 	#resumeStrandedIrcAsides(): void {
-		if (this.#preparedModelControlInProgress || this.#modeExitDrainSuppressionDepth > 0 ||
+		if (
+			this.#preparedModelControlInProgress ||
+			this.#modeExitDrainSuppressionDepth > 0 ||
 			this.#taskDetachStopped ||
-			this.#isDisposed || this.isStreaming || !this.#irc.hasPending()) {
+			this.#isDisposed ||
+			this.isStreaming ||
+			!this.#irc.hasPending()
+		) {
 			return;
 		}
 		// A pooled yield contract means a pool turn owns this worker (installed,
@@ -1882,14 +1892,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (record.role === "custom" && record.excludeFromContext) continue;
 			if (record.role !== "custom" && record.role !== "developer" && record.role !== "user") continue;
 			const label = (record.role === "custom" ? record.customType : record.role).slice(0, 80);
-			const content = typeof record.content === "string" ? record.content.slice(0, 4096) : (() => {
-				let text = "";
-				for (const part of record.content) {
-					if (part.type === "text") text += part.text.slice(0, 4096 - text.length);
-					if (text.length === 4096) break;
-				}
-				return text;
-			})();
+			const content =
+				typeof record.content === "string"
+					? record.content.slice(0, 4096)
+					: (() => {
+							let text = "";
+							for (const part of record.content) {
+								if (part.type === "text") text += part.text.slice(0, 4096 - text.length);
+								if (text.length === 4096) break;
+							}
+							return text;
+						})();
 			if (!content.trim()) continue;
 			this.sessionManager.appendCustomEntry("agent-trigger:queued", { label, content });
 			if (record.role === "custom" && record.customType === ASYNC_RESULT_MESSAGE_TYPE && record.display) {
@@ -1977,11 +1990,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (explicitOwnerPrompt) this.#irc.queueDeferredWake(records);
 			else this.#irc.queueAside(records);
 		};
-		if (
-			this.#preparedModelControlInProgress ||
-			this.#modeExitDrainSuppressionDepth > 0 ||
-			this.#taskDetachStopped
-		) {
+		if (this.#preparedModelControlInProgress || this.#modeExitDrainSuppressionDepth > 0 || this.#taskDetachStopped) {
 			postpone(wakeRecords);
 			return;
 		}
@@ -2119,9 +2128,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				let messages = records;
 				if (ownerSetup) {
 					const sessionGeneration = this.#sessionGeneration;
-					const prompt = records.filter(record => record.role === "custom")
-						.map(record => this.#getCustomMessageTextContent(record)).join("\n\n");
-					const preparation = await this.#prepareAgentStart(records[0]!, prompt, undefined, generation, ownerSetup.signal, "queued");
+					const prompt = records
+						.filter(record => record.role === "custom")
+						.map(record => this.#getCustomMessageTextContent(record))
+						.join("\n\n");
+					const preparation = await this.#prepareAgentStart(
+						records[0]!,
+						prompt,
+						undefined,
+						generation,
+						ownerSetup.signal,
+						"queued",
+					);
 					if (this.#isDisposed || this.#sessionGeneration !== sessionGeneration) return;
 					if (this.agent.state.isStreaming || this.#workPoolYieldItems.length > 0) {
 						postpone(records);
@@ -2397,7 +2415,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	constructor(config: AgentSessionConfig) {
 		if ((config.agentKind ?? "main") === "main") {
-			this.#restartRecovery = consumeRestartRecovery(config.sessionManager.getSessionId(), config.sessionManager.getSessionFile());
+			this.#restartRecovery = consumeRestartRecovery(
+				config.sessionManager.getSessionId(),
+				config.sessionManager.getSessionFile(),
+			);
 		}
 		this.#preparedShutdownHandler = config.requestPreparedShutdown;
 		this.agent = config.agent;
@@ -2409,7 +2430,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.sessionManager = config.sessionManager;
 		this.#taskDetachSourceProof = {
-			kind: isTaskSourceAuthority(config.taskSourceAuthority, config.sessionManager) ? "stable-persisted" : "unleased",
+			kind: isTaskSourceAuthority(config.taskSourceAuthority, config.sessionManager)
+				? "stable-persisted"
+				: "unleased",
 			sessionId: config.sessionManager.getSessionId(),
 			sessionFile: config.sessionManager.getSessionFile(),
 			manager: config.sessionManager,
@@ -2604,20 +2627,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (performance.now() >= deadline) throw new Error("Model preparation exceeded its shared deadline.");
 				await this.#tools.prepareModelControlInputs(deadline);
 			},
-			runPreparedModelChange: operation => this.#tools.runPreparedModelChange(async () => {
-				this.#assertPreparedModelControlIdle();
-				this.#preparedModelControlInProgress = true;
-				try {
-					return await this.#preparedModelControlScope.run(true, operation);
-				} finally {
-					this.#preparedModelControlInProgress = false;
-					if (this.agent.hasQueuedMessages() || this.#irc.hasPending()) {
-						setTimeout(() => {
-							if (!this.#isDisposed) this.#drainStrandedQueuedMessages();
-						}, 0);
+			runPreparedModelChange: operation =>
+				this.#tools.runPreparedModelChange(async () => {
+					this.#assertPreparedModelControlIdle();
+					this.#preparedModelControlInProgress = true;
+					try {
+						return await this.#preparedModelControlScope.run(true, operation);
+					} finally {
+						this.#preparedModelControlInProgress = false;
+						if (this.agent.hasQueuedMessages() || this.#irc.hasPending()) {
+							setTimeout(() => {
+								if (!this.#isDisposed) this.#drainStrandedQueuedMessages();
+							}, 0);
+						}
 					}
-				}
-			}),
+				}),
 			prepareAgentModel: model => this.agent.prepareModel(model),
 			setPreparedModelWithProviderSessionReset: async (model, apply) => {
 				await this.#setModelWithProviderSessionReset(model, apply);
@@ -3510,13 +3534,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#watchSessionSettings();
 		// Refresh only outside backup admission. Never turn a RAM control request
 		// into a credential/rule reload; cold/expired preparations fail closed.
-		const preparationTimer = setInterval(() => {
-			if (this.#isDisposed || this.isStreaming || this.isCompacting || this.isSessionTransitioning ||
-				agentPauseGate.paused) return;
-			const status = this.sessionManager.getPersistenceStatus();
-			if (status.mode !== "durable" || status.pending) return;
-			void this.#models.prepareModels().catch(() => undefined);
-		}, 5 * 60 * 1000);
+		const preparationTimer = setInterval(
+			() => {
+				if (
+					this.#isDisposed ||
+					this.isStreaming ||
+					this.isCompacting ||
+					this.isSessionTransitioning ||
+					agentPauseGate.paused
+				)
+					return;
+				const status = this.sessionManager.getPersistenceStatus();
+				if (status.mode !== "durable" || status.pending) return;
+				void this.#models.prepareModels().catch(() => undefined);
+			},
+			5 * 60 * 1000,
+		);
 		preparationTimer.unref();
 		this.addDisposer(() => clearInterval(preparationTimer));
 		this.#watchModelAvailabilitySettings();
@@ -4050,9 +4083,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#assertPreparedModelControlIdle(): void {
 		if (this.#lifecycleAdmission) throw new AgentBusyError();
-		if (this.#isDisposed || this.isStreaming || this.isCompacting || this.isSessionTransitioning ||
-			this.#abortInProgress || this.#admittedSubmissionCount > 0 ||
-			(this.#preparedModelControlInProgress && !this.#preparedModelControlScope.getStore())) {
+		if (
+			this.#isDisposed ||
+			this.isStreaming ||
+			this.isCompacting ||
+			this.isSessionTransitioning ||
+			this.#abortInProgress ||
+			this.#admittedSubmissionCount > 0 ||
+			(this.#preparedModelControlInProgress && !this.#preparedModelControlScope.getStore())
+		) {
 			throw new AgentBusyError();
 		}
 	}
@@ -4068,17 +4107,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			preparedModelControl: true as const,
 			...(emergencyShutdown ? { emergencyShutdownControl: true as const, emergencyShutdown } : {}),
-			...(this.#preparedShutdownHandler ? {
-				preparedShutdownControl: true as const,
-				preparedShutdownDurability: true as const,
-				preparedGracefulShutdownControl: true as const,
-				prepareShutdown: (options?: { graceful?: true }) => this.#prepareShutdown(options),
-			} : {}),
+			...(this.#preparedShutdownHandler
+				? {
+						preparedShutdownControl: true as const,
+						preparedShutdownDurability: true as const,
+						preparedGracefulShutdownControl: true as const,
+						prepareShutdown: (options?: { graceful?: true }) => this.#prepareShutdown(options),
+					}
+				: {}),
 			restartRecoveryControl: true as const,
 			bindRestartIntent: (intentId: string) => this.bindRestartIntent(intentId),
 			isRestartIntentAccepted: (intentId: string) => this.#acceptedRestartIntent === intentId,
-			getRestartRecovery: () => this.#restartRecoveryReady && this.#restartRecovery?.sessionId === this.sessionId
-				? this.#restartRecovery : undefined,
+			getRestartRecovery: () =>
+				this.#restartRecoveryReady && this.#restartRecovery?.sessionId === this.sessionId
+					? this.#restartRecovery
+					: undefined,
 			prepareModels: () => this.#models.prepareModels(),
 			setPreparedModel: (model: string) => this.#models.setPreparedModel(model),
 			pause: () => agentPauseGate.pause(),
@@ -4088,10 +4131,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const manager = this.#asyncJobManager;
 				if (!manager) return;
 				const tree = asyncJobTree(manager, this.#agentId, { recentLimit: Number.POSITIVE_INFINITY });
-				const jobs = [
-					...tree.running,
-					...tree.recent.filter(job => job.status === "cancelled"),
-				].flatMap(item => {
+				const jobs = [...tree.running, ...tree.recent.filter(job => job.status === "cancelled")].flatMap(item => {
 					const job = manager.getJob(item.id);
 					return job && !job.foreground ? [job] : [];
 				});
@@ -4175,7 +4215,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * on its own), folds every delivery into context instead.
 	 */
 	#agentInitiatedTurnsSuppressed(): boolean {
-		if (this.#clientBridge?.deferAgentInitiatedTurns || this.#modelRegistry.requiresExplicitUserPrompt?.(this.model)) return true;
+		if (this.#clientBridge?.deferAgentInitiatedTurns || this.#modelRegistry.requiresExplicitUserPrompt?.(this.model))
+			return true;
 		return this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt;
 	}
 
@@ -4535,20 +4576,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!file || this.sessionManager.isOwnedElsewhere()) return;
 		const interruption: RestartInterruption = { turn: this.#turnInFlight, children: [] };
 		for (const ref of AgentRegistry.global().list()) {
-			if (ref.kind !== "sub" || !ref.session || !ref.sessionFile ||
+			if (
+				ref.kind !== "sub" ||
+				!ref.session ||
+				!ref.sessionFile ||
 				(ref.status !== "running" && !ref.session.isStreaming) ||
-				!sessionFileBelongsToRoot(ref.sessionFile, file)) continue;
+				!sessionFileBelongsToRoot(ref.sessionFile, file)
+			)
+				continue;
 			interruption.children.push({ id: ref.id, sessionId: ref.session.sessionManager.getSessionId() });
 		}
 		if (!interruption.turn && interruption.children.length === 0) return;
 		this.sessionManager.appendCustomEntry(RESTART_INTERRUPTION_ENTRY, interruption);
-		this.#deferAgentTriggers([{
-			role: "custom",
-			customType: RESTART_INTERRUPTION_ENTRY,
-			content: formatRestartInterruption(interruption),
-			display: false,
-			timestamp: Date.now(),
-		}], false);
+		this.#deferAgentTriggers(
+			[
+				{
+					role: "custom",
+					customType: RESTART_INTERRUPTION_ENTRY,
+					content: formatRestartInterruption(interruption),
+					display: false,
+					timestamp: Date.now(),
+				},
+			],
+			false,
+		);
 		await this.sessionManager.ensureOnDisk();
 		await this.sessionManager.flush();
 	}
@@ -4850,8 +4901,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The tail only appends native messages; it never waits for an extension handler.
 		await this.#messageEndPersistenceTail;
 		const receipt = await manager.awaitJournalPersistence();
-		if (manager !== this.sessionManager || sessionId !== manager.getSessionId() ||
-			sessionFile !== manager.getSessionFile()) return undefined;
+		if (
+			manager !== this.sessionManager ||
+			sessionId !== manager.getSessionId() ||
+			sessionFile !== manager.getSessionFile()
+		)
+			return undefined;
 		return receipt;
 	}
 
@@ -6508,52 +6563,53 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const runner = this.#extensionRunner;
 		const executionToken = runner?.markLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
 		try {
-		const ttsrResult = await this.#ttsr.beforeToolCall(ctx);
-		if (ttsrResult) {
-			if (ttsrResult.block) runner?.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
-			return { ...ttsrResult, executionToken, preparedExecution: true };
-		}
-		if (!runner?.hasHandlers("tool_call")) return { executionToken, preparedExecution: true };
-		const metadata = ctx.toolCall.providerMetadata;
-		const computer = metadata?.type === "computer" ? metadata : undefined;
-		// Parity with the wrapper's pre-emit short-circuit: an already-denied
-		// call never reaches extensions. Deny is mode-independent (tool decision
-		// or user policy), so resolving under the most permissive mode is exact;
-		// the wrapper still enforces the mode-accurate gate before execution.
-		const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.settings);
-		const approvalArgs = computer ? { actions: computer.actions } : ctx.args;
-		if (resolveApproval(ctx.tool, approvalArgs, "yolo", userPolicies).policy === "deny") {
-			return { executionToken, preparedExecution: true };
-		}
-		const eventArgs = computer
-			? { actions: computer.actions, pendingSafetyChecks: computer.pendingSafetyChecks }
-			: ctx.args;
-		runner.markToolCallEmitted(ctx.toolCall.id, ctx.tool.name);
-		let callResult: Awaited<ReturnType<ExtensionRunner["emitToolCall"]>>;
-		try {
-			callResult = await runner.emitToolCall(
-				{
-					type: "tool_call",
-					toolName: ctx.tool.name,
-					toolCallId: ctx.toolCall.id,
-					input: normalizeToolEventInput(ctx.tool.name, resolveToolEventInput(ctx.tool, eventArgs)),
-				},
-				signal,
-			);
-		} catch (error) {
-			runner.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
-			throw error;
-		}
-		if (callResult?.block) {
-			runner.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
-			return { block: true, reason: callResult.reason || "Tool execution was blocked by an extension" };
-		}
-		runner.markToolCallEmitted(ctx.toolCall.id, ctx.tool.name, callResult);
-		// A computer call's event input is a synthetic {actions, pendingSafetyChecks}
-		// view, not the execution params — a revision cannot map back onto them.
-		const args = callResult?.input !== undefined && !computer && !callResult.execute ? callResult.input : undefined;
-		const additionalContext = callResult?.additionalContext;
-		return { args, additionalContext, executionToken, preparedExecution: true };
+			const ttsrResult = await this.#ttsr.beforeToolCall(ctx);
+			if (ttsrResult) {
+				if (ttsrResult.block) runner?.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
+				return { ...ttsrResult, executionToken, preparedExecution: true };
+			}
+			if (!runner?.hasHandlers("tool_call")) return { executionToken, preparedExecution: true };
+			const metadata = ctx.toolCall.providerMetadata;
+			const computer = metadata?.type === "computer" ? metadata : undefined;
+			// Parity with the wrapper's pre-emit short-circuit: an already-denied
+			// call never reaches extensions. Deny is mode-independent (tool decision
+			// or user policy), so resolving under the most permissive mode is exact;
+			// the wrapper still enforces the mode-accurate gate before execution.
+			const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.settings);
+			const approvalArgs = computer ? { actions: computer.actions } : ctx.args;
+			if (resolveApproval(ctx.tool, approvalArgs, "yolo", userPolicies).policy === "deny") {
+				return { executionToken, preparedExecution: true };
+			}
+			const eventArgs = computer
+				? { actions: computer.actions, pendingSafetyChecks: computer.pendingSafetyChecks }
+				: ctx.args;
+			runner.markToolCallEmitted(ctx.toolCall.id, ctx.tool.name);
+			let callResult: Awaited<ReturnType<ExtensionRunner["emitToolCall"]>>;
+			try {
+				callResult = await runner.emitToolCall(
+					{
+						type: "tool_call",
+						toolName: ctx.tool.name,
+						toolCallId: ctx.toolCall.id,
+						input: normalizeToolEventInput(ctx.tool.name, resolveToolEventInput(ctx.tool, eventArgs)),
+					},
+					signal,
+				);
+			} catch (error) {
+				runner.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
+				throw error;
+			}
+			if (callResult?.block) {
+				runner.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
+				return { block: true, reason: callResult.reason || "Tool execution was blocked by an extension" };
+			}
+			runner.markToolCallEmitted(ctx.toolCall.id, ctx.tool.name, callResult);
+			// A computer call's event input is a synthetic {actions, pendingSafetyChecks}
+			// view, not the execution params — a revision cannot map back onto them.
+			const args =
+				callResult?.input !== undefined && !computer && !callResult.execute ? callResult.input : undefined;
+			const additionalContext = callResult?.additionalContext;
+			return { args, additionalContext, executionToken, preparedExecution: true };
 		} catch (error) {
 			runner?.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
 			throw error;
@@ -6666,11 +6722,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const notification = this.#dispatchExtensionsLoopEnd(messages, pause);
 		this.#extensionLoopEndNotification = notification;
 		this.#inFlightEventHandlers.add(notification);
-		void notification.finally(() => {
-			this.#inFlightEventHandlers.delete(notification);
-			if (this.#extensionLoopEndNotification === notification) this.#extensionLoopEndNotification = undefined;
-			if (this.#heldComposerFollowUps.size > 0) this.#scheduleHeldComposerFollowUp();
-		}).catch(() => {});
+		void notification
+			.finally(() => {
+				this.#inFlightEventHandlers.delete(notification);
+				if (this.#extensionLoopEndNotification === notification) this.#extensionLoopEndNotification = undefined;
+				if (this.#heldComposerFollowUps.size > 0) this.#scheduleHeldComposerFollowUp();
+			})
+			.catch(() => {});
 		return notification;
 	}
 
@@ -7295,9 +7353,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionFile = manager.getSessionFile();
 		const generation = this.#sessionGeneration;
 		return () => {
-			if (this.#isDisposed || this.sessionManager !== manager || this.#sessionGeneration !== generation ||
-				manager.getSessionId() !== sessionId || manager.getSessionFile() !== sessionFile ||
-				manager.getPersistenceStatus().spoolRoot !== undefined) {
+			if (
+				this.#isDisposed ||
+				this.sessionManager !== manager ||
+				this.#sessionGeneration !== generation ||
+				manager.getSessionId() !== sessionId ||
+				manager.getSessionFile() !== sessionFile ||
+				manager.getPersistenceStatus().spoolRoot !== undefined
+			) {
 				throw Object.assign(new Error("Session changed during durable transition; retry."), {
 					code: "pending-durability",
 				});
@@ -7495,26 +7558,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (reservation === undefined && this.#lifecycleAdmission) {
 			throw new SessionBusyError("change lifecycle admission");
 		}
-		if (this.#pendingTaskDetach || this.#taskDetachSettled ||
-			(!options.allowControlResponseHold && this.#controlResponseHolds > 0)) {
+		if (
+			this.#pendingTaskDetach ||
+			this.#taskDetachSettled ||
+			(!options.allowControlResponseHold && this.#controlResponseHolds > 0)
+		) {
 			throw Object.assign(new Error("Task detach or control response is pending; retry before closing."), {
 				code: "pending-durability",
 			});
 		}
-		if (options.requireIdle && (this.isBusyForSnapshot || this.hasAdmittedSubmission || this.#abortInProgress ||
-			this.isSessionTransitioning || this.#preparedModelControlInProgress ||
-			this.#inFlightEventHandlers.size > 0 || this.#taskDetachBashExecutions.size > 0 ||
-			this.agent.state.pendingToolCalls.size > 0 ||
-			(this.#asyncJobManager?.getRunningJobs().length ?? 0) > 0 ||
-			(options.requireEmptyQueue && this.queuedMessageCount > 0))) {
+		if (
+			options.requireIdle &&
+			(this.isBusyForSnapshot ||
+				this.hasAdmittedSubmission ||
+				this.#abortInProgress ||
+				this.isSessionTransitioning ||
+				this.#preparedModelControlInProgress ||
+				this.#inFlightEventHandlers.size > 0 ||
+				this.#taskDetachBashExecutions.size > 0 ||
+				this.agent.state.pendingToolCalls.size > 0 ||
+				(this.#asyncJobManager?.getRunningJobs().length ?? 0) > 0 ||
+				(options.requireEmptyQueue && this.queuedMessageCount > 0))
+		) {
 			throw new SessionBusyError("close (use force to interrupt active work)");
 		}
 		const persistence = this.sessionManager.getPersistenceStatus();
 		if (options.persistenceMode && persistence.mode !== options.persistenceMode) {
 			throw new Error(`Prepared shutdown requires ${options.persistenceMode} persistence`);
 		}
-		if (options.requireDurableTail && (persistence.pending || persistence.flushing || persistence.error ||
-			(persistence.mode === "durable" && !persistence.journalStamp))) {
+		if (
+			options.requireDurableTail &&
+			(persistence.pending ||
+				persistence.flushing ||
+				persistence.error ||
+				(persistence.mode === "durable" && !persistence.journalStamp))
+		) {
 			throw Object.assign(new Error("pending-durability: final session tail including close audit is not durable"), {
 				code: "pending-durability",
 			});
@@ -7650,8 +7728,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (current.size !== sessions.size || [...current].some(session => !sessions.has(session))) {
 				throw new SessionBusyError("close (session membership changed during preparation)");
 			}
-			if (options?.graceful && canShutdown && !canShutdown()) throw new SessionBusyError("close (host shutdown is pending)");
-			if (getLiveStructuredSubagents().some(child => child.admitted)) throw new SessionBusyError("close with live subagents");
+			if (options?.graceful && canShutdown && !canShutdown())
+				throw new SessionBusyError("close (host shutdown is pending)");
+			if (getLiveStructuredSubagents().some(child => child.admitted))
+				throw new SessionBusyError("close with live subagents");
 		};
 		const localAdmission: LifecycleAdmissionOptions = {
 			requireIdle: true,
@@ -7702,7 +7782,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.assertLifecycleAdmission({ ...localAdmission, requireDurableTail: true });
 		};
 		const prepareCommit = async () => {
-			if (state !== "prepared" && state !== "ready") throw new Error("Prepared shutdown admission is no longer active");
+			if (state !== "prepared" && state !== "ready")
+				throw new Error("Prepared shutdown admission is no longer active");
 			state = "prepared";
 			assertOwner();
 			if (this.sessionManager.getPersistenceStatus().mode === "durable") {
@@ -7718,11 +7799,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		const commit = () => {
 			assertCurrent();
-			this.#commitLifecycleAdmissions(new Set([this]), () => ({
-				...localAdmission, requireDurableTail: true, freezeJournal: true,
-			}), () => {
-				if (!options?.graceful) handler();
-			});
+			this.#commitLifecycleAdmissions(
+				new Set([this]),
+				() => ({
+					...localAdmission,
+					requireDurableTail: true,
+					freezeJournal: true,
+				}),
+				() => {
+					if (!options?.graceful) handler();
+				},
+			);
 			state = "committed";
 			if (options?.graceful) {
 				// The synchronous acceptance fence owns already-closed worker gates.
@@ -7749,11 +7836,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const finish = this.#remoteLifecycleCommit;
 		if (!finish) return Promise.resolve();
 		if (this.#remoteLifecycleCommitInFlight) return this.#remoteLifecycleCommitInFlight;
-		const completion = finish().then(() => {
-			if (this.#remoteLifecycleCommit === finish) this.#remoteLifecycleCommit = undefined;
-		}).finally(() => {
-			if (this.#remoteLifecycleCommitInFlight === completion) this.#remoteLifecycleCommitInFlight = undefined;
-		});
+		const completion = finish()
+			.then(() => {
+				if (this.#remoteLifecycleCommit === finish) this.#remoteLifecycleCommit = undefined;
+			})
+			.finally(() => {
+				if (this.#remoteLifecycleCommitInFlight === completion) this.#remoteLifecycleCommitInFlight = undefined;
+			});
 		this.#remoteLifecycleCommitInFlight = completion;
 		return completion;
 	}
@@ -7767,17 +7856,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let active = true;
 		const assertIdle = (): Set<AgentSession> => {
 			if (!active) throw new Error("Prepared shutdown admission is no longer active");
-			if (this.#preparedShutdownHandler !== handler || this.#canGracefullyShutdown !== canShutdown) throw new Error("Prepared shutdown host is unavailable");
+			if (this.#preparedShutdownHandler !== handler || this.#canGracefullyShutdown !== canShutdown)
+				throw new Error("Prepared shutdown host is unavailable");
 			if (this.#agentKind !== "main") throw new Error("Prepared shutdown is only available to the main agent");
 			if (generation !== this.#sessionGeneration) throw new Error("Active session changed before prepared shutdown");
 			if (this.sessionManager.getPersistenceStatus().mode !== (options?.graceful ? "durable" : "buffered")) {
-				throw new Error(options?.graceful ? "Graceful shutdown requires durable persistence" : "Prepared shutdown requires buffered persistence");
+				throw new Error(
+					options?.graceful
+						? "Graceful shutdown requires durable persistence"
+						: "Prepared shutdown requires buffered persistence",
+				);
 			}
 			this.#assertPreparedModelControlIdle();
 			// Ordinary hosts may retain queued input after a deliberate interruption.
 			// Satisfy their complete final gate before closing native admission.
-			if (options?.graceful && canShutdown && !canShutdown()) throw new SessionBusyError("close (host shutdown is pending)");
-			if (getLiveStructuredSubagents().some(child => child.admitted)) throw new SessionBusyError("close with live subagents");
+			if (options?.graceful && canShutdown && !canShutdown())
+				throw new SessionBusyError("close (host shutdown is pending)");
+			if (getLiveStructuredSubagents().some(child => child.admitted))
+				throw new SessionBusyError("close with live subagents");
 			const sessions = this.#localLifecycleControlSessions();
 			if (!sessions) throw new SessionBusyError("close (worker sessions changed; prepare again)");
 			for (const session of sessions) {
@@ -7804,16 +7900,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		const commit = () => {
 			const sessions = assertCurrent();
-			this.#commitLifecycleAdmissions(sessions, session => ({
-				requireIdle: true,
-				requireEmptyQueue: options?.graceful === true,
-				requireDurableTail: true,
-				allowControlResponseHold: session === this,
-				...(session === this ? { persistenceMode: options?.graceful ? "durable" as const : "buffered" as const } : {}),
-			}), () => {
-				// No await or filesystem work between admission and the host's RAM exit.
-				if (!options?.graceful) handler();
-			});
+			this.#commitLifecycleAdmissions(
+				sessions,
+				session => ({
+					requireIdle: true,
+					requireEmptyQueue: options?.graceful === true,
+					requireDurableTail: true,
+					allowControlResponseHold: session === this,
+					...(session === this
+						? { persistenceMode: options?.graceful ? ("durable" as const) : ("buffered" as const) }
+						: {}),
+				}),
+				() => {
+					// No await or filesystem work between admission and the host's RAM exit.
+					if (!options?.graceful) handler();
+				},
+			);
 			active = false;
 		};
 		return Object.assign(commit, {
@@ -7823,18 +7925,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				assertCurrent();
 			},
-			assertCurrent: () => { assertCurrent(); },
-			rollback: () => { active = false; },
+			assertCurrent: () => {
+				assertCurrent();
+			},
+			rollback: () => {
+				active = false;
+			},
 		});
 	}
 
 	/** Bind only one locally admitted intent to the next genuine ordinary handoff. */
 	bindRestartIntent(intentId: string): void {
-		if (this.#agentKind !== "main" || this.#isDisposed) throw new Error("Restart intent requires an open main session");
+		if (this.#agentKind !== "main" || this.#isDisposed)
+			throw new Error("Restart intent requires an open main session");
 		if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(intentId)) {
 			throw new Error("Restart intent ID must be a UUID");
 		}
-		if (this.#boundRestartIntent && this.#boundRestartIntent !== intentId) throw new Error("Another restart intent is already bound");
+		if (this.#boundRestartIntent && this.#boundRestartIntent !== intentId)
+			throw new Error("Another restart intent is already bound");
 		this.#boundRestartIntent = intentId;
 	}
 
@@ -7952,13 +8060,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#disposeCall?: Promise<void>;
 	dispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		if (this.#pendingTaskDetach || this.#taskDetachSettled) {
-			return Promise.reject(Object.assign(new Error("Task detach is pending durability; retry before disposing."), {
-				code: "pending-durability",
-			}));
+			return Promise.reject(
+				Object.assign(new Error("Task detach is pending durability; retry before disposing."), {
+					code: "pending-durability",
+				}),
+			);
 		}
 		if (this.#controlResponsesSettled) {
-			return this.#disposeAfterControlResponses(options,
-				performance.now() + (options.drainTimeoutMs ?? POST_PROMPT_DRAIN_TIMEOUT_MS));
+			return this.#disposeAfterControlResponses(
+				options,
+				performance.now() + (options.drainTimeoutMs ?? POST_PROMPT_DRAIN_TIMEOUT_MS),
+			);
 		}
 		if (this.#remoteLifecycleCommit) {
 			return this.waitForLifecycleAdmissionCommit().then(() => this.dispose(options));
@@ -7971,12 +8083,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		while (this.#controlResponsesSettled) {
 			const remaining = Math.max(0, deadline - performance.now());
 			try {
-				await withTimeout(this.#controlResponsesSettled.promise, remaining,
-					"Timed out waiting for admitted control responses before disposal");
+				await withTimeout(
+					this.#controlResponsesSettled.promise,
+					remaining,
+					"Timed out waiting for admitted control responses before disposal",
+				);
 			} catch (cause) {
-				throw Object.assign(new Error("Admitted control responses are still pending; disposal was not started.", {
-					cause,
-				}), { code: "pending-response" });
+				throw Object.assign(
+					new Error("Admitted control responses are still pending; disposal was not started.", {
+						cause,
+					}),
+					{ code: "pending-response" },
+				);
 			}
 		}
 		await this.dispose(options);
@@ -9195,17 +9313,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#inLogContext(() =>
 				this.#maintenance.compact(customInstructions, options, {
 					onCommit: ({ id, summary, firstKeptEntryId, tokensBefore, tokensAfter }, durable) => {
-						receipt = { compacted: true, durable, entryId: id, summary, firstKeptEntryId, tokensBefore, tokensAfter };
+						receipt = {
+							compacted: true,
+							durable,
+							entryId: id,
+							summary,
+							firstKeptEntryId,
+							tokensBefore,
+							tokensAfter,
+						};
 					},
-					beforeInputRelease: beforeFlush && (async () => {
-						if (!receipt.durable) throw new Error("Compaction checkpoint was not synced");
-						try {
-							await beforeFlush({ ...receipt });
-						} catch (error) {
-							callbackRejected = true;
-							throw error;
-						}
-					}),
+					beforeInputRelease:
+						beforeFlush &&
+						(async () => {
+							if (!receipt.durable) throw new Error("Compaction checkpoint was not synced");
+							try {
+								await beforeFlush({ ...receipt });
+							} catch (error) {
+								callbackRejected = true;
+								throw error;
+							}
+						}),
 				}),
 			);
 			if (!receipt.compacted) throw new Error("Compaction completed without appending an entry");
@@ -10845,15 +10973,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const sourceBase = this.#tools.baseSystemPrompt;
 			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(prompt, isCurrent, signal);
 			if (!isCurrent()) return cancelled;
-			const task = this.#agentKind === "main" && this.#extensionRunner?.hasHandlers("before_agent_start") &&
-				this.#tools.getEnabledToolNames().includes("task") ? this.#extensionRunner.getNativeTool("task") : undefined;
+			const task =
+				this.#agentKind === "main" &&
+				this.#extensionRunner?.hasHandlers("before_agent_start") &&
+				this.#tools.getEnabledToolNames().includes("task")
+					? this.#extensionRunner.getNativeTool("task")
+					: undefined;
 			const controller = task instanceof TaskTool ? new AbortController() : undefined;
 			const model = this.model;
-			const workers = task instanceof TaskTool && controller
-				? task.openTurnWorkers(controller.signal, () => this.#turnWorkersController === controller &&
-					isCurrent() && this.model === model && this.agent.state.isStreaming && !this.isSessionTransitioning)
-				: undefined;
-			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt, "prompt", workers);
+			const workers =
+				task instanceof TaskTool && controller
+					? task.openTurnWorkers(
+							controller.signal,
+							() =>
+								this.#turnWorkersController === controller &&
+								isCurrent() &&
+								this.model === model &&
+								this.agent.state.isStreaming &&
+								!this.isSessionTransitioning,
+						)
+					: undefined;
+			const result = await this.#extensionRunner?.emitBeforeAgentStart(
+				prompt,
+				images,
+				basePreparation.systemPrompt,
+				"prompt",
+				workers,
+			);
 			if (!isCurrent()) return cancelled;
 			// Overrides are opaque replacements, not string patches. Re-run only policy preparation
 			// against the winning base; discard this attempt's returned context and staged memory.
@@ -10961,12 +11107,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
 		const heldComposer = options?.heldComposer;
-		const beforeClaim = heldComposer ? () => {
-			if (setupAbort.signal.aborted || this.#promptGeneration !== generation ||
-				this.isSessionTransitioning || !this.#heldComposerFollowUps.has(heldComposer)) {
-				throw new PromptDroppedError();
-			}
-		} : undefined;
+		const beforeClaim = heldComposer
+			? () => {
+					if (
+						setupAbort.signal.aborted ||
+						this.#promptGeneration !== generation ||
+						this.isSessionTransitioning ||
+						!this.#heldComposerFollowUps.has(heldComposer)
+					) {
+						throw new PromptDroppedError();
+					}
+				}
+			: undefined;
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary();
@@ -11233,17 +11385,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#planReferenceSent = true;
 			}
 			try {
-				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
-					// `agent.prompt` claims streaming synchronously before its
-					// first await: this callback fires exactly when THIS
-					// client-owned run goes live (never on a busy-retry that
-					// waits behind an autonomous run).
-					if (heldComposer && this.#forgetHeldComposerEntry(heldComposer)) {
-						this.agent.replaceQueue("followUp", this.agent.peekFollowUpQueue().filter(candidate => candidate !== heldComposer));
-					}
-					this.#wakeDispatchLiveWaiters();
-					options?.followUpBatch?.release();
-				}, beforeClaim);
+				const run = this.#recovery.promptAgentWithIdleRetry(
+					messages,
+					agentPromptOptions,
+					() => {
+						// `agent.prompt` claims streaming synchronously before its
+						// first await: this callback fires exactly when THIS
+						// client-owned run goes live (never on a busy-retry that
+						// waits behind an autonomous run).
+						if (heldComposer && this.#forgetHeldComposerEntry(heldComposer)) {
+							this.agent.replaceQueue(
+								"followUp",
+								this.agent.peekFollowUpQueue().filter(candidate => candidate !== heldComposer),
+							);
+						}
+						this.#wakeDispatchLiveWaiters();
+						options?.followUpBatch?.release();
+					},
+					beforeClaim,
+				);
 				await run;
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
@@ -12049,7 +12209,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const { text, images, customPrompt } = snapshot;
 		const content = images?.length ? [{ type: "text" as const, text }, ...images] : text;
 		const timestamp = Date.now();
-		if (customPrompt) return { role: "custom", ...customPrompt, content, timestamp, attribution: "user", display: true };
+		if (customPrompt)
+			return { role: "custom", ...customPrompt, content, timestamp, attribution: "user", display: true };
 		return { role: "user", content, timestamp, attribution: "user" };
 	}
 
@@ -12069,19 +12230,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const model = this.model;
 		return (snapshot, completion, restore, signal) => {
 			if (
-				signal?.aborted || this.#isDisposed || this.#abortInProgress || this.#taskDetachStopped ||
-				this.isSessionTransitioning || this.#promptGeneration !== generation || this.#heldComposerEpoch !== epoch ||
-				this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getSessionFile() !== sessionFile ||
+				signal?.aborted ||
+				this.#isDisposed ||
+				this.#abortInProgress ||
+				this.#taskDetachStopped ||
+				this.isSessionTransitioning ||
+				this.#promptGeneration !== generation ||
+				this.#heldComposerEpoch !== epoch ||
+				this.sessionManager.getSessionId() !== sessionId ||
+				this.sessionManager.getSessionFile() !== sessionFile ||
 				!routedModelsAreEqual(this.model, model)
 			) {
 				void Promise.resolve(completion).catch(() => {});
 				return false;
 			}
 			const message = this.#composerMessage(snapshot);
-			const onAbort = signal ? () => {
-				this.restoreHeldComposerFollowUps();
-				this.#scheduleQueuedMessageDrain();
-			} : undefined;
+			const onAbort = signal
+				? () => {
+						this.restoreHeldComposerFollowUps();
+						this.#scheduleQueuedMessageDrain();
+					}
+				: undefined;
 			if (onAbort) signal?.addEventListener("abort", onAbort, { once: true });
 			this.#heldComposerFollowUps.set(message, {
 				snapshot,
@@ -12116,7 +12285,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			else if (outcome && typeof outcome === "object" && "delivered" in outcome) {
 				const { text, images } = outcome.delivered;
 				session.#forgetHeldComposerEntry(record);
-				session.agent.replaceQueue("followUp", session.agent.peekFollowUpQueue().filter(message => message !== record));
+				session.agent.replaceQueue(
+					"followUp",
+					session.agent.peekFollowUpQueue().filter(message => message !== record),
+				);
 				session.#appendAcknowledgedSteer({ text, images, customPrompt: held.snapshot.customPrompt });
 			} else {
 				if (outcome && typeof outcome === "object" && typeof outcome.unconfirmed === "string") {
@@ -12142,13 +12314,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (drafts) drafts.push(held.snapshot);
 			else byComposer.set(held.restore, [held.snapshot]);
 		}
-		this.agent.replaceQueue("followUp", this.agent.peekFollowUpQueue().filter(message => !removed.has(message)));
+		this.agent.replaceQueue(
+			"followUp",
+			this.agent.peekFollowUpQueue().filter(message => !removed.has(message)),
+		);
 		this.#reconcileQueuedMessageDrain();
 		for (const [restore, drafts] of byComposer) restore(drafts);
 	}
 
 	#removeHeldComposerBarrierIfEmpty(): void {
-		if (this.#heldComposerFollowUps.size === 0 && this.agent.isFollowUpDeliveryBlocked === this.#isHeldComposerFollowUp) {
+		if (
+			this.#heldComposerFollowUps.size === 0 &&
+			this.agent.isFollowUpDeliveryBlocked === this.#isHeldComposerFollowUp
+		) {
 			this.agent.isFollowUpDeliveryBlocked = undefined;
 		}
 	}
@@ -12183,7 +12361,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#admittedSubmissionCount > 0 ||
 			this.#postPromptTasks.size > 0 ||
 			this.agent.peekSteeringQueue().length > 0
-		) return undefined;
+		)
+			return undefined;
 		const message = this.agent.peekFollowUpQueue()[0];
 		return this.#heldComposerFollowUps.get(message)?.ready ? message : undefined;
 	}
@@ -12219,7 +12398,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#hasDeliverableQueuedMessages(): boolean {
 		if (this.#heldComposerFollowUps.size === 0) return this.agent.hasQueuedMessages();
 		const followUp = this.agent.peekFollowUpQueue();
-		return this.agent.peekSteeringQueue().length > 0 || (followUp.length > 0 && !this.#heldComposerFollowUps.has(followUp[0]));
+		return (
+			this.agent.peekSteeringQueue().length > 0 ||
+			(followUp.length > 0 && !this.#heldComposerFollowUps.has(followUp[0]))
+		);
 	}
 
 	#scheduleIdleQueueDrain(): void {
@@ -12243,24 +12425,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: undefined;
 		const started = diagnosticEnter("omp.pump.inbox.schedule", diagnosticData);
 		try {
-		this.#scheduleAgentContinue({
-			source: "queued-message-drain",
-			shouldContinue: () => {
-				this.#queuedMessageDrainScheduled = false;
-				return (
-					this.#modeExitDrainSuppressionDepth === 0 &&
-					this.#canAutoContinueForFollowUp() &&
-					this.#hasDeliverableQueuedMessages()
-				);
-			},
-			onSkip: () => {
-				this.#queuedMessageDrainScheduled = false;
-			},
-			onError: () => {
-				this.#queuedMessageDrainScheduled = false;
-				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
-			},
-		});
+			this.#scheduleAgentContinue({
+				source: "queued-message-drain",
+				shouldContinue: () => {
+					this.#queuedMessageDrainScheduled = false;
+					return (
+						this.#modeExitDrainSuppressionDepth === 0 &&
+						this.#canAutoContinueForFollowUp() &&
+						this.#hasDeliverableQueuedMessages()
+					);
+				},
+				onSkip: () => {
+					this.#queuedMessageDrainScheduled = false;
+				},
+				onError: () => {
+					this.#queuedMessageDrainScheduled = false;
+					this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
+				},
+			});
 		} finally {
 			diagnosticExit("omp.pump.inbox.schedule", started, diagnosticData);
 		}
@@ -12710,8 +12892,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			excludeFromContext: normalizedPayload.excludeFromContext,
 			timestamp: Date.now(),
 		};
-		if (!appMessage.excludeFromContext && !isUserAuthoredQueuedMessage(appMessage) &&
-			(options?.triggerTurn || options?.deliverAs || this.isStreaming) && this.#deferAgentTriggers([appMessage])) {
+		if (
+			!appMessage.excludeFromContext &&
+			!isUserAuthoredQueuedMessage(appMessage) &&
+			(options?.triggerTurn || options?.deliverAs || this.isStreaming) &&
+			this.#deferAgentTriggers([appMessage])
+		) {
 			return false;
 		}
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
@@ -12962,7 +13148,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const steeringAll = [...(withdrawn?.steering ?? []), ...this.agent.peekSteeringQueue()];
 		const followUpAll = [...(withdrawn?.followUp ?? []), ...this.agent.peekFollowUpQueue()];
 		const steering = steeringAll.filter(isUserAuthoredQueuedMessage).map(toRestoredQueuedMessage);
-		const followUp = followUpAll.filter(isUserAuthoredQueuedMessage).map(message => this.#takeComposerQueueEntry(message));
+		const followUp = followUpAll
+			.filter(isUserAuthoredQueuedMessage)
+			.map(message => this.#takeComposerQueueEntry(message));
 		const recordable = (m: AgentMessage): boolean =>
 			m.role !== "developer" && isDisplayableQueuedMessage(m) && !isUserAuthoredQueuedMessage(m);
 		const recordedOnInterrupt = new Set<AgentMessage>();
@@ -13382,7 +13570,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Replace the pooled-turn yield contract and rebuild the provider prompt when it changes. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void> {
-		if (this.#lifecycleAdmission) return Promise.reject(new SessionBusyError("change pooled work during lifecycle admission"));
+		if (this.#lifecycleAdmission)
+			return Promise.reject(new SessionBusyError("change pooled work during lifecycle admission"));
 		// Publish the new contract synchronously: prompt dispatchers (IRC wakes,
 		// follow-up turns) decide on live state in await-free sections, so the
 		// mutation must be visible before the first await. Live state is always
@@ -13992,11 +14181,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionFile = this.sessionManager.getSessionFile();
 		const proof = this.#taskDetachSourceProof;
 		const source: TaskDetachSource = {
-			kind: !this.isDisposed && proof.kind === "stable-persisted" && sessionFile !== undefined &&
-				proof.manager === this.sessionManager && proof.sessionId === sessionId &&
-				proof.sessionFile === sessionFile && proof.cwd === this.sessionManager.getCwd() &&
+			kind:
+				!this.isDisposed &&
+				proof.kind === "stable-persisted" &&
+				sessionFile !== undefined &&
+				proof.manager === this.sessionManager &&
+				proof.sessionId === sessionId &&
+				proof.sessionFile === sessionFile &&
+				proof.cwd === this.sessionManager.getCwd() &&
 				isTaskSourceAuthority(proof.authority, this.sessionManager)
-				? "stable-persisted" : "unleased",
+					? "stable-persisted"
+					: "unleased",
 			sessionId,
 			sessionFile,
 		};
@@ -14105,11 +14300,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const deadline = performance.now() + 2975;
 		let expired = false;
 		const sameSession = () =>
-			!this.#isDisposed && this.sessionManager === manager &&
-			this.#sessionGeneration === generation && manager.getSessionId() === sessionId &&
-			manager.getSessionFile() === sessionFile && manager.getCwd() === sourceCwd &&
-			(!registry || (agentId !== undefined && ref !== undefined &&
-				registry.get(agentId) === ref && ref.session === this));
+			!this.#isDisposed &&
+			this.sessionManager === manager &&
+			this.#sessionGeneration === generation &&
+			manager.getSessionId() === sessionId &&
+			manager.getSessionFile() === sessionFile &&
+			manager.getCwd() === sourceCwd &&
+			(!registry ||
+				(agentId !== undefined && ref !== undefined && registry.get(agentId) === ref && ref.session === this));
 		const validate = () => {
 			if (expired || performance.now() >= deadline) throw pending("Task detach exceeded its 3000ms deadline.");
 			if (!sameSession()) throw pending("Native child changed during task detach; retry.");
@@ -14123,9 +14321,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		const assertPrivateSpool = (requireBuffered = true) => {
 			const status = manager.getPersistenceStatus();
-			if (status.spoolRoot !== privateSpoolRoot ||
+			if (
+				status.spoolRoot !== privateSpoolRoot ||
 				(requireBuffered && privateSpoolRoot !== undefined && status.mode !== "buffered") ||
-				(privateSpoolRoot === undefined && status.mode === "buffered")) {
+				(privateSpoolRoot === undefined && status.mode === "buffered")
+			) {
 				throw pending("Native child private spool changed during task detach.");
 			}
 		};
@@ -14141,7 +14341,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Concrete capture is synchronous: remember its actual namespace before
 			// awaiting, so a replacement during the returned promise cannot be adopted.
 			const captured = manager.getPersistenceStatus();
-			const fresh = captured.spoolRoot !== undefined && captured.spoolRoot !== retiredRoot &&
+			const fresh =
+				captured.spoolRoot !== undefined &&
+				captured.spoolRoot !== retiredRoot &&
 				path.dirname(captured.spoolRoot) === spoolAllocationRoot;
 			if (fresh) {
 				privateSpoolRoot = captured.spoolRoot;
@@ -14156,16 +14358,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		};
 		const awaitPhase = async <T>(
-			phase: string, start: () => Promise<T>, limitMs = Number.POSITIVE_INFINITY,
+			phase: string,
+			start: () => Promise<T>,
+			limitMs = Number.POSITIVE_INFINITY,
 			fence: () => void = () => {},
 		) => {
 			validate();
 			fence();
 			const timeout = Promise.withResolvers<never>();
-			const timer = setTimeout(() => {
-				expired = true;
-				timeout.reject(pending(`Task detach ${phase} exceeded its durability deadline.`));
-			}, Math.min(limitMs, Math.max(0, deadline - performance.now())));
+			const timer = setTimeout(
+				() => {
+					expired = true;
+					timeout.reject(pending(`Task detach ${phase} exceeded its durability deadline.`));
+				},
+				Math.min(limitMs, Math.max(0, deadline - performance.now())),
+			);
 			try {
 				// Invoke only after the fence, never from a continuation behind a timed-out wait.
 				const result = await Promise.race([start(), timeout.promise]);
@@ -14186,32 +14393,57 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			validate();
 			using _transition = this.#beginSessionTransition(true);
 			// Manager's concrete buffered preflight itself refuses after 1000ms.
-			await awaitPhase("preflight", () => {
-				assertPrivateSpool(false);
-				retirementAuthorized = true;
-				return manager.prepareDurableOperation();
-			}, 1250);
+			await awaitPhase(
+				"preflight",
+				() => {
+					assertPrivateSpool(false);
+					retirementAuthorized = true;
+					return manager.prepareDurableOperation();
+				},
+				1250,
+			);
 			assertPublished();
 			if (spoolAllocationRoot !== undefined) {
 				await awaitPhase("private spool capture", captureFreshSpool);
 			}
-			await awaitPhase("abort", () => {
-				// No await separates this last incarnation/owner/spool fence from the effect.
-				this.#taskDetachStopped = true;
-				return this.abort({ goalReason: "internal" });
-			}, Number.POSITIVE_INFINITY, assertPrivateSpool);
+			await awaitPhase(
+				"abort",
+				() => {
+					// No await separates this last incarnation/owner/spool fence from the effect.
+					this.#taskDetachStopped = true;
+					return this.abort({ goalReason: "internal" });
+				},
+				Number.POSITIVE_INFINITY,
+				assertPrivateSpool,
+			);
 			await awaitPhase("idle drain", () => this.waitForIdle(), Number.POSITIVE_INFINITY, assertPrivateSpool);
-			await awaitPhase("bash result drain", () => Promise.all(this.#taskDetachBashExecutions),
-				Number.POSITIVE_INFINITY, assertPrivateSpool);
-			await awaitPhase("eval result drain", () => this.#eval.awaitExecutionQuiescence(),
-				Number.POSITIVE_INFINITY, assertPrivateSpool);
-			await awaitPhase("event persistence drain", () => this.#drainInFlightEventHandlers(),
-				Number.POSITIVE_INFINITY, assertPrivateSpool);
+			await awaitPhase(
+				"bash result drain",
+				() => Promise.all(this.#taskDetachBashExecutions),
+				Number.POSITIVE_INFINITY,
+				assertPrivateSpool,
+			);
+			await awaitPhase(
+				"eval result drain",
+				() => this.#eval.awaitExecutionQuiescence(),
+				Number.POSITIVE_INFINITY,
+				assertPrivateSpool,
+			);
+			await awaitPhase(
+				"event persistence drain",
+				() => this.#drainInFlightEventHandlers(),
+				Number.POSITIVE_INFINITY,
+				assertPrivateSpool,
+			);
 			validate();
 			assertPrivateSpool();
 			this.#eval.flushPending();
-			await awaitPhase("bash persistence", () => this.#bash.flushPending(),
-				Number.POSITIVE_INFINITY, assertPrivateSpool);
+			await awaitPhase(
+				"bash persistence",
+				() => this.#bash.flushPending(),
+				Number.POSITIVE_INFINITY,
+				assertPrivateSpool,
+			);
 			await awaitPhase("final publication", () => {
 				assertPrivateSpool();
 				retirementAuthorized = true;
@@ -14221,10 +14453,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A nonbuffered preparation deliberately does not flush; explicitly publish
 			// the native writer and require its real receipt, not a mode/status ACK.
 			await awaitPhase("journal flush", () => manager.flush(), Number.POSITIVE_INFINITY, assertPublished);
-			const receipt = await awaitPhase("journal receipt", () => this.awaitJournalPersistence(),
-				Number.POSITIVE_INFINITY, assertPublished);
-			if (!receipt || this.#taskDetachBashExecutions.size > 0 || this.#eval.isRunning ||
-				this.#eval.hasPendingMessages || this.#inFlightEventHandlers.size > 0 || this.agent.state.isStreaming) {
+			const receipt = await awaitPhase(
+				"journal receipt",
+				() => this.awaitJournalPersistence(),
+				Number.POSITIVE_INFINITY,
+				assertPublished,
+			);
+			if (
+				!receipt ||
+				this.#taskDetachBashExecutions.size > 0 ||
+				this.#eval.isRunning ||
+				this.#eval.hasPendingMessages ||
+				this.#inFlightEventHandlers.size > 0 ||
+				this.agent.state.isStreaming
+			) {
 				throw pending("Native child final journal has not completely drained.");
 			}
 			validate();
@@ -14238,31 +14480,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						if (status.mode !== "buffered") {
 							const operation = manager.setPersistenceMode({ mode: "buffered", spoolRoot: spoolAllocationRoot });
 							const retained = manager.getPersistenceStatus();
-							await withTimeout(
-								operation,
-								25,
-								"Timed out retaining the native child's private spool",
-							);
+							await withTimeout(operation, 25, "Timed out retaining the native child's private spool");
 							if (retained.spoolRoot !== privateSpoolRoot || retained.mode !== "buffered") {
 								throw pending("Native child private spool changed while returning to buffered mode.");
 							}
 						}
 					} else if (status.spoolRoot === undefined && retirementAuthorized) {
-						await withTimeout(captureFreshSpool(), 25,
-							"Timed out retaining the native child's private spool");
+						await withTimeout(captureFreshSpool(), 25, "Timed out retaining the native child's private spool");
 					} else {
 						throw pending("Native child private spool was unexpectedly replaced.");
 					}
 					if (!sameSession()) throw pending("Native child changed while retaining its private spool.");
 					assertPrivateSpool();
 				} catch (restoreError) {
-					throw pending("Task detach failed while retaining its private journal.",
-						new AggregateError([error, restoreError]));
+					throw pending(
+						"Task detach failed while retaining its private journal.",
+						new AggregateError([error, restoreError]),
+					);
 				}
 			}
-			throw pending(this.#taskDetachStopped
-				? "Native child is stopped and pending durability; it remains registered for retry."
-				: "Task detach is pending durability; the original child run remains registered.", error);
+			throw pending(
+				this.#taskDetachStopped
+					? "Native child is stopped and pending durability; it remains registered for retry."
+					: "Task detach is pending durability; the original child run remains registered.",
+				error,
+			);
 		} finally {
 			this.#taskDetachActive = false;
 			this.#settleTaskDetachLifetime();
@@ -15625,13 +15867,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	executeBash(command: string, onChunk?: (chunk: string) => void, options?: BashExecuteOptions): Promise<BashResult> {
 		if (this.#isDisposed) return Promise.reject(new Error("Session is closing; new commands are not accepted"));
-		if (this.#lifecycleAdmission) return Promise.reject(new SessionBusyError("start commands during lifecycle admission"));
+		if (this.#lifecycleAdmission)
+			return Promise.reject(new SessionBusyError("start commands during lifecycle admission"));
 		if (this.#taskDetachStopped) {
-			return Promise.reject(Object.assign(new Error("Native child is stopped and pending task-detach durability."), {
-				code: "pending-durability",
-			}));
+			return Promise.reject(
+				Object.assign(new Error("Native child is stopped and pending task-detach durability."), {
+					code: "pending-durability",
+				}),
+			);
 		}
-		const execution = this.#bash.executeBash(command, onChunk, options)
+		const execution = this.#bash
+			.executeBash(command, onChunk, options)
 			.finally(() => this.#taskDetachBashExecutions.delete(execution));
 		this.#taskDetachBashExecutions.add(execution);
 		return execution;
@@ -15729,7 +15975,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Delivers an IRC message into this recipient session. */
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
-		if (this.#lifecycleAdmission) return Promise.reject(new SessionBusyError("deliver IRC during lifecycle admission"));
+		if (this.#lifecycleAdmission)
+			return Promise.reject(new SessionBusyError("deliver IRC during lifecycle admission"));
 		// The sender's context is active here; the delivery is the recipient's work.
 		return this.#inLogContext(() => this.#irc.deliver(msg));
 	}
@@ -16309,7 +16556,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (rollbackIncomplete) {
 						// Never reconnect an adopted manager to a transcript whose rollback
 						// failed. seal() retains the native RAM journal for recovery.
-						sessionTransitioned ||= this.sessionManager.getSessionId() !== previousSessionState.sessionId ||
+						sessionTransitioned ||=
+							this.sessionManager.getSessionId() !== previousSessionState.sessionId ||
 							this.sessionManager.getSessionFile() !== previousSessionFile;
 						this.sessionManager.seal();
 						this.#disconnectFromAgent();
@@ -16585,9 +16833,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.sessionManager.prepareDurableOperation();
 				validateRollback();
 			} catch (rollbackError) {
-				throw Object.assign(new Error("Session switch rollback is pending durability; the session is terminally fenced.", {
-					cause: rollbackError,
-				}), { code: "pending-durability" });
+				throw Object.assign(
+					new Error("Session switch rollback is pending durability; the session is terminally fenced.", {
+						cause: rollbackError,
+					}),
+					{ code: "pending-durability" },
+				);
 			}
 			this.sessionManager.restoreState(previousSessionState);
 			sessionTransitioned = false;
@@ -17010,26 +17261,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionId = this.sessionId;
 		const leafId = this.sessionManager.getLeafId();
 		const replacementOptions = structuredClone(options);
-		this.#schedulePostPromptTask(async signal => {
-			await this.agent.waitForIdle();
-			if (this.#promptInFlightCount > 0) {
-				await new Promise<void>(resolve => this.#inFlightSettledCallbacks.push(resolve));
-			}
-			await this.#drainInFlightEventHandlers();
-			if (
-				signal.aborted ||
-				this.#isDisposed ||
-				this.#abortInProgress ||
-				this.#promptGeneration !== generation ||
-				this.sessionId !== sessionId ||
-				this.sessionManager.getLeafId() !== leafId
-			) return;
-			try {
-				await this.navigateTree(targetId, replacementOptions);
-			} catch (error) {
-				this.emitNotice("warning", `Tree recovery failed: ${toError(error).message}`, "tree-recovery");
-			}
-		}, { generation });
+		this.#schedulePostPromptTask(
+			async signal => {
+				await this.agent.waitForIdle();
+				if (this.#promptInFlightCount > 0) {
+					await new Promise<void>(resolve => this.#inFlightSettledCallbacks.push(resolve));
+				}
+				await this.#drainInFlightEventHandlers();
+				if (
+					signal.aborted ||
+					this.#isDisposed ||
+					this.#abortInProgress ||
+					this.#promptGeneration !== generation ||
+					this.sessionId !== sessionId ||
+					this.sessionManager.getLeafId() !== leafId
+				)
+					return;
+				try {
+					await this.navigateTree(targetId, replacementOptions);
+				} catch (error) {
+					this.emitNotice("warning", `Tree recovery failed: ${toError(error).message}`, "tree-recovery");
+				}
+			},
+			{ generation },
+		);
 	}
 
 	/**
@@ -17423,7 +17678,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				maxFrameDataBytes: frameDataBytesBudget(this.model),
 				model: this.model,
 			});
-			if (options.resume) this.#scheduleAgentContinue({ source: "tree-navigation", generation: this.#promptGeneration });
+			if (options.resume)
+				this.#scheduleAgentContinue({ source: "tree-navigation", generation: this.#promptGeneration });
 			return {
 				editorText,
 				editorImages,
@@ -17433,7 +17689,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				askReanswerCommitted: isAskReanswerCompletion,
 			};
 		}
-		if (options.resume) this.#scheduleAgentContinue({ source: "tree-navigation", generation: this.#promptGeneration });
+		if (options.resume)
+			this.#scheduleAgentContinue({ source: "tree-navigation", generation: this.#promptGeneration });
 		return {
 			editorText,
 			editorImages,

@@ -667,7 +667,11 @@ class DaemonConnection implements DaemonClient {
 		}
 		let link = await this.#establish(token, this.#options.spawn ? "start" : "probe");
 		if (link.welcome.daemon.buildScope !== daemonBuildScope()) {
-			if (this.#options.upgrade && (process.env[DAEMON_DIR_ENV] || daemonTcpAddress()) && isOlderBuild(link.welcome.daemon.build)) {
+			if (
+				this.#options.upgrade &&
+				(process.env[DAEMON_DIR_ENV] || daemonTcpAddress()) &&
+				isOlderBuild(link.welcome.daemon.build)
+			) {
 				link = await this.#upgrade(link, token);
 			}
 			if (link.welcome.daemon.buildScope !== daemonBuildScope()) {

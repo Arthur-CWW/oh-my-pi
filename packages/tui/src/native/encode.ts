@@ -99,7 +99,7 @@ function chunkBodies(
 ): string[] | null {
 	const pieces: string[] = [];
 	if (byteLength === body.length && !body.includes(";")) {
-		for (let at = 0; at < body.length; ) {
+		for (let at = 0; at < body.length;) {
 			const budget = at === 0 ? firstBudget : body.length - at <= lastBudget ? lastBudget : nextBudget;
 			const end = Math.min(body.length, at + budget);
 			pieces.push(body.slice(at, end));
@@ -108,7 +108,7 @@ function chunkBodies(
 		return pieces;
 	}
 	const bytes = Buffer.from(body, "utf8");
-	for (let start = 0; start < bytes.length; ) {
+	for (let start = 0; start < bytes.length;) {
 		const budget = start === 0 ? firstBudget : bytes.length - start <= lastBudget ? lastBudget : nextBudget;
 		const end = chunkEnd(bytes, start, budget, allowParamLeading);
 		if (end === -1) return null;

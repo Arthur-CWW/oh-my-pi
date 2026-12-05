@@ -1071,7 +1071,11 @@ export class Agent {
 	}
 
 	async #dequeueFollowUpMessagesAfterHooks(signal: AbortSignal): Promise<AgentMessage[]> {
-		if (signal.aborted || this.#followUpQueue.length === 0 || this.isFollowUpDeliveryBlocked?.(this.#followUpQueue[0])) {
+		if (
+			signal.aborted ||
+			this.#followUpQueue.length === 0 ||
+			this.isFollowUpDeliveryBlocked?.(this.#followUpQueue[0])
+		) {
 			return [];
 		}
 		await this.#runBeforeQueuedMessageDequeueHooks(signal);

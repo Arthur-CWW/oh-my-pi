@@ -3,14 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import {
-	type JournalPersistenceReceipt,
-	SessionManager,
-} from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	FileSessionStorage,
-	type SessionStorageIdentity,
-} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { type JournalPersistenceReceipt, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, type SessionStorageIdentity } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 
@@ -124,7 +118,14 @@ describe("native journal persistence evidence", () => {
 		const identity = diskIdentity(sessionFile(manager));
 		expect(await manager.awaitJournalPersistence()).toEqual({ stamp: identity.stamp });
 		const loaded = await loadSessionFile(sessionFile(manager));
-		expect(loaded.entries.some(entry => entry.type === "message" && entry.message.role === "user" && entry.message.content === "Synchronous publication checkpoint")).toBe(true);
+		expect(
+			loaded.entries.some(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "user" &&
+					entry.message.content === "Synchronous publication checkpoint",
+			),
+		).toBe(true);
 	});
 
 	it("withholds staged body evidence until a real atomic batch has published", async () => {
@@ -138,7 +139,14 @@ describe("native journal persistence evidence", () => {
 		expect(await stagedReceipt).toBeUndefined();
 		expect(await manager.awaitJournalPersistence()).toEqual({ stamp: diskIdentity(sessionFile(manager)).stamp });
 		const loaded = await loadSessionFile(sessionFile(manager));
-		expect(loaded.entries.some(entry => entry.type === "message" && entry.message.role === "user" && entry.message.content === "Atomically staged user message")).toBe(true);
+		expect(
+			loaded.entries.some(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "user" &&
+					entry.message.content === "Atomically staged user message",
+			),
+		).toBe(true);
 	});
 
 	it("rejects an old leaf receipt after branching until a new append commits the selected branch", async () => {
@@ -192,7 +200,9 @@ describe("native journal persistence evidence", () => {
 		expect(loaded.sourceIdentity).toEqual(identity);
 		const reader = createManager();
 		let notifications = 0;
-		const unsubscribe = reader.onJournalCommitted(() => { notifications++; });
+		const unsubscribe = reader.onJournalCommitted(() => {
+			notifications++;
+		});
 		try {
 			await reader.setSessionFile(file);
 			expect(await reader.awaitJournalPersistence()).toEqual({ stamp: identity.stamp });
@@ -203,7 +213,9 @@ describe("native journal persistence evidence", () => {
 		} finally {
 			unsubscribe();
 		}
-		const opened = await SessionManager.open(file, path.dirname(file), new FileSessionStorage(), { suppressBreadcrumb: true });
+		const opened = await SessionManager.open(file, path.dirname(file), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
 		managers.push(opened);
 		expect(await opened.awaitJournalPersistence()).toEqual({ stamp: identity.stamp });
 	});
@@ -215,7 +227,9 @@ describe("native journal persistence evidence", () => {
 		const loaded = await loadSessionFile(file);
 		expect(loaded.malformedRecords).toBeGreaterThan(0);
 		expect(loaded.sourceIdentity).toBeUndefined();
-		const reader = await SessionManager.open(file, path.dirname(file), new FileSessionStorage(), { suppressBreadcrumb: true });
+		const reader = await SessionManager.open(file, path.dirname(file), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
 		managers.push(reader);
 		expect(await reader.awaitJournalPersistence()).toBeUndefined();
 	});
@@ -249,7 +263,9 @@ describe("native journal persistence evidence", () => {
 			entered.resolve();
 			await release.promise;
 		});
-		const unsubscribeHealthy = manager.onJournalCommitted(() => { healthyNotifications++; });
+		const unsubscribeHealthy = manager.onJournalCommitted(() => {
+			healthyNotifications++;
+		});
 		try {
 			appendUser(manager, "First observed write");
 			await entered.promise;
@@ -273,8 +289,12 @@ describe("native journal persistence evidence", () => {
 		await nextTurn();
 		let removedCalls = 0;
 		let activeCalls = 0;
-		const remove = manager.onJournalCommitted(() => { removedCalls++; });
-		const removeActive = manager.onJournalCommitted(() => { activeCalls++; });
+		const remove = manager.onJournalCommitted(() => {
+			removedCalls++;
+		});
+		const removeActive = manager.onJournalCommitted(() => {
+			activeCalls++;
+		});
 		try {
 			appendUser(manager, "Commit queued before unregister");
 			remove();
@@ -296,9 +316,13 @@ describe("native journal persistence evidence", () => {
 		const target = path.join(root.path(), "blocked-publication.jsonl");
 		fs.mkdirSync(target);
 		const commits: SessionStorageIdentity[] = [];
-		await expect(storage.writeTextAtomic(target, fs.readFileSync(sessionFile(manager), "utf8"), {
-			onCommit: identity => { commits.push(identity); },
-		})).rejects.toThrow();
+		await expect(
+			storage.writeTextAtomic(target, fs.readFileSync(sessionFile(manager), "utf8"), {
+				onCommit: identity => {
+					commits.push(identity);
+				},
+			}),
+		).rejects.toThrow();
 		expect(commits).toEqual([]);
 		expect(fs.statSync(target).isDirectory()).toBe(true);
 	});
@@ -309,7 +333,9 @@ describe("native journal persistence evidence", () => {
 		const sessionDir = path.dirname(sessionFile(manager));
 		const backup = `${sessionDir}.saved`;
 		let commits = 0;
-		const unsubscribe = manager.onJournalCommitted(() => { commits++; });
+		const unsubscribe = manager.onJournalCommitted(() => {
+			commits++;
+		});
 		try {
 			const operation = manager.appendEntriesAtomically(() => {
 				appendUser(manager, "Cannot publish this staged message");
@@ -380,11 +406,18 @@ describe("native journal persistence evidence", () => {
 		const trusted = diskIdentity(target);
 		await storage.writeTextAtomic(target, foreignBody);
 		const commits: SessionStorageIdentity[] = [];
-		await storage.updateSessionTitle(target, {
-			title: "Actual user title write",
-			source: "user",
-			updatedAt: new Date().toISOString(),
-		}, identity => { commits.push(identity); }, trusted.stamp);
+		await storage.updateSessionTitle(
+			target,
+			{
+				title: "Actual user title write",
+				source: "user",
+				updatedAt: new Date().toISOString(),
+			},
+			identity => {
+				commits.push(identity);
+			},
+			trusted.stamp,
+		);
 		expect(commits).toEqual([]);
 		expect(fs.readFileSync(target, "utf8")).toContain("Different user checkpoint");
 		const loaded = await loadSessionFile(target);
@@ -404,10 +437,16 @@ describe("native journal persistence evidence", () => {
 		storage.writeTextSync(target, baseline);
 		const expectedSize = fs.statSync(target).size;
 		const commits: Array<{ body: string; identity: SessionStorageIdentity }> = [];
-		const outcomes = await Promise.allSettled([firstBody, secondBody].map(body => storage.writeTextAtomic(target, body, {
-			expectedSize,
-			onCommit: identity => { commits.push({ body, identity }); },
-		})));
+		const outcomes = await Promise.allSettled(
+			[firstBody, secondBody].map(body =>
+				storage.writeTextAtomic(target, body, {
+					expectedSize,
+					onCommit: identity => {
+						commits.push({ body, identity });
+					},
+				}),
+			),
+		);
 		expect(outcomes.filter(result => result.status === "fulfilled")).toHaveLength(1);
 		expect(outcomes.filter(result => result.status === "rejected")).toHaveLength(1);
 		expect(commits).toHaveLength(1);
@@ -436,15 +475,29 @@ describe("native journal persistence evidence", () => {
 			if (!entry) throw new Error("Expected native appended entry in the source transcript");
 			const commits: SessionStorageIdentity[] = [];
 			const line = `${JSON.stringify(entry)}\n`;
-			await writer.append(line, identity => { commits.push(identity); }, previousIdentity.stamp);
+			await writer.append(
+				line,
+				identity => {
+					commits.push(identity);
+				},
+				previousIdentity.stamp,
+			);
 			expect(commits).toEqual([]);
 			expect(fs.readFileSync(target, "utf8")).toContain("Different user checkpoint");
 			const publications: SessionStorageIdentity[] = [];
 			await storage.writeTextAtomic(target, body, {
-				onCommit: identity => { publications.push(identity); },
+				onCommit: identity => {
+					publications.push(identity);
+				},
 			});
 			expect(publications).toEqual([diskIdentity(target)]);
-			await writer.append(line, identity => { commits.push(identity); }, publications[0]?.stamp);
+			await writer.append(
+				line,
+				identity => {
+					commits.push(identity);
+				},
+				publications[0]?.stamp,
+			);
 			expect(commits).toEqual([diskIdentity(target)]);
 			const reloaded = await loadSessionFile(target);
 			expect(reloaded.entries.some(item => "id" in item && item.id === entryId)).toBe(true);

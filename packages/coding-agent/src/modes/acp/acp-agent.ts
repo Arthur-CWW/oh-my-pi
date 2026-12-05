@@ -53,7 +53,11 @@ import {
 	getExtensionUISelectOptionLabel,
 	timedOutAskDialogResult,
 } from "../../extensibility/extensions";
-import { runExtensionCompact, runExtensionCompactWithResult, runExtensionSetModel } from "../../extensibility/extensions/compact-handler";
+import {
+	runExtensionCompact,
+	runExtensionCompactWithResult,
+	runExtensionSetModel,
+} from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
@@ -3359,7 +3363,8 @@ export class AcpAgent implements Agent {
 				scheduleTreeNavigation: (targetId, options) => record.session.scheduleTreeNavigation(targetId, options),
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
-				compactWithResult: instructionsOrOptions => runExtensionCompactWithResult(record.session, instructionsOrOptions),
+				compactWithResult: instructionsOrOptions =>
+					runExtensionCompactWithResult(record.session, instructionsOrOptions),
 				measureModelAdmission: model => record.session.measureModelAdmission(model),
 			},
 			{
@@ -3388,7 +3393,8 @@ export class AcpAgent implements Agent {
 					await record.session.reload();
 				},
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
-				compactWithResult: instructionsOrOptions => runExtensionCompactWithResult(record.session, instructionsOrOptions),
+				compactWithResult: instructionsOrOptions =>
+					runExtensionCompactWithResult(record.session, instructionsOrOptions),
 			},
 			uiContext,
 			"rpc",

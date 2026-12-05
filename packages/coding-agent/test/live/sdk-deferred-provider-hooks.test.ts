@@ -6,7 +6,10 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { discoverAuthStorage, loadEffectiveAuthAccountPolicyConfig } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
+import {
+	discoverAuthStorage,
+	loadEffectiveAuthAccountPolicyConfig,
+} from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
@@ -29,7 +32,9 @@ test("startup-deferred observers pair the accepted native request with terminal 
 		fs.accessSync(config, fs.constants.R_OK);
 		const evidence = root.join("native-events.jsonl");
 		const extension = root.join("deferred.ts");
-		fs.writeFileSync(extension, `
+		fs.writeFileSync(
+			extension,
+			`
 			import * as fs from "node:fs";
 			export default function(pi) {
 				const record = event => fs.appendFileSync(${JSON.stringify(evidence)}, JSON.stringify(event) + "\\n", { mode: 0o600 });
@@ -37,9 +42,12 @@ test("startup-deferred observers pair the accepted native request with terminal 
 				pi.on("provider_request_snapshot", event => { record({ type: event.type, purpose: event.purpose, preparationId: event.preparationId, requestId: event.requestId, observedAt: event.observedAt }); });
 				pi.on("provider_request_finished", event => { record({ type: event.type, purpose: event.purpose, preparationId: event.preparationId, requestId: event.requestId, stopReason: event.stopReason }); });
 			}
-		`);
+		`,
+		);
 		const settings = await Settings.loadReadOnly({
-			cwd: root.path(), agentDir, configFiles: [config],
+			cwd: root.path(),
+			agentDir,
+			configFiles: [config],
 			overrides: { "compaction.enabled": false },
 		});
 		const policy = await loadEffectiveAuthAccountPolicyConfig({ agentDir: authAgentDir });
@@ -48,15 +56,26 @@ test("startup-deferred observers pair the accepted native request with terminal 
 			authStorageOptions: { defaultReservePct: policy.defaultReservePct },
 		});
 		({ session } = await createAgentSession({
-			cwd: root.path(), agentDir, settings, authStorage,
+			cwd: root.path(),
+			agentDir,
+			settings,
+			authStorage,
 			sessionManager: SessionManager.inMemory(root.path()),
-			modelPattern: "anthropic/claude-haiku-5-5", thinkingLevel: "off",
+			modelPattern: "anthropic/claude-haiku-5-5",
+			thinkingLevel: "off",
 			preloadedExtensions: await loadExtensions([], root.path()),
 			deferredExtensionPaths: [extension],
 			disableExtensionDiscovery: true,
-			enableLsp: false, enableMCP: false, skipPythonPreflight: true,
-			skills: [], rules: [], contextFiles: [], promptTemplates: [], slashCommands: [],
-			preloadedCustomToolPaths: [], toolNames: [],
+			enableLsp: false,
+			enableMCP: false,
+			skipPythonPreflight: true,
+			skills: [],
+			rules: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			preloadedCustomToolPaths: [],
+			toolNames: [],
 		}));
 		const runner = session.extensionRunner;
 		if (!runner) throw new Error("Expected the real extension runner");
@@ -70,16 +89,41 @@ test("startup-deferred observers pair the accepted native request with terminal 
 		expect(assistant.requestPreparationId).toBeTruthy();
 		expect(assistant.requestSnapshotId).toBeTruthy();
 		expect(assistant.requestSnapshotAt).toBeGreaterThan(0);
-		type Evidence = { type: string; purpose: string; preparationId?: string; requestId?: string; observedAt?: number; stopReason?: string };
-		const events: Evidence[] = fs.readFileSync(evidence, "utf8").trim().split("\n").map(line => JSON.parse(line));
-		const preparations = events.filter(event => event.type === "before_provider_request" && event.preparationId === assistant.requestPreparationId);
-		const snapshots = events.filter(event => event.type === "provider_request_snapshot" && event.requestId === assistant.requestSnapshotId);
-		const finished = events.filter(event => event.type === "provider_request_finished" && event.preparationId === assistant.requestPreparationId);
+		type Evidence = {
+			type: string;
+			purpose: string;
+			preparationId?: string;
+			requestId?: string;
+			observedAt?: number;
+			stopReason?: string;
+		};
+		const events: Evidence[] = fs
+			.readFileSync(evidence, "utf8")
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line));
+		const preparations = events.filter(
+			event => event.type === "before_provider_request" && event.preparationId === assistant.requestPreparationId,
+		);
+		const snapshots = events.filter(
+			event => event.type === "provider_request_snapshot" && event.requestId === assistant.requestSnapshotId,
+		);
+		const finished = events.filter(
+			event => event.type === "provider_request_finished" && event.preparationId === assistant.requestPreparationId,
+		);
 		expect(preparations.length).toBeGreaterThan(0);
 		expect(snapshots).toHaveLength(1);
-		expect(snapshots[0]).toMatchObject({ purpose: "agent", preparationId: assistant.requestPreparationId, observedAt: assistant.requestSnapshotAt });
+		expect(snapshots[0]).toMatchObject({
+			purpose: "agent",
+			preparationId: assistant.requestPreparationId,
+			observedAt: assistant.requestSnapshotAt,
+		});
 		expect(finished).toHaveLength(1);
-		expect(finished[0]).toMatchObject({ purpose: "agent", requestId: assistant.requestSnapshotId, stopReason: "stop" });
+		expect(finished[0]).toMatchObject({
+			purpose: "agent",
+			requestId: assistant.requestSnapshotId,
+			stopReason: "stop",
+		});
 	} finally {
 		await session?.dispose();
 		authStorage?.close();

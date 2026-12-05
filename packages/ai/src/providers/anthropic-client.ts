@@ -57,7 +57,12 @@ export interface AnthropicRequestOptions {
 	/** Per-request headers merged after client defaults. */
 	headers?: Record<string, string>;
 	/** Local dispatch guard; deliberately outside the transport retry catch. */
-	onRequestSnapshot?: (body: string, headers: Readonly<Record<string, string>>, requestId: string, transport: Readonly<{ contentEncoding: "identity" | "gzip"; bodySha256: string; bodyBytes: number }>) => void | Promise<void>;
+	onRequestSnapshot?: (
+		body: string,
+		headers: Readonly<Record<string, string>>,
+		requestId: string,
+		transport: Readonly<{ contentEncoding: "identity" | "gzip"; bodySha256: string; bodyBytes: number }>,
+	) => void | Promise<void>;
 	/** Called only for the accepted HTTP response, never for a rejected attempt. */
 	onAcceptedRequest?: (requestId: string) => void;
 }
@@ -308,12 +313,14 @@ export class AnthropicHttpClient {
 					throw error;
 				}
 			};
-			const observedFetch: FetchImpl = options?.onRequestSnapshot && body !== undefined
-				? opts.fetchWithRequestObserver?.(observe) ?? (async (input, init) => {
-						await observe(init);
-						return fetchFn(input, init);
-					})
-				: fetchFn;
+			const observedFetch: FetchImpl =
+				options?.onRequestSnapshot && body !== undefined
+					? (opts.fetchWithRequestObserver?.(observe) ??
+						(async (input, init) => {
+							await observe(init);
+							return fetchFn(input, init);
+						}))
+					: fetchFn;
 
 			let response: Response;
 			try {

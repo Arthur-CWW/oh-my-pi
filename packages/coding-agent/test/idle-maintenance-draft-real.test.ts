@@ -13,7 +13,10 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import type { IdleCompactionDecisionEvent, IdleCompactionDecisionEventResult } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
+import type {
+	IdleCompactionDecisionEvent,
+	IdleCompactionDecisionEventResult,
+} from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
@@ -50,7 +53,11 @@ const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
 	const failures: unknown[] = [];
 	for (const stop of cleanup.splice(0).reverse()) {
-		try { await stop(); } catch (error) { failures.push(error); }
+		try {
+			await stop();
+		} catch (error) {
+			failures.push(error);
+		}
 	}
 	if (failures.length) throw new AggregateError(failures, "Real timer test cleanup or no-dispatch assertion failed");
 });
@@ -71,7 +78,10 @@ async function eventually(predicate: () => boolean, timeout = 4_000): Promise<vo
 async function capturedResponse(): Promise<AssistantMessage> {
 	const journal = process.env.OMP_IDLE_CONTEXT_JOURNAL;
 	const id = process.env.OMP_IDLE_CONTEXT_ENTRY_ID;
-	if (!journal || !id) throw new Error("Set OMP_IDLE_CONTEXT_JOURNAL and OMP_IDLE_CONTEXT_ENTRY_ID to a captured successful cache-reading/writing assistant entry");
+	if (!journal || !id)
+		throw new Error(
+			"Set OMP_IDLE_CONTEXT_JOURNAL and OMP_IDLE_CONTEXT_ENTRY_ID to a captured successful cache-reading/writing assistant entry",
+		);
 	const input = createReadStream(journal, { encoding: "utf8" });
 	const lines = createInterface({ input, crlfDelay: Infinity });
 	try {
@@ -79,7 +89,12 @@ async function capturedResponse(): Promise<AssistantMessage> {
 			const entry = JSON.parse(line);
 			if (entry.id !== id) continue;
 			const message = entry.message as AssistantMessage;
-			if (entry.type !== "message" || message?.role !== "assistant" || message.stopReason !== "stop" || !(message.usage.cacheRead + message.usage.cacheWrite > 0)) {
+			if (
+				entry.type !== "message" ||
+				message?.role !== "assistant" ||
+				message.stopReason !== "stop" ||
+				!(message.usage.cacheRead + message.usage.cacheWrite > 0)
+			) {
 				throw new Error("Capture must be a successful terminal assistant response with observed cache usage");
 			}
 			return message;
@@ -91,18 +106,29 @@ async function capturedResponse(): Promise<AssistantMessage> {
 	}
 }
 
-async function schedulerClass(temp: string): Promise<new (session: AgentSession, options: IdleMaintenanceOptions) => SchedulerProbe> {
+async function schedulerClass(
+	temp: string,
+): Promise<new (session: AgentSession, options: IdleMaintenanceOptions) => SchedulerProbe> {
 	const sdkSourcePath = fileURLToPath(import.meta.resolve("@oh-my-pi/pi-coding-agent/session/idle-maintenance"));
 	const sourcePath = process.env.OMP_IDLE_MAINTENANCE_SOURCE ?? sdkSourcePath;
 	const project = new Project({ useInMemoryFileSystem: true, skipAddingFilesFromTsConfig: true });
 	const source = project.createSourceFile("idle-maintenance.ts", await readFile(sourcePath, "utf8"));
 	const cls = source.getClassOrThrow("IdleMaintenance");
-	cls.addMethod({ name: "__replayEnd", parameters: [{ name: "messages", type: "AgentMessage[]" }], statements: 'this.#observe({ type: "agent_end", messages });' });
-	cls.addMethod({ name: "__state", statements: "return { armed: this.#compactionTimer !== undefined, owed: this.#pending?.compaction === true };" });
+	cls.addMethod({
+		name: "__replayEnd",
+		parameters: [{ name: "messages", type: "AgentMessage[]" }],
+		statements: 'this.#observe({ type: "agent_end", messages });',
+	});
+	cls.addMethod({
+		name: "__state",
+		statements: "return { armed: this.#compactionTimer !== undefined, owed: this.#pending?.compaction === true };",
+	});
 	for (const declaration of source.getImportDeclarations()) {
 		const specifier = declaration.getModuleSpecifierValue();
 		// Resolve in the original SDK, not in the throwaway generated module.
-		declaration.setModuleSpecifier(specifier.startsWith(".") ? resolve(dirname(sdkSourcePath), specifier) : import.meta.resolve(specifier));
+		declaration.setModuleSpecifier(
+			specifier.startsWith(".") ? resolve(dirname(sdkSourcePath), specifier) : import.meta.resolve(specifier),
+		);
 	}
 	const output = join(temp, "idle-maintenance-probed.mjs");
 	const transpiler = new Bun.Transpiler({ loader: "ts", target: "bun" });
@@ -111,7 +137,12 @@ async function schedulerClass(temp: string): Promise<new (session: AgentSession,
 	return (await import(pathToFileURL(output).href)).IdleMaintenance;
 }
 
-async function harness(decide?: (event: IdleCompactionDecisionEvent, ordinal: number) => Promise<IdleCompactionDecisionEventResult | undefined> | IdleCompactionDecisionEventResult | undefined) {
+async function harness(
+	decide?: (
+		event: IdleCompactionDecisionEvent,
+		ordinal: number,
+	) => Promise<IdleCompactionDecisionEventResult | undefined> | IdleCompactionDecisionEventResult | undefined,
+) {
 	const temp = await mkdtemp(join(tmpdir(), "omp-idle-draft-real-"));
 	cleanup.push(() => rm(temp, { recursive: true, force: true }));
 	const Scheduler = await schedulerClass(temp);
@@ -135,25 +166,45 @@ async function harness(decide?: (event: IdleCompactionDecisionEvent, ordinal: nu
 	const queries: Array<{ at: number; event: IdleCompactionDecisionEvent }> = [];
 	let compactionAttempts = 0;
 	const runtime = new ExtensionRuntime();
-	const extension = await loadExtensionFromFactory((api: ExtensionAPI) => {
-		// Defense in depth: even a broken scheduler cannot send a provider turn.
-		// Count this real extension veto so an unexpected fire still fails.
-		api.on("session_before_compact", async () => {
-			compactionAttempts++;
-			return { cancel: true };
-		});
-		api.on("idle_compaction_decision", async (event: IdleCompactionDecisionEvent) => {
-			queries.push({ at: Date.now(), event });
-			// This is a real policy extension, not a replaced runner/session method.
-			return decide ? await decide(event, queries.length) : queries.length === 1 ? undefined : { skip: true };
-		});
-	}, temp, new EventBus(), runtime);
+	const extension = await loadExtensionFromFactory(
+		(api: ExtensionAPI) => {
+			// Defense in depth: even a broken scheduler cannot send a provider turn.
+			// Count this real extension veto so an unexpected fire still fails.
+			api.on("session_before_compact", async () => {
+				compactionAttempts++;
+				return { cancel: true };
+			});
+			api.on("idle_compaction_decision", async (event: IdleCompactionDecisionEvent) => {
+				queries.push({ at: Date.now(), event });
+				// This is a real policy extension, not a replaced runner/session method.
+				return decide ? await decide(event, queries.length) : queries.length === 1 ? undefined : { skip: true };
+			});
+		},
+		temp,
+		new EventBus(),
+		runtime,
+	);
 	const runner = new ExtensionRunner([extension], runtime, temp, manager, registry);
-	const agent = new Agent({ initialState: { model, systemPrompt: [], tools: [], messages: manager.buildSessionContext().messages } });
-	const warmer = new CacheWarmer({ stream: streamSimple, getMode: () => "off", getPromptTokens: () => session.getContextUsage()?.tokens ?? 0 });
-	const session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry: registry, extensionRunner: runner, cacheWarmer: warmer });
+	const agent = new Agent({
+		initialState: { model, systemPrompt: [], tools: [], messages: manager.buildSessionContext().messages },
+	});
+	const warmer = new CacheWarmer({
+		stream: streamSimple,
+		getMode: () => "off",
+		getPromptTokens: () => session.getContextUsage()?.tokens ?? 0,
+	});
+	const session = new AgentSession({
+		agent,
+		sessionManager: manager,
+		settings,
+		modelRegistry: registry,
+		extensionRunner: runner,
+		cacheWarmer: warmer,
+	});
 	cleanup.push(() => session.dispose());
-	cleanup.push(async () => { expect(compactionAttempts).toBe(0); });
+	cleanup.push(async () => {
+		expect(compactionAttempts).toBe(0);
+	});
 	// Feed the real cache tracker a captured real response, with warming disabled.
 	// This tests scheduling over recorded input; it does NOT claim a live cache exists.
 	session.startCacheWarming(model, { messages: [captured] }, { cacheRetention: "long" });
@@ -167,19 +218,28 @@ async function harness(decide?: (event: IdleCompactionDecisionEvent, ordinal: nu
 	let busy = false;
 	const scheduler = new Scheduler(session, {
 		isBlocked: () => draft || busy,
-		blockedReason: () => draft ? "draft" : "busy",
+		blockedReason: () => (draft ? "draft" : "busy"),
 	});
 	cleanup.push(async () => scheduler.dispose());
-	return { session, settings, scheduler, queries, captured,
+	return {
+		session,
+		settings,
+		scheduler,
+		queries,
+		captured,
 		start: () => scheduler.__replayEnd([captured]),
-		draft: (value: boolean) => { draft = value; },
-		busy: (value: boolean) => { busy = value; },
+		draft: (value: boolean) => {
+			draft = value;
+		},
+		busy: (value: boolean) => {
+			busy = value;
+		},
 	};
 }
 
 test("draft appearing at a real deadline retains a bounded retry and recovers without owner refresh", async () => {
 	let held = true;
-	const h = await harness(async (_event, ordinal) => ordinal === 1 || held ? undefined : { skip: true });
+	const h = await harness(async (_event, ordinal) => (ordinal === 1 || held ? undefined : { skip: true }));
 	h.start();
 	await eventually(() => h.scheduler.__state().armed && h.queries.length === 1);
 	h.draft(true);

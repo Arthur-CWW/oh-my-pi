@@ -939,8 +939,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	/** Issue scoped handles, but launch through the same Task permit and run path. */
 	openTurnWorkers(signal: AbortSignal, isCurrent: () => boolean): TurnWorkers | undefined {
 		const settings = this.session.settings;
-		if (this.session.getPlanModeState?.()?.enabled ||
-			!canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(settings), this.session.taskDepth ?? 0)) return undefined;
+		if (
+			this.session.getPlanModeState?.()?.enabled ||
+			!canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(settings), this.session.taskDepth ?? 0)
+		)
+			return undefined;
 		const spawnPolicy = resolveSpawnPolicy(this.session.getSessionSpawns());
 		if (!spawnPolicy.enabled) return undefined;
 		const disabled = cfgTaskDisabledAgents.get(settings);
@@ -949,9 +952,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			this.#discoveredAgents;
 		const agents: TurnWorkers["agents"][number][] = [];
 		for (const { name, description, source } of discovered) {
-			if (source !== "project" && name !== this.#blockedAgent && !disabled.includes(name) &&
+			if (
+				source !== "project" &&
+				name !== this.#blockedAgent &&
+				!disabled.includes(name) &&
 				(spawnPolicy.allowedAgents === null || spawnPolicy.allowedAgents.includes(name)) &&
-				isExtensionWorkerAgentAllowed(settings, name)) {
+				isExtensionWorkerAgentAllowed(settings, name)
+			) {
 				agents.push(Object.freeze({ name, description }));
 			}
 		}
@@ -959,12 +966,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const owner = this.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		const registry = this.session.agentRegistry ?? AgentRegistry.global();
 		type State = { status: TurnWorkerStatus; text: string };
-		type Worker = { run: SpawnRun; child: string; state: State; result: Promise<State>; generation?: number; cancelJob?: () => void };
+		type Worker = {
+			run: SpawnRun;
+			child: string;
+			state: State;
+			result: Promise<State>;
+			generation?: number;
+			cancelJob?: () => void;
+		};
 		const issued = new Map<string, Worker>();
 		let pending = 0;
 		const check = () => {
 			signal.throwIfAborted();
-			if (!isCurrent() || this.session.getPlanModeState?.()?.enabled) throw new Error("Task worker turn is no longer active.");
+			if (!isCurrent() || this.session.getPlanModeState?.()?.enabled)
+				throw new Error("Task worker turn is no longer active.");
 		};
 		const get = (id: string): Worker => {
 			check();
@@ -985,7 +1000,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			signal,
 			delegate: async (agent, { name, context, task, solutionSpace }, onUpdate, inherit) => {
 				check();
-				if (!agents.some(candidate => candidate.name === agent) || !isExtensionWorkerAgentAllowed(settings, agent)) {
+				if (
+					!agents.some(candidate => candidate.name === agent) ||
+					!isExtensionWorkerAgentAllowed(settings, agent)
+				) {
 					throw new Error(`Worker agent type "${agent}" is not authorized.`);
 				}
 				if (name !== undefined && !/^[A-Z][A-Za-z0-9]{0,31}$/.test(name)) {
@@ -1005,81 +1023,157 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					if (inherit && !model) throw new Error("The parent has no active model to inherit.");
 					const route = model ? { model, journalEntry: inherit?.journalEntry } : true;
 					const policy = await this.#resolveSpawnPreflight(params, route);
-					if (inherit?.requiresUnrestrictedTools && (policy.effectiveAgent.tools !== undefined || this.session.restrictToolNames || policy.planMode)) {
-						throw new Error(`Agent type "${agent}" has a restricted tool policy that the inherited native model cannot enforce. Omit model: "inherit" to use the normal OMP route.`);
+					if (
+						inherit?.requiresUnrestrictedTools &&
+						(policy.effectiveAgent.tools !== undefined || this.session.restrictToolNames || policy.planMode)
+					) {
+						throw new Error(
+							`Agent type "${agent}" has a restricted tool policy that the inherited native model cannot enforce. Omit model: "inherit" to use the normal OMP route.`,
+						);
 					}
-					const manager = inherit && !policy.effectiveAgent.blocking && cfgAsyncEnabled.get(settings)
-						? this.session.asyncJobManager : undefined;
+					const manager =
+						inherit && !policy.effectiveAgent.blocking && cfgAsyncEnabled.get(settings)
+							? this.session.asyncJobManager
+							: undefined;
 					const child = await this.#outputManager().allocate(name ?? generateTaskName());
 					check();
 					const id = Bun.randomUUIDv7();
 					const state: State = { status: "queued", text: "" };
-					const notify = onUpdate && ((result?: AgentToolResult<TaskToolDetails>) => {
-						try {
-							onUpdate({ id, status: state.status, result });
-						} catch (error) {
-							logger.warn("Extension worker progress observer failed", { id, error });
-						}
+					const notify =
+						onUpdate &&
+						((result?: AgentToolResult<TaskToolDetails>) => {
+							try {
+								onUpdate({ id, status: state.status, result });
+							} catch (error) {
+								logger.warn("Extension worker progress observer failed", { id, error });
+							}
+						});
+					const run = this.#launch({
+						toolCallId: id,
+						params,
+						agentId: child,
+						index: 0,
+						detached: manager !== undefined,
+						extensionWorker: route,
 					});
-					const run = this.#launch({ toolCallId: id, params, agentId: child, index: 0, detached: manager !== undefined, extensionWorker: route });
 					let cancelJob: (() => void) | undefined;
 					let reportFinished: ((payload: AgentToolResult<TaskToolDetails>) => void) | undefined;
 					if (manager) {
 						const startedAt = Date.now();
 						const progress: AgentProgress = {
-							index: 0, id: child, agent, agentSource: policy.agent.source, status: "pending",
-							task: renderSubagentUserPrompt(params.task!), assignment: params.task,
-							recentTools: [], recentOutput: [], toolCount: 0, requests: 0, tokens: 0, cost: 0, durationMs: 0,
+							index: 0,
+							id: child,
+							agent,
+							agentSource: policy.agent.source,
+							status: "pending",
+							task: renderSubagentUserPrompt(params.task!),
+							assignment: params.task,
+							recentTools: [],
+							recentOutput: [],
+							toolCount: 0,
+							requests: 0,
+							tokens: 0,
+							cost: 0,
+							durationMs: 0,
 						};
 						let jobId = child;
 						const buildDetails = (): TaskToolDetails => ({
-							projectAgentsDir: null, results: [], progress: [{ ...progress }], totalDurationMs: Date.now() - startedAt,
-							async: { state: progress.status === "completed" ? "completed" :
-								progress.status === "failed" || progress.status === "aborted" ? "failed" : "running", jobId, type: "task" },
+							projectAgentsDir: null,
+							results: [],
+							progress: [{ ...progress }],
+							totalDurationMs: Date.now() - startedAt,
+							async: {
+								state:
+									progress.status === "completed"
+										? "completed"
+										: progress.status === "failed" || progress.status === "aborted"
+											? "failed"
+											: "running",
+								jobId,
+								type: "task",
+							},
 						});
 						try {
-							jobId = this.#registerSpawnJob({ manager, toolCallId: id, spawnParams: params, agentId: child, run,
-								progress, ircEnabled: policy.enableIrc, buildDetails, onUpdate: update => {
+							jobId = this.#registerSpawnJob({
+								manager,
+								toolCallId: id,
+								spawnParams: params,
+								agentId: child,
+								run,
+								progress,
+								ircEnabled: policy.enableIrc,
+								buildDetails,
+								onUpdate: update => {
 									if (update.details?.async?.state !== "running") return;
 									this.session.reportExtensionTaskUpdate?.(id, update);
 									if (state.status === "queued" || state.status === "running") notify?.(update);
-								} });
+								},
+							});
 							reportFinished = payload => {
-								const finalState = state.status === "completed" ? "completed" : state.status === "cancelled" ? "cancelled" : "failed";
+								const finalState =
+									state.status === "completed"
+										? "completed"
+										: state.status === "cancelled"
+											? "cancelled"
+											: "failed";
 								this.session.reportExtensionTaskUpdate?.(id, {
 									...payload,
-									details: { ...buildDetails(), ...payload.details, async: { state: finalState, jobId, type: "task" } },
+									details: {
+										...buildDetails(),
+										...payload.details,
+										async: { state: finalState, jobId, type: "task" },
+									},
 								});
 							};
-							cancelJob = () => { manager.cancel(jobId); };
-							notify?.({ content: [{ type: "text", text: `Background task ${child} queued.` }], details: buildDetails() });
+							cancelJob = () => {
+								manager.cancel(jobId);
+							};
+							notify?.({
+								content: [{ type: "text", text: `Background task ${child} queued.` }],
+								details: buildDetails(),
+							});
 						} catch (error) {
 							run.discard("Task job registration failed");
 							throw error;
 						}
 					} else {
 						notify?.();
-						run.attach({ signal, onUpdate: notify && (payload => {
-							if (state.status !== "cancelled") notify(payload);
-						}) });
+						run.attach({
+							signal,
+							onUpdate:
+								notify &&
+								(payload => {
+									if (state.status !== "cancelled") notify(payload);
+								}),
+						});
 					}
-					void run.started.then(() => {
-						if (state.status === "queued") state.status = "running";
-					}, () => {});
-					const result = run.result.then(payload => {
-						const row = payload.details?.results[0];
-						state.status = state.status === "cancelled" || row?.aborted ? "cancelled"
-							: !row || payload.isError || row.exitCode !== 0 || row.error ? "failed" : "completed";
-						state.text = row?.output || payload.content.find(part => part.type === "text")?.text || "";
-						if (reportFinished) reportFinished(payload);
-						else notify?.(payload);
-						return state;
-					}, () => {
-						state.status = "cancelled";
-						if (reportFinished) reportFinished(createTaskModeError("Task was cancelled."));
-						else notify?.();
-						return state;
-					});
+					void run.started.then(
+						() => {
+							if (state.status === "queued") state.status = "running";
+						},
+						() => {},
+					);
+					const result = run.result.then(
+						payload => {
+							const row = payload.details?.results[0];
+							state.status =
+								state.status === "cancelled" || row?.aborted
+									? "cancelled"
+									: !row || payload.isError || row.exitCode !== 0 || row.error
+										? "failed"
+										: "completed";
+							state.text = row?.output || payload.content.find(part => part.type === "text")?.text || "";
+							if (reportFinished) reportFinished(payload);
+							else notify?.(payload);
+							return state;
+						},
+						() => {
+							state.status = "cancelled";
+							if (reportFinished) reportFinished(createTaskModeError("Task was cancelled."));
+							else notify?.();
+							return state;
+						},
+					);
 					issued.set(id, { run, child, state, result, cancelJob });
 					return id;
 				} finally {
@@ -1095,12 +1189,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			message: async (id, text) => {
 				const worker = get(id);
 				const ref = registry.get(worker.child);
-				if (worker.state.status !== "running" || ref?.kind !== "sub" || ref.parentId !== owner || ref.status !== "running" ||
-					(worker.generation !== undefined && ref.generation !== worker.generation)) {
+				if (
+					worker.state.status !== "running" ||
+					ref?.kind !== "sub" ||
+					ref.parentId !== owner ||
+					ref.status !== "running" ||
+					(worker.generation !== undefined && ref.generation !== worker.generation)
+				) {
 					throw new Error("Task worker is not running in this turn.");
 				}
 				worker.generation = ref.generation;
-				const sent = await executeSend({ registry, senderId: owner }, { to: worker.child, message: boundedText(text) });
+				const sent = await executeSend(
+					{ registry, senderId: owner },
+					{ to: worker.child, message: boundedText(text) },
+				);
 				if (sent.isError) throw new Error("The task worker did not receive the message.");
 			},
 			cancel: id => {

@@ -1674,7 +1674,8 @@ export class TurnRecovery {
 	isRetryableError(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		if (message.providerPayload?.type === "antigravityCliError") return false;
-		if (message.provider === "antigravity-cli" && AIError.is(message.errorId, AIError.Flag.PayloadRejected)) return false;
+		if (message.provider === "antigravity-cli" && AIError.is(message.errorId, AIError.Flag.PayloadRejected))
+			return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
 		const model = this.#host.model();
@@ -2626,7 +2627,8 @@ export class TurnRecovery {
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		if (message.providerPayload?.type === "antigravityCliError") return false;
-		if (message.provider === "antigravity-cli" && AIError.is(message.errorId, AIError.Flag.PayloadRejected)) return false;
+		if (message.provider === "antigravity-cli" && AIError.is(message.errorId, AIError.Flag.PayloadRejected))
+			return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		const model = this.#host.model();
 		if (!model) return false;
@@ -2825,7 +2827,12 @@ export class TurnRecovery {
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
 		// Hardware-key authentication is account/session state, never model policy.
 		// Do not rotate credentials or walk a fallback chain for this failure.
-		if (message.provider === "openai-codex" && /hardware[- ]keys?/i.test(message.errorMessage ?? "") && /authenticat|re-auth needed/i.test(message.errorMessage ?? "")) return false;
+		if (
+			message.provider === "openai-codex" &&
+			/hardware[- ]keys?/i.test(message.errorMessage ?? "") &&
+			/authenticat|re-auth needed/i.test(message.errorMessage ?? "")
+		)
+			return false;
 		if (message.cyberRouting && /\bcode=cyber_policy\b/.test(message.errorMessage ?? "")) return false;
 		// The Fireworks Fast→base degrade is an intrinsic model-selection safety net,
 		// not a retry loop, so it runs even when the user disabled retries: it switches

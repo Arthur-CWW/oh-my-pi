@@ -921,10 +921,12 @@ export async function resolveSystemPromptInputs(
 			return excludeAgentsMd ? withoutAgentsMd(own) : own;
 		}
 		const extra = await settleInputs(
-			additionalRoots.map(root => runInput(() => loadProjectContextFiles({ cwd: root, deadline })).catch(error => {
-				if (retainOwnership) throw error;
-				return [];
-			})),
+			additionalRoots.map(root =>
+				runInput(() => loadProjectContextFiles({ cwd: root, deadline })).catch(error => {
+					if (retainOwnership) throw error;
+					return [];
+				}),
+			),
 		);
 		checkPreparationDeadline(deadline);
 		const merged = dedupeContainedContextFiles([...primary, ...extra.flat()]);
@@ -939,7 +941,10 @@ export async function resolveSystemPromptInputs(
 					? await runInput(() =>
 							logger.time("buildWorkspaceTree", () =>
 								buildWorkspaceTree(resolvedCwd, {
-									timeoutMs: Math.max(1, Math.min(SYSTEM_PROMPT_PREP_TIMEOUT_MS, Math.ceil(deadline - performance.now()))),
+									timeoutMs: Math.max(
+										1,
+										Math.min(SYSTEM_PROMPT_PREP_TIMEOUT_MS, Math.ceil(deadline - performance.now())),
+									),
 								}),
 							),
 						)
@@ -948,9 +953,14 @@ export async function resolveSystemPromptInputs(
 		if (additionalRootsForTree.length === 0 || !includeWorkspaceTree) return primary;
 		const extraTrees = await settleInputs(
 			additionalRootsForTree.map(root =>
-				runInput(() => buildWorkspaceTree(root, {
-					timeoutMs: Math.max(1, Math.min(SYSTEM_PROMPT_PREP_TIMEOUT_MS, Math.ceil(deadline - performance.now()))),
-				})).catch(error => {
+				runInput(() =>
+					buildWorkspaceTree(root, {
+						timeoutMs: Math.max(
+							1,
+							Math.min(SYSTEM_PROMPT_PREP_TIMEOUT_MS, Math.ceil(deadline - performance.now())),
+						),
+					}),
+				).catch(error => {
 					if (retainOwnership) throw error;
 					return { rootPath: root, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] };
 				}),
@@ -974,48 +984,56 @@ export async function resolveSystemPromptInputs(
 	] = await Promise.all([
 		withDeadline(
 			"customPrompt",
-			() => resolvedCustomPromptInput !== undefined
-				? Promise.resolve(resolvedCustomPromptInput)
-				: resolvePromptInput(customPrompt, "system prompt"),
+			() =>
+				resolvedCustomPromptInput !== undefined
+					? Promise.resolve(resolvedCustomPromptInput)
+					: resolvePromptInput(customPrompt, "system prompt"),
 			prepDefaults.resolvedCustomPrompt,
 		),
 		withDeadline(
 			"appendSystemPrompt",
-			() => providedResolvedAppendPrompt !== undefined
-				? Promise.resolve(providedResolvedAppendPrompt)
-				: resolvePromptInput(appendSystemPrompt, "append system prompt"),
+			() =>
+				providedResolvedAppendPrompt !== undefined
+					? Promise.resolve(providedResolvedAppendPrompt)
+					: resolvePromptInput(appendSystemPrompt, "append system prompt"),
 			prepDefaults.resolvedAppendPrompt,
 		),
 		withDeadline(
 			"loadSystemPromptFiles",
-			() => callerControlsCustomPrompt
-				? Promise.resolve(null)
-				: logger.time("loadSystemPromptFiles", loadSystemPromptFiles, { cwd: resolvedCwd }),
+			() =>
+				callerControlsCustomPrompt
+					? Promise.resolve(null)
+					: logger.time("loadSystemPromptFiles", loadSystemPromptFiles, { cwd: resolvedCwd }),
 			prepDefaults.systemPromptCustomization,
 		),
 		withDeadline("loadProjectContextFiles", contextFilesWork, prepDefaults.contextFiles),
 		withDeadline(
 			"loadSkills",
-			() => providedSkills !== undefined
-				? Promise.resolve(providedSkills)
-				: skillsSettings?.enabled !== false
-					? loadSkills({ ...skillsSettings, cwd: resolvedCwd }).then(result => result.skills)
-					: Promise.resolve([]),
+			() =>
+				providedSkills !== undefined
+					? Promise.resolve(providedSkills)
+					: skillsSettings?.enabled !== false
+						? loadSkills({ ...skillsSettings, cwd: resolvedCwd }).then(result => result.skills)
+						: Promise.resolve([]),
 			prepDefaults.skills,
 		),
 		withDeadline("buildWorkspaceTree", workspaceTreeWork, prepDefaults.workspaceTree),
 		withDeadline(
 			"resolveActiveRepoContext",
-			() => providedActiveRepoContext !== undefined
-				? Promise.resolve(providedActiveRepoContext)
-				: logger.time("resolveActiveRepoContext", () => resolveActiveRepoContext(resolvedCwd)),
+			() =>
+				providedActiveRepoContext !== undefined
+					? Promise.resolve(providedActiveRepoContext)
+					: logger.time("resolveActiveRepoContext", () => resolveActiveRepoContext(resolvedCwd)),
 			prepDefaults.activeRepoContext,
 		),
 		withDeadline(
 			"loadPersonalityOverride",
-			() => personality === "none"
-				? Promise.resolve("")
-				: logger.time("loadPersonalityOverride", loadPersonalityOverride).then(override => override ?? bundledPersonality),
+			() =>
+				personality === "none"
+					? Promise.resolve("")
+					: logger
+							.time("loadPersonalityOverride", loadPersonalityOverride)
+							.then(override => override ?? bundledPersonality),
 			bundledPersonality,
 		),
 	]);
@@ -1053,14 +1071,26 @@ export async function resolveSystemPromptInputs(
 	}
 	checkPreparationDeadline(deadline);
 	const renderedSkills = requireComplete
-		? (options.skillDescriptions ?? new SkillDescriptionCatalog()).snapshot(skills.filter(skill => skill.hide !== true))
+		? (options.skillDescriptions ?? new SkillDescriptionCatalog()).snapshot(
+				skills.filter(skill => skill.hide !== true),
+			)
 		: [];
 	checkPreparationDeadline(deadline);
 	return {
-		resolvedSystemPromptTemplate, hasDiscoveredTemplate, resolvedCustomPrompt,
-		resolvedAppendPrompt, systemPromptCustomization, contextFiles, skills,
-		workspaceTree, activeRepoContext, personalityBlock, agentsMdFiles,
-		renderedSkills, modelTemplateEligible, modelTemplatePath,
+		resolvedSystemPromptTemplate,
+		hasDiscoveredTemplate,
+		resolvedCustomPrompt,
+		resolvedAppendPrompt,
+		systemPromptCustomization,
+		contextFiles,
+		skills,
+		workspaceTree,
+		activeRepoContext,
+		personalityBlock,
+		agentsMdFiles,
+		renderedSkills,
+		modelTemplateEligible,
+		modelTemplatePath,
 	};
 }
 
@@ -1112,7 +1142,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	} = options;
 	const inlineToolDescriptors = providedInlineToolDescriptors ?? false;
 	const resolvedCwd = cwd ?? getProjectDir();
-	const resolved = options.resolvedInputs ?? await resolveSystemPromptInputs(options);
+	const resolved = options.resolvedInputs ?? (await resolveSystemPromptInputs(options));
 	// Prepared inputs carry the template file read for the prepared model; another model's entry needs a fresh read.
 	if (
 		options.resolvedInputs?.modelTemplateEligible &&
@@ -1121,9 +1151,15 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		throw new Error("Resolved system prompt inputs are not prepared for this model's systemPromptTemplates entry");
 	}
 	const {
-		resolvedCustomPrompt, resolvedAppendPrompt,
-		systemPromptCustomization, contextFiles, skills, workspaceTree,
-		activeRepoContext, personalityBlock, agentsMdFiles,
+		resolvedCustomPrompt,
+		resolvedAppendPrompt,
+		systemPromptCustomization,
+		contextFiles,
+		skills,
+		workspaceTree,
+		activeRepoContext,
+		personalityBlock,
+		agentsMdFiles,
 	} = resolved;
 	let { resolvedSystemPromptTemplate } = resolved;
 
@@ -1198,7 +1234,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		subagent,
 	};
 	const filteredSkills = options.resolvedInputs
-		? hasSkillReader ? resolved.renderedSkills : []
+		? hasSkillReader
+			? resolved.renderedSkills
+			: []
 		: (options.skillDescriptions ?? new SkillDescriptionCatalog()).render(
 				hasSkillReader ? skills.filter(skill => skill.hide !== true) : [],
 			);

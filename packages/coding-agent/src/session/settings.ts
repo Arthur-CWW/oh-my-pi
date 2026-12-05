@@ -61,7 +61,6 @@ export const cfgReplayPromptPrefixOnResume = register({
 	},
 });
 
-
 /** Scope of the resume picker's current-folder list. */
 export const cfgSessionWorktreeScope = register({
 	id: "session.worktreeScope",

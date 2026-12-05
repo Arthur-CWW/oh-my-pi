@@ -178,7 +178,8 @@ export class IdleMaintenance {
 			this.#lastCompactionDecision === decision &&
 			this.#lastCompactionReason === reason &&
 			(reason === "draft" || reason === "busy")
-		) return;
+		)
+			return;
 		this.#lastCompactionDecision = decision;
 		this.#lastCompactionReason = reason;
 		logger.info("Idle compaction decision", {
@@ -241,7 +242,8 @@ export class IdleMaintenance {
 			if (!isCurrent()) return;
 		}
 		if (this.#isBlocked() || !this.#isSettled()) {
-			if (this.#pending?.compaction) this.#logCompaction("skipped", this.#isBlocked() ? this.#blockedReason() : "busy");
+			if (this.#pending?.compaction)
+				this.#logCompaction("skipped", this.#isBlocked() ? this.#blockedReason() : "busy");
 			return;
 		}
 		if (!this.#isBlocked()) this.#armRecap();
@@ -281,7 +283,10 @@ export class IdleMaintenance {
 		if (!pending?.compaction || !isCurrent()) return;
 		if (!this.#compactionWanted()) {
 			const idle = cfgIdleCompaction.get(this.#session.settings);
-			this.#logCompaction("skipped", !idle.enabled ? "disabled" : this.#promptCachePersistent() ? "persistent" : "threshold");
+			this.#logCompaction(
+				"skipped",
+				!idle.enabled ? "disabled" : this.#promptCachePersistent() ? "persistent" : "threshold",
+			);
 			return;
 		}
 		if (!this.#isSettled()) {
@@ -437,7 +442,11 @@ export class IdleMaintenance {
 		try {
 			// The optional detached recap bypasses the prepared native ACP prompt.
 			// Leave normal turns and idle compaction on their existing paths.
-			if (!session.model || session.model.provider === "antigravity-cli" || !priorMessageWasGenerated(session.messages)) {
+			if (
+				!session.model ||
+				session.model.provider === "antigravity-cli" ||
+				!priorMessageWasGenerated(session.messages)
+			) {
 				this.#complete(pending, "recap");
 				return;
 			}

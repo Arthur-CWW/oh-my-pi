@@ -9,7 +9,11 @@
  * Extracted (rather than inlined into `InteractiveMode`) so the callback body
  * is directly unit-testable without instantiating the full TUI stack.
  */
-import { type ImageAttachmentSource, imageAttachmentSource, tagImageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
+import {
+	type ImageAttachmentSource,
+	imageAttachmentSource,
+	tagImageAttachmentSource,
+} from "@oh-my-pi/pi-tui/prompt/image-source";
 import { logger, type postmortem } from "@oh-my-pi/pi-utils";
 import type { ComposerSnapshot } from "../session/agent-session-types";
 
@@ -27,7 +31,8 @@ export function decodeComposerDraft(text: string): ComposerSnapshot | undefined 
 	const { imageSources, ...draft } = JSON.parse(text.slice(COMPOSER_DRAFT_HEADER.length)) as ComposerSnapshot & {
 		imageSources?: (ImageAttachmentSource | null)[];
 	};
-	if (typeof draft.text !== "string" || !Array.isArray(draft.images)) throw new Error("Invalid composer draft snapshot");
+	if (typeof draft.text !== "string" || !Array.isArray(draft.images))
+		throw new Error("Invalid composer draft snapshot");
 	if (draft.imageLinks) draft.imageLinks = draft.imageLinks.map(link => link ?? undefined);
 	if (imageSources) {
 		draft.images = draft.images.map((image, i) => {

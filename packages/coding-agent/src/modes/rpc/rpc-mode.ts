@@ -1985,9 +1985,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		session.setPreparedShutdownHandler(() => {
 			if (!rpcInitialized) throw new Error("RPC mode is not initialized");
 			if (preparedCloseRequested || shutdownState.requested) throw new Error("Session is already closing");
-			if (inputDispatcher.hasPendingCommands || shutdownCoordinator.hasPendingTasks ||
-				pendingExtensionRequests.size > 0 || builtinCommandAborts.size > 0 ||
-				goalController.continuationPending || btw.hasPendingWork) {
+			if (
+				inputDispatcher.hasPendingCommands ||
+				shutdownCoordinator.hasPendingTasks ||
+				pendingExtensionRequests.size > 0 ||
+				builtinCommandAborts.size > 0 ||
+				goalController.continuationPending ||
+				btw.hasPendingWork
+			) {
 				throw new Error("Cannot close while an RPC command is pending");
 			}
 			// Preserve worktrees and volatile transcript/queue tails. No extension
@@ -3235,7 +3240,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	});
 
 	rpcInitialized = true;
-	if (shutdownState.requested && !inputDispatcher.hasPendingCommands) void shutdownCoordinator.checkShutdownRequested();
+	if (shutdownState.requested && !inputDispatcher.hasPendingCommands)
+		void shutdownCoordinator.checkShutdownRequested();
 
 	// Startup is over: run the frames held back meanwhile, then every later frame, through the dispatcher.
 	// Side-channel frames dispatch immediately, ordinary commands serialize through inputDispatcher, and bash

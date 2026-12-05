@@ -26,7 +26,14 @@ afterEach(() => {
 describe("resolveAutoQaConsent", () => {
 	it("defaults to false when no handler is registered", async () => {
 		const settings = Settings.isolated();
-		expect(await resolveAutoQaConsent(settings, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" })).toBe(false);
+		expect(
+			await resolveAutoQaConsent(settings, {
+				tool: "read",
+				report: "Unexpected tool output",
+				origin: "ConsentTest",
+				endpoint: "https://qa.omp.sh/v1/grievances",
+			}),
+		).toBe(false);
 		// Default-deny must NOT persist anything — the next process invocation
 		// gets to re-prompt instead of being silently stuck on "no".
 		expect(cfgDevAutoqaConsent.get(settings)).toBe("unset");
@@ -39,7 +46,14 @@ describe("resolveAutoQaConsent", () => {
 			calls += 1;
 			return false;
 		});
-		expect(await resolveAutoQaConsent(settings, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" })).toBe(true);
+		expect(
+			await resolveAutoQaConsent(settings, {
+				tool: "read",
+				report: "Unexpected tool output",
+				origin: "ConsentTest",
+				endpoint: "https://qa.omp.sh/v1/grievances",
+			}),
+		).toBe(true);
 		expect(calls).toBe(0);
 	});
 
@@ -50,7 +64,14 @@ describe("resolveAutoQaConsent", () => {
 			calls += 1;
 			return true;
 		});
-		expect(await resolveAutoQaConsent(settings, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" })).toBe(false);
+		expect(
+			await resolveAutoQaConsent(settings, {
+				tool: "read",
+				report: "Unexpected tool output",
+				origin: "ConsentTest",
+				endpoint: "https://qa.omp.sh/v1/grievances",
+			}),
+		).toBe(false);
 		expect(calls).toBe(0);
 	});
 
@@ -66,9 +87,24 @@ describe("resolveAutoQaConsent", () => {
 			});
 		}, persistent);
 
-		const a = resolveAutoQaConsent(local, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" });
-		const b = resolveAutoQaConsent(local, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" });
-		const c = resolveAutoQaConsent(local, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" });
+		const a = resolveAutoQaConsent(local, {
+			tool: "read",
+			report: "Unexpected tool output",
+			origin: "ConsentTest",
+			endpoint: "https://qa.omp.sh/v1/grievances",
+		});
+		const b = resolveAutoQaConsent(local, {
+			tool: "read",
+			report: "Unexpected tool output",
+			origin: "ConsentTest",
+			endpoint: "https://qa.omp.sh/v1/grievances",
+		});
+		const c = resolveAutoQaConsent(local, {
+			tool: "read",
+			report: "Unexpected tool output",
+			origin: "ConsentTest",
+			endpoint: "https://qa.omp.sh/v1/grievances",
+		});
 		// Wait a tick to ensure all three reached the in-flight branch.
 		await Promise.resolve();
 		release(true);
@@ -90,8 +126,22 @@ describe("resolveAutoQaConsent", () => {
 			return false;
 		}, persistent);
 
-		expect(await resolveAutoQaConsent(local, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" })).toBe(false);
-		expect(await resolveAutoQaConsent(local, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" })).toBe(false);
+		expect(
+			await resolveAutoQaConsent(local, {
+				tool: "read",
+				report: "Unexpected tool output",
+				origin: "ConsentTest",
+				endpoint: "https://qa.omp.sh/v1/grievances",
+			}),
+		).toBe(false);
+		expect(
+			await resolveAutoQaConsent(local, {
+				tool: "read",
+				report: "Unexpected tool output",
+				origin: "ConsentTest",
+				endpoint: "https://qa.omp.sh/v1/grievances",
+			}),
+		).toBe(false);
 		expect(calls).toBe(1);
 		expect(cfgDevAutoqaConsent.get(local)).toBe("denied");
 		expect(cfgDevAutoqaConsent.get(persistent)).toBe("denied");
@@ -105,10 +155,24 @@ describe("resolveAutoQaConsent", () => {
 			throw new Error("dialog crashed");
 		});
 
-		expect(await resolveAutoQaConsent(settings, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" })).toBe(false);
+		expect(
+			await resolveAutoQaConsent(settings, {
+				tool: "read",
+				report: "Unexpected tool output",
+				origin: "ConsentTest",
+				endpoint: "https://qa.omp.sh/v1/grievances",
+			}),
+		).toBe(false);
 		// A second call must invoke the handler again — the throw path is
 		// transient, not a stuck "no".
-		expect(await resolveAutoQaConsent(settings, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" })).toBe(false);
+		expect(
+			await resolveAutoQaConsent(settings, {
+				tool: "read",
+				report: "Unexpected tool output",
+				origin: "ConsentTest",
+				endpoint: "https://qa.omp.sh/v1/grievances",
+			}),
+		).toBe(false);
 		expect(calls).toBe(2);
 		expect(cfgDevAutoqaConsent.get(settings)).toBe("unset");
 	});
@@ -124,9 +188,23 @@ describe("resolveAutoQaConsent", () => {
 			return null;
 		}, persistent);
 
-		expect(await resolveAutoQaConsent(local, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" })).toBe(false);
+		expect(
+			await resolveAutoQaConsent(local, {
+				tool: "read",
+				report: "Unexpected tool output",
+				origin: "ConsentTest",
+				endpoint: "https://qa.omp.sh/v1/grievances",
+			}),
+		).toBe(false);
 		// Second call must re-prompt — a stray ESC isn't a permanent opt-out.
-		expect(await resolveAutoQaConsent(local, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" })).toBe(false);
+		expect(
+			await resolveAutoQaConsent(local, {
+				tool: "read",
+				report: "Unexpected tool output",
+				origin: "ConsentTest",
+				endpoint: "https://qa.omp.sh/v1/grievances",
+			}),
+		).toBe(false);
 		expect(calls).toBe(2);
 		expect(cfgDevAutoqaConsent.get(local)).toBe("unset");
 		expect(cfgDevAutoqaConsent.get(persistent)).toBe("unset");
@@ -144,7 +222,14 @@ describe("resolveAutoQaConsent", () => {
 			return false;
 		}, hostPersistent);
 
-		expect(await resolveAutoQaConsent(subagentLocal, { tool: "read", report: "Unexpected tool output", origin: "ConsentTest", endpoint: "https://qa.omp.sh/v1/grievances" })).toBe(true);
+		expect(
+			await resolveAutoQaConsent(subagentLocal, {
+				tool: "read",
+				report: "Unexpected tool output",
+				origin: "ConsentTest",
+				endpoint: "https://qa.omp.sh/v1/grievances",
+			}),
+		).toBe(true);
 		expect(calls).toBe(0);
 	});
 });

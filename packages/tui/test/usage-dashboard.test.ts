@@ -89,20 +89,23 @@ describe("buildProviderCards", () => {
 	it.each([
 		[{ availability: "unavailable", httpStatus: 500 }, "HTTP 500"],
 		[{ availability: "unparsed" }, "unparsed output"],
-	] as const)("does not mistake Antigravity quota failures for unlimited or idle accounts (%j)", (metadata, detail) => {
-		const unavailable = report("antigravity-cli", "agy@x.test", []);
-		unavailable.metadata = { ...unavailable.metadata, ...metadata };
-		expect(buildProviderCards([unavailable], now)).toMatchObject([
-			{
-				provider: "antigravity-cli",
-				accounts: 1,
-				unavailableAccounts: [`agy@x.test (${detail})`],
-				windows: [],
-				unlimited: false,
-				idle: false,
-			},
-		]);
-	});
+	] as const)(
+		"does not mistake Antigravity quota failures for unlimited or idle accounts (%j)",
+		(metadata, detail) => {
+			const unavailable = report("antigravity-cli", "agy@x.test", []);
+			unavailable.metadata = { ...unavailable.metadata, ...metadata };
+			expect(buildProviderCards([unavailable], now)).toMatchObject([
+				{
+					provider: "antigravity-cli",
+					accounts: 1,
+					unavailableAccounts: [`agy@x.test (${detail})`],
+					windows: [],
+					unlimited: false,
+					idle: false,
+				},
+			]);
+		},
+	);
 
 	it("averages a window across accounts instead of showing the worst account", () => {
 		// One exhausted + one barely-used account: the classic report shows the

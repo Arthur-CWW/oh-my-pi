@@ -93,7 +93,9 @@ describe("window guard", () => {
 				{ role: "user", content: `step ${turn}`, timestamp: Date.now() },
 				{
 					...createAssistantMessage(`result ${turn}: ${"lorem ipsum ".repeat(3_000)}`),
-					api: model.api, provider: model.provider, model: model.id,
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
 				},
 			];
 			for (const message of messages) {
@@ -117,10 +119,13 @@ describe("window guard", () => {
 	}
 
 	it("compacts an over-window branch before the first prompt on a smaller model, even with Auto-Compact off", async () => {
-		const { session, requests } = start({ ...codex, contextWindow: 250_000 }, {
-			"compaction.enabled": false,
-			"compaction.methodOrder": ["remote"],
-		});
+		const { session, requests } = start(
+			{ ...codex, contextWindow: 250_000 },
+			{
+				"compaction.enabled": false,
+				"compaction.methodOrder": ["remote"],
+			},
+		);
 		appendTranscript(session);
 		const compact = spyCompact();
 
@@ -188,27 +193,23 @@ describe("window guard", () => {
 	it.each([
 		["anthropic", () => claude],
 		["openai-codex", () => codex],
-	] as const)(
-		"with Auto-Compact on, a %s turn over the threshold but under the window compacts",
-		async (_, model) => {
-			const { session, requests } = start(model(), {
-				"compaction.enabled": true,
-				"compaction.methodOrder": ["soft"],
-				"compaction.thresholdTokens": 30_000,
-				"compaction.asyncEnabled": false,
-			});
-			// ~54k tokens: past the 30k threshold, under the 100k window's ~84k prompt budget.
-			appendTranscript(session, 6);
-			const compact = spyCompact();
+	] as const)("with Auto-Compact on, a %s turn over the threshold but under the window compacts", async (_, model) => {
+		const { session, requests } = start(model(), {
+			"compaction.enabled": true,
+			"compaction.methodOrder": ["soft"],
+			"compaction.thresholdTokens": 30_000,
+			"compaction.asyncEnabled": false,
+		});
+		// ~54k tokens: past the 30k threshold, under the 100k window's ~84k prompt budget.
+		appendTranscript(session, 6);
+		const compact = spyCompact();
 
-			await session.prompt("continue");
-			await session.waitForIdle();
+		await session.prompt("continue");
+		await session.waitForIdle();
 
-			expect(requests.length).toBeGreaterThanOrEqual(1);
-			expect(requests[0]!.model.id).toBe(model().id);
-			expect(compact).toHaveBeenCalled();
-			expect(session.messages.some(message => message.role === "compactionSummary")).toBe(true);
-		},
-	);
-
+		expect(requests.length).toBeGreaterThanOrEqual(1);
+		expect(requests[0]!.model.id).toBe(model().id);
+		expect(compact).toHaveBeenCalled();
+		expect(session.messages.some(message => message.role === "compactionSummary")).toBe(true);
+	});
 });

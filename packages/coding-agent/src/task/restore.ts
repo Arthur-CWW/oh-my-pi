@@ -61,7 +61,7 @@ export async function restoreSession(session: AgentSession, options: RestoreOpti
 	const interruptions = readRestartInterruptions(session.sessionManager.getBranch());
 	const subagents = await restoreSubagents(session, options, interruptions);
 	const pending = interruptions?.pending;
-	const turn = !pending?.turn && await session.restoreInterruptedTurn();
+	const turn = !pending?.turn && (await session.restoreInterruptedTurn());
 	if (!pending) return { turn, subagents };
 	session.sessionManager.appendCustomEntry(RESTART_INTERRUPTION_REVIEWED_ENTRY);
 	return { turn, subagents, interruption: formatRestartInterruption(pending) };
@@ -95,10 +95,18 @@ async function restoreSubagents(
 		const id = sub.agentId;
 		const ref = registry.get(id);
 		const interruption = interruptions?.children.get(id);
-		if (interruption && sub.header?.id === interruption.sessionId && !sub.entries.some(entry =>
-			entry.timestamp > interruption.at && (entry.type === "custom_message" && entry.customType === "irc:incoming" ||
-				entry.type === "message" && (entry.message.role === "user" ||
-					entry.message.role === "assistant" && entry.message.stopReason === "stop")))) {
+		if (
+			interruption &&
+			sub.header?.id === interruption.sessionId &&
+			!sub.entries.some(
+				entry =>
+					entry.timestamp > interruption.at &&
+					((entry.type === "custom_message" && entry.customType === "irc:incoming") ||
+						(entry.type === "message" &&
+							(entry.message.role === "user" ||
+								(entry.message.role === "assistant" && entry.message.stopReason === "stop")))),
+			)
+		) {
 			const childFile = path.join(sessionFile.slice(0, -".jsonl".length), `${key}.jsonl`);
 			if (ref?.status === "parked") registry.setHistory(id, { interruptedByRestart: true }, childFile);
 			continue;
@@ -131,7 +139,9 @@ async function restoreSubagents(
 		} catch (error) {
 			logger.warn("Subagent restore admission or reattachment failed; not restored", { id, error });
 			continue;
-		} finally { admission?.release?.(); }
+		} finally {
+			admission?.release?.();
+		}
 		if (!restorable) continue;
 		const agentName = persistedAgentName(ref.displayName, init);
 		const steps = readStepProgress(sub.entries);

@@ -1345,8 +1345,15 @@ export async function createSessionManager(
 	if (parsed.requireLease) {
 		const file = parsed.resume;
 		if (
-			typeof file !== "string" || !path.isAbsolute(file) || !file.endsWith(".jsonl") ||
-			parsed.noSession || parsed.fork || parsed.continue || parsed.fromClaude || parsed.fromCodex || parsed.join
+			typeof file !== "string" ||
+			!path.isAbsolute(file) ||
+			!file.endsWith(".jsonl") ||
+			parsed.noSession ||
+			parsed.fork ||
+			parsed.continue ||
+			parsed.fromClaude ||
+			parsed.fromCodex ||
+			parsed.join
 		) {
 			throw new SessionResolutionError(
 				"--require-lease requires --resume or --restore with an absolute journal path and no conflicting session selector",
@@ -1355,7 +1362,10 @@ export async function createSessionManager(
 		try {
 			const manager = await SessionManager.openWithRequiredLease(file, parsed.sessionDir);
 			try {
-				if (lastSessionTransfer(manager.getEntries())?.kind === "departed" || await findSessionContinuation(file)) {
+				if (
+					lastSessionTransfer(manager.getEntries())?.kind === "departed" ||
+					(await findSessionContinuation(file))
+				) {
 					throw new Error(`Journal has moved or has a newer continuation: ${file}`);
 				}
 				return manager;
@@ -2248,7 +2258,8 @@ export async function runRootCommand(
 		try {
 			foreignSource = resolveForeignSessionSource(parsedArgs);
 			if (foreignSource) {
-				if (parsedArgs.requireLease) throw new SessionResolutionError("--require-lease does not support session imports");
+				if (parsedArgs.requireLease)
+					throw new SessionResolutionError("--require-lease does not support session imports");
 				if (isProtocolMode) {
 					throw new SessionResolutionError(`--from-${foreignSource} is not supported in ${mode} mode`);
 				}

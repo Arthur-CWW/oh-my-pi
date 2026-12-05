@@ -982,9 +982,7 @@ export class SessionMaintenance {
 		this.#lastPruneRewriteAt = now;
 	}
 
-	async #pruneToolOutputs(
-		nearCompaction: boolean,
-	): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
+	async #pruneToolOutputs(nearCompaction: boolean): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const branchEntries = this.#host.sessionManager.getBranchView();
 		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
 		const model = this.#host.model();
@@ -1604,7 +1602,11 @@ export class SessionMaintenance {
 				!options?.internalGuidance
 			) {
 				const result = await this.#compactExperimentalContext(
-					activeModel, compactionSignal, options, markCommitted, observer?.onCommit,
+					activeModel,
+					compactionSignal,
+					options,
+					markCommitted,
+					observer?.onCommit,
 				);
 				options?.onComplete?.(result);
 				return finish(result);
@@ -1632,7 +1634,8 @@ export class SessionMaintenance {
 						return canUseRemoteCompaction(activeModel, methodSettings(method));
 					case "snapcompact":
 						return (
-							!sourceProvider && (explicitSnapcompact ||
+							!sourceProvider &&
+							(explicitSnapcompact ||
 								(!customInstructions && !options?.internalGuidance && sendsImageInputOnWire(activeModel)))
 						);
 					case "soft":
@@ -1665,18 +1668,20 @@ export class SessionMaintenance {
 			const requireProviderRemote = selectedMethod === "remote" && !effectiveSettings.remoteEndpoint;
 			const remoteReader = selectedMethod === "remote" ? options?.readerModel : undefined;
 			const available = this.#host.modelRegistry.getAvailable();
-			const compactionCandidates = selectedMethod === "handoff"
-				? []
-				: this.resolveCompactionModelCandidates(
-					activeModel,
-					sourceProvider ? available.filter(candidate => candidate.provider === sourceProvider) : available,
-					sourceProvider || requireProviderRemote || remoteReader
-						? candidate =>
-							(!sourceProvider || candidate.provider === sourceProvider) &&
-							(!requireProviderRemote || canUseLiveProviderNativeCompaction(candidate, activeModel, effectiveSettings)) &&
-							(!remoteReader || canReplayRemoteCompactionFrom(candidate, remoteReader))
-						: undefined,
-				);
+			const compactionCandidates =
+				selectedMethod === "handoff"
+					? []
+					: this.resolveCompactionModelCandidates(
+							activeModel,
+							sourceProvider ? available.filter(candidate => candidate.provider === sourceProvider) : available,
+							sourceProvider || requireProviderRemote || remoteReader
+								? candidate =>
+										(!sourceProvider || candidate.provider === sourceProvider) &&
+										(!requireProviderRemote ||
+											canUseLiveProviderNativeCompaction(candidate, activeModel, effectiveSettings)) &&
+										(!remoteReader || canReplayRemoteCompactionFrom(candidate, remoteReader))
+								: undefined,
+						);
 			if ((requireProviderRemote || remoteReader) && compactionCandidates.length === 0) {
 				this.#host.emitNotice(
 					"warning",
@@ -1686,17 +1691,19 @@ export class SessionMaintenance {
 				// The nested call runs on this controller, so it never owns the resume;
 				// it reports its commit back here instead.
 				return finish(
-					await this.compact(
-						customInstructions,
-						options,
-						observer,
-						{ methodOffset: selectedMethodIndex + 1, controller: compactionAbortController, onAppended: markCommitted },
-					),
+					await this.compact(customInstructions, options, observer, {
+						methodOffset: selectedMethodIndex + 1,
+						controller: compactionAbortController,
+						onAppended: markCommitted,
+					}),
 				);
 			}
 			const pathEntries = snapshot?.entries ?? manager.getBranch();
 			const preparation = prepareCompaction(
-				pathEntries, clampManualCompactionTail(effectiveSettings, options?.keepRecentTokens), activeModel, this.#tokenizer,
+				pathEntries,
+				clampManualCompactionTail(effectiveSettings, options?.keepRecentTokens),
+				activeModel,
+				this.#tokenizer,
 			);
 			if (!preparation) {
 				// Check why we can't compact
@@ -2011,12 +2018,11 @@ export class SessionMaintenance {
 				);
 				try {
 					return finish(
-						await this.compact(
-							customInstructions,
-							options,
-							observer,
-							{ methodOffset: selectedMethodIndex + 1, controller: compactionAbortController, onAppended: markCommitted },
-						),
+						await this.compact(customInstructions, options, observer, {
+							methodOffset: selectedMethodIndex + 1,
+							controller: compactionAbortController,
+							onAppended: markCommitted,
+						}),
 					);
 				} catch (fallbackError) {
 					// The end event reports the last method's failure, not the first.
@@ -3316,7 +3322,12 @@ export class SessionMaintenance {
 	): Promise<boolean> {
 		const model = this.#model;
 		const contextWindow = model?.contextWindow ?? 0;
-		if (!model || contextWindow <= 0 || holdsConversationNatively(model) || this.#usesExperimentalContextManagement()) {
+		if (
+			!model ||
+			contextWindow <= 0 ||
+			holdsConversationNatively(model) ||
+			this.#usesExperimentalContextManagement()
+		) {
 			return false;
 		}
 		const budget = promptBudgetTokens(contextWindow, this.#compactionSettings);
@@ -3713,10 +3724,15 @@ export class SessionMaintenance {
 		const errorIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp < new Date(compactionEntry.timestamp).getTime();
 		const checkpointBudgetRejection =
-			sameModel && !errorIsFromBeforeCompaction && assistantMessage.provider === "antigravity-cli" &&
+			sameModel &&
+			!errorIsFromBeforeCompaction &&
+			assistantMessage.provider === "antigravity-cli" &&
 			assistantMessage.stopReason === "error" &&
-			assistantMessage.errorMessage?.startsWith("Antigravity CLI checkpoint exceeds the safe ACP prompt limit (160 KB)") === true;
-		const payloadRejection = checkpointBudgetRejection ||
+			assistantMessage.errorMessage?.startsWith(
+				"Antigravity CLI checkpoint exceeds the safe ACP prompt limit (160 KB)",
+			) === true;
+		const payloadRejection =
+			checkpointBudgetRejection ||
 			(sameModel && !errorIsFromBeforeCompaction && AIError.isPayloadRejection(assistantMessage));
 		const ambiguousPayloadRejection =
 			payloadRejection && AIError.is(assistantMessage.errorId, AIError.Flag.ContextOverflow);
@@ -4466,7 +4482,13 @@ export class SessionMaintenance {
 						isUserAuthored: isUserAuthoredMessage,
 						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
 							? (payload, model, signal, metadata) =>
-									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, "agent", model, signal, metadata)
+									this.#host.extensionRunner?.emitBeforeProviderRequest(
+										payload,
+										"agent",
+										model,
+										signal,
+										metadata,
+									)
 							: undefined,
 						telemetry,
 						// Honor the user's /model thinking selection (incl. `off`) on
@@ -5854,7 +5876,8 @@ export class SessionMaintenance {
 			assertModelControlArchiveDeadline(deadline);
 			const before = prepared.branch[index]!;
 			const current = branch[index];
-			if (!current || current !== before.entry || current.id !== before.id || current.parentId !== before.parentId) stale();
+			if (!current || current !== before.entry || current.id !== before.id || current.parentId !== before.parentId)
+				stale();
 		}
 		for (let index = prepared.branch.length; index < branch.length; index++) {
 			assertModelControlArchiveDeadline(deadline);
@@ -5877,7 +5900,8 @@ export class SessionMaintenance {
 					before.configurable !== current.configurable ||
 					before.writable !== current.writable ||
 					!Object.is(before.value, current.value)
-				) stale();
+				)
+					stale();
 			}
 		}
 		assertModelControlArchiveDeadline(deadline);

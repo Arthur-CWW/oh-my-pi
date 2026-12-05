@@ -62,15 +62,20 @@ async function fixture(options: { durable?: boolean; credentialCheck?: boolean }
 	};
 	try {
 		const config = dir.join("models.json");
-		const providers = Object.fromEntries([
-			{ provider: sourceProvider, id: sourceId, contextWindow: 64_000 },
-			{ provider: readerProvider, id: readerId, contextWindow: 64_000 },
-		].map(({ provider, id, contextWindow }) => [provider, {
-			api: "openai-completions",
-			baseUrl: "https://inference-disabled.invalid/v1",
-			...(options.credentialCheck ? { apiKey: credentialCommand(provider) } : { auth: "none" }),
-			models: [{ id, name: id, input: ["text"], reasoning: false, contextWindow, maxTokens: 4096 }],
-		}]));
+		const providers = Object.fromEntries(
+			[
+				{ provider: sourceProvider, id: sourceId, contextWindow: 64_000 },
+				{ provider: readerProvider, id: readerId, contextWindow: 64_000 },
+			].map(({ provider, id, contextWindow }) => [
+				provider,
+				{
+					api: "openai-completions",
+					baseUrl: "https://inference-disabled.invalid/v1",
+					...(options.credentialCheck ? { apiKey: credentialCommand(provider) } : { auth: "none" }),
+					models: [{ id, name: id, input: ["text"], reasoning: false, contextWindow, maxTokens: 4096 }],
+				},
+			]),
+		);
 		await Bun.write(config, JSON.stringify({ providers }));
 		const settings = Settings.isolated({
 			disabledProviders: [...getBundledProviders()],
@@ -79,46 +84,76 @@ async function fixture(options: { durable?: boolean; credentialCheck?: boolean }
 			"compaction.reserveTokens": 100,
 		});
 		settings.setModelRole("smol", `${readerProvider}/${readerId}`);
-		const registry = new ModelRegistry(auth, config, { settings, fetch: async () => { throw new Error("Network is not part of this fixture"); } });
+		const registry = new ModelRegistry(auth, config, {
+			settings,
+			fetch: async () => {
+				throw new Error("Network is not part of this fixture");
+			},
+		});
 		const source = registry.find(sourceProvider, sourceId);
 		const reader = registry.find(readerProvider, readerId);
 		if (!source || !reader) throw new Error("Expected both configured test models");
-		const manager = options.durable === false
-			? SessionManager.inMemory(dir.path())
-			: SessionManager.create(dir.path(), dir.join("sessions"));
+		const manager =
+			options.durable === false
+				? SessionManager.inMemory(dir.path())
+				: SessionManager.create(dir.path(), dir.join("sessions"));
 		const runtime = new ExtensionRuntime();
 		let pi!: ExtensionAPI;
-		const extension = await loadExtensionFromFactory(api => {
-			pi = api;
-			api.on("session_before_compact", event => {
-				preparation.push({ focus: event.customInstructions, tail: event.preparation.settings.keepRecentTokens });
-				if (options.credentialCheck) return;
-				return { compaction: {
-					summary,
-					firstKeptEntryId: event.preparation.firstKeptEntryId,
-					tokensBefore: event.preparation.tokensBefore,
-				} };
-			});
-			api.registerCommand("record-model", {
-				description: "Record the session model when native input is admitted",
-				handler: async (_args, ctx) => { inputModels.push(ctx.model?.id ?? "no model"); },
-			});
-		}, dir.path(), new EventBus(), runtime, "extension-durable-compaction");
+		const extension = await loadExtensionFromFactory(
+			api => {
+				pi = api;
+				api.on("session_before_compact", event => {
+					preparation.push({ focus: event.customInstructions, tail: event.preparation.settings.keepRecentTokens });
+					if (options.credentialCheck) return;
+					return {
+						compaction: {
+							summary,
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+						},
+					};
+				});
+				api.registerCommand("record-model", {
+					description: "Record the session model when native input is admitted",
+					handler: async (_args, ctx) => {
+						inputModels.push(ctx.model?.id ?? "no model");
+					},
+				});
+			},
+			dir.path(),
+			new EventBus(),
+			runtime,
+			"extension-durable-compaction",
+		);
 		const runner = new ExtensionRunner([extension], runtime, dir.path(), manager, registry);
-		const rejectInference = () => { throw new Error("Inference is not part of this fixture"); };
+		const rejectInference = () => {
+			throw new Error("Inference is not part of this fixture");
+		};
 		const agent = new Agent({
 			getApiKey: model => registry.getApiKey(model, manager.getSessionId()),
-			initialState: { model: source, systemPrompt: ["Retain the durable journal test instructions."], tools: [], messages: [] },
+			initialState: {
+				model: source,
+				systemPrompt: ["Retain the durable journal test instructions."],
+				tools: [],
+				messages: [],
+			},
 			streamFn: rejectInference,
 		});
 		session = new AgentSession({
-			agent, sessionManager: manager, modelRegistry: registry, settings, extensionRunner: runner, sideStreamFn: rejectInference,
+			agent,
+			sessionManager: manager,
+			modelRegistry: registry,
+			settings,
+			extensionRunner: runner,
+			sideStreamFn: rejectInference,
 		});
 		for (let i = 0; i < 6; i++) {
 			const question = { role: "user" as const, content: `question ${i}`, timestamp: Date.now() };
 			const answer: AssistantMessage = {
 				...createAssistantMessage(`result ${i}: ${"durable history and context ".repeat(400)}`),
-				api: source.api, provider: source.provider, model: source.id,
+				api: source.api,
+				provider: source.provider,
+				model: source.id,
 			};
 			for (const message of [question, answer]) {
 				agent.appendMessage(message);
@@ -131,10 +166,25 @@ async function fixture(options: { durable?: boolean; credentialCheck?: boolean }
 		}
 		await initializeExtensions(session, {
 			mode: "rpc",
-			reportSendError: (_action, error) => { throw error; },
-			reportRuntimeError: error => { throw error; },
+			reportSendError: (_action, error) => {
+				throw error;
+			},
+			reportRuntimeError: error => {
+				throw error;
+			},
 		});
-		return { session, manager, pi, ctx: runner.createCommandContext(), source, reader, credentialsLog, inputModels, preparation, close };
+		return {
+			session,
+			manager,
+			pi,
+			ctx: runner.createCommandContext(),
+			source,
+			reader,
+			credentialsLog,
+			inputModels,
+			preparation,
+			close,
+		};
 	} catch (error) {
 		await close();
 		throw error;
@@ -143,8 +193,12 @@ async function fixture(options: { durable?: boolean; credentialCheck?: boolean }
 
 const modelChanges = (manager: SessionManager) => manager.getEntries().filter(entry => entry.type === "model_change");
 
-beforeAll(async () => { await initTheme(); });
-afterEach(() => { vi.restoreAllMocks(); });
+beforeAll(async () => {
+	await initTheme();
+});
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 describe("durable extension compaction", () => {
 	it.each([false, true])("fences native input through guarded target admission (refusal: %p)", async refused => {
@@ -156,7 +210,10 @@ describe("durable extension compaction", () => {
 			const leaf = manager.getLeafId();
 			const preflight = ctx.measureModelAdmission(reader);
 			expect(preflight).toMatchObject({ fits: true, limitTokens: 54_400 });
-			expect(ctx.measureModelAdmission({ ...reader, contextWindow: 0 })).toMatchObject({ fits: false, limitTokens: 0 });
+			expect(ctx.measureModelAdmission({ ...reader, contextWindow: 0 })).toMatchObject({
+				fits: false,
+				limitTokens: 0,
+			});
 			const synced: number[] = [];
 			const fsync = fs.fsyncSync;
 			vi.spyOn(fs, "fsyncSync").mockImplementation(fd => {
@@ -169,8 +226,13 @@ describe("durable extension compaction", () => {
 			let checkpoint: ExtensionCompactResult | undefined;
 			expect(pi.supportsModelCommitGuard).toBe(true);
 			const compacting = ctx.compactWithResult({
-				mode: "soft", durable: true, sourceProviderOnly: true, suppressContinuation: true,
-				readerModel: reader, keepRecentTokens: 100, customInstructions: focus,
+				mode: "soft",
+				durable: true,
+				sourceProviderOnly: true,
+				suppressContinuation: true,
+				readerModel: reader,
+				keepRecentTokens: 100,
+				customInstructions: focus,
 				beforeFlush: async result => {
 					checkpoint = result;
 					expect(result).toMatchObject({ compacted: true, durable: true, entryId: manager.getLeafId(), summary });
@@ -179,24 +241,34 @@ describe("durable extension compaction", () => {
 					expect(synced).toEqual(expect.arrayContaining(inodes));
 					const persisted = (await loadSessionFile(file)).entries.find(entry => entry.id === result.entryId);
 					expect(persisted).toMatchObject({
-						type: "compaction", firstKeptEntryId: result.firstKeptEntryId,
-						tokensBefore: result.tokensBefore, tokensAfter: result.tokensAfter, summary,
+						type: "compaction",
+						firstKeptEntryId: result.firstKeptEntryId,
+						tokensBefore: result.tokensBefore,
+						tokensAfter: result.tokensAfter,
+						summary,
 					});
 					expect(result.tokensAfter).toBeGreaterThan(0);
 					enteredFence.resolve();
 					await releaseFence.promise;
-					expect(await pi.setModel(target, { beforeCommit: effective => {
-						expect(effective).toBe(target);
-						expect(session.model?.provider).toBe(sourceProvider);
-						expect(modelChanges(manager)).toHaveLength(previousChanges);
-						const admission = ctx.measureModelAdmission(effective);
-						expect(admission.tokens).toBeLessThan(preflight.tokens);
-						expect(admission.fits).toBe(!refused);
-						if (!admission.fits) throw refusal;
-					} })).toBe(true);
+					expect(
+						await pi.setModel(target, {
+							beforeCommit: effective => {
+								expect(effective).toBe(target);
+								expect(session.model?.provider).toBe(sourceProvider);
+								expect(modelChanges(manager)).toHaveLength(previousChanges);
+								const admission = ctx.measureModelAdmission(effective);
+								expect(admission.tokens).toBeLessThan(preflight.tokens);
+								expect(admission.fits).toBe(!refused);
+								if (!admission.fits) throw refusal;
+							},
+						}),
+					).toBe(true);
 				},
 			});
-			const settled = compacting.then(result => ({ result }), (error: unknown) => ({ error }));
+			const settled = compacting.then(
+				result => ({ result }),
+				(error: unknown) => ({ error }),
+			);
 			let input: Promise<boolean> | undefined;
 			try {
 				expect(await Promise.race([enteredFence.promise, settled])).toBeUndefined();
@@ -239,19 +311,30 @@ describe("durable extension compaction", () => {
 					expect(statusContainer.children).toHaveLength(0);
 					expect(manager.getLeafEntry()?.type).toBe("compaction");
 				},
-				flushCompactionQueue: async () => { await session.prompt("/record-model"); },
+				flushCompactionQueue: async () => {
+					await session.prompt("/record-model");
+				},
 			} as unknown as InteractiveModeContext;
 			const refusal = new Error("Target refused by the model commit guard");
 			const pending = new CommandController(ui).executeCompactionWithResult({
-				mode: "soft", durable: true, keepRecentTokens: 100,
+				mode: "soft",
+				durable: true,
+				keepRecentTokens: 100,
 				beforeFlush: async checkpoint => {
 					expect(checkpoint.durable).toBe(true);
 					entered.resolve();
 					await release.promise;
-					await pi.setModel(reader, { beforeCommit: () => { throw refusal; } });
+					await pi.setModel(reader, {
+						beforeCommit: () => {
+							throw refusal;
+						},
+					});
 				},
 			});
-			const settled = pending.then(result => ({ result }), (error: unknown) => ({ error }));
+			const settled = pending.then(
+				result => ({ result }),
+				(error: unknown) => ({ error }),
+			);
 			try {
 				expect(await Promise.race([entered.promise, settled])).toBeUndefined();
 				expect(statusContainer.children).toHaveLength(1);
@@ -272,7 +355,9 @@ describe("durable extension compaction", () => {
 		try {
 			const options = { mode: "soft", readerModel: reader, keepRecentTokens: 100 } as const;
 			await expect(ctx.compactWithResult({ ...options, sourceProviderOnly: true })).resolves.toMatchObject({
-				compacted: false, durable: false, error: `No source-provider summarizer is available for ${sourceProvider}`,
+				compacted: false,
+				durable: false,
+				error: `No source-provider summarizer is available for ${sourceProvider}`,
 			});
 			const credentialLookups = (await Bun.file(credentialsLog).text()).trim().split("\n");
 			expect(credentialLookups).toContain(sourceProvider);
@@ -290,14 +375,24 @@ describe("durable extension compaction", () => {
 	it("distinguishes pre-commit cancellation from a late failure after persistence", async () => {
 		const { ctx, preparation, close } = await fixture();
 		try {
-			await expect(ctx.compactWithResult({ mode: "soft", durable: true, signal: AbortSignal.abort() })).resolves.toMatchObject({
-				compacted: false, durable: false, aborted: true,
+			await expect(
+				ctx.compactWithResult({ mode: "soft", durable: true, signal: AbortSignal.abort() }),
+			).resolves.toMatchObject({
+				compacted: false,
+				durable: false,
+				aborted: true,
 			});
 			expect(preparation).toHaveLength(0);
-			await expect(ctx.compactWithResult({
-				mode: "soft", durable: true, keepRecentTokens: 100,
-				onComplete: () => { throw new Error("Late callback failure"); },
-			})).resolves.toMatchObject({ compacted: true, durable: true, error: "Late callback failure", summary });
+			await expect(
+				ctx.compactWithResult({
+					mode: "soft",
+					durable: true,
+					keepRecentTokens: 100,
+					onComplete: () => {
+						throw new Error("Late callback failure");
+					},
+				}),
+			).resolves.toMatchObject({ compacted: true, durable: true, error: "Late callback failure", summary });
 		} finally {
 			await close();
 		}
@@ -318,12 +413,18 @@ describe("durable extension compaction", () => {
 		try {
 			let callbackRan = false;
 			const result = await ctx.compactWithResult({
-				mode: "soft", durable: true, keepRecentTokens: 100,
-				beforeFlush: () => { callbackRan = true; },
+				mode: "soft",
+				durable: true,
+				keepRecentTokens: 100,
+				beforeFlush: () => {
+					callbackRan = true;
+				},
 			});
 			expect(replaced).toBe(true);
 			expect(result).toMatchObject({
-				compacted: true, durable: false, entryId: manager.getLeafId(),
+				compacted: true,
+				durable: false,
+				entryId: manager.getLeafId(),
 				error: expect.stringContaining("changed before storage sync"),
 			});
 			expect(callbackRan).toBe(false);
@@ -339,7 +440,9 @@ describe("durable extension compaction", () => {
 		const { ctx, preparation, close } = await fixture({ durable: false });
 		try {
 			await expect(ctx.compactWithResult({ mode: "soft", durable: true })).resolves.toMatchObject({
-				compacted: false, durable: false, error: expect.stringContaining("durable storage"),
+				compacted: false,
+				durable: false,
+				error: expect.stringContaining("durable storage"),
 			});
 			expect(preparation).toHaveLength(0);
 		} finally {
@@ -353,7 +456,9 @@ describe("durable extension compaction", () => {
 		try {
 			await manager.setPersistenceMode({ mode: "buffered", spoolRoot: spool.path() });
 			await expect(ctx.compactWithResult({ mode: "soft", durable: true })).resolves.toMatchObject({
-				compacted: false, durable: false, error: expect.stringContaining("persistence is buffered"),
+				compacted: false,
+				durable: false,
+				error: expect.stringContaining("persistence is buffered"),
 			});
 			expect(preparation).toHaveLength(0);
 		} finally {

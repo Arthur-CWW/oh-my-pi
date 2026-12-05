@@ -235,7 +235,11 @@ export function recordSessionRecap(sessionId: string, cwd: string, recap: string
 export type BufferedSessionRecap = { id: string; recap: string };
 
 /** Flush atomically; replayed identities are no-ops, but an unavailable journal or other write error still fails. */
-export function recordSessionRecapsStrict(sessionId: string, cwd: string, recaps: readonly BufferedSessionRecap[]): void {
+export function recordSessionRecapsStrict(
+	sessionId: string,
+	cwd: string,
+	recaps: readonly BufferedSessionRecap[],
+): void {
 	if (recaps.length === 0) return;
 	const index = openSessionIndex();
 	if (!index) throw new Error("Session recap journal unavailable");

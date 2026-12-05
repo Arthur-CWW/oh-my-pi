@@ -147,9 +147,11 @@ describe("interactive native input ingress", () => {
 		const transport = Promise.withResolvers<void>();
 		const h = await createHarness(pi => {
 			pi.on("input", () => ({ text: "transformed text" }));
-			pi.on("input", event => event.delivery === "steer"
-				? { holdFollowUp: transport.promise.then(() => ({ delivered: { text: event.text } })) }
-				: undefined);
+			pi.on("input", event =>
+				event.delivery === "steer"
+					? { holdFollowUp: transport.promise.then(() => ({ delivered: { text: event.text } })) }
+					: undefined,
+			);
 		});
 		h.editor.setText("typed text");
 		await h.pressSubmit(ENTER);
@@ -204,9 +206,27 @@ describe("interactive native input ingress", () => {
 		await h.pressSubmit(FOLLOW_UP);
 
 		expect(seen).toEqual([
-			{ type: "input", source: "interactive", delivery: "followUp", text: "original [Image #1]", images: [originalImage] },
-			{ type: "input", source: "interactive", delivery: "followUp", text: "changed [Image #1]", images: [originalImage] },
-			{ type: "input", source: "interactive", delivery: "followUp", text: "changed [Image #1]", images: [transformedImage] },
+			{
+				type: "input",
+				source: "interactive",
+				delivery: "followUp",
+				text: "original [Image #1]",
+				images: [originalImage],
+			},
+			{
+				type: "input",
+				source: "interactive",
+				delivery: "followUp",
+				text: "changed [Image #1]",
+				images: [originalImage],
+			},
+			{
+				type: "input",
+				source: "interactive",
+				delivery: "followUp",
+				text: "changed [Image #1]",
+				images: [transformedImage],
+			},
 		]);
 		expect(h.prompt.mock.calls).toEqual([
 			["changed [Image #1] final", { streamingBehavior: "followUp", images: [transformedImage] }],
@@ -810,7 +830,9 @@ describe("interactive native input ingress", () => {
 		});
 		h.editor.setText("original");
 		await h.pressSubmit(ENTER);
-		expect(seen).toEqual([{ type: "input", source: "interactive", delivery: "steer", text: "original", images: undefined }]);
+		expect(seen).toEqual([
+			{ type: "input", source: "interactive", delivery: "steer", text: "original", images: undefined },
+		]);
 		expect(h.prompt.mock.calls).toEqual([["transformed", { streamingBehavior: "steer", images: undefined }]]);
 
 		const callback = vi.fn();

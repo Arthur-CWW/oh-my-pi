@@ -134,16 +134,19 @@ describe("settings worker mirror", () => {
 		await probe("keep", "projectRole", project);
 		await probe("keep", "overlayRole", overlay);
 		expect(await probe("modelRole", "projectRole", "slow")).toEqual({
-			model: projectModel, source: `project: ${projectFile}`,
+			model: projectModel,
+			source: `project: ${projectFile}`,
 		});
 		expect(await probe("modelRole", "overlayRole", "slow")).toEqual({
-			model: overlayModel, source: `overlay: ${overlayFile}`,
+			model: overlayModel,
+			source: `overlay: ${overlayFile}`,
 		});
 		fs.writeFileSync(projectFile, "modelRoles:\n  slow: null\n");
 		await project.reloadFromDisk();
 		await pushes();
 		expect(await probe("modelRole", "projectRole", "slow")).toEqual({
-			model: globalModel, source: `global: ${globalFile}`,
+			model: globalModel,
+			source: `global: ${globalFile}`,
 		});
 		await probe("overlay", "overlayRole", "runtimeRole", { modelRoles: { slow: projectModel } });
 		expect(await probe("modelRole", "runtimeRole", "slow")).toEqual({ model: projectModel, source: "runtime" });

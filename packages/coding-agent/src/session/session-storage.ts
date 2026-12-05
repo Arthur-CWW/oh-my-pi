@@ -69,7 +69,12 @@ export interface SessionStorageIdentity {
 	readonly size: number;
 }
 
-export function sessionStorageIdentity(stat: { dev: number; ino: number; size: number; mtimeMs: number }): SessionStorageIdentity {
+export function sessionStorageIdentity(stat: {
+	dev: number;
+	ino: number;
+	size: number;
+	mtimeMs: number;
+}): SessionStorageIdentity {
 	return Object.freeze({ stamp: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`, size: stat.size });
 }
 
@@ -207,7 +212,12 @@ export interface SessionStorage {
 	 * backends can store the semantic title fields and synthesize the slot when
 	 * reading.
 	 */
-	updateSessionTitle(path: string, update: SessionTitleUpdate, onCommit?: SessionStorageCommitObserver, expectedStamp?: string): Promise<void>;
+	updateSessionTitle(
+		path: string,
+		update: SessionTitleUpdate,
+		onCommit?: SessionStorageCommitObserver,
+		expectedStamp?: string,
+	): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	listFilesSync(dir: string, pattern: string): string[];
 
@@ -500,9 +510,10 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 			const append = () => {
 				identity = undefined;
 				const originalSize = this.#publishLock ? this.#reopenIfReplaced() : fs.fstatSync(this.#fd).size;
-				const inherited = onCommit && expectedStamp !== undefined
-					? sessionStorageIdentity(fs.fstatSync(this.#fd)).stamp === expectedStamp
-					: false;
+				const inherited =
+					onCommit && expectedStamp !== undefined
+						? sessionStorageIdentity(fs.fstatSync(this.#fd)).stamp === expectedStamp
+						: false;
 				this.#writeNow(line, originalSize);
 				if (inherited) identity = sessionStorageIdentity(fs.fstatSync(this.#fd));
 			};
@@ -1094,7 +1105,8 @@ export class FileSessionStorage implements SessionStorage {
 						if (!hasFsCode(err, "EPERM")) throw toError(err);
 						published = this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
 					}
-					if (published && receiptFd !== undefined) options?.onCommit?.(sessionStorageIdentity(fs.fstatSync(receiptFd)));
+					if (published && receiptFd !== undefined)
+						options?.onCommit?.(sessionStorageIdentity(fs.fstatSync(receiptFd)));
 				} finally {
 					if (receiptFd !== undefined) fs.closeSync(receiptFd);
 				}
@@ -1105,14 +1117,20 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	async updateSessionTitle(fpath: string, update: SessionTitleUpdate, onCommit?: SessionStorageCommitObserver, expectedStamp?: string): Promise<void> {
+	async updateSessionTitle(
+		fpath: string,
+		update: SessionTitleUpdate,
+		onCommit?: SessionStorageCommitObserver,
+		expectedStamp?: string,
+	): Promise<void> {
 		const target = sessionPublishTarget(fpath);
 		this.#withPublishLock(target, () => {
 			const fd = fs.openSync(target, "r+");
 			try {
-				const inherited = onCommit && expectedStamp !== undefined
-					? sessionStorageIdentity(fs.fstatSync(fd)).stamp === expectedStamp
-					: false;
+				const inherited =
+					onCommit && expectedStamp !== undefined
+						? sessionStorageIdentity(fs.fstatSync(fd)).stamp === expectedStamp
+						: false;
 				const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
 				let offset = 0;
 				while (offset < buf.length) {
@@ -1244,7 +1262,8 @@ export class FileSessionStorage implements SessionStorage {
 						if (!hasFsCode(err, "EPERM")) throw toError(err);
 						published = this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
 					}
-					if (published && receiptFd !== undefined) options?.onCommit?.(sessionStorageIdentity(fs.fstatSync(receiptFd)));
+					if (published && receiptFd !== undefined)
+						options?.onCommit?.(sessionStorageIdentity(fs.fstatSync(receiptFd)));
 				} finally {
 					if (receiptFd !== undefined) fs.closeSync(receiptFd);
 				}

@@ -506,7 +506,7 @@ async function invokeBrowser(
 function rejectObjectApp(parameters: unknown): void {
 	if (!isRecord(parameters) || parameters.app === null || typeof parameters.app !== "object") return;
 	const app = parameters.app;
-	const cdpUrl = isRecord(app) ? app.cdp_url ?? app.cdpUrl : undefined;
+	const cdpUrl = isRecord(app) ? (app.cdp_url ?? app.cdpUrl) : undefined;
 	let correction = 'Pass app as a string: for CDP, use await browser.open({ app: "http://HOST:PORT" });';
 	if (typeof cdpUrl === "string" && cdpUrl.length > 0) {
 		const { action, app: _, ...rest } = parameters;
@@ -785,50 +785,56 @@ async function openOnKind(
 			// Guard the acquired endpoint before an open can adopt, recycle or
 			// navigate an existing page. This also covers default settings and
 			// actual forwarded endpoints, not just an explicit app CDP URL.
-			const endpoint = "browser" in browser ? browser.cdpUrl ?? browser.browser.wsEndpoint() : undefined;
-			result = await observeBrowserInvocation(session, { action: "opening", name }, { signal: openSignal }, async () => {
-				// Read before the tab is acquired, so a cancel or the deadline landing during the read leaves no tab to close.
-				if (kind.kind === "relay") {
-					stage = "reading the relay extension version";
-					relayNotice = await relayExtensionNotice(normalizeConnectedCdpUrl(kind.cdpUrl), openSignal);
-					throwIfAborted(openSignal);
-				}
-				stage = `opening tab ${JSON.stringify(name)}`;
-				const initScripts = await untilAborted(openSignal, () =>
-					resolveInitScriptSources(params.init_scripts, session.cwd),
-				);
-				if (
-					existing &&
-					(initScripts.length > 0 ||
-						params.downloads !== undefined ||
-						params.user_agent !== undefined ||
-						params.insecure === true)
-				) {
-					stage = `closing tab ${JSON.stringify(name)} to reopen it`;
-					await untilAborted(openSignal, () => releaseTab(name, { kill: false, timeoutMs }));
+			const endpoint = "browser" in browser ? (browser.cdpUrl ?? browser.browser.wsEndpoint()) : undefined;
+			result = await observeBrowserInvocation(
+				session,
+				{ action: "opening", name },
+				{ signal: openSignal },
+				async () => {
+					// Read before the tab is acquired, so a cancel or the deadline landing during the read leaves no tab to close.
+					if (kind.kind === "relay") {
+						stage = "reading the relay extension version";
+						relayNotice = await relayExtensionNotice(normalizeConnectedCdpUrl(kind.cdpUrl), openSignal);
+						throwIfAborted(openSignal);
+					}
 					stage = `opening tab ${JSON.stringify(name)}`;
-				}
-				return await untilAborted(openSignal, () =>
-					acquireTab(name, browser, {
-						url: params.url,
-						waitUntil: params.wait_until === "networkidle" ? "networkidle0" : params.wait_until,
-						viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
-						target: params.target,
-						timeoutMs,
-						deadlineStartMs: deadlineStart,
-						dialogs: params.dialogs,
-						allowedDomains: params.allowed_domains,
-						initScripts,
-						downloadsPath,
-						userAgent: params.user_agent,
-						insecure: params.insecure,
-						visible: params.headed ?? !cfgBrowserHeadless.get(session.settings),
-						signal: openSignal,
-						ownerSessionId: tabOwnerId(session),
-						persist: params.persist,
-					}),
-				);
-			}, endpoint);
+					const initScripts = await untilAborted(openSignal, () =>
+						resolveInitScriptSources(params.init_scripts, session.cwd),
+					);
+					if (
+						existing &&
+						(initScripts.length > 0 ||
+							params.downloads !== undefined ||
+							params.user_agent !== undefined ||
+							params.insecure === true)
+					) {
+						stage = `closing tab ${JSON.stringify(name)} to reopen it`;
+						await untilAborted(openSignal, () => releaseTab(name, { kill: false, timeoutMs }));
+						stage = `opening tab ${JSON.stringify(name)}`;
+					}
+					return await untilAborted(openSignal, () =>
+						acquireTab(name, browser, {
+							url: params.url,
+							waitUntil: params.wait_until === "networkidle" ? "networkidle0" : params.wait_until,
+							viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
+							target: params.target,
+							timeoutMs,
+							deadlineStartMs: deadlineStart,
+							dialogs: params.dialogs,
+							allowedDomains: params.allowed_domains,
+							initScripts,
+							downloadsPath,
+							userAgent: params.user_agent,
+							insecure: params.insecure,
+							visible: params.headed ?? !cfgBrowserHeadless.get(session.settings),
+							signal: openSignal,
+							ownerSessionId: tabOwnerId(session),
+							persist: params.persist,
+						}),
+					);
+				},
+				endpoint,
+			);
 		} catch (error) {
 			await releaseBrowser(browser, {
 				kill: "subprocess" in browser && browser.subprocess !== undefined,
@@ -912,7 +918,10 @@ async function listTargets(
 			let text: string;
 			if ("browser" in browser && (kind.kind === "relay" || kind.kind === "connected")) {
 				targets = await untilAborted(listSignal, () => listCdpTargets(browser.cdpUrl ?? kind.cdpUrl, listSignal));
-				text = describeCdpTargets(targets, kind.kind === "relay" ? "Chrome pages via the relay" : `Pages on SSH ${kind.remote!.host}`);
+				text = describeCdpTargets(
+					targets,
+					kind.kind === "relay" ? "Chrome pages via the relay" : `Pages on SSH ${kind.remote!.host}`,
+				);
 			} else if ("tern" in browser) {
 				const blocks = await listTernBlocks(browser.tern, { timeoutMs, signal: listSignal });
 				const taken = ternBlocksTaken();

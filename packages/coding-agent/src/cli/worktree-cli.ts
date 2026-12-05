@@ -130,8 +130,8 @@ export async function listWorktrees(options: ListWorktreesOptions): Promise<void
 export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ removed: number; failed: number }> {
 	const entries = await managedWorktrees();
 	// Even --all must not bypass repository recovery or remove live task slots.
-	const targets = entries.filter(entry =>
-		entry.kind !== "task-isolation" && (options.all || entry.orphanReason !== undefined),
+	const targets = entries.filter(
+		entry => entry.kind !== "task-isolation" && (options.all || entry.orphanReason !== undefined),
 	);
 
 	if (targets.length === 0) {

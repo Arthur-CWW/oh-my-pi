@@ -20,37 +20,46 @@ describe("actual native Anthropic transport body proof", () => {
 		return bytes.toString("utf8");
 	};
 
-	test.skipIf(!capturePath)("changes only the anchored billing attestation on a genuine OAuth capture (requires OMP_NATIVE_REQUEST_CAPTURE)", async () => {
-		const original = await captured();
-		const finalized = finalizeAnthropicRequestBody(original);
-		const before = JSON.parse(original);
-		const after = JSON.parse(finalized);
-		expect(before.system[0].text).toContain("cch=00000");
-		expect(after.system[0].text).toMatch(/cch=[0-9a-f]{5}/);
-		expect(after.system[0].text).not.toBe(before.system[0].text);
-		after.system[0].text = before.system[0].text;
-		expect(after).toEqual(before);
-		expect(finalizeAnthropicRequestBody(finalized)).toBe(finalized);
-	});
+	test.skipIf(!capturePath)(
+		"changes only the anchored billing attestation on a genuine OAuth capture (requires OMP_NATIVE_REQUEST_CAPTURE)",
+		async () => {
+			const original = await captured();
+			const finalized = finalizeAnthropicRequestBody(original);
+			const before = JSON.parse(original);
+			const after = JSON.parse(finalized);
+			expect(before.system[0].text).toContain("cch=00000");
+			expect(after.system[0].text).toMatch(/cch=[0-9a-f]{5}/);
+			expect(after.system[0].text).not.toBe(before.system[0].text);
+			after.system[0].text = before.system[0].text;
+			expect(after).toEqual(before);
+			expect(finalizeAnthropicRequestBody(finalized)).toBe(finalized);
+		},
+	);
 
-	test.skipIf(!capturePath)("decodes actual attested JSON and binds identity or gzip proof to physical bytes (requires OMP_NATIVE_REQUEST_CAPTURE)", async () => {
-		const finalBody = finalizeAnthropicRequestBody(await captured());
-		for (const contentEncoding of ["identity", "gzip"] as const) {
-			const body = contentEncoding === "gzip" ? gzipSync(finalBody) : new TextEncoder().encode(finalBody);
-			const proof = getAnthropicRequestBodySnapshot({ body, headers: { "content-encoding": contentEncoding } });
-			expect(proof.body).toBe(finalBody);
-			expect(proof.transport).toEqual({ contentEncoding, bodySha256: sha256(body), bodyBytes: body.byteLength });
-			expect(Object.isFrozen(proof.transport)).toBe(true);
-			if (contentEncoding === "gzip") {
-				expect(proof.transport.bodySha256).not.toBe(sha256(finalBody));
-				expect(() => getAnthropicRequestBodySnapshot({
-					body: body.subarray(0, body.length - 8), headers: { "content-encoding": "gzip" },
-				})).toThrow();
+	test.skipIf(!capturePath)(
+		"decodes actual attested JSON and binds identity or gzip proof to physical bytes (requires OMP_NATIVE_REQUEST_CAPTURE)",
+		async () => {
+			const finalBody = finalizeAnthropicRequestBody(await captured());
+			for (const contentEncoding of ["identity", "gzip"] as const) {
+				const body = contentEncoding === "gzip" ? gzipSync(finalBody) : new TextEncoder().encode(finalBody);
+				const proof = getAnthropicRequestBodySnapshot({ body, headers: { "content-encoding": contentEncoding } });
+				expect(proof.body).toBe(finalBody);
+				expect(proof.transport).toEqual({ contentEncoding, bodySha256: sha256(body), bodyBytes: body.byteLength });
+				expect(Object.isFrozen(proof.transport)).toBe(true);
+				if (contentEncoding === "gzip") {
+					expect(proof.transport.bodySha256).not.toBe(sha256(finalBody));
+					expect(() =>
+						getAnthropicRequestBodySnapshot({
+							body: body.subarray(0, body.length - 8),
+							headers: { "content-encoding": "gzip" },
+						}),
+					).toThrow();
+				}
 			}
-		}
-		const stringProof = getAnthropicRequestBodySnapshot({ body: finalBody });
-		expect(stringProof.body).toBe(finalBody);
-		expect(stringProof.transport.contentEncoding).toBe("identity");
-		expect(stringProof.transport.bodySha256).toBe(sha256(finalBody));
-	});
+			const stringProof = getAnthropicRequestBodySnapshot({ body: finalBody });
+			expect(stringProof.body).toBe(finalBody);
+			expect(stringProof.transport.contentEncoding).toBe("identity");
+			expect(stringProof.transport.bodySha256).toBe(sha256(finalBody));
+		},
+	);
 });

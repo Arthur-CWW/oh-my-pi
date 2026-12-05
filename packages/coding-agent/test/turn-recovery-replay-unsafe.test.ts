@@ -148,7 +148,8 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const message = makeMessage([], agy);
 		message.errorStatus = 429;
 		message.errorId = 429;
-		message.errorMessage = 'HTTP 429 RESOURCE_EXHAUSTED: Request denied. Raw body: {"message":"context length exceeded"}';
+		message.errorMessage =
+			'HTTP 429 RESOURCE_EXHAUSTED: Request denied. Raw body: {"message":"context length exceeded"}';
 		message.providerPayload = {
 			type: "antigravityCliError",
 			agyUpstreamError: { _tag: "UnknownUpstreamError", httpStatus: 429, grpcStatus: "RESOURCE_EXHAUSTED" },
@@ -309,8 +310,9 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(committed).toBe(true);
 		expect(activeModel.provider).toBe(fallback.provider);
 		expect(activeModel.id).toBe(fallback.id);
-		expect(host.sessionManager.getBranchView().flatMap(entry => entry.type === "model_change" ? [entry.model] : []))
-			.toEqual([`${fallback.provider}/${fallback.id}`]);
+		expect(
+			host.sessionManager.getBranchView().flatMap(entry => (entry.type === "model_change" ? [entry.model] : [])),
+		).toEqual([`${fallback.provider}/${fallback.id}`]);
 		expect(activeModelFallback(host.sessionManager)?.to).toBe(`${fallback.provider}/${fallback.id}`);
 	});
 

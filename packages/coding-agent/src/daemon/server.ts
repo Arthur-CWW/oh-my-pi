@@ -288,7 +288,12 @@ class Daemon {
 				};
 				const welcome: DaemonWelcome = {
 					v: DAEMON_PROTOCOL_VERSION,
-					daemon: { pid: process.pid, build: daemonBuildId(), buildScope: daemonBuildScope(), startedAt: this.#startedAt },
+					daemon: {
+						pid: process.pid,
+						build: daemonBuildId(),
+						buildScope: daemonBuildScope(),
+						startedAt: this.#startedAt,
+					},
 					caps: this.#units.caps(),
 				};
 				state.connection.send(JSON.stringify(welcome));

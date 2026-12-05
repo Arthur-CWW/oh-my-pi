@@ -55,8 +55,12 @@ export function replayToolNotice(
 
 export function toolNoticeDelta(known: ToolNoticeState, current: ToolNoticeState): ToolNoticeDelta {
 	return {
-		added: Object.keys(current).filter(name => !Object.hasOwn(known, name)).sort(),
-		removed: Object.keys(known).filter(name => !Object.hasOwn(current, name)).sort(),
+		added: Object.keys(current)
+			.filter(name => !Object.hasOwn(known, name))
+			.sort(),
+		removed: Object.keys(known)
+			.filter(name => !Object.hasOwn(current, name))
+			.sort(),
 		changed: Object.keys(current)
 			.filter(name => Object.hasOwn(known, name) && known[name] !== current[name])
 			.sort(),

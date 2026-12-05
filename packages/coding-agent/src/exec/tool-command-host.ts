@@ -93,7 +93,9 @@ export function createToolCommandHandler(options: {
 		const special = state ? specialToolCommands(session).find(tool => tool.name === name) : undefined;
 		const tool = special
 			? session.wrapSpecialToolCommand?.(special)
-			: (state ? resolveToolCommand(state, name) : undefined);
+			: state
+				? resolveToolCommand(state, name)
+				: undefined;
 		if (!state || !tool) {
 			onDispatch?.(fallback, index);
 			return { stdout: "", stderr: `${name}: command is no longer available\n`, exitCode: 1 };
@@ -109,12 +111,15 @@ export function createToolCommandHandler(options: {
 				throwIfAborted(signal);
 				const dispatchContext = {
 					...(context ?? { settings: session.settings }),
-					[mountedCommandProvenance]: options.parentToolCallId === null ? undefined : Object.freeze({
-						toolCallId: invocationId,
-						parentToolCallId: options.parentToolCallId ?? toolCallId,
-						index,
-						toolName: tool.name,
-					}),
+					[mountedCommandProvenance]:
+						options.parentToolCallId === null
+							? undefined
+							: Object.freeze({
+									toolCallId: invocationId,
+									parentToolCallId: options.parentToolCallId ?? toolCallId,
+									index,
+									toolName: tool.name,
+								}),
 				} as AgentToolContext & { [mountedCommandProvenance]?: MountedCommandProvenance };
 				const outcome = await dispatchToolCommand(
 					dispatchState,

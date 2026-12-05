@@ -210,7 +210,9 @@ function combineAlternatives(alternatives: JsonObject[]): JsonObject {
 	// Number | {"NaN", "Infinity", "-Infinity"}, for example, is not a finite enum.
 	if (alternatives.every(alternative => Array.isArray(alternative.enum) || Object.hasOwn(alternative, "const"))) {
 		combined.enum = uniqueValues(
-			alternatives.flatMap(alternative => Array.isArray(alternative.enum) ? alternative.enum : [alternative.const]),
+			alternatives.flatMap(alternative =>
+				Array.isArray(alternative.enum) ? alternative.enum : [alternative.const],
+			),
 		);
 	}
 

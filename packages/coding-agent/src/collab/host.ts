@@ -1171,13 +1171,25 @@ export class CollabHost {
 			const runner = session.extensionRunner;
 			if (session.isStreaming && runner?.hasHandlers("input") && !/^[\/!$]/.test(text.trimStart())) {
 				const hold = session.captureHeldComposerFollowUp();
-				const result = await runner.emitInput(text, images?.map(image => ({ ...image })), "collab", delivery);
+				const result = await runner.emitInput(
+					text,
+					images?.map(image => ({ ...image })),
+					"collab",
+					delivery,
+				);
 				if (result.holdFollowUp !== undefined) {
 					let restore = this.#restorePromptByPeer.get(peer);
 					if (!restore) {
 						restore = drafts => {
 							if (this.#peers.get(fromPeer) !== peer) return;
-							this.#send({ t: "error", message: "Held follow-ups returned to the editor", drafts: drafts.map(({ text, images }) => ({ text, images })) }, fromPeer);
+							this.#send(
+								{
+									t: "error",
+									message: "Held follow-ups returned to the editor",
+									drafts: drafts.map(({ text, images }) => ({ text, images })),
+								},
+								fromPeer,
+							);
 						};
 						this.#restorePromptByPeer.set(peer, restore);
 					}
@@ -1201,7 +1213,13 @@ export class CollabHost {
 		});
 	}
 
-	#dispatchGuestPrompt(text: string, images: ImageContent[] | undefined, delivery: "steer" | "followUp", details: CollabPromptDetails, fromPeer: number): void {
+	#dispatchGuestPrompt(
+		text: string,
+		images: ImageContent[] | undefined,
+		delivery: "steer" | "followUp",
+		details: CollabPromptDetails,
+		fromPeer: number,
+	): void {
 		const content: string | (TextContent | ImageContent)[] =
 			images && images.length > 0 ? [{ type: "text", text }, ...images] : text;
 		if (this.#ctx.session.isStreaming) {
@@ -1403,7 +1421,8 @@ export class CollabHost {
 			contextUsage: {
 				tokens,
 				contextWindow: breakdown.contextWindow,
-				percent: tokens === null ? null : breakdown.contextWindow > 0 ? (tokens / breakdown.contextWindow) * 100 : 0,
+				percent:
+					tokens === null ? null : breakdown.contextWindow > 0 ? (tokens / breakdown.contextWindow) * 100 : 0,
 			},
 			participants: this.participants,
 		};

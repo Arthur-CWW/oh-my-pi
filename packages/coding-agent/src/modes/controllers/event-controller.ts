@@ -776,9 +776,10 @@ export class EventController {
 
 	#syncDisplayTool(frame: DisplayToolContent, final = false): void {
 		const existing = this.#toolTimelineComponents.get(frame.id);
-		const card = existing instanceof DisplayToolCard
-			? existing
-			: new DisplayToolCard(frame, this.ctx.ui, cfgTerminalShowImages.get(settings));
+		const card =
+			existing instanceof DisplayToolCard
+				? existing
+				: new DisplayToolCard(frame, this.ctx.ui, cfgTerminalShowImages.get(settings));
 		if (card !== existing) {
 			this.#resetReadGroup();
 			card.setExpanded(this.ctx.toolOutputExpanded);
@@ -786,7 +787,13 @@ export class EventController {
 			this.#toolTimelineComponents.set(frame.id, card);
 		}
 		card.sync(frame, final);
-		if (!final || frame.name !== "task" || frame.status !== "completed" || !parksAsBackground(frame.name, frame.result?.details)) return;
+		if (
+			!final ||
+			frame.name !== "task" ||
+			frame.status !== "completed" ||
+			!parksAsBackground(frame.name, frame.result?.details)
+		)
+			return;
 		const update = this.ctx.viewSession.activeToolExecutionUpdates?.().find(event => event.toolCallId === frame.id);
 		if (card.attachBackgroundTask(frame, update?.partialResult)) {
 			this.ctx.pendingTools.set(frame.id, card);
@@ -1396,8 +1403,11 @@ export class EventController {
 	async #startMessage(event: Extract<AgentSessionEvent, { type: "message_start" }>): Promise<void> {
 		this.#ensureWorkingLoaderWhileStreaming();
 		if (event.message.role === "hookMessage" || event.message.role === "custom") {
-			const liveSteered = event.message.role === "custom" && event.message.attribution === "user" &&
-				isRecord(event.message.details) && event.message.details.liveSteered === true;
+			const liveSteered =
+				event.message.role === "custom" &&
+				event.message.attribution === "user" &&
+				isRecord(event.message.details) &&
+				event.message.details.liveSteered === true;
 			if (event.message.role === "custom" && !this.ctx.initialChatRendered && !this.ctx.viewSession.isStreaming) {
 				// Idle custom append while no transcript render has committed (e.g. a startup
 				// display:true sendMessage before renderInitialMessages): AgentSession persists the

@@ -177,7 +177,10 @@ export class ModelControls {
 	#autoThinking = false;
 	#autoResolvedLevel: Effort | undefined;
 	#serviceTierByFamily: ServiceTierByFamily;
-	#preparedModels = new Map<string, { model: Model; authorized: () => boolean; apply: () => void; clearSuppression: () => void }>();
+	#preparedModels = new Map<
+		string,
+		{ model: Model; authorized: () => boolean; apply: () => void; clearSuppression: () => void }
+	>();
 	#preparedSettingsRevision = -1;
 	#preparingModels = false;
 
@@ -347,22 +350,36 @@ export class ModelControls {
 			for (const role of getKnownRoleIds(this.#host.settings)) {
 				assertPreparing();
 				const value = this.#host.settings.getModelRole(role);
-				if (value) add(resolveModelRoleValue(value, available, {
-					settings: this.#host.settings,
-					matchPreferences: getModelMatchPreferences(this.#host.settings),
-				}).model);
+				if (value)
+					add(
+						resolveModelRoleValue(value, available, {
+							settings: this.#host.settings,
+							matchPreferences: getModelMatchPreferences(this.#host.settings),
+						}).model,
+					);
 			}
 			if (candidates.size > 128) throw new Error("Prepared model scope exceeds the 128-model RAM limit.");
-			const prepared = new Map<string, { model: Model; authorized: () => boolean; apply: () => void; clearSuppression: () => void }>();
+			const prepared = new Map<
+				string,
+				{ model: Model; authorized: () => boolean; apply: () => void; clearSuppression: () => void }
+			>();
 			for (const [key, model] of candidates) {
 				assertPreparing();
-				const candidate = await this.#host.modelRegistry.prepareModelControl(model, this.#host.sessionId(), deadline);
+				const candidate = await this.#host.modelRegistry.prepareModelControl(
+					model,
+					this.#host.sessionId(),
+					deadline,
+				);
 				assertPreparing();
 				if (!candidate) continue;
 				const fitted = this.#host.modelRegistry.fitContextWindow(candidate.model, this.#host.settings);
 				prepared.set(key, {
-					model: fitted, authorized: candidate.authorized, apply: this.#host.prepareAgentModel(fitted),
-					clearSuppression: this.#host.modelRegistry.prepareSuppressedSelectorClear(formatModelStringWithRouting(fitted)),
+					model: fitted,
+					authorized: candidate.authorized,
+					apply: this.#host.prepareAgentModel(fitted),
+					clearSuppression: this.#host.modelRegistry.prepareSuppressedSelectorClear(
+						formatModelStringWithRouting(fitted),
+					),
 				});
 			}
 			// Refreshing one provider can advance the shared auth snapshot. Rebind
@@ -370,20 +387,33 @@ export class ModelControls {
 			for (const [key, previous] of prepared) {
 				if (previous.authorized()) continue;
 				assertPreparing();
-				const candidate = await this.#host.modelRegistry.prepareModelControl(previous.model, this.#host.sessionId(), deadline);
+				const candidate = await this.#host.modelRegistry.prepareModelControl(
+					previous.model,
+					this.#host.sessionId(),
+					deadline,
+				);
 				assertPreparing();
 				if (!candidate) throw new Error("Prepared model authorization changed during preparation.");
 				const fitted = this.#host.modelRegistry.fitContextWindow(candidate.model, this.#host.settings);
 				prepared.set(key, {
-					model: fitted, authorized: candidate.authorized, apply: this.#host.prepareAgentModel(fitted),
-					clearSuppression: this.#host.modelRegistry.prepareSuppressedSelectorClear(formatModelStringWithRouting(fitted)),
+					model: fitted,
+					authorized: candidate.authorized,
+					apply: this.#host.prepareAgentModel(fitted),
+					clearSuppression: this.#host.modelRegistry.prepareSuppressedSelectorClear(
+						formatModelStringWithRouting(fitted),
+					),
 				});
 			}
 			assertPreparing();
-			await this.#host.prepareModelControlInputs([...prepared.values()].map(candidate => candidate.model), deadline);
+			await this.#host.prepareModelControlInputs(
+				[...prepared.values()].map(candidate => candidate.model),
+				deadline,
+			);
 			assertPreparing();
-			if (settingsRevision !== this.#host.settings.revision ||
-				[...prepared.values()].some(candidate => !candidate.authorized())) {
+			if (
+				settingsRevision !== this.#host.settings.revision ||
+				[...prepared.values()].some(candidate => !candidate.authorized())
+			) {
 				throw new Error("Model inputs changed during preparation; prepare again in normal mode.");
 			}
 			this.#preparedSettingsRevision = settingsRevision;
@@ -477,7 +507,10 @@ export class ModelControls {
 				),
 			);
 		}
-		this.#host.sessionManager.recordModelUsage(`${targetModel.provider}/${targetModel.id}`, this.#host.settings.getStorage());
+		this.#host.sessionManager.recordModelUsage(
+			`${targetModel.provider}/${targetModel.id}`,
+			this.#host.settings.getStorage(),
+		);
 
 		this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
 		await this.#host.syncAfterModelChange(previousEditMode);
@@ -522,7 +555,10 @@ export class ModelControls {
 						? EPHEMERAL_MODEL_CHANGE_ROLE
 						: TEMPORARY_MODEL_CHANGE_ROLE,
 			);
-			this.#host.sessionManager.recordModelUsage(`${targetModel.provider}/${targetModel.id}`, this.#host.settings.getStorage());
+			this.#host.sessionManager.recordModelUsage(
+				`${targetModel.provider}/${targetModel.id}`,
+				this.#host.settings.getStorage(),
+			);
 		}
 
 		// A user selection during the switch owns effort, even on the same model.
@@ -644,7 +680,10 @@ export class ModelControls {
 		clearModelFallback(this.#host.sessionManager);
 		await this.#host.setModelWithProviderSessionReset(next.model);
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(next.model));
-		this.#host.sessionManager.recordModelUsage(`${next.model.provider}/${next.model.id}`, this.#host.settings.getStorage());
+		this.#host.sessionManager.recordModelUsage(
+			`${next.model.provider}/${next.model.id}`,
+			this.#host.settings.getStorage(),
+		);
 
 		// Apply the scoped model's configured thinking level, preserving auto.
 		this.setThinkingLevel(this.#autoThinking ? AUTO_THINKING : next.thinkingLevel);
@@ -676,7 +715,10 @@ export class ModelControls {
 		clearModelFallback(this.#host.sessionManager);
 		await this.#host.setModelWithProviderSessionReset(nextModel);
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(nextModel));
-		this.#host.sessionManager.recordModelUsage(`${nextModel.provider}/${nextModel.id}`, this.#host.settings.getStorage());
+		this.#host.sessionManager.recordModelUsage(
+			`${nextModel.provider}/${nextModel.id}`,
+			this.#host.settings.getStorage(),
+		);
 		// Re-apply the current thinking level (or auto) for the newly selected model
 		this.#reapplyThinkingLevel();
 		await this.#host.syncAfterModelChange(previousEditMode);

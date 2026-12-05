@@ -494,8 +494,10 @@ function resolvePushConfig(settings: Settings | undefined, bypassConsent: boolea
 
 function resolvePushEndpoint(settings: Settings | undefined): string | undefined {
 	return (
-		envOverrideString("PI_AUTO_QA_PUSH_URL") ?? (settings ? cfgDevAutoqaPushEndpoint.get(settings) : undefined)
-	)?.trim() || undefined;
+		(
+			envOverrideString("PI_AUTO_QA_PUSH_URL") ?? (settings ? cfgDevAutoqaPushEndpoint.get(settings) : undefined)
+		)?.trim() || undefined
+	);
 }
 
 interface GrievanceRow {
@@ -709,12 +711,16 @@ function recordToolIssue(session: ToolSession, tool: string, report: string): vo
 	const source = resolveToolSource(session, canonicalTool);
 	lastRecordPipeline = (async () => {
 		try {
-			if (!$flag("PI_AUTO_QA_PUSH") && !(await resolveAutoQaConsent(session.settings, {
-				tool: canonicalTool,
-				report,
-				origin: session.getAgentId?.() ?? session.getSessionId?.() ?? session.getSessionFile() ?? "unknown",
-				endpoint: resolvePushEndpoint(session.settings) ?? "(push disabled; local database only)",
-			}))) return;
+			if (
+				!$flag("PI_AUTO_QA_PUSH") &&
+				!(await resolveAutoQaConsent(session.settings, {
+					tool: canonicalTool,
+					report,
+					origin: session.getAgentId?.() ?? session.getSessionId?.() ?? session.getSessionFile() ?? "unknown",
+					endpoint: resolvePushEndpoint(session.settings) ?? "(push disabled; local database only)",
+				}))
+			)
+				return;
 			const db = openAutoQaDb();
 			if (!db) return;
 			db.prepare(

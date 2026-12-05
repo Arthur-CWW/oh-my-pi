@@ -9,10 +9,7 @@ export function providerModelOverrides(scope?: Settings): Record<string, string>
 }
 
 /** One hop only: replacement chains/cycles never recurse, and effort stays caller-owned. */
-export function remapProviderModelSelector(
-	selector: string,
-	overrides = providerModelOverrides(),
-): string {
+export function remapProviderModelSelector(selector: string, overrides = providerModelOverrides()): string {
 	const slash = selector.indexOf("/");
 	if (slash < 1) return selector;
 	const replacement = overrides[selector.slice(0, slash).toLowerCase()];

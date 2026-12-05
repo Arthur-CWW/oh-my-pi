@@ -16,14 +16,18 @@ describe("native tool command surface", () => {
 	it("registers legal active and mounted canonical names, not disabled, reserved, invalid or stale names", () => {
 		const active = new Set(["note", "lsp", "github", "ast_grep", "oracle_ask", "bash", "echo", "a/b"]);
 		const state = {
-			tools: new Map([
-				...active, "library", "mcp__linear_create_issue", "disabled",
-			].map(name => [name, undefined])),
+			tools: new Map([...active, "library", "mcp__linear_create_issue", "disabled"].map(name => [name, undefined])),
 			mountedNames: new Set(["library", "mcp__linear_create_issue", "missing"]),
 			isActive: (name: string) => active.has(name),
 		};
 		expect(enabledToolCommandNames(state)).toEqual([
-			"note", "lsp", "github", "ast_grep", "oracle_ask", "library", "mcp__linear_create_issue",
+			"note",
+			"lsp",
+			"github",
+			"ast_grep",
+			"oracle_ask",
+			"library",
+			"mcp__linear_create_issue",
 		]);
 		active.delete("note");
 		state.mountedNames.delete("library");
@@ -34,12 +38,18 @@ describe("native tool command surface", () => {
 	it("serves a real active top-level tool's schema through bash and revokes stale handlers with the transport", async () => {
 		const active = new Set(["bash", "lsp"]);
 		const session: ToolSession = {
-			cwd: "/", hasUI: false, getSessionFile: () => null, getSessionSpawns: () => "*",
-			settings: Settings.isolated({}), isToolActive: name => active.has(name),
+			cwd: "/",
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({}),
+			isToolActive: name => active.has(name),
 		};
 		const tool = new LspTool(session);
 		const state: ToolCommandState = {
-			tools: new Map([[tool.name, tool]]), mountedNames: new Set(), builtInNames: new Set([tool.name]),
+			tools: new Map([[tool.name, tool]]),
+			mountedNames: new Set(),
+			builtInNames: new Set([tool.name]),
 			isActive: name => active.has(name),
 		};
 		session.toolCommands = state;
@@ -84,7 +94,9 @@ describe("schema union command coercion", () => {
 	it("retains real LSP action validation while binding numeric line and timeout flags", async () => {
 		const schema = lspSchema.toJsonSchema();
 		expect(await parse(schema, ["definition", "--line", "3", "--timeout", "10"])).toEqual({
-			action: "definition", line: 3, timeout: 10,
+			action: "definition",
+			line: 3,
+			timeout: 10,
 		});
 		await expect(parse(schema, ["not-an-action"])).rejects.toThrow("expected an enum member");
 	});
@@ -98,8 +110,16 @@ describe("schema-derived subcommand help", () => {
 			$defs: {
 				command: {
 					oneOf: [
-						{ type: "object", properties: { action: { const: "find", type: "string" }, query: { type: "string" } }, required: ["action", "query"] },
-						{ type: "object", properties: { action: { const: "remove", type: "string" }, id: { type: "string" } }, required: ["action", "id"] },
+						{
+							type: "object",
+							properties: { action: { const: "find", type: "string" }, query: { type: "string" } },
+							required: ["action", "query"],
+						},
+						{
+							type: "object",
+							properties: { action: { const: "remove", type: "string" }, id: { type: "string" } },
+							required: ["action", "id"],
+						},
 					],
 				},
 			},
@@ -125,7 +145,10 @@ describe("schema-derived subcommand help", () => {
 
 	it("does not present an ambiguous branch as operation-specific help", () => {
 		const branch = definition.schema.$defs.command.oneOf[0]!;
-		const ambiguous = { name: "ambiguous", schema: { anyOf: [branch, { ...branch, description: "overlapping tag" }] } };
+		const ambiguous = {
+			name: "ambiguous",
+			schema: { anyOf: [branch, { ...branch, description: "overlapping tag" }] },
+		};
 		expect(() => renderToolHelp(ambiguous, "find")).toThrow("ambiguous help subcommand");
 	});
 });

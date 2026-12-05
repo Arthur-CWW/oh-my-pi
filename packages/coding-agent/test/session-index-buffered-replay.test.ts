@@ -39,9 +39,11 @@ interface StoredRecap {
 
 function storedRecaps(): StoredRecap[] {
 	using db = new Database(getHistoryDbPath(), { readonly: true });
-	return db.query<StoredRecap, []>(
-		"SELECT record_id AS recordId, recap, created_at AS createdAt FROM session_recaps ORDER BY id",
-	).all();
+	return db
+		.query<StoredRecap, []>(
+			"SELECT record_id AS recordId, recap, created_at AS createdAt FROM session_recaps ORDER BY id",
+		)
+		.all();
 }
 
 function buffered(recap: string): BufferedSessionRecap {
@@ -96,7 +98,9 @@ describe("buffered recap source identity", () => {
 			db.run("CREATE TABLE unrelated_state (value TEXT NOT NULL)");
 			db.run("INSERT INTO unrelated_state VALUES ('keep this state')");
 			db.run("INSERT INTO session_titles (session_id, title, updated_at) VALUES ('legacy', 'Keep this title', 123)");
-			using insert = db.prepare("INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES (?, ?, ?, ?)");
+			using insert = db.prepare(
+				"INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES (?, ?, ?, ?)",
+			);
 			insert.run("legacy", cwd, recap, 100);
 			insert.run("legacy", cwd, recap, 101);
 		}
@@ -112,7 +116,8 @@ describe("buffered recap source identity", () => {
 		expect(rows.slice(0, 2).map(row => row.createdAt)).toEqual([100, 101]);
 		using db = new Database(getHistoryDbPath(), { readonly: true });
 		expect(db.query("SELECT title, updated_at FROM session_titles WHERE session_id = 'legacy'").get()).toEqual({
-			title: "Keep this title", updated_at: 123,
+			title: "Keep this title",
+			updated_at: 123,
 		});
 		expect(db.query("SELECT value FROM unrelated_state").all()).toEqual([{ value: "keep this state" }]);
 		expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 47 });
@@ -167,15 +172,23 @@ BEGIN SELECT RAISE(ABORT, 'recap write rejected'); END;
 		expect(storedRecaps().map(row => ({ recordId: row.recordId, recap: row.recap }))).toEqual(
 			sourceRows.map(row => ({ recordId: row.recordId, recap: row.recap })),
 		);
-		expect(storedRecaps().slice(1).map(row => row.createdAt)).toEqual(sourceRows.slice(1).map(row => row.createdAt));
+		expect(
+			storedRecaps()
+				.slice(1)
+				.map(row => row.createdAt),
+		).toEqual(sourceRows.slice(1).map(row => row.createdAt));
 	});
 
 	it("salvages old stores without a source-ID column and preserves both equal-text legacy records", () => {
 		using source = new Database(path.join(root.path(), "legacy-history.db"));
 		source.run(legacySchema);
-		source.run("INSERT INTO session_titles (session_id, title, updated_at) VALUES ('legacy', 'Recovered title', 200)");
+		source.run(
+			"INSERT INTO session_titles (session_id, title, updated_at) VALUES ('legacy', 'Recovered title', 200)",
+		);
 		{
-			using insert = source.prepare("INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES (?, ?, ?, ?)");
+			using insert = source.prepare(
+				"INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES (?, ?, ?, ?)",
+			);
 			insert.run("legacy", cwd, "Previously journaled work.", 201);
 			insert.run("legacy", cwd, "Previously journaled work.", 202);
 		}
@@ -195,7 +208,8 @@ BEGIN SELECT RAISE(ABORT, 'recap write rejected'); END;
 		expect(storedRecaps().map(row => row.recordId)).toEqual([null, null, current.id]);
 		using target = new Database(getHistoryDbPath(), { readonly: true });
 		expect(target.query("SELECT title, updated_at FROM session_titles WHERE session_id = 'legacy'").get()).toEqual({
-			title: "Recovered title", updated_at: 200,
+			title: "Recovered title",
+			updated_at: 200,
 		});
 	});
 });

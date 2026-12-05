@@ -96,10 +96,10 @@ export class StatusNotice extends Container {
 		if (!action && spans.some(run => run.href !== undefined)) {
 			// Toasts only accept strings. Keep existing OSC 8 destinations on a
 			// text node, but never expose an href under the explicit off policy.
-			this.#native = text(
-				linksEnabled ? spans : spans.map(({ href: _href, ...run }) => run),
-				{ wrap: "word", role: "omp.status" },
-			);
+			this.#native = text(linksEnabled ? spans : spans.map(({ href: _href, ...run }) => run), {
+				wrap: "word",
+				role: "omp.status",
+			});
 		} else {
 			const plain = spans.map(run => run.t).join("");
 			this.#native = node(

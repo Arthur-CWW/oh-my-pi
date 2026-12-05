@@ -206,9 +206,17 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			const directParity = await direct.execute("direct-parity", { value: "direct-parity" });
 			expect(directParity.isError).not.toBe(true);
 
-
-			const first = bash.execute("parent:cmd:7", { command: "provenance_probe --value first" }, AbortSignal.timeout(10_000));
-			await Promise.race([firstEntered, first.then(result => { throw new Error(`mounted command did not enter: ${JSON.stringify(result)}`); })]);
+			const first = bash.execute(
+				"parent:cmd:7",
+				{ command: "provenance_probe --value first" },
+				AbortSignal.timeout(10_000),
+			);
+			await Promise.race([
+				firstEntered,
+				first.then(result => {
+					throw new Error(`mounted command did not enter: ${JSON.stringify(result)}`);
+				}),
+			]);
 			const second = bash.execute("other-parent", { command: "provenance_probe --value second" });
 			const [firstResult, secondResult] = await Promise.all([first, second]);
 			expect([firstResult.isError, secondResult.isError]).not.toContain(true);
@@ -226,21 +234,43 @@ describe("createAgentSession defaultInactive tool activation", () => {
 
 			const byValue = new Map(seen.map(item => [item.value, item]));
 			expect(byValue.get("first")).toEqual({
-				value: "first", id: "parent:cmd:7:cmd:0",
-				provenance: { toolCallId: "parent:cmd:7:cmd:0", parentToolCallId: "parent:cmd:7", index: 0, toolName: "provenance_probe" },
+				value: "first",
+				id: "parent:cmd:7:cmd:0",
+				provenance: {
+					toolCallId: "parent:cmd:7:cmd:0",
+					parentToolCallId: "parent:cmd:7",
+					index: 0,
+					toolName: "provenance_probe",
+				},
 			});
 			expect(byValue.get("second")).toEqual({
-				value: "second", id: "other-parent:cmd:0",
-				provenance: { toolCallId: "other-parent:cmd:0", parentToolCallId: "other-parent", index: 0, toolName: "provenance_probe" },
+				value: "second",
+				id: "other-parent:cmd:0",
+				provenance: {
+					toolCallId: "other-parent:cmd:0",
+					parentToolCallId: "other-parent",
+					index: 0,
+					toolName: "provenance_probe",
+				},
 			});
 			expect(byValue.get("sequential-one")?.provenance).toEqual({
-				toolCallId: "sequence:cmd:0", parentToolCallId: "sequence", index: 0, toolName: "provenance_probe",
+				toolCallId: "sequence:cmd:0",
+				parentToolCallId: "sequence",
+				index: 0,
+				toolName: "provenance_probe",
 			});
 			expect(byValue.get("sequential-two")?.provenance).toEqual({
-				toolCallId: "sequence:cmd:1", parentToolCallId: "sequence", index: 1, toolName: "provenance_probe",
+				toolCallId: "sequence:cmd:1",
+				parentToolCallId: "sequence",
+				index: 1,
+				toolName: "provenance_probe",
 			});
 			expect(byValue.get("forged")).toEqual({ value: "forged", id: "parent:cmd:7:cmd:0", provenance: undefined });
-			expect(byValue.get("direct-parity")).toEqual({ value: "direct-parity", id: "direct-parity", provenance: undefined });
+			expect(byValue.get("direct-parity")).toEqual({
+				value: "direct-parity",
+				id: "direct-parity",
+				provenance: undefined,
+			});
 			expect(byValue.get("direct")).toEqual({ value: "direct", id: "top-level", provenance: undefined });
 			const evalOne = byValue.get("eval-one");
 			const evalTwo = byValue.get("eval-two");
@@ -249,7 +279,10 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			expect(evalOne?.id).not.toBe(evalTwo?.id);
 			for (const entry of [evalOne, evalTwo]) {
 				expect(entry?.provenance).toEqual({
-					toolCallId: entry?.id, parentToolCallId: "eval-parent", index: 0, toolName: "provenance_probe",
+					toolCallId: entry?.id,
+					parentToolCallId: "eval-parent",
+					index: 0,
+					toolName: "provenance_probe",
 				});
 			}
 		} finally {
@@ -2677,14 +2710,16 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const { session } = await createAgentSession({
 			...baseOptions(tempDir),
 			settings,
-			extensions: [pi => {
-				pi.on("tool_call", event => {
-					if (event.toolName !== "propose") return;
-					calls.push(event.input);
-					if (event.input.title === "blocked") return { block: true, reason: "proposal denied by extension" };
-					return { input: { title: "revised-plan" } };
-				});
-			}],
+			extensions: [
+				pi => {
+					pi.on("tool_call", event => {
+						if (event.toolName !== "propose") return;
+						calls.push(event.input);
+						if (event.input.title === "blocked") return { block: true, reason: "proposal denied by extension" };
+						return { input: { title: "revised-plan" } };
+					});
+				},
+			],
 		});
 		try {
 			session.setPlanProposalHandler(async title => {

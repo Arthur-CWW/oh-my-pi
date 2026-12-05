@@ -1339,7 +1339,8 @@ const usageSegment: StatusLineSegment = {
 	},
 	describe(ctx) {
 		const u = ctx.usage;
-		if (u?.failure) return segView([span(u.failure === "unparsed" ? "usage unparsed" : "usage unavailable", "warning")], "time");
+		if (u?.failure)
+			return segView([span(u.failure === "unparsed" ? "usage unparsed" : "usage unavailable", "warning")], "time");
 		if (!u || (!u.fiveHour && !u.daily && !u.sevenDay && !u.monthly && !u.resetCredits)) return null;
 		const parts: TspSpan[][] = [];
 		if (u.tier) {

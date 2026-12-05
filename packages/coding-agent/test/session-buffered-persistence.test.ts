@@ -22,8 +22,11 @@ import { getAgentDir, getHistoryDbPath, setAgentDir } from "@oh-my-pi/pi-utils/d
 // All publication uses real native workers, file backends, FIFOs, and SQLite.
 const tmpfsMount = "/dev/shm";
 const hasTmpfs = (() => {
-	try { return Number(fs.statfsSync(tmpfsMount).type) === 0x01021994; }
-	catch { return false; }
+	try {
+		return Number(fs.statfsSync(tmpfsMount).type) === 0x01021994;
+	} catch {
+		return false;
+	}
 })();
 
 const lockProgram = `
@@ -54,7 +57,9 @@ async function within<T>(promise: Promise<T>, description: string): Promise<T> {
 	const timer = setTimeout(() => timeout.reject(new Error(`Timed out: ${description}`)), 20_000);
 	try {
 		return await Promise.race([promise, timeout.promise]);
-	} finally { clearTimeout(timer); }
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 async function nextTurn(): Promise<void> {
@@ -127,16 +132,21 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 
 	function recaps(manager: SessionManager): { cwd: string; recap: string }[] {
 		using db = new Database(getHistoryDbPath(), { readonly: true });
-		return db.query<{ cwd: string; recap: string }, [string]>(
-			"SELECT cwd, recap FROM session_recaps WHERE session_id = ? ORDER BY id",
-		).all(manager.getSessionId());
+		return db
+			.query<{ cwd: string; recap: string }, [string]>(
+				"SELECT cwd, recap FROM session_recaps WHERE session_id = ? ORDER BY id",
+			)
+			.all(manager.getSessionId());
 	}
 
 	function committedRecapIds(manager: SessionManager): string[] {
 		using db = new Database(getHistoryDbPath(), { readonly: true });
-		return db.query<{ record_id: string }, [string]>(
-			"SELECT record_id FROM session_recaps WHERE session_id = ? AND record_id IS NOT NULL ORDER BY id",
-		).all(manager.getSessionId()).map(row => row.record_id);
+		return db
+			.query<{ record_id: string }, [string]>(
+				"SELECT record_id FROM session_recaps WHERE session_id = ? AND record_id IS NOT NULL ORDER BY id",
+			)
+			.all(manager.getSessionId())
+			.map(row => row.record_id);
 	}
 
 	function pendingRecaps(manager: SessionManager): BufferedSessionRecap[] {
@@ -149,16 +159,20 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 		const spool = manager.getPersistenceStatus().spoolRoot;
 		if (!spool) throw new Error("Expected a retained tmpfs journal");
 		const directory = path.join(spool, "files");
-		const journals = fs.readdirSync(directory, { recursive: true })
+		const journals = fs
+			.readdirSync(directory, { recursive: true })
 			.filter(name => path.basename(String(name)) === path.basename(sessionFile(manager)));
 		expect(journals).toHaveLength(1);
 		return path.join(directory, String(journals[0]));
 	}
 
 	async function waitForWorker(manager: SessionManager): Promise<void> {
-		await within((async () => {
-			while (manager.getPersistenceStatus().flushing) await nextTurn();
-		})(), "native buffered snapshot acknowledgement");
+		await within(
+			(async () => {
+				while (manager.getPersistenceStatus().flushing) await nextTurn();
+			})(),
+			"native buffered snapshot acknowledgement",
+		);
 	}
 
 	async function blockArtifactRead(manager: SessionManager): Promise<{
@@ -178,7 +192,9 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 		fs.mkdirSync(path.dirname(destination), { recursive: true });
 		expect(Bun.spawnSync(["mkfifo", destination]).exitCode).toBe(0);
 		const writer = Bun.spawn([process.execPath, "-e", fifoWriterProgram, destination, content], {
-			stdin: "pipe", stdout: "pipe", stderr: "pipe",
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
 		});
 		let writerOpened = false;
 		let released = false;
@@ -188,7 +204,9 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 				const ready = await within(reader.read(), "native payload worker opening real FIFO");
 				expect(new TextDecoder().decode(ready.value)).toBe("opened\n");
 				writerOpened = true;
-			} finally { reader.releaseLock(); }
+			} finally {
+				reader.releaseLock();
+			}
 		})();
 		// Attach immediately: cleanup also owns a fixture that fails before its
 		// caller starts a worker or awaits the FIFO acknowledgement.
@@ -219,7 +237,9 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 
 	async function takeWriteLock(): Promise<() => Promise<void>> {
 		const child = Bun.spawn([process.execPath, "-e", lockProgram, getHistoryDbPath()], {
-			stdin: "pipe", stdout: "pipe", stderr: "pipe",
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
 		});
 		locks.push(child);
 		const reader = child.stdout.getReader();
@@ -269,7 +289,11 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 			expect(() => manager.acquireLifecycleMutationHold()).toThrow(/already active/);
 			const syncMutations: (() => unknown)[] = [
 				() => manager.appendMessage({ role: "user", content: "Refused held append", timestamp: Date.now() }),
-				() => manager.appendMessageToBranch({ role: "user", content: "Refused branch append", timestamp: Date.now() }, leaf),
+				() =>
+					manager.appendMessageToBranch(
+						{ role: "user", content: "Refused branch append", timestamp: Date.now() },
+						leaf,
+					),
 				() => manager.appendCustomEntry("held_custom"),
 				() => manager.appendModelChange("held/model"),
 				() => manager.branch(leaf),
@@ -347,8 +371,9 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 		await manager.saveDraft("Draft after lifecycle hold");
 		await flushSnapshot(manager);
 		expect((await loadSessionFile(originalFile)).entries).toEqual([manager.getHeader()!, ...manager.getEntries()]);
-		expect(fs.readFileSync(path.join(originalFile.slice(0, -".jsonl".length), "draft.txt"), "utf8"))
-			.toBe("Draft after lifecycle hold");
+		expect(fs.readFileSync(path.join(originalFile.slice(0, -".jsonl".length), "draft.txt"), "utf8")).toBe(
+			"Draft after lifecycle hold",
+		);
 	}, 30_000);
 
 	it("allows an already-started native snapshot to acknowledge the unchanged journal under a lifecycle hold", async () => {
@@ -398,9 +423,11 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 		expect(recaps(manager)).toEqual([{ cwd, recap: "Durable pre-distress recap" }]);
 		expect(pendingRecaps(manager)).toEqual(pendingBatch);
 		const published = await loadSessionFile(sessionFile(manager));
-		expect(published.entries.some(entry =>
-			entry.type === "message" && entry.message.role === "user" && entry.message.content === text,
-		)).toBe(true);
+		expect(
+			published.entries.some(
+				entry => entry.type === "message" && entry.message.role === "user" && entry.message.content === text,
+			),
+		).toBe(true);
 		await release();
 		await flushSnapshot(manager);
 		expect(manager.getPersistenceStatus()).toMatchObject({ mode: "buffered", pending: false, flushing: false });
@@ -410,9 +437,12 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 		await flushSnapshot(manager);
 		expect(recaps(manager)).toEqual(expected);
 		await manager.setPersistenceMode({ mode: "durable" });
-		await within((async () => {
-			while (manager.getPersistenceStatus().flushing) await nextTurn();
-		})(), "return to durable persistence");
+		await within(
+			(async () => {
+				while (manager.getPersistenceStatus().flushing) await nextTurn();
+			})(),
+			"return to durable persistence",
+		);
 		expect(manager.getPersistenceStatus()).toMatchObject({ mode: "durable", pending: false });
 		expect(await manager.awaitJournalPersistence()).toBeDefined();
 		expect(recaps(manager)).toEqual(expected);
@@ -424,7 +454,9 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 		const originalFile = sessionFile(manager);
 		const blocked = await blockArtifactRead(manager);
 		manager.appendMessage({
-			role: "user", content: "Longer buffered snapshot captured by the blocked durable worker", timestamp: Date.now(),
+			role: "user",
+			content: "Longer buffered snapshot captured by the blocked durable worker",
+			timestamp: Date.now(),
 		});
 		manager.recordRecap("Recap from the captured epoch");
 		const capturedEntries = structuredClone(manager.getEntries());
@@ -437,13 +469,17 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 		if (first?.type !== "message" || first.message.role !== "user") throw new Error("Expected loaded user entry");
 		first.message.content = "Edited loaded entry retained by the buffered rewrite";
 		let rewriteSettled = false;
-		const rewrite = manager.rewriteEntries().finally(() => { rewriteSettled = true; });
+		const rewrite = manager.rewriteEntries().finally(() => {
+			rewriteSettled = true;
+		});
 		// Advance the public disk queue's promise reactions, but not filesystem
 		// callbacks: the real tmpfs writer is closing under the rewrite fence.
 		await Promise.resolve();
 		await Promise.resolve();
 		manager.appendMessage({
-			role: "user", content: "Fenced append supersedes the tmpfs rewrite epoch", timestamp: Date.now(),
+			role: "user",
+			content: "Fenced append supersedes the tmpfs rewrite epoch",
+			timestamp: Date.now(),
 		});
 		expect(rewriteSettled).toBe(false);
 		// A synchronous inode replacement proves this append took the fenced
@@ -457,12 +493,18 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 		await blocked.release();
 		await waitForWorker(manager);
 		expect(manager.getPersistenceStatus()).toMatchObject({
-			mode: "buffered", pending: true, flushing: false, spoolRoot: spool,
+			mode: "buffered",
+			pending: true,
+			flushing: false,
+			spoolRoot: spool,
 		});
 		expect(manager.getArtifactsDir()).toBe(path.join(spool, "artifacts"));
 		expect(manager.getEntries()).toEqual(expectedEntries);
 		expect(pendingRecaps(manager)).toEqual(pending);
-		expect((await loadSessionFile(originalFile, storage)).entries).toEqual([manager.getHeader()!, ...capturedEntries]);
+		expect((await loadSessionFile(originalFile, storage)).entries).toEqual([
+			manager.getHeader()!,
+			...capturedEntries,
+		]);
 		// The old worker really committed, but its stale epoch must not restore
 		// the body/backend. Retry must use that commit's new CAS byte baseline.
 		await flushSnapshot(manager);
@@ -473,14 +515,24 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 		expect(sessionFile(manager)).toBe(originalFile);
 		expect(manager.getArtifactsDir()).toBe(blocked.durableArtifacts);
 		expect(manager.getEntries()).toEqual(expectedEntries);
-		expect((await loadSessionFile(originalFile, storage)).entries).toEqual([manager.getHeader()!, ...expectedEntries]);
+		expect((await loadSessionFile(originalFile, storage)).entries).toEqual([
+			manager.getHeader()!,
+			...expectedEntries,
+		]);
 		expect(await manager.awaitJournalPersistence()).toBeDefined();
 		expect(committedRecapIds(manager)).toEqual(pending.map(record => record.id));
 		// Exercise the restored original durable path, not just a status flag:
 		// a subsequent append must be visible through its original file backend.
-		manager.appendMessage({ role: "user", content: "Incremental append after original backend recovery", timestamp: Date.now() });
+		manager.appendMessage({
+			role: "user",
+			content: "Incremental append after original backend recovery",
+			timestamp: Date.now(),
+		});
 		await manager.flush();
-		expect((await loadSessionFile(originalFile, storage)).entries).toEqual([manager.getHeader()!, ...manager.getEntries()]);
+		expect((await loadSessionFile(originalFile, storage)).entries).toEqual([
+			manager.getHeader()!,
+			...manager.getEntries(),
+		]);
 		expect(fs.readdirSync(path.dirname(originalFile)).filter(name => name.endsWith(".jsonl"))).toEqual([
 			path.basename(originalFile),
 		]);
@@ -500,7 +552,11 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 		for (const recap of [same, same, "Distinct recap before the partial acknowledgement"]) manager.recordRecap(recap);
 		const initial = pendingRecaps(manager);
 		expect(new Set(initial.map(record => record.id)).size).toBe(initial.length);
-		manager.appendMessage({ role: "user", content: "Journal committed before the model-usage path fails", timestamp: Date.now() });
+		manager.appendMessage({
+			role: "user",
+			content: "Journal committed before the model-usage path fails",
+			timestamp: Date.now(),
+		});
 		// Close real SQLite descriptors before parking the database directory.
 		// The worker will fail on a genuine ENOTDIR/EEXIST only after committing
 		// its journal and the separate history.db recap transaction.
@@ -541,16 +597,19 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 			fs.renameSync(parkedDirectory, modelDirectory);
 		}
 		const expectedEntries = structuredClone(manager.getEntries());
-		const expectedRecaps = ["Durable pre-distress recap", ...pending.map(record => record.recap)].map(recap => ({ cwd, recap }));
+		const expectedRecaps = ["Durable pre-distress recap", ...pending.map(record => record.recap)].map(recap => ({
+			cwd,
+			recap,
+		}));
 		await flushSnapshot(manager);
 		expect(manager.getPersistenceStatus()).toMatchObject({ mode: "buffered", pending: false, flushing: false });
 		expect(manager.getPersistenceStatus().error).toBeUndefined();
 		expect(recaps(manager)).toEqual(expectedRecaps);
 		expect(committedRecapIds(manager)).toEqual(pending.map(record => record.id));
 		using db = new Database(modelDatabase, { readonly: true });
-		expect(db.query<{ model_key: string }, []>("SELECT model_key FROM model_usage ORDER BY model_key").all()).toEqual([
-			{ model_key: modelKey },
-		]);
+		expect(db.query<{ model_key: string }, []>("SELECT model_key FROM model_usage ORDER BY model_key").all()).toEqual(
+			[{ model_key: modelKey }],
+		);
 		await flushSnapshot(manager);
 		expect(recaps(manager)).toEqual(expectedRecaps);
 		await within(manager.prepareDurableOperation(), "durable restoration after model-usage database repair");
@@ -570,7 +629,11 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 			const same = "Independent recap sources with identical content must both survive";
 			manager.recordRecap(same);
 			manager.recordRecap(same);
-			manager.appendMessage({ role: "user", content: "Snapshot captured before preparation is superseded", timestamp: Date.now() });
+			manager.appendMessage({
+				role: "user",
+				content: "Snapshot captured before preparation is superseded",
+				timestamp: Date.now(),
+			});
 			const captured = pendingRecaps(manager);
 			const capturedEntries = structuredClone(manager.getEntries());
 			const spool = manager.getPersistenceStatus().spoolRoot!;
@@ -582,7 +645,11 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 			await blocked.opened;
 			manager.recordRecap(same);
 			manager.recordRecap("Recap recorded while the superseded native worker still owns its FIFO");
-			manager.appendMessage({ role: "user", content: "Loaded journal tail appended while native payload read is blocked", timestamp: Date.now() });
+			manager.appendMessage({
+				role: "user",
+				content: "Loaded journal tail appended while native payload read is blocked",
+				timestamp: Date.now(),
+			});
 			if (interruption === "rebuffer") await manager.setPersistenceMode({ mode: "buffered", spoolRoot });
 			const refused = await within(preparation, "real interrupted durable preparation");
 			expect(refused.error).toBeInstanceOf(Error);
@@ -594,7 +661,10 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 			await blocked.release();
 			await waitForWorker(manager);
 			expect(manager.getPersistenceStatus()).toMatchObject({
-				mode: "buffered", pending: true, flushing: false, spoolRoot: spool,
+				mode: "buffered",
+				pending: true,
+				flushing: false,
+				spoolRoot: spool,
 			});
 			expect(manager.getPersistenceStatus().error).toBeUndefined();
 			expect(manager.getArtifactsDir()).toBe(path.join(spool, "artifacts"));
@@ -605,15 +675,24 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 			expect(recaps(manager)).toEqual(
 				["Durable pre-distress recap", ...captured.map(record => record.recap)].map(recap => ({ cwd, recap })),
 			);
-			expect((await loadSessionFile(originalFile, storage)).entries).toEqual([manager.getHeader()!, ...capturedEntries]);
+			expect((await loadSessionFile(originalFile, storage)).entries).toEqual([
+				manager.getHeader()!,
+				...capturedEntries,
+			]);
 			const durableBeforeAppend = fs.readFileSync(originalFile, "utf8");
 			manager.recordRecap(same);
-			manager.appendCustomEntry("after_superseded_ack", { interruption, retained: "must still use the tmpfs backend" });
+			manager.appendCustomEntry("after_superseded_ack", {
+				interruption,
+				retained: "must still use the tmpfs backend",
+			});
 			expect(fs.readFileSync(originalFile, "utf8")).toBe(durableBeforeAppend);
 			const pending = pendingRecaps(manager);
 			expect(pending.slice(0, beforeAck.length)).toEqual(beforeAck);
 			const expectedEntries = structuredClone(manager.getEntries());
-			const expectedRecaps = ["Durable pre-distress recap", ...pending.map(record => record.recap)].map(recap => ({ cwd, recap }));
+			const expectedRecaps = ["Durable pre-distress recap", ...pending.map(record => record.recap)].map(recap => ({
+				cwd,
+				recap,
+			}));
 			await flushSnapshot(manager);
 			expect(manager.getPersistenceStatus()).toMatchObject({ mode: "buffered", pending: false, flushing: false });
 			expect(manager.getPersistenceStatus().error).toBeUndefined();
@@ -626,11 +705,21 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 			expect(sessionFile(manager)).toBe(originalFile);
 			expect(manager.getArtifactsDir()).toBe(blocked.durableArtifacts);
 			expect(manager.getEntries()).toEqual(expectedEntries);
-			expect((await loadSessionFile(originalFile, storage)).entries).toEqual([manager.getHeader()!, ...expectedEntries]);
+			expect((await loadSessionFile(originalFile, storage)).entries).toEqual([
+				manager.getHeader()!,
+				...expectedEntries,
+			]);
 			expect(await manager.awaitJournalPersistence()).toBeDefined();
-			manager.appendMessage({ role: "user", content: "Durable append after superseded-worker retry", timestamp: Date.now() });
+			manager.appendMessage({
+				role: "user",
+				content: "Durable append after superseded-worker retry",
+				timestamp: Date.now(),
+			});
 			await manager.flush();
-			expect((await loadSessionFile(originalFile, storage)).entries).toEqual([manager.getHeader()!, ...manager.getEntries()]);
+			expect((await loadSessionFile(originalFile, storage)).entries).toEqual([
+				manager.getHeader()!,
+				...manager.getEntries(),
+			]);
 			expect(recaps(manager)).toEqual(expectedRecaps);
 			expect(committedRecapIds(manager)).toEqual(pending.map(record => record.id));
 		}, 30_000);
@@ -680,9 +769,11 @@ describe.skipIf(!hasTmpfs)("buffered persistence (requires a verified /dev/shm t
 				await flushSnapshot(manager);
 				expect(manager.getPersistenceStatus().pending).toBe(false);
 				expect(fs.existsSync(durableDraft)).toBe(false);
-				expect(recaps(manager).map(row => row.recap)).toEqual(retry
-					? ["Durable pre-distress recap", "Recap held behind the same deletion snapshot"]
-					: ["Durable pre-distress recap"]);
+				expect(recaps(manager).map(row => row.recap)).toEqual(
+					retry
+						? ["Durable pre-distress recap", "Recap held behind the same deletion snapshot"]
+						: ["Durable pre-distress recap"],
+				);
 			}, 30_000);
 		}
 	}

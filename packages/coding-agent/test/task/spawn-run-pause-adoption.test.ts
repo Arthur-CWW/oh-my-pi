@@ -47,7 +47,9 @@ for (const adoption of ["before the child boundary", "after the child has parked
 						// receive a one-time wake that leaves the task deadlocked again.
 						return agentPauseGate.runOperation(async () => {
 							completedBoundaries.push("provider");
-							return { content: [{ type: "text", text: "child completed" }] } as AgentToolResult<TaskToolDetails>;
+							return {
+								content: [{ type: "text", text: "child completed" }],
+							} as AgentToolResult<TaskToolDetails>;
 						}, signal);
 					},
 					{ detached: false },

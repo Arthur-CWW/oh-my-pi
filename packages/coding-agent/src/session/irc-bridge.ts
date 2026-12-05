@@ -220,7 +220,12 @@ export class IrcBridge {
 			seen.add(id);
 		}
 		const peerMessage = parentId !== undefined && (msg.broadcast === true || (!fromParent && !fromDescendant));
-		const ownerPrompt = fromParent && msg.to !== MAIN_AGENT_ID && !msg.broadcast && !msg.progress && !msg.wakeRelay &&
+		const ownerPrompt =
+			fromParent &&
+			msg.to !== MAIN_AGENT_ID &&
+			!msg.broadcast &&
+			!msg.progress &&
+			!msg.wakeRelay &&
 			this.#host.requiresExplicitPrompt?.() === true;
 		// An idle subagent runs a monitored wake turn whose output is relayed
 		// back to the sender (task executor `relayWakeTurnOutput`); the main

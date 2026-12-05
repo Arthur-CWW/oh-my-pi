@@ -1239,7 +1239,8 @@ export class NativeBackend {
 				const evicted =
 					backfill !== undefined &&
 					missingRoot !== undefined &&
-					(missingRoot === backfill.anchor || backfill.adds.some(add => add.id === missingRoot && add.op < failedOp));
+					(missingRoot === backfill.anchor ||
+						backfill.adds.some(add => add.id === missingRoot && add.op < failedOp));
 				if (evicted) {
 					const unmountedRoots = new Set<string>([missingRoot]);
 					for (const add of backfill.adds) {

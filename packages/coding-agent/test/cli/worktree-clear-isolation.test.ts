@@ -3,8 +3,15 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clearWorktrees } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
-import { createRepositoryIsolation, cleanupRepositoryIsolation } from "@oh-my-pi/pi-coding-agent/task/repository-isolation";
-import { ISOLATION_OWNER_FILE, RETAINED_BACKEND_FILE, writeIsolationOwner } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import {
+	createRepositoryIsolation,
+	cleanupRepositoryIsolation,
+} from "@oh-my-pi/pi-coding-agent/task/repository-isolation";
+import {
+	ISOLATION_OWNER_FILE,
+	RETAINED_BACKEND_FILE,
+	writeIsolationOwner,
+} from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import { setWorktreesDir } from "@oh-my-pi/pi-utils";
 
 async function scenario(body: (root: string, slots: string) => Promise<void>): Promise<void> {
@@ -14,8 +21,9 @@ async function scenario(body: (root: string, slots: string) => Promise<void>): P
 	const previous = process.env.OMP_WORKTREE_DIR;
 	delete process.env.OMP_WORKTREE_DIR;
 	setWorktreesDir(slots);
-	try { await body(root, slots); }
-	finally {
+	try {
+		await body(root, slots);
+	} finally {
 		setWorktreesDir(undefined);
 		if (previous === undefined) delete process.env.OMP_WORKTREE_DIR;
 		else process.env.OMP_WORKTREE_DIR = previous;
@@ -24,8 +32,18 @@ async function scenario(body: (root: string, slots: string) => Promise<void>): P
 }
 function git(cwd: string, ...args: string[]): void {
 	const child = Bun.spawnSync(["git", ...args], {
-		cwd, stdout: "pipe", stderr: "pipe",
-		env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "Isolation test", GIT_AUTHOR_EMAIL: "isolation@example.invalid", GIT_COMMITTER_NAME: "Isolation test", GIT_COMMITTER_EMAIL: "isolation@example.invalid" },
+		cwd,
+		stdout: "pipe",
+		stderr: "pipe",
+		env: {
+			...process.env,
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_CONFIG_GLOBAL: "/dev/null",
+			GIT_AUTHOR_NAME: "Isolation test",
+			GIT_AUTHOR_EMAIL: "isolation@example.invalid",
+			GIT_COMMITTER_NAME: "Isolation test",
+			GIT_COMMITTER_EMAIL: "isolation@example.invalid",
+		},
 	});
 	if (child.exitCode !== 0) throw new Error(child.stderr.toString());
 }
@@ -34,7 +52,8 @@ async function repository(root: string): Promise<string> {
 	await fs.mkdir(repo);
 	git(repo, "init", "--initial-branch=main");
 	await fs.writeFile(path.join(repo, "tracked.txt"), "source\n");
-	git(repo, "add", "."); git(repo, "commit", "-m", "baseline");
+	git(repo, "add", ".");
+	git(repo, "commit", "-m", "baseline");
 	return repo;
 }
 async function legacy(slots: string, name: string): Promise<string> {

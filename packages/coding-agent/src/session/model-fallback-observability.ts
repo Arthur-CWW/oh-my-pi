@@ -43,7 +43,8 @@ export function activeModelFallback(manager: SessionManager): ModelFallbackNotic
 			entry.message.stopReason !== "aborted" &&
 			Array.isArray(entry.message.content) &&
 			entry.message.content.length > 0
-		) servedModel ??= `${entry.message.provider}/${entry.message.model}`;
+		)
+			servedModel ??= `${entry.message.provider}/${entry.message.model}`;
 		if (entry.type === "model_change") {
 			if (!legacyTarget && "source" in entry && entry.source === "explicit") return undefined;
 			if (entry.resolvedModelIsFallback) {
@@ -95,13 +96,17 @@ export function recordModelFallback(manager: SessionManager, notice: ModelFallba
 	try {
 		const directory = path.join(process.env.HOME || os.homedir(), "state", "agy");
 		fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-		fs.appendFileSync(path.join(directory, "events.jsonl"), `${JSON.stringify({
-			at: new Date().toISOString(),
-			class: "crash",
-			account: process.env.OMP_AGY_ACCOUNT || "unknown",
-			reason: `model fallback: ${notice.from} -> ${notice.to}${notice.reason ? `; ${notice.reason}` : ""}`,
-			session_id: manager.getSessionId(),
-		})}\n`, { mode: 0o600 });
+		fs.appendFileSync(
+			path.join(directory, "events.jsonl"),
+			`${JSON.stringify({
+				at: new Date().toISOString(),
+				class: "crash",
+				account: process.env.OMP_AGY_ACCOUNT || "unknown",
+				reason: `model fallback: ${notice.from} -> ${notice.to}${notice.reason ? `; ${notice.reason}` : ""}`,
+				session_id: manager.getSessionId(),
+			})}\n`,
+			{ mode: 0o600 },
+		);
 	} catch (error) {
 		reportFailure(error);
 	}

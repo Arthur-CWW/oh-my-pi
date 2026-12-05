@@ -51,7 +51,11 @@ export class PersistenceBuffer {
 		fs.mkdirSync(this.blobs, { mode: 0o700 });
 		fs.mkdirSync(this.artifacts, { mode: 0o700 });
 		const backend = new FileSessionStorage();
-		const absent: Record<string, true> = { claimSession: true, withSessionFileLockSync: true, deleteSessionWithArtifactsIf: true };
+		const absent: Record<string, true> = {
+			claimSession: true,
+			withSessionFileLockSync: true,
+			deleteSessionWithArtifactsIf: true,
+		};
 		this.storage = new Proxy(backend, {
 			get: (target, key) => {
 				if (absent[String(key)]) return undefined;
@@ -98,5 +102,4 @@ export class PersistenceBuffer {
 		}
 		return physical;
 	}
-
 }

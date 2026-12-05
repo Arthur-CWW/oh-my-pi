@@ -292,7 +292,11 @@ describe("WorkPool dispatch", () => {
 				// must tombstone the complete native session, not just drop its pool slot.
 				await fs.unlink(promptFile);
 				AgentRegistry.global().register({
-					id: workerId, displayName: workerId, kind: "sub", status: "idle", session: worker,
+					id: workerId,
+					displayName: workerId,
+					kind: "sub",
+					status: "idle",
+					session: worker,
 				});
 				return execution(workerId);
 			});

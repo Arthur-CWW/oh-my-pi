@@ -27,7 +27,13 @@ import { buildSessionContext } from "./session-context";
 import type { FileEntry, RawFileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
-import { FileSessionStorage, hasNativeFileSessionReader, sessionStorageIdentity, type SessionStorage, type SessionStorageIdentity } from "./session-storage";
+import {
+	FileSessionStorage,
+	hasNativeFileSessionReader,
+	sessionStorageIdentity,
+	type SessionStorage,
+	type SessionStorageIdentity,
+} from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import { SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix } from "./session-header-id";
 import {
@@ -494,8 +500,11 @@ async function loadWithKnownSize(
 	fileHandle?: fs.FileHandle,
 ): Promise<{ loaded: SessionLoadResult; sourceSize: number }> {
 	if (shouldStreamEntries(storage, size)) {
-		const loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing },
-			fileHandle?.createReadStream({ autoClose: false, start: 0 }));
+		const loaded = await loadEntriesFromFileStream(
+			filePath,
+			{ throwIfMissing: options?.throwIfMissing },
+			fileHandle?.createReadStream({ autoClose: false, start: 0 }),
+		);
 		const sourceSize = loaded.sourceSize ?? 0;
 		return { loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded, sourceSize };
 	}
@@ -554,9 +563,14 @@ async function loadSessionFileUntraced(
 				const { loaded, sourceSize } = await loadWithKnownSize(filePath, storage, before.size, options, fileHandle);
 				const after = sessionStorageIdentity(await fileHandle.stat());
 				return {
-					...loaded, sourceSize,
-					...(before.stamp === after.stamp && sourceSize === after.size &&
-						!loaded.invalidHeader && loaded.malformedRecords === 0 ? { sourceIdentity: after } : {}),
+					...loaded,
+					sourceSize,
+					...(before.stamp === after.stamp &&
+					sourceSize === after.size &&
+					!loaded.invalidHeader &&
+					loaded.malformedRecords === 0
+						? { sourceIdentity: after }
+						: {}),
 				};
 			} finally {
 				await fileHandle.close();

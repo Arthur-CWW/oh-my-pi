@@ -12,7 +12,13 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { __resetInstallIdCacheForTests, getAgentDir, getConfigRootDir, getInstallId, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import {
+	__resetInstallIdCacheForTests,
+	getAgentDir,
+	getConfigRootDir,
+	getInstallId,
+	setAgentDir,
+} from "@oh-my-pi/pi-utils/dirs";
 
 const hasTmpfs = (() => {
 	try {
@@ -93,12 +99,14 @@ describe.skipIf(!hasTmpfs)("SDK prepared models (requires verified /dev/shm tmpf
 			model: initial,
 			scopedModels: [{ model: initial }, { model: next }],
 			cacheWarming: "off",
-			extensions: [pi => {
-				pi.on("before_provider_request", () => {
-					providerAttempts++;
-					throw new Error("Provider requests are forbidden in prepared-control regressions");
-				});
-			}],
+			extensions: [
+				pi => {
+					pi.on("before_provider_request", () => {
+						providerAttempts++;
+						throw new Error("Provider requests are forbidden in prepared-control regressions");
+					});
+				},
+			],
 			disableExtensionDiscovery: true,
 			enableMCP: false,
 			enableLsp: false,
@@ -173,7 +181,9 @@ describe.skipIf(!hasTmpfs)("SDK prepared models (requires verified /dev/shm tmpf
 			expect(await session!.distress.setPreparedModel(`local/${nextId}`)).toBe(true);
 			expect(getInstallId()).toBe(installed);
 			expect(fs.existsSync(file)).toBe(false);
-		} finally { fs.renameSync(retained, file); }
+		} finally {
+			fs.renameSync(retained, file);
+		}
 	});
 
 	it("folds an explicitly nonwaking idle aside into actual native context without dispatching a provider", async () => {
@@ -181,27 +191,46 @@ describe.skipIf(!hasTmpfs)("SDK prepared models (requires verified /dev/shm tmpf
 		const errors: unknown[] = [];
 		await initializeExtensions(active, {
 			mode: "rpc",
-			reportSendError: (_action, error) => { errors.push(error); },
-			reportRuntimeError: error => { errors.push(error); },
+			reportSendError: (_action, error) => {
+				errors.push(error);
+			},
+			reportRuntimeError: error => {
+				errors.push(error);
+			},
 		});
 		await buffer();
 		const events: string[] = [];
-		const unsubscribe = active.subscribe(event => { events.push(event.type); });
+		const unsubscribe = active.subscribe(event => {
+			events.push(event.type);
+		});
 		try {
-			const dispatched = await active.sendCustomMessage({
-				customType: "nonwaking-control-regression", content: "Retained passive control context",
-				display: true, attribution: "agent",
-			}, { deliverAs: "aside", triggerTurn: false });
+			const dispatched = await active.sendCustomMessage(
+				{
+					customType: "nonwaking-control-regression",
+					content: "Retained passive control context",
+					display: true,
+					attribution: "agent",
+				},
+				{ deliverAs: "aside", triggerTurn: false },
+			);
 			expect(dispatched).toBe(false);
 			expect(providerAttempts).toBe(0);
 			expect(events).not.toContain("agent_start");
 			expect(events).toContain("message_end");
 			expect(errors).toEqual([]);
-			expect(active.agent.state.messages.some(message => message.role === "custom"
-				&& message.customType === "nonwaking-control-regression")).toBe(true);
-			expect(manager.getEntries().some(entry => entry.type === "custom_message"
-				&& entry.customType === "nonwaking-control-regression")).toBe(true);
-		} finally { unsubscribe(); }
+			expect(
+				active.agent.state.messages.some(
+					message => message.role === "custom" && message.customType === "nonwaking-control-regression",
+				),
+			).toBe(true);
+			expect(
+				manager
+					.getEntries()
+					.some(entry => entry.type === "custom_message" && entry.customType === "nonwaking-control-regression"),
+			).toBe(true);
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	it("keeps generated prompts switchable after real SDK startup and repeated normal-mode preparation", async () => {
@@ -303,20 +332,26 @@ describe.skipIf(!hasTmpfs)("SDK prepared models (requires verified /dev/shm tmpf
 		// which valid edit dialect wins, despite identical key/value membership.
 		const firstPattern = "local";
 		const secondPattern = initialId;
-		fs.writeFileSync(configPath, JSON.stringify({
-			...config,
-			edit: { ...edit, modelVariants: { [firstPattern]: "replace", [secondPattern]: "hashline" } },
-		}));
+		fs.writeFileSync(
+			configPath,
+			JSON.stringify({
+				...config,
+				edit: { ...edit, modelVariants: { [firstPattern]: "replace", [secondPattern]: "hashline" } },
+			}),
+		);
 		await settings.reloadFromDisk();
 		expect(Object.keys(cfgEditModelVariants.get(settings))).toEqual([firstPattern, secondPattern]);
 		await active.distress.prepareModels();
 
 		// No setting setter runs here: the disk reload itself must observe this
 		// semantic mutation, not treat unordered record equality as a no-op.
-		fs.writeFileSync(configPath, JSON.stringify({
-			...config,
-			edit: { ...edit, modelVariants: { [secondPattern]: "hashline", [firstPattern]: "replace" } },
-		}));
+		fs.writeFileSync(
+			configPath,
+			JSON.stringify({
+				...config,
+				edit: { ...edit, modelVariants: { [secondPattern]: "hashline", [firstPattern]: "replace" } },
+			}),
+		);
 		await settings.reloadFromDisk();
 		expect(Object.keys(cfgEditModelVariants.get(settings))).toEqual([secondPattern, firstPattern]);
 		const beforeModel = active.model;

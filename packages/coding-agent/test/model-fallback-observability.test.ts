@@ -37,7 +37,11 @@ afterEach(() => {
 function fallback(manager: SessionManager) {
 	manager.appendModelChange(neon);
 	manager.appendModelChange(sol, "fallback", true);
-	recordModelFallback(manager, { from: neon, to: sol, reason: "agy wire guard: trigger pattern computer-global-docs" });
+	recordModelFallback(manager, {
+		from: neon,
+		to: sol,
+		reason: "agy wire guard: trigger pattern computer-global-docs",
+	});
 }
 
 describe("model fallback observability", () => {

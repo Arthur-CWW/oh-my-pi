@@ -110,8 +110,12 @@ function makeStreamingHostContext(input?: {
 		session: {
 			extensionRunner: input && {
 				hasHandlers: () => true,
-				emitInput: (_text: unknown, _images: unknown, source: InputEvent["source"], delivery: InputEvent["delivery"]) =>
-					Promise.resolve(input.handle(source, delivery)),
+				emitInput: (
+					_text: unknown,
+					_images: unknown,
+					source: InputEvent["source"],
+					delivery: InputEvent["delivery"],
+				) => Promise.resolve(input.handle(source, delivery)),
 			},
 			captureHeldComposerFollowUp: () => input?.hold,
 			isStreaming: true,
@@ -225,7 +229,10 @@ describe("collab mid-turn guest prompts", () => {
 		guest.socket.send({ t: "prompt", text: "run next", followUp: true });
 
 		await held.promise;
-		expect(seen).toEqual([["collab", "steer"], ["collab", "followUp"]]);
+		expect(seen).toEqual([
+			["collab", "steer"],
+			["collab", "followUp"],
+		]);
 		expect(admitted.map(({ draft }) => draft)).toMatchObject([
 			{ text: "steer now", customPrompt: { details: { from: "writer" } } },
 			{ text: "run next", customPrompt: { details: { from: "writer" } } },

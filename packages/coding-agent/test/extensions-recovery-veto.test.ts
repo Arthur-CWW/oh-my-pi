@@ -13,7 +13,9 @@ describe("extension recovery veto", () => {
 			using temp = TempDir.createSync("@omp-recovery-veto-");
 			const trace = temp.join("deliveries.txt");
 			const extension = temp.join("recovery.ts");
-			fs.writeFileSync(extension, `
+			fs.writeFileSync(
+				extension,
+				`
 				import { appendFileSync } from "node:fs";
 				export default function(pi) {
 					pi.on("session_before_recovery", () => {
@@ -25,12 +27,19 @@ describe("extension recovery veto", () => {
 					});
 					pi.on("session_before_shutdown", () => ({ cancel: true }));
 				}
-			`);
+			`,
+			);
 			const auth = createInMemoryAuthStorage();
 			const manager = SessionManager.inMemory(temp.path());
 			const loaded = await loadExtensions([extension], temp.path());
 			expect(loaded.errors).toEqual([]);
-			const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, temp.path(), manager, new ModelRegistry(auth));
+			const runner = new ExtensionRunner(
+				loaded.extensions,
+				loaded.runtime,
+				temp.path(),
+				manager,
+				new ModelRegistry(auth),
+			);
 			try {
 				const result = await runner.emit({
 					type: "session_before_recovery",
@@ -38,7 +47,9 @@ describe("extension recovery veto", () => {
 				});
 				expect(result?.cancel).toBe(cancel ? true : undefined);
 				expect(fs.readFileSync(trace, "utf8")).toBe(cancel ? "recovery\n" : "recovery\nafter\n");
-				expect(await runner.emit({ type: "session_before_shutdown", signal: new AbortController().signal })).toEqual({ cancel: true });
+				expect(
+					await runner.emit({ type: "session_before_shutdown", signal: new AbortController().signal }),
+				).toEqual({ cancel: true });
 			} finally {
 				runner.clearManagedTimers();
 				runner.disposeFileFallbacks();

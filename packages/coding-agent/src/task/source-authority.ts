@@ -49,7 +49,9 @@ const sourceBindings = new WeakMap<object, SourceBinding>();
 const optionsBindings = new WeakMap<object, OptionsBinding>();
 const sourceReads = new WeakMap<object, { authority: TaskFactoryAuthority; isCurrent: () => boolean }>();
 type RemoteSourceMint = (
-	parentSessionFile: string, childSessionFile: string, lifetime: "caller-retained" | undefined,
+	parentSessionFile: string,
+	childSessionFile: string,
+	lifetime: "caller-retained" | undefined,
 ) => TaskFactoryAuthority | undefined;
 const remoteSourceReads = new WeakMap<object, RemoteSourceMint>();
 const ancestryChecks = new WeakMap<SessionManager, { binding: ManagerBinding; healthy: Promise<boolean> }>();
@@ -66,11 +68,13 @@ function captureManager(manager: SessionManager): ManagerBinding | undefined {
 }
 
 function matchesManager(binding: ManagerBinding, manager: SessionManager): boolean {
-	return binding.manager === manager &&
+	return (
+		binding.manager === manager &&
 		binding.sessionId === manager.getSessionId() &&
 		binding.sessionFile === manager.getSessionFile() &&
 		binding.cwd === manager.getCwd() &&
-		binding.header === manager.getHeader();
+		binding.header === manager.getHeader()
+	);
 }
 
 function permitsMetadata(binding: SourceBinding): boolean {
@@ -84,8 +88,10 @@ function permitsMetadata(binding: SourceBinding): boolean {
 	}
 	// An ordinary root request snapshot is not a task contract. Recheck on every
 	// read: authorization must not outlive a later task/isolated ancestry change.
-	return header.parentSession === undefined &&
-		(!init || (init.task === "" && init.agent === undefined && init.isolated === undefined && !!init.promptSnapshot));
+	return (
+		header.parentSession === undefined &&
+		(!init || (init.task === "" && init.agent === undefined && init.isolated === undefined && !!init.promptSnapshot))
+	);
 }
 
 async function inspectAncestry(cwd: string): Promise<boolean> {
@@ -117,8 +123,10 @@ function healthyConstructionAncestry(binding: ManagerBinding): Promise<boolean> 
 
 function optionsMatch(options: object, manager: SessionManager): boolean {
 	const candidate = options as { cwd?: unknown; sessionManager?: unknown };
-	return (candidate.cwd === undefined || candidate.cwd === manager.getCwd()) &&
-		(candidate.sessionManager === undefined || candidate.sessionManager === manager);
+	return (
+		(candidate.cwd === undefined || candidate.cwd === manager.getCwd()) &&
+		(candidate.sessionManager === undefined || candidate.sessionManager === manager)
+	);
 }
 
 function bindOptions(options: object, authority: TaskFactoryAuthority): void {
@@ -127,8 +135,11 @@ function bindOptions(options: object, authority: TaskFactoryAuthority): void {
 }
 
 function permitsBinding(binding: SourceBinding): boolean {
-	return permitsMetadata(binding) && (binding.nativeCurrent === undefined || binding.nativeCurrent()) &&
-		(binding.kind === "root" || (binding.facts !== undefined && hasLiveParent(binding.facts)));
+	return (
+		permitsMetadata(binding) &&
+		(binding.nativeCurrent === undefined || binding.nativeCurrent()) &&
+		(binding.kind === "root" || (binding.facts !== undefined && hasLiveParent(binding.facts)))
+	);
 }
 
 function validBinding(authority: unknown, manager: SessionManager): SourceBinding | undefined {
@@ -140,20 +151,24 @@ function validBinding(authority: unknown, manager: SessionManager): SourceBindin
 function hasLiveParent(facts: FactoryFacts): boolean {
 	try {
 		if ("remote" in facts.parentSource) return facts.parentSource.remote() === true;
-		const binding = "root" in facts.parentSource
-			? facts.parentSource.root
-			: facts.parentSource.task.currentBinding;
-		return binding !== undefined && binding.sessionFile === facts.parentSessionFile &&
-			binding.nativeCurrent?.() === true && permitsBinding(binding);
+		const binding = "root" in facts.parentSource ? facts.parentSource.root : facts.parentSource.task.currentBinding;
+		return (
+			binding !== undefined &&
+			binding.sessionFile === facts.parentSessionFile &&
+			binding.nativeCurrent?.() === true &&
+			permitsBinding(binding)
+		);
 	} catch {
 		return false;
 	}
 }
 
 function matchesFactoryChild(facts: FactoryFacts, binding: ManagerBinding): boolean {
-	return binding.sessionFile === facts.childSessionFile &&
+	return (
+		binding.sessionFile === facts.childSessionFile &&
 		(facts.childIdentity === undefined ||
-			(binding.sessionId === facts.childIdentity.sessionId && binding.cwd === facts.childIdentity.cwd));
+			(binding.sessionId === facts.childIdentity.sessionId && binding.cwd === facts.childIdentity.cwd))
+	);
 }
 
 /** Trusted ordinary non-ACP CLI roots alone call this construction boundary. */
@@ -187,16 +202,26 @@ export function createTaskFactoryAuthority(
 	options: Partial<ExecutorOptions>,
 	childSessionFile: string | null,
 ): TaskFactoryAuthority | undefined {
-	if (options.persistArtifacts !== true || !options.sessionFile || !childSessionFile ||
-		options.worktree !== undefined || options.keepAlive === false ||
-		!options.getParentTaskDetachSource) return undefined;
+	if (
+		options.persistArtifacts !== true ||
+		!options.sessionFile ||
+		!childSessionFile ||
+		options.worktree !== undefined ||
+		options.keepAlive === false ||
+		!options.getParentTaskDetachSource
+	)
+		return undefined;
 	try {
 		const source = options.getParentTaskDetachSource();
 		if (!source || source.sessionFile !== options.sessionFile) return undefined;
 		const remote = remoteSourceReads.get(source);
 		if (remote) return remote(options.sessionFile, childSessionFile, options.getParentTaskWorkspaceLifetime?.());
-		return mintTaskFactoryAuthority(source, options.sessionFile, childSessionFile,
-			options.getParentTaskWorkspaceLifetime?.());
+		return mintTaskFactoryAuthority(
+			source,
+			options.sessionFile,
+			childSessionFile,
+			options.getParentTaskWorkspaceLifetime?.(),
+		);
 	} catch {
 		return undefined;
 	}
@@ -214,9 +239,12 @@ function mintTaskFactoryAuthority(
 		if (!read?.isCurrent() || source.sessionFile !== parentSessionFile) return undefined;
 		const binding = sourceBindings.get(read.authority);
 		if (!binding || !binding.nativeCurrent?.() || !permitsBinding(binding)) return undefined;
-		if (binding.kind === "child"
-			? source.kind !== "stable-persisted" || !binding.facts
-			: workspaceLifetime !== "caller-retained") return undefined;
+		if (
+			binding.kind === "child"
+				? source.kind !== "stable-persisted" || !binding.facts
+				: workspaceLifetime !== "caller-retained"
+		)
+			return undefined;
 		const facts: FactoryFacts = {
 			parentSessionFile,
 			childSessionFile,
@@ -242,7 +270,8 @@ export const taskSourceReadCodec: RpcCodec<TaskDetachSource> = {
 	encode: source => ({
 		source: { ...source },
 		mint: rpcSync((parentSessionFile: string, childSessionFile: string, lifetime: "caller-retained" | undefined) =>
-			mintTaskFactoryAuthority(source, parentSessionFile, childSessionFile, lifetime)),
+			mintTaskFactoryAuthority(source, parentSessionFile, childSessionFile, lifetime),
+		),
 	}),
 	decode: data => {
 		if (isMainThread() || typeof data !== "object" || data === null) throw new Error("Invalid task source bridge");
@@ -269,8 +298,12 @@ export const taskFactoryAuthorityCodec: RpcCodec<TaskFactoryAuthority> = {
 	decode: data => {
 		if (isMainThread() || typeof data !== "object" || data === null) throw new Error("Invalid task authority bridge");
 		const wire = data as { parentSessionFile: string; childSessionFile: string; isCurrent: () => boolean };
-		if (typeof wire.parentSessionFile !== "string" || typeof wire.childSessionFile !== "string" ||
-			typeof wire.isCurrent !== "function") throw new Error("Invalid task authority bridge");
+		if (
+			typeof wire.parentSessionFile !== "string" ||
+			typeof wire.childSessionFile !== "string" ||
+			typeof wire.isCurrent !== "function"
+		)
+			throw new Error("Invalid task authority bridge");
 		const authority = newAuthority();
 		factoryFacts.set(authority, {
 			parentSessionFile: wire.parentSessionFile,
@@ -293,8 +326,13 @@ export async function bindTaskFactoryAuthority(
 	if (!facts || !captured || !matchesFactoryChild(facts, captured) || !optionsMatch(options, manager)) return;
 	const binding: SourceBinding = { ...captured, kind: "child", facts };
 	if (!permitsMetadata(binding) || !hasLiveParent(facts) || !(await healthyConstructionAncestry(binding))) return;
-	if (!matchesFactoryChild(facts, captured) || !permitsMetadata(binding) ||
-		!hasLiveParent(facts) || !optionsMatch(options, manager)) return;
+	if (
+		!matchesFactoryChild(facts, captured) ||
+		!permitsMetadata(binding) ||
+		!hasLiveParent(facts) ||
+		!optionsMatch(options, manager)
+	)
+		return;
 	facts.childIdentity ??= { sessionId: captured.sessionId, cwd: captured.cwd };
 	const boundAuthority = newAuthority();
 	sourceBindings.set(boundAuthority, binding);
@@ -304,8 +342,14 @@ export async function bindTaskFactoryAuthority(
 export function getTaskSourceAuthority(options: object, manager: SessionManager): TaskFactoryAuthority | undefined {
 	const bound = optionsBindings.get(options);
 	const candidate = options as { cwd?: unknown; sessionManager?: unknown };
-	if (!bound || bound.cwd !== candidate.cwd || bound.sessionManager !== candidate.sessionManager ||
-		!optionsMatch(options, manager) || !validBinding(bound.authority, manager)) return undefined;
+	if (
+		!bound ||
+		bound.cwd !== candidate.cwd ||
+		bound.sessionManager !== candidate.sessionManager ||
+		!optionsMatch(options, manager) ||
+		!validBinding(bound.authority, manager)
+	)
+		return undefined;
 	return bound.authority;
 }
 

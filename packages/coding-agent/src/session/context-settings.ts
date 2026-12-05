@@ -335,7 +335,6 @@ export const cfgCompactionIdleThresholdTokens = register({
 	},
 });
 
-
 export const cfgCompactionSupersedeReads = register({
 	id: "compaction.supersedeReads",
 	type: "boolean",

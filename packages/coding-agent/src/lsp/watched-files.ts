@@ -631,8 +631,11 @@ export class WatchedFilesForwarder {
 		}
 		if (repositoryLayoutChanged) {
 			// Native recursive watchers have no per-directory tree to rediscover boundaries.
-			await Promise.all([...wanted].filter(([key, target]) => target.recursive && !this.#watches.get(key)?.tree)
-				.map(([, target]) => this.#walk(target.dir, true, { files: false })));
+			await Promise.all(
+				[...wanted]
+					.filter(([key, target]) => target.recursive && !this.#watches.get(key)?.tree)
+					.map(([, target]) => this.#walk(target.dir, true, { files: false })),
+			);
 			for (const dir of changedRepositories) {
 				if (!this.#repositoryRoots.has(foldCase(path.resolve(dir)))) {
 					void this.#rescan(dir, true, 0).catch(error => {
@@ -682,7 +685,9 @@ export class WatchedFilesForwarder {
 			if (process.platform === "win32") {
 				const opening = this.#openNative(dir, recursive, error => ended(opening.watch, error));
 				this.#watches.set(key, opening.watch);
-				return recursive ? opening.armed.then(() => this.#walk(dir, true, { files: false }).then(() => {})) : opening.armed;
+				return recursive
+					? opening.armed.then(() => this.#walk(dir, true, { files: false }).then(() => {}))
+					: opening.armed;
 			}
 			if (recursive && process.platform === "linux") {
 				const opening = this.#openTree(dir, error => ended(opening.watch, error));
@@ -956,8 +961,14 @@ export class WatchedFilesForwarder {
 			for (const [index, entries] of results.entries()) {
 				if (!entries) onReadError?.(level[index]);
 				const current = foldCase(path.resolve(level[index]));
-				if (entries?.some(entry => (entry.name === ".git" && (entry.isFile() || entry.isDirectory())) ||
-					(entry.name === ".jj" && entry.isDirectory()))) this.#repositoryRoots.add(current);
+				if (
+					entries?.some(
+						entry =>
+							(entry.name === ".git" && (entry.isFile() || entry.isDirectory())) ||
+							(entry.name === ".jj" && entry.isDirectory()),
+					)
+				)
+					this.#repositoryRoots.add(current);
 				else if (entries) this.#repositoryRoots.delete(current);
 				for (const entry of entries ?? []) {
 					const target = path.join(level[index], entry.name);
@@ -996,8 +1007,12 @@ export class WatchedFilesForwarder {
 				continue;
 			}
 			if (rel === "") return true;
-			if (deep && !excludedWithin(`${rel}/_`) &&
-				(!this.#insideNestedRepository(base, dir) || this.#repositoryRoots.has(foldCase(path.resolve(dir))))) return true;
+			if (
+				deep &&
+				!excludedWithin(`${rel}/_`) &&
+				(!this.#insideNestedRepository(base, dir) || this.#repositoryRoots.has(foldCase(path.resolve(dir))))
+			)
+				return true;
 		}
 		return false;
 	}

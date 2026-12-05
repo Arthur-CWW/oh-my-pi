@@ -4,22 +4,31 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 const hasTmpfs = (() => {
-	try { return Number(fs.statfsSync("/dev/shm").type) === 0x01021994; }
-	catch { return false; }
+	try {
+		return Number(fs.statfsSync("/dev/shm").type) === 0x01021994;
+	} catch {
+		return false;
+	}
 })();
 
 // Invariants: the initialized RPC host exposes native close without constructor
 // injection; accepted idle close survives stdin EOF without publishing RAM-only
 // history or running ordinary teardown, even with live event-loop handles.
-describe.skipIf(process.platform !== "linux" || !hasTmpfs)("RPC prepared native close (requires Linux and verified tmpfs)", () => {
-	for (const [mode, closeKind] of [
-		["rpc", "prepared"], ["rpc-ui", "prepared"], ["rpc", "ordinary-background"], ["rpc-ui", "ordinary-background"],
-		["rpc", "ordinary-fenced"], ["rpc-ui", "ordinary-fenced"],
-	] as const) {
-		it(`${mode} ${closeKind === "prepared" ? "preserves the checkpoint and worktree when stdin EOF races accepted nonforce close" : closeKind === "ordinary-fenced" ? "closes native admission before real background shutdown without another stdin frame" : "executes real background shutdown without another stdin frame"}`, async () => {
-			const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rpc-native-close-"));
-			const spoolRoot = fs.mkdtempSync("/dev/shm/omp-rpc-native-close-");
-			const script = `
+describe.skipIf(process.platform !== "linux" || !hasTmpfs)(
+	"RPC prepared native close (requires Linux and verified tmpfs)",
+	() => {
+		for (const [mode, closeKind] of [
+			["rpc", "prepared"],
+			["rpc-ui", "prepared"],
+			["rpc", "ordinary-background"],
+			["rpc-ui", "ordinary-background"],
+			["rpc", "ordinary-fenced"],
+			["rpc-ui", "ordinary-fenced"],
+		] as const) {
+			it(`${mode} ${closeKind === "prepared" ? "preserves the checkpoint and worktree when stdin EOF races accepted nonforce close" : closeKind === "ordinary-fenced" ? "closes native admission before real background shutdown without another stdin frame" : "executes real background shutdown without another stdin frame"}`, async () => {
+				const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rpc-native-close-"));
+				const spoolRoot = fs.mkdtempSync("/dev/shm/omp-rpc-native-close-");
+				const script = `
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -142,59 +151,75 @@ await runRpcMode(session, {
   ...(mode === "rpc-ui" ? { setToolUIContext(ui, hasUI) { assert.ok(ui); assert.equal(hasUI, true); initializedUI = true; } } : {}),
 });
 `;
-			const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "agent") };
-			delete env.OMP_NATIVE_RESTART_RECEIPT;
-			const child = Bun.spawn([process.execPath, "--eval", script, root, spoolRoot, mode, closeKind], {
-				cwd: path.resolve(import.meta.dir, ".."), env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
-			});
-			const watchdog = setTimeout(() => child.kill("SIGKILL"), 30_000);
-			try {
-				const events: Array<{ testEvent?: string; mode?: string; initializedUI?: boolean }> = [];
-				const stdout = (async () => {
-					let pending = "";
-					const decoder = new TextDecoder();
-					for await (const chunk of child.stdout) {
-						pending += decoder.decode(chunk, { stream: true });
-						let newline: number;
-						while ((newline = pending.indexOf("\n")) !== -1) {
-							const line = pending.slice(0, newline);
-							pending = pending.slice(newline + 1);
-							if (!line.trim()) continue;
-							const event = JSON.parse(line);
-							events.push(event);
-							// Close real stdin immediately on acceptance, within native grace.
-							if (event.testEvent === "accepted" && closeKind === "prepared") child.stdin.end();
+				const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "agent") };
+				delete env.OMP_NATIVE_RESTART_RECEIPT;
+				const child = Bun.spawn([process.execPath, "--eval", script, root, spoolRoot, mode, closeKind], {
+					cwd: path.resolve(import.meta.dir, ".."),
+					env,
+					stdin: "pipe",
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				const watchdog = setTimeout(() => child.kill("SIGKILL"), 30_000);
+				try {
+					const events: Array<{ testEvent?: string; mode?: string; initializedUI?: boolean }> = [];
+					const stdout = (async () => {
+						let pending = "";
+						const decoder = new TextDecoder();
+						for await (const chunk of child.stdout) {
+							pending += decoder.decode(chunk, { stream: true });
+							let newline: number;
+							while ((newline = pending.indexOf("\n")) !== -1) {
+								const line = pending.slice(0, newline);
+								pending = pending.slice(newline + 1);
+								if (!line.trim()) continue;
+								const event = JSON.parse(line);
+								events.push(event);
+								// Close real stdin immediately on acceptance, within native grace.
+								if (event.testEvent === "accepted" && closeKind === "prepared") child.stdin.end();
+							}
 						}
+					})();
+					const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text(), stdout]);
+					expect(code, stderr).toBe(0);
+					expect(events.filter(event => event.testEvent === "accepted")).toEqual([
+						{ testEvent: "accepted", mode, initializedUI: mode === "rpc-ui" },
+					]);
+					expect(events.some(event => event.testEvent === "stdin-eof-after-acceptance")).toBe(
+						closeKind === "prepared",
+					);
+					const checkpoint = JSON.parse(fs.readFileSync(path.join(root, "checkpoint.json"), "utf8"));
+					const finalJournal = fs.readFileSync(checkpoint.sessionFile, "utf8");
+					if (closeKind === "prepared") expect(finalJournal).toBe(checkpoint.durable);
+					expect(finalJournal).toContain("rpc-final-close-audit");
+					expect(checkpoint.durable).toContain("Durable RPC checkpoint");
+					expect(fs.existsSync(path.join(root, "ordinary-session-shutdown"))).toBe(closeKind !== "prepared");
+					expect(checkpoint.durable).toContain("rpc-buffered-close-tail");
+					expect(checkpoint.durable).toContain("rpc-final-close-audit");
+					expect(fs.existsSync(path.join(root, "ordinary-exit"))).toBe(closeKind !== "prepared");
+					expect(fs.readFileSync(path.join(checkpoint.worktree, "tracked.txt"), "utf8")).toBe(
+						"uncommitted work must survive\n",
+					);
+					const worktrees = Bun.spawnSync([
+						"git",
+						"-C",
+						path.join(root, "repo"),
+						"worktree",
+						"list",
+						"--porcelain",
+					]);
+					expect(worktrees.exitCode, worktrees.stderr.toString()).toBe(0);
+					expect(worktrees.stdout.toString()).toContain(`worktree ${checkpoint.worktree}\n`);
+				} finally {
+					clearTimeout(watchdog);
+					if (child.exitCode === null) {
+						child.kill("SIGKILL");
+						await child.exited;
 					}
-				})();
-				const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text(), stdout]);
-				expect(code, stderr).toBe(0);
-				expect(events.filter(event => event.testEvent === "accepted")).toEqual([
-					{ testEvent: "accepted", mode, initializedUI: mode === "rpc-ui" },
-				]);
-				expect(events.some(event => event.testEvent === "stdin-eof-after-acceptance")).toBe(closeKind === "prepared");
-				const checkpoint = JSON.parse(fs.readFileSync(path.join(root, "checkpoint.json"), "utf8"));
-				const finalJournal = fs.readFileSync(checkpoint.sessionFile, "utf8");
-				if (closeKind === "prepared") expect(finalJournal).toBe(checkpoint.durable);
-				expect(finalJournal).toContain("rpc-final-close-audit");
-				expect(checkpoint.durable).toContain("Durable RPC checkpoint");
-				expect(fs.existsSync(path.join(root, "ordinary-session-shutdown"))).toBe(closeKind !== "prepared");
-				expect(checkpoint.durable).toContain("rpc-buffered-close-tail");
-				expect(checkpoint.durable).toContain("rpc-final-close-audit");
-				expect(fs.existsSync(path.join(root, "ordinary-exit"))).toBe(closeKind !== "prepared");
-				expect(fs.readFileSync(path.join(checkpoint.worktree, "tracked.txt"), "utf8")).toBe("uncommitted work must survive\n");
-				const worktrees = Bun.spawnSync(["git", "-C", path.join(root, "repo"), "worktree", "list", "--porcelain"]);
-				expect(worktrees.exitCode, worktrees.stderr.toString()).toBe(0);
-				expect(worktrees.stdout.toString()).toContain(`worktree ${checkpoint.worktree}\n`);
-			} finally {
-				clearTimeout(watchdog);
-				if (child.exitCode === null) {
-					child.kill("SIGKILL");
-					await child.exited;
+					fs.rmSync(spoolRoot, { recursive: true, force: true });
+					fs.rmSync(root, { recursive: true, force: true });
 				}
-				fs.rmSync(spoolRoot, { recursive: true, force: true });
-				fs.rmSync(root, { recursive: true, force: true });
-			}
-		}, 40_000);
-	}
-});
+			}, 40_000);
+		}
+	},
+);

@@ -11,12 +11,20 @@ function readSnapshot(value: unknown): ObservedAgentSnapshot | undefined {
 	if (!isRecord(value)) return;
 	const { id, source, name, status, activity, prompt, result, progress } = value;
 	if (
-		typeof id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id) ||
-		typeof source !== "string" || typeof name !== "string" || typeof activity !== "string" ||
+		typeof id !== "string" ||
+		!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id) ||
+		typeof source !== "string" ||
+		typeof name !== "string" ||
+		typeof activity !== "string" ||
 		(status !== "running" && status !== "idle" && status !== "aborted" && status !== "unconfirmed")
-	) return;
+	)
+		return;
 	return {
-		id, source, name, status, activity,
+		id,
+		source,
+		name,
+		status,
+		activity,
 		prompt: typeof prompt === "string" ? prompt : undefined,
 		result: typeof result === "string" ? result : undefined,
 		progress: typeof progress === "string" ? progress : undefined,
@@ -65,9 +73,18 @@ export class ObservedAgents {
 				previous.activity = observation.activity;
 			} else {
 				this.#rows.set(id, {
-					id, generation: -1, displayName: observation.name, kind: "sub", parentId: MAIN_AGENT_ID,
-					session: null, sessionFile: null, status, observation,
-					createdAt: timestamp, lastActivity: timestamp, activity: observation.activity,
+					id,
+					generation: -1,
+					displayName: observation.name,
+					kind: "sub",
+					parentId: MAIN_AGENT_ID,
+					session: null,
+					sessionFile: null,
+					status,
+					observation,
+					createdAt: timestamp,
+					lastActivity: timestamp,
+					activity: observation.activity,
 				});
 			}
 			changed = true;

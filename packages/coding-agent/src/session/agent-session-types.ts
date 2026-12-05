@@ -381,7 +381,12 @@ export interface AgentSessionConfig {
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	/** Bounded normal-mode discovery for later disk-free model changes. */
-	prepareModelControlInputs?: (toolNames: string[], tools: Map<string, AgentTool>, deadline: number, toolCommands: ToolCommandState | undefined) => Promise<void>;
+	prepareModelControlInputs?: (
+		toolNames: string[],
+		tools: Map<string, AgentTool>,
+		deadline: number,
+		toolCommands: ToolCommandState | undefined,
+	) => Promise<void>;
 	/** Validates cached inputs, then keeps prepared rendering scoped across awaits. */
 	runPreparedModelChange?: <T>(operation: () => Promise<T>) => Promise<T>;
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */

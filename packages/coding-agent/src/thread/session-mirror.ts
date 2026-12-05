@@ -315,7 +315,10 @@ export type SessionBridgeProtocol = {
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
 	getPendingTaskDetach: RpcMethod<[session: AgentSessionHandle], boolean>;
 	waitForTaskDetach: RpcMethod<[session: AgentSessionHandle], void>;
-	assertLifecycleAdmission: RpcMethod<[session: AgentSessionHandle, options: LifecycleAdmissionOptions, reservation?: number], void>;
+	assertLifecycleAdmission: RpcMethod<
+		[session: AgentSessionHandle, options: LifecycleAdmissionOptions, reservation?: number],
+		void
+	>;
 	reserveLifecycleAdmission: RpcMethod<[session: AgentSessionHandle, options: LifecycleAdmissionOptions], number>;
 	finishLifecycleAdmission: RpcMethod<[session: AgentSessionHandle, reservation: number, commit: boolean], void>;
 	beginDispose: RpcMethod<[session: AgentSessionHandle], void>;
