@@ -1013,7 +1013,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			id: scope.id,
 			label: scope.label,
 			icon: scope.icon,
-			count: scope.status ? refs.filter(ref => ref.status === scope.status).length : refs.length,
+			count: scope.status ? refs.filter(ref => ref.observation?.status !== "unconfirmed" && ref.status === scope.status).length : refs.length,
 		}));
 	}
 
@@ -1050,6 +1050,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			const info = this.#getRoleInfo(modelRole);
 			badges.push({ text: sanitizeDisplaySingleLine(info.tag ?? info.name ?? modelRole), title: "Model role" });
 		}
+		if (ref.observation?.status === "unconfirmed") badges.push({ text: "unconfirmed", tone: "muted" });
 		if (ref.observation) badges.push({ text: sanitizeDisplaySingleLine(ref.observation.source), tone: "muted" });
 		if (ref.kind === "advisor" || ref.observation) badges.push({ text: "read-only", tone: "warning" });
 		const unread = this.#irc.unreadCount(ref.id);
@@ -1116,7 +1117,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 						role: "omp.picker.title",
 						truncate: "end",
 					}),
-					node("badge", { text: ref.status, tone: statusDot(ref.status) }),
+					node("badge", { text: ref.observation?.status ?? ref.status, tone: statusDot(ref.status) }),
 				],
 				"title",
 			),
@@ -1369,6 +1370,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		if (showParent && ref.parentId && ref.parentId !== MAIN_AGENT_ID) {
 			label.push(span(`  ↳ ${sanitizeDisplaySingleLine(ref.parentId)}`, "dim"));
 		}
+		if (ref.observation?.status === "unconfirmed") label.push(span("  unconfirmed", "dim"));
 		if (ref.observation) label.push(span(`  ${sanitizeDisplaySingleLine(ref.observation.source)}`, "dim"));
 		if (ref.kind === "advisor" || ref.observation) label.push(span("  read-only", "warning"));
 		const unread = this.#irc.unreadCount(ref.id);
@@ -1451,7 +1453,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const state: NativeChild[] = [
 			ref.status === "running"
 				? node("spinner", { label: [span("running", "accent")] })
-				: text([span(ref.status, statusTone(ref.status))]),
+				: text([span(ref.observation?.status ?? ref.status, statusTone(ref.status))]),
 		];
 		const duration = metrics ? formatMetricDuration(metrics) : undefined;
 		if (duration) state.push(text([span(duration, "dim")]));
@@ -1726,7 +1728,9 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 				? ordered.filter(ref => fuzzyMatch(query, `${ref.id} ${ref.displayName ?? ""}`).matches)
 				: ordered;
 		const scoped = STATUS_SCOPES.find(scope => scope.id === this.#statusScope)?.status;
-		const statusRows = scoped ? rosterRows.filter(ref => ref.status === scoped) : rosterRows;
+		const statusRows = scoped
+			? rosterRows.filter(ref => ref.observation?.status !== "unconfirmed" && ref.status === scoped)
+			: rosterRows;
 
 		if (this.#viewMode === "tree") {
 			const tree = projectAgentTree(statusRows, ref => this.#frozenRank.get(ref)!.batch < 0);
@@ -1759,7 +1763,9 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			else this.#childrenByParent.set(parent, [ref]);
 		}
 		this.#statusCounts = { running: 0, idle: 0, parked: 0, aborted: 0 };
-		for (const ref of rosterRows) this.#statusCounts[ref.status]++;
+		for (const ref of rosterRows) {
+			if (ref.observation?.status !== "unconfirmed") this.#statusCounts[ref.status]++;
+		}
 		this.#refreshAggregate();
 		this.#refreshActivityData(rosterRows);
 		// The 2,000-row activity query only feeds the Activity tab; switching to it refreshes.
@@ -2218,7 +2224,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			`active ${formatAge(Math.max(1, Math.round((Date.now() - ref.lastActivity) / 1000)))}`,
 		].filter(Boolean);
 		add(
-			`${statusText(ref.status, ref.status)}${theme.fg("dim", `${theme.sep.dot}${lifecycleDetails.join(theme.sep.dot)}`)}`,
+			`${statusText(ref.status, ref.observation?.status ?? ref.status)}${theme.fg("dim", `${theme.sep.dot}${lifecycleDetails.join(theme.sep.dot)}`)}`,
 		);
 		const modelDetails: string[] = [];
 		const modelRole = progress?.modelRole ?? ref.history?.modelRole;
@@ -2323,6 +2329,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		if (this.#viewMode === "roster" && ref.parentId && ref.parentId !== MAIN_AGENT_ID) {
 			fields.push(theme.fg("dim", `↳ ${sanitizeDisplaySingleLine(ref.parentId)}`));
 		}
+		if (ref.observation?.status === "unconfirmed") fields.push(theme.fg("muted", "unconfirmed"));
 		if (ref.observation) fields.push(theme.fg("dim", sanitizeDisplaySingleLine(ref.observation.source)));
 		if (ref.kind === "advisor" || ref.observation) fields.push(theme.fg("warning", "read-only"));
 		const unread = this.#irc.unreadCount(ref.id);

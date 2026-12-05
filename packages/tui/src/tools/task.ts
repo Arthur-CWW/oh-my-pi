@@ -784,6 +784,11 @@ function renderAgentProgress(
 	lines.push(...renderRouteLine(progress.resolvedModelRoute, continuePrefix, maxWidth, theme));
 
 	lines.push(...renderTaskSection(progress.assignment ?? progress.task, continuePrefix, expanded, theme));
+	if (progress.observed) {
+		lines.push(`${continuePrefix}${theme.fg("dim", sanitizeText(progress.observed.activity))}`);
+		const evidence = progress.observed.output ?? progress.observed.progress;
+		if (evidence) lines.push(...renderOutputSection(evidence, continuePrefix, expanded, theme));
+	}
 
 	// Current tool (if running) or most recent completed tool
 	if (progress.status === "running") {
@@ -1901,7 +1906,7 @@ function describeProgressAgent(progress: AgentProgress, state: AgentDescribeStat
 	const { nowMs } = state;
 	const running = progress.status === "running";
 	const status: TspAgentProps["status"] =
-		progress.status === "completed" ? "done" : progress.status === "failed" ? "failed" : progress.status;
+		progress.status === "completed" ? (progress.observed ? "idle" : "done") : progress.status === "failed" ? "failed" : progress.status;
 	const tool =
 		running && progress.currentTool
 			? {
@@ -1915,7 +1920,9 @@ function describeProgressAgent(progress: AgentProgress, state: AgentDescribeStat
 			: null;
 	const summary = taskSummary(progress.description || progress.assignment || progress.task);
 	// The agent's own stage line (from its completion probe) rides beside the task while it runs.
-	const stage = running && progress.stage ? plainText(progress.stage) : "";
+	const stage = progress.observed
+		? [progress.observed.activity, running && progress.observed.output ? taskSummary(progress.observed.output) : ""].filter(Boolean).map(plainText).join(" · ")
+		: running && progress.stage ? plainText(progress.stage) : "";
 	const assignment = describeAssignment(progress.assignment ?? progress.task);
 	const retry =
 		running && progress.retryState
@@ -1936,7 +1943,7 @@ function describeProgressAgent(progress: AgentProgress, state: AgentDescribeStat
 			model: progress.resolvedModelIdentity ?? progress.resolvedModel,
 			thinking: thinkingToken(progress.resolvedThinkingLevel),
 			tool,
-			stats: {
+			stats: progress.observed ? undefined : {
 				tools: progress.toolCount || undefined,
 				requests: progress.requests || undefined,
 				tokens: progress.tokens || undefined,
@@ -1954,6 +1961,9 @@ function describeProgressAgent(progress: AgentProgress, state: AgentDescribeStat
 		assignment,
 		[
 			assignment,
+			progress.observed?.output || progress.observed?.progress
+				? text([span(plainText(progress.observed.output ?? progress.observed.progress ?? ""), "muted")], { wrap: "word", role: "omp.task.output" })
+				: undefined,
 			progress.resolvedModelRoute ? noteText(progress.resolvedModelRoute, "dim") : undefined,
 			!running && progress.retryFailure
 				? text(
@@ -2382,6 +2392,8 @@ export type AgentStreaming =
 
 /** Progress tracking for a single agent */
 export interface AgentProgress {
+	/** Evidence from an external invocation, not a native OMP child transcript. */
+	observed?: { activity: string; output?: string; progress?: string };
 	index: number;
 	id: string;
 	agent: string;

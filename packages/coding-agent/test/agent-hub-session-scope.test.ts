@@ -150,6 +150,41 @@ describe("Agent Hub session scope", () => {
 		expect(hub.registry.list()).toEqual([]);
 	});
 
+	it("retains unconfirmed observed agents as neutral read-only rows", () => {
+		const registry = new AgentRegistry();
+		const sessionManager = SessionManager.inMemory();
+		const runtime = createAgentHubRuntime({ registry, sessionManager });
+		const snapshot = {
+			id: "1383a211-0a5b-46fb-ab6c-46a1753f9ab4",
+			source: "External subagent",
+			name: "Reader",
+			status: "running",
+			activity: "Started",
+		};
+		sessionManager.appendCustomEntry("omp-observed-agent", snapshot);
+		const ref = runtime.registry.list()[0]!;
+		sessionManager.appendCustomEntry("omp-observed-agent", { ...snapshot, status: "unconfirmed", activity: "Awaiting confirmation" });
+		expect(runtime.registry.list()).toHaveLength(1);
+		expect(runtime.registry.list()[0]).toBe(ref);
+		expect(ref).toMatchObject({ observation: { status: "unconfirmed" } });
+		expect(registry.list()).toEqual([]);
+		const hub = new AgentHubOverlayComponent({
+			...runtime,
+			observers: new SessionObserverRegistry(),
+			hubKeys: [],
+			onDone: () => {},
+			requestRender: () => {},
+			irc: new IrcBus(registry),
+		});
+		hubs.push(hub);
+		const text = Bun.stripANSI(hub.render(120).join("\n"));
+		expect(text).toContain("Reader");
+		expect(text).toContain("unconfirmed");
+		expect(text).toContain("read-only");
+		expect(text).not.toContain("aborted");
+		expect(text).not.toContain("Done");
+	});
+
 	it("keeps the host's full roster for a collab guest", async () => {
 		const remote: AgentHubRemote = {
 			chat: () => {},

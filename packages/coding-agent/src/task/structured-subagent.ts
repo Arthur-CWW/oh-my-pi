@@ -11,7 +11,9 @@ import { $env, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
+import type { Model } from "@oh-my-pi/pi-ai";
 import {
+	formatModelStringWithRouting,
 	resolveAgentModelSelection,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
@@ -130,6 +132,11 @@ export function getLiveStructuredSubagents(): Array<SubagentSpawnIdentity & { ad
 	return Array.from(liveStructuredSubagents.values(), entry => ({ ...entry }));
 }
 
+export interface InheritedWorkerRoute {
+	model: Model;
+	journalEntry?: { customType: string; data: unknown };
+}
+
 /** One normalized child invocation. */
 export interface StructuredSubagentRequest {
 	session: ToolSession;
@@ -154,7 +161,7 @@ export interface StructuredSubagentRequest {
 	 */
 	perCallModel?: string;
 	/** Apply the turn-scoped agent allowlist in addition to ordinary Task admission. */
-	extensionWorker?: boolean;
+	extensionWorker?: boolean | InheritedWorkerRoute;
 
 	/** Presence, rather than truthiness, makes this the highest-priority schema. */
 	outputSchema?: unknown;
@@ -645,10 +652,12 @@ export async function resolveEffectiveSubagentPolicy(
 	// from different sources: the expansion below discards the alias, and the
 	// child's inherited retry-fallback chain is keyed off the role. A per-call
 	// model is already one exact selector and stays literal, never a role alias.
+	const inherited = typeof request.extensionWorker === "object" ? request.extensionWorker : undefined;
+	const exactSelector = inherited ? formatModelStringWithRouting(inherited.model) : perCallSelector?.trim();
 	const { patterns: modelOverride, role: modelRole, explicit: modelSelectionExplicit } =
-		perCallSelector === undefined
+		exactSelector === undefined
 			? resolveAgentModelSelection(modelResolution)
-			: { patterns: [perCallSelector.trim()], role: undefined, explicit: true };
+			: { patterns: [exactSelector], role: undefined, explicit: true };
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
 	if (isIsolated && !isolationEnabled) {
@@ -665,7 +674,7 @@ export async function resolveEffectiveSubagentPolicy(
 		modelOverride,
 		modelRole,
 		modelSelectionExplicit,
-		modelSelection: request.model !== undefined
+		modelSelection: request.model !== undefined || inherited
 			? { kind: "spawn", pattern: modelOverride }
 			: { kind: "role" },
 		modelRoute: modelRole
@@ -723,7 +732,7 @@ async function applySpawnHook(
 	if (spawnResult?.block) {
 		throw new StructuredSubagentError("preflight", spawnResult.reason ?? "Subagent spawn blocked by extension.");
 	}
-	if (spawnResult?.model === undefined) return policy;
+	if (spawnResult?.model === undefined || typeof request.extensionWorker === "object") return policy;
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
 	if (replacement.length === 0) return policy;
 	return {
@@ -814,6 +823,7 @@ function buildExecutorOptions(
 		additionalDirectories: session.additionalDirectories,
 		getApiKey: session.getApiKey,
 		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
+		inheritedWorkerRoute: typeof request.extensionWorker === "object" ? request.extensionWorker : undefined,
 		agent: policy.effectiveAgent,
 		// A stepped spawn starts on its first step prompt; the executor sends the rest.
 		task: renderSubagentUserPrompt(steps ? steps[0] : request.assignment),

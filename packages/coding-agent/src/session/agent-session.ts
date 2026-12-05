@@ -1884,7 +1884,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			})();
 			if (!content.trim()) continue;
 			this.sessionManager.appendCustomEntry("agent-trigger:queued", { label, content });
-			this.emitNotice("info", `${label} note queued for your next prompt.`, "agent-trigger");
+			if (record.role === "custom" && record.customType === ASYNC_RESULT_MESSAGE_TYPE && record.display) {
+				const notice = { ...record, excludeFromContext: true };
+				if (this.isStreaming) this.#pendingExcludedRows.push(notice);
+				else this.#recordWithoutTurn([notice]);
+			} else {
+				this.emitNotice("info", `${label} note queued for your next prompt.`, "agent-trigger");
+			}
 		}
 		return true;
 	}

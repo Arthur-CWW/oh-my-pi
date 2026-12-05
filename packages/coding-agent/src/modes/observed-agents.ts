@@ -13,7 +13,7 @@ function readSnapshot(value: unknown): ObservedAgentSnapshot | undefined {
 	if (
 		typeof id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id) ||
 		typeof source !== "string" || typeof name !== "string" || typeof activity !== "string" ||
-		(status !== "running" && status !== "idle" && status !== "aborted")
+		(status !== "running" && status !== "idle" && status !== "aborted" && status !== "unconfirmed")
 	) return;
 	return {
 		id, source, name, status, activity,
@@ -53,17 +53,20 @@ export class ObservedAgents {
 			const id = `observed:${observation.id}`;
 			const timestamp = Date.parse(entry.timestamp);
 			if (!Number.isFinite(timestamp)) continue;
+			// The registry-shaped projection needs an existing lifecycle value; the UI uses
+			// observation.status for the distinct, neutral unconfirmed state.
+			const status = observation.status === "unconfirmed" ? "parked" : observation.status;
 			const previous = this.#rows.get(id);
 			if (previous) {
 				previous.displayName = observation.name;
-				previous.status = observation.status;
+				previous.status = status;
 				previous.observation = observation;
 				previous.lastActivity = timestamp;
 				previous.activity = observation.activity;
 			} else {
 				this.#rows.set(id, {
 					id, generation: -1, displayName: observation.name, kind: "sub", parentId: MAIN_AGENT_ID,
-					session: null, sessionFile: null, status: observation.status, observation,
+					session: null, sessionFile: null, status, observation,
 					createdAt: timestamp, lastActivity: timestamp, activity: observation.activity,
 				});
 			}

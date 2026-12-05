@@ -62,6 +62,7 @@ import { renderResult, renderCall as renderTaskCall } from "@oh-my-pi/pi-tui/too
 import { repairTaskParams } from "@oh-my-pi/pi-tui/tools/task-repair-args";
 import {
 	type EffectiveSubagentPolicy,
+	type InheritedWorkerRoute,
 	invalidModelSelectorReason,
 	normalizeModelSelector,
 	renderSubagentUserPrompt,
@@ -958,7 +959,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const owner = this.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		const registry = this.session.agentRegistry ?? AgentRegistry.global();
 		type State = { status: TurnWorkerStatus; text: string };
-		type Worker = { run: SpawnRun; child: string; state: State; result: Promise<State>; generation?: number };
+		type Worker = { run: SpawnRun; child: string; state: State; result: Promise<State>; generation?: number; cancelJob?: () => void };
 		const issued = new Map<string, Worker>();
 		let pending = 0;
 		const check = () => {
@@ -979,8 +980,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		};
 		return {
 			agents: Object.freeze(agents),
+			supportsModelInheritance: true,
 			signal,
-			delegate: async (agent, { name, context, task, solutionSpace }, onUpdate) => {
+			delegate: async (agent, { name, context, task, solutionSpace }, onUpdate, inherit) => {
 				check();
 				if (!agents.some(candidate => candidate.name === agent) || !isExtensionWorkerAgentAllowed(settings, agent)) {
 					throw new Error(`Worker agent type "${agent}" is not authorized.`);
@@ -998,7 +1000,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (pending + issued.size >= 16) throw new Error("This turn has reached its task worker limit.");
 				pending++;
 				try {
-					await this.#resolveSpawnPreflight(params, true);
+					const model = inherit && this.session.getActiveModel?.();
+					if (inherit && !model) throw new Error("The parent has no active model to inherit.");
+					const route = model ? { model, journalEntry: inherit?.journalEntry } : true;
+					const policy = await this.#resolveSpawnPreflight(params, route);
+					const manager = inherit && !policy.effectiveAgent.blocking && cfgAsyncEnabled.get(settings)
+						? this.session.asyncJobManager : undefined;
 					const child = await this.#outputManager().allocate(name ?? generateTaskName());
 					check();
 					const id = Bun.randomUUIDv7();
@@ -1010,7 +1017,38 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							logger.warn("Extension worker progress observer failed", { id, error });
 						}
 					});
-					const run = this.#launch({ toolCallId: id, params, agentId: child, index: 0, detached: false, extensionWorker: true });
+					const run = this.#launch({ toolCallId: id, params, agentId: child, index: 0, detached: manager !== undefined, extensionWorker: route });
+					let cancelJob: (() => void) | undefined;
+					if (manager) {
+						const startedAt = Date.now();
+						const progress: AgentProgress = {
+							index: 0, id: child, agent, agentSource: policy.agent.source, status: "pending",
+							task: renderSubagentUserPrompt(params.task!), assignment: params.task,
+							recentTools: [], recentOutput: [], toolCount: 0, requests: 0, tokens: 0, cost: 0, durationMs: 0,
+						};
+						let jobId = child;
+						const buildDetails = (): TaskToolDetails => ({
+							projectAgentsDir: null, results: [], progress: [{ ...progress }], totalDurationMs: Date.now() - startedAt,
+							async: { state: progress.status === "completed" ? "completed" :
+								progress.status === "failed" || progress.status === "aborted" ? "failed" : "running", jobId, type: "task" },
+						});
+						try {
+							jobId = this.#registerSpawnJob({ manager, toolCallId: id, spawnParams: params, agentId: child, run,
+								progress, ircEnabled: policy.enableIrc, buildDetails, onUpdate: update => {
+									if (state.status === "queued" || state.status === "running") notify?.(update);
+								} });
+							cancelJob = () => { manager.cancel(jobId); };
+							notify?.({ content: [{ type: "text", text: `Background task ${child} queued.` }], details: buildDetails() });
+						} catch (error) {
+							run.discard("Task job registration failed");
+							throw error;
+						}
+					} else {
+						notify?.();
+						run.attach({ signal, onUpdate: notify && (payload => {
+							if (state.status !== "cancelled") notify(payload);
+						}) });
+					}
 					void run.started.then(() => {
 						if (state.status === "queued") state.status = "running";
 					}, () => {});
@@ -1026,11 +1064,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						notify?.();
 						return state;
 					});
-					issued.set(id, { run, child, state, result });
-					notify?.();
-					run.attach({ signal, onUpdate: notify && (payload => {
-						if (state.status !== "cancelled") notify(payload);
-					}) });
+					issued.set(id, { run, child, state, result, cancelJob });
 					return id;
 				} finally {
 					pending--;
@@ -1054,9 +1088,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (sent.isError) throw new Error("The task worker did not receive the message.");
 			},
 			cancel: id => {
-				const { run, state } = get(id);
+				const { run, state, cancelJob } = get(id);
 				if (state.status !== "queued" && state.status !== "running") return;
 				state.status = "cancelled";
+				cancelJob?.();
 				run.discard("Cancelled through its owning task turn");
 			},
 		};
@@ -1069,7 +1104,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number;
 		agentId?: string;
 		detached: boolean;
-		extensionWorker?: boolean;
+		extensionWorker?: boolean | InheritedWorkerRoute;
 	}): SpawnRun {
 		return new SpawnRun(
 			this.#permit,
@@ -1136,7 +1171,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * normalized task params rather than smuggling internal policy over the
 	 * task wire contract.
 	 */
-	#resolveSpawnPreflight(params: TaskParams, extensionWorker?: boolean) {
+	#resolveSpawnPreflight(params: TaskParams, extensionWorker?: boolean | InheritedWorkerRoute) {
 		return resolveEffectiveSubagentPolicy({
 			session: this.session,
 			invocationKind: "task",
@@ -2002,7 +2037,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		launchTiming?: { invokedAt: number; acquiredAt: number },
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
-		extensionWorker?: boolean,
+		extensionWorker?: boolean | InheritedWorkerRoute,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);

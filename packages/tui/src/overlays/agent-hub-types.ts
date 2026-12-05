@@ -42,7 +42,7 @@ export interface ObservedAgentSnapshot {
 	id: string;
 	source: string;
 	name: string;
-	status: "running" | "idle" | "aborted";
+	status: "running" | "idle" | "aborted" | "unconfirmed";
 	activity: string;
 	prompt?: string;
 	result?: string;

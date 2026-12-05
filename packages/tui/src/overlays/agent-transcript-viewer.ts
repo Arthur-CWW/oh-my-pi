@@ -694,7 +694,7 @@ export class AgentTranscriptViewer implements Component {
 			ref?.status,
 			ref?.kind,
 			ref?.parentId,
-			ref?.observation ? [ref.displayName, ref.observation.source, ref.lastActivity] : undefined,
+			ref?.observation ? [ref.displayName, ref.observation.source, ref.observation.status, ref.lastActivity] : undefined,
 			this.#model,
 			notice,
 			placeholder,
@@ -714,7 +714,7 @@ export class AgentTranscriptViewer implements Component {
 				: ref.parentId ? `${ref.kind} ${theme.sep.dot} of ${ref.parentId}` : ref.kind;
 			const meta: NativeChild[] = [
 				text([span(id, "strong")]),
-				node("badge", { text: ref.status, tone: STATUS_TONE[ref.status] }),
+				node("badge", { text: ref.observation?.status ?? ref.status, tone: STATUS_TONE[ref.status] }),
 				text([span(kindTag, "dim")], { truncate: "end" }),
 			];
 			if (this.#model) meta.push(text([span(this.#model, "muted")], { truncate: "end" }));
@@ -805,7 +805,7 @@ export class AgentTranscriptViewer implements Component {
 		const headerLines = ref?.observation
 			? [
 				theme.fg("accent", `Agent Hub ${theme.sep.dot} ${sanitizeErrorLine(ref.displayName, chromeWidth)}`),
-				`${statusBadge(ref.status)} ${theme.fg("dim", `${sanitizeErrorLine(ref.observation.source, chromeWidth)} ${theme.sep.dot} read-only`)}`,
+				`${ref.observation.status === "unconfirmed" ? theme.fg("muted", "unconfirmed") : statusBadge(ref.status)} ${theme.fg("dim", `${sanitizeErrorLine(ref.observation.source, chromeWidth)} ${theme.sep.dot} read-only`)}`,
 			]
 			: this.#headerLines(ref?.status, ref?.kind, ref?.parentId);
 		const footerLines = this.#footerLines();

@@ -108,6 +108,23 @@ describe("AgentSession turn started by a triggered custom message", () => {
 		}));
 	});
 
+	it("shows a deferred async result without starting an explicit-prompt provider turn", async () => {
+		const { session, systemPrompts } = createSession(async () => ({ systemPrompt: [OVERRIDE] }), true);
+		const content = "Background Task finished";
+		const details = { jobs: [{ jobId: "Scout", type: "task", status: "completed" }] };
+		await session.sendCustomMessage({ customType: "async-result", content, display: true, details }, { triggerTurn: true });
+		await session.waitForIdle();
+
+		expect(systemPrompts).toEqual([]);
+		const branch = session.sessionManager.getBranch();
+		expect(branch).toContainEqual(expect.objectContaining({
+			type: "custom", customType: "agent-trigger:queued", data: { label: "async-result", content },
+		}));
+		expect(branch).toContainEqual(expect.objectContaining({
+			type: "custom_message", customType: "async-result", content, display: true, details, excludeFromContext: true,
+		}));
+	});
+
 	it("keeps the message without a turn when abort cancels its preparation", async () => {
 		let entered!: () => void;
 		const hookEntered = new Promise<void>(resolve => {

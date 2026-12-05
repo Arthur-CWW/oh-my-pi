@@ -1442,9 +1442,19 @@ export interface TurnWorkerUpdate {
 /** A turn-scoped capability, not a general tool registry. IDs work only on the issuer. */
 export interface TurnWorkers {
 	readonly agents: readonly Readonly<{ name: string; description: string }>[];
+	/** This host can pin a new worker to the parent's exact active model. */
+	readonly supportsModelInheritance?: true;
 	/** Aborted when the turn ends or is invalidated. */
 	readonly signal: AbortSignal;
-	delegate(agent: string, assignment: TurnWorkerAssignment, onUpdate?: (update: TurnWorkerUpdate) => void): Promise<string>;
+	delegate(
+		agent: string,
+		assignment: TurnWorkerAssignment,
+		onUpdate?: (update: TurnWorkerUpdate) => void,
+		inherit?: {
+			/** Trusted extension state, persisted in the child before its startup hooks run. Never take this from model tool input. */
+			journalEntry?: { customType: string; data: unknown };
+		},
+	): Promise<string>;
 	status(id: string): TurnWorkerStatus;
 	result(id: string): Promise<{ status: TurnWorkerStatus; text: string }>;
 	message(id: string, text: string): Promise<void>;

@@ -4,7 +4,8 @@
 
 ### Added
 
-- The local Subagent Hub displays read-only external agent observations from extensions' `omp-observed-agent` journal entries. These transcripts never create messageable or revivable OMP agents.
+- The local Subagent Hub displays read-only external agent observations from extensions' `omp-observed-agent` journal entries. These transcripts never create messageable or revivable OMP agents. An invocation that reports no child outcome is shown as unconfirmed.
+- Turn-scoped extension workers can opt into inheriting the active parent model for a real Task run. Background Task completions are displayed without waking explicit-prompt providers and sent with the next user prompt.
 - Interactive extensions can read the host's effective tool approval policy and distinguish explicit auto-approval from the built-in default.
 - Providers can stream display-only tool cards in the same transcript order as their thinking and prose. Cards survive resume, never run a local tool, and can opt in to historical tool results when switching to another provider API.
 - `archive.search` and `history://` include journaled Antigravity thinking and tool-card content. `archive.search` also finds ACP tool updates and plans without reading the native conversation store.

@@ -149,6 +149,8 @@ describe("structured subagent primitive", () => {
 			modelRoles: { task: "mock/target", smol: "mock/other" },
 		});
 		const owner = session({ cwd: cwd.path(), settings });
+		const parentModel = createMockModel({ id: "inherited-parent" });
+		owner.getActiveModel = () => parentModel;
 		const agents: AgentDefinition[] = [
 			{ ...AGENT, name: "task", description: "Core implementation", model: ["@task"] },
 			{ ...AGENT, name: "scout", description: "Read-only discovery", model: ["@task"] },
@@ -193,6 +195,13 @@ describe("structured subagent primitive", () => {
 				}) }) }),
 			]);
 		}
+		const journalEntry = { customType: "provider-account", data: { account: "test-profile" } };
+		const inherited = await workers.delegate("scout", { name: "InheritedScout", task: "Inspect the target." }, undefined, { journalEntry });
+		await workers.result(inherited);
+		expect(run.mock.lastCall?.[0]).toMatchObject({
+			id: "InheritedScout", modelOverride: ["mock/inherited-parent"],
+			inheritedWorkerRoute: { model: parentModel, journalEntry },
+		});
 	});
 
 	it("does not let project or session settings widen the operator's worker allowlist", async () => {

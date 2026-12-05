@@ -161,6 +161,7 @@ import {
 	type TaskToolDetails,
 	type YieldItem,
 } from "@oh-my-pi/pi-tui/tools/task";
+import type { InheritedWorkerRoute } from "./structured-subagent";
 import { yieldSectionShapes } from "./yield-assembly";
 import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
 import { assembleYieldResult } from "@oh-my-pi/pi-tui/tools/task-yield-assembly";
@@ -467,6 +468,7 @@ export interface ExecutorOptions {
 	asyncJobManager?: AsyncJobManagerApi;
 	/** Parent session whose stored credential affinities seed the child session. */
 	credentialSourceSessionId?: string;
+	inheritedWorkerRoute?: InheritedWorkerRoute;
 	worktree?: string;
 	agent: AgentDefinition;
 	task: string;
@@ -5098,6 +5100,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						: undefined) ??
 					null)
 				: undefined;
+			const inheritedModel = options.inheritedWorkerRoute?.model;
 			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
 			const inheritedRetryFallbackChain =
 				configuredModelPatterns.length === 1
@@ -5121,7 +5124,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					settings,
 					id,
 					{
-						exactOnly: !!options.perCallModelGrants,
+						exactOnly: Boolean(options.perCallModelGrants || inheritedModel),
 						allowedProvider,
 						allowParentFallback: options.perCallModelGrants || selectionIsExplicit ? false : undefined,
 					},
@@ -5287,14 +5290,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const perCallModelGrants = options.perCallModelGrants;
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const unconditionalPattern = perCallModelGrants
+			const unconditionalPattern = perCallModelGrants || inheritedModel
 				? undefined
 				: resolveAgentPrewalkPattern({
 						settingsOverride: cfgTaskAgentPrewalk.get(settings)[agent.name],
 						agentPrewalk: resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings)),
 					});
 			const autoEntry =
-				unconditionalPattern === undefined && !perCallModelGrants && !restrictToolNames
+				unconditionalPattern === undefined && !perCallModelGrants && !inheritedModel && !restrictToolNames
 					? cfgTaskAgentPrewalkAuto.get(settings)[agent.name]?.trim()
 					: undefined;
 			const autoPattern = autoEntry
@@ -5379,9 +5382,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					modelPatternDefaultFallbackChain:
 						model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
 					thinkingLevel: effectiveThinkingLevel,
-					...(perCallModelGrants || allowedProvider !== undefined
+					...(perCallModelGrants || inheritedModel || allowedProvider !== undefined
 						? {
 								assertDispatchModel: (dispatchModel: Model) => {
+									if (inheritedModel && formatModelStringWithRouting(dispatchModel) !== formatModelStringWithRouting(inheritedModel)) {
+										throw new Error("This worker must dispatch on its inherited parent model.");
+									}
 									if (allowedProvider !== undefined && dispatchModel.provider !== allowedProvider) {
 										throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
 									}
@@ -5391,7 +5397,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 											assertModelSupportsEffortCeiling(dispatchModel, spawnEffortCeiling);
 									}
 								},
-								...(perCallModelGrants ? { disableModelFallback: true } : {}),
+								...(perCallModelGrants || inheritedModel ? { disableModelFallback: true } : {}),
 								disableServerSideFallback: true,
 							}
 						: {}),
@@ -5461,6 +5467,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			};
 
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
+			const inheritedEntry = options.inheritedWorkerRoute?.journalEntry;
+			if (inheritedEntry) sessionManager.appendCustomEntry(inheritedEntry.customType, inheritedEntry.data);
 			if (options.parentArtifactManager) {
 				sessionManager.adoptArtifactManager(options.parentArtifactManager);
 			}
