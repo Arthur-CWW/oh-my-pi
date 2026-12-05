@@ -147,6 +147,10 @@ function appendRawMessage(lines: string[], message: AgentMessage): void {
 				else if (block.type === "toolCall") {
 					lines.push(`#### tool call: ${block.name} (${block.id})`);
 					lines.push(jsonFence(JSON.stringify(block.arguments, null, 2) ?? "null"));
+				} else if (block.type === "displayTool") {
+					lines.push(`#### provider tool: ${block.name} (${block.id}) [${block.result?.isError ? "failed" : block.status}]`);
+					if (block.arguments !== undefined) lines.push(jsonFence(JSON.stringify(block.arguments, null, 2)));
+					if (block.result) appendTextContent(lines, block.result.content);
 				} else if (block.type === "redactedThinking") {
 					// Opaque provider-encrypted reasoning: keep a marker for the
 					// block's presence, not the undecipherable blob.
@@ -459,7 +463,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Agent ${ref.id} has no transcript: session is gone and no session file was retained`);
 		}
 
-		const content = formatSessionHistoryMarkdown(messages, { title: `${ref.id} (${ref.status})` });
+		const content = formatSessionHistoryMarkdown(messages, { title: `${ref.id} (${ref.status})`, includeAgyActivity: true });
 		return {
 			url: url.href,
 			content,
@@ -481,7 +485,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const match = await this.#findOnDisk(agentId, preferredArtifactDir);
 		if (!match) return undefined;
 		const messages = await loadSessionMessagesReadOnly(match.file);
-		const content = formatSessionHistoryMarkdown(messages, { title: `${match.id} (on disk)` });
+		const content = formatSessionHistoryMarkdown(messages, { title: `${match.id} (on disk)`, includeAgyActivity: true });
 		return {
 			url: "",
 			content,

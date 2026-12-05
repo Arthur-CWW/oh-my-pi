@@ -1,7 +1,8 @@
 /**
  * Full-text index of top-level session transcripts (`transcripts.db`): the
  * user and assistant text of every message, so `archive.search` finds a
- * session by what was said in it. Thinking, tool calls, tool output, and
+ * session by what was said in it. Antigravity's journaled thinking and
+ * display-only activity are also indexed. Executable tool messages and
  * subagent transcripts are not indexed.
  *
  * Derived data in a store of its own, rebuildable at any time.
@@ -20,6 +21,7 @@ import { textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import {
 	getSessionsDir,
 	getTranscriptIndexDbPath,
+	isRecord,
 	logger,
 	openSqliteDatabaseSync,
 	type SqliteFileIdentity,
@@ -71,6 +73,7 @@ const ROLE_PROBE_BYTES = 1024;
 /** Characters a match snippet keeps on each side of the hit. */
 const SNIPPET_CONTEXT = 100;
 
+const PROJECTION_VERSION = 2;
 const NEWLINE = 0x0a;
 const decoder = new TextDecoder();
 /** Entry type at the head of a line; spaced JSON (`{"type": "message"`) included. */
@@ -85,7 +88,17 @@ const MessageEntry = type({
 	"timestamp?": "string",
 	message: {
 		role: "'user' | 'assistant'",
-		content: type("string").or(type({ type: "string", "text?": "string" }).array()),
+		"provider?": "string",
+		content: type("string").or(
+			type({
+				type: "string",
+				"text?": "string",
+				"thinking?": "string",
+				"name?": "unknown",
+				"arguments?": "unknown",
+				"result?": "unknown",
+			}).array(),
+		),
 	},
 });
 
@@ -228,6 +241,13 @@ export async function syncTranscriptIndex(options: TranscriptSyncOptions = {}): 
 		return result;
 	}
 	try {
+		const version = db.query<{ value: number }, []>("SELECT value FROM meta WHERE key = 'projection_version'").get();
+		if (version?.value !== PROJECTION_VERSION) {
+			db.transaction(() => {
+				db.run("DELETE FROM messages; DELETE FROM files; DELETE FROM meta WHERE key = 'synced_at';");
+				db.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('projection_version', ?)", [PROJECTION_VERSION]);
+			})();
+		}
 		const known = new Map<string, IndexedFile>();
 		for (const row of db.query<IndexedFile, []>("SELECT id, path, indexed FROM files").all()) {
 			known.set(row.path, row);
@@ -364,6 +384,22 @@ function readChunk(lines: Uint8Array): Chunk {
 			chunk.records++;
 			const row = messageRow(line);
 			if (row) chunk.rows.push(row);
+		} else if (kind === "custom" || kind === "custom_message") {
+			const prefix = decoder.decode(line.subarray(0, ROLE_PROBE_BYTES));
+			const customType = kind === "custom" ? "omp-agy-acp-update" : "omp-agy-action";
+			if (!prefix.includes(`"${customType}"`)) continue;
+			const entry = parseLine(line);
+			if (!isRecord(entry) || entry.customType !== customType) continue;
+			const data = kind === "custom" ? entry.data : entry.details;
+			if (!isRecord(data)) continue;
+			if (
+				kind === "custom" &&
+				data.sessionUpdate !== "tool_call" &&
+				data.sessionUpdate !== "tool_call_update" &&
+				data.sessionUpdate !== "plan" &&
+				data.sessionUpdate !== "plan_update"
+			) continue;
+			chunk.rows.push({ role: "assistant", at: timestamp(entry.timestamp), text: JSON.stringify(data) });
 		} else if (kind === "session" && !chunk.header) {
 			const header = SessionHeader(parseLine(line));
 			if (!(header instanceof type.errors)) chunk.header = { id: header.id, cwd: header.cwd };
@@ -374,14 +410,37 @@ function readChunk(lines: Uint8Array): Chunk {
 
 /** The indexed form of a message line; `undefined` for other roles, empty text, or a malformed line. */
 function messageRow(line: Uint8Array): MessageRow | undefined {
-	const role = MESSAGE_ROLE.exec(decoder.decode(line.subarray(0, ROLE_PROBE_BYTES)))?.[1];
-	if (role !== undefined && role !== "user" && role !== "assistant") return undefined;
+	const roleHint = MESSAGE_ROLE.exec(decoder.decode(line.subarray(0, ROLE_PROBE_BYTES)))?.[1];
+	if (roleHint !== undefined && roleHint !== "user" && roleHint !== "assistant") return undefined;
 	const entry = MessageEntry(parseLine(line));
 	if (entry instanceof type.errors) return undefined;
-	const text = textContent(entry.message.content, "\n").trim();
-	if (!text) return undefined;
-	const at = entry.timestamp ? Date.parse(entry.timestamp) : Number.NaN;
-	return { role: entry.message.role, at: Number.isFinite(at) ? at : 0, text };
+	const { role, provider, content } = entry.message;
+	let text: string;
+	if (role === "assistant" && provider === "antigravity-cli" && Array.isArray(content)) {
+		const blocks: string[] = [];
+		for (const block of content) {
+			if (block.type === "text" && block.text) blocks.push(block.text);
+			else if (block.type === "thinking" && block.thinking) blocks.push(block.thinking);
+			else if (block.type === "displayTool") {
+				if (typeof block.name === "string") blocks.push(block.name);
+				if (block.arguments !== undefined) blocks.push(JSON.stringify(block.arguments));
+				if (isRecord(block.result) && Array.isArray(block.result.content)) {
+					for (const part of block.result.content) {
+						if (isRecord(part) && part.type === "text" && typeof part.text === "string") blocks.push(part.text);
+					}
+				}
+			}
+		}
+		text = blocks.join("\n").trim();
+	} else {
+		text = textContent(content, "\n").trim();
+	}
+	return text ? { role, at: timestamp(entry.timestamp), text } : undefined;
+}
+
+function timestamp(value: unknown): number {
+	const at = typeof value === "string" ? Date.parse(value) : Number.NaN;
+	return Number.isFinite(at) ? at : 0;
 }
 
 /** The JSON value of a line; `undefined` when malformed. */

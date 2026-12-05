@@ -43,13 +43,13 @@ function header(id: string): string {
 	return line({ type: "session", version: 3, id, timestamp: "2024-01-01T00:00:00.000Z", cwd: "/proj" });
 }
 
-function message(role: string, content: unknown): Record<string, unknown> {
+function message(role: string, content: unknown, provider?: string): Record<string, unknown> {
 	return {
 		type: "message",
 		id: crypto.randomUUID().slice(0, 8),
 		parentId: null,
 		timestamp: "2024-01-01T00:00:01.000Z",
-		message: { role, content, timestamp: 1 },
+		message: { role, provider, content, timestamp: 1 },
 	};
 }
 
@@ -113,4 +113,30 @@ it("indexes user and assistant text as session files grow, shrink, and vanish", 
 	await syncTranscriptIndex();
 	expect(sessionsMatching("fresh")).toEqual([]);
 	expect(sessionsMatching("widget")).toEqual(["s2"]);
+});
+
+it("indexes Antigravity thinking, display cards, and raw ACP activity without counting it as turns", async () => {
+	const file = path.join(bucket, "2024-01-01T00-00-00-000Z_agy.jsonl");
+	fs.writeFileSync(
+		file,
+		header("agy") +
+			line(message("assistant", [
+				{ type: "thinking", thinking: "reasoningmarker" },
+				{
+					type: "displayTool",
+					name: "read",
+					arguments: { path: "argumentmarker" },
+					result: { content: [{ type: "text", text: "cardmarker" }] },
+				},
+			], "antigravity-cli")) +
+			line({ type: "custom_message", customType: "omp-agy-action", details: { result: "legacycardmarker" } }) +
+			line({ type: "custom", customType: "omp-agy-acp-update", data: { sessionUpdate: "plan", entries: ["planmarker"] } }) +
+			line({ type: "custom", customType: "private", data: { text: "privatemarker" } }),
+	);
+	await syncTranscriptIndex();
+	for (const term of ["reasoningmarker", "argumentmarker", "cardmarker", "legacycardmarker", "planmarker"]) {
+		expect(sessionsMatching(term)).toEqual(["agy"]);
+	}
+	expect(sessionsMatching("privatemarker")).toEqual([]);
+	expect(indexedMessageCounts([{ path: file, size: fs.statSync(file).size }]).get(file)).toBe(1);
 });

@@ -18,7 +18,7 @@ The `archive` object exists in JavaScript and Python Eval; it is not a standalon
 - Prompt history holds prompts typed into the interactive editor, one row per unique prompt tagged with its latest submission's project and session; subagent tasks and SDK/RPC prompts are absent.
 - Recaps are short summaries written when an interactive session goes idle; many sessions have none.
 - Older work? You SHOULD `search` instead of paging through `sessions`.
-- `search` indexes what the user and assistant wrote, not thinking, tool calls, tool output, or subagent transcripts: find the session with `search`, then `read` its `file` (raw JSONL) for those.
+- `search` indexes user and assistant text. For Antigravity turns, it also indexes recorded thinking, tool-card inputs and outputs, and ACP plans as assistant matches. It does not index other providers’ thinking, executable tool messages, or subagent transcripts. Read the matching session’s `file` for the raw JSONL.
 - A `search` listing ending in "Transcript index is still catching up" may miss messages of recent sessions; search again shortly.
 </instruction>
 

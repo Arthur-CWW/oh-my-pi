@@ -26,6 +26,8 @@ export interface HistoryFormatOptions {
 	title?: string;
 	/** Render assistant thinking blocks (default: elided). */
 	includeThinking?: boolean;
+	/** Include Antigravity's thinking and display-only tool cards in explicit history reads. */
+	includeAgyActivity?: boolean;
 	/** Render tool intent comment before tool call lines. */
 	includeToolIntent?: boolean;
 	/** Render watched-session roles as inline `**agent**:` / `**user**:` labels (collapsing consecutive same-role messages) instead of `## ` headings, so a primary transcript embedded inside an advisor turn stays visually distinct. */
@@ -566,6 +568,7 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 			}
 			case "assistant": {
 				const assistantMsg = msg as AssistantMessage;
+				const includeAgy = opts?.includeAgyActivity && assistantMsg.provider === "antigravity-cli";
 				const body: string[] = [];
 				for (const block of assistantMsg.content) {
 					if (block.type === "text") {
@@ -584,8 +587,15 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 								opts?.transformExpandedToolIO,
 							),
 						);
-					} else if (opts?.includeThinking && block.type === "thinking" && block.thinking.trim()) {
+					} else if ((includeAgy || opts?.includeThinking) && block.type === "thinking" && block.thinking.trim()) {
 						body.push(`_thinking:_ ${block.thinking}`);
+					} else if (includeAgy && block.type === "displayTool") {
+						body.push(`→ ${block.name} [${block.result?.isError ? "failed" : block.status}]`);
+						if (block.arguments !== undefined) {
+							body.push(boundedFencedToolContext(JSON.stringify(block.arguments, null, 2), "json").content);
+						}
+						const result = block.result && contentToText(block.result.content);
+						if (result) body.push(boundedFencedToolContext(result, "text").content);
 					}
 					// redactedThinking elided entirely (no readable text)
 				}
@@ -648,7 +658,13 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 			case "custom":
 			case "hookMessage": {
 				const custom = msg as CustomMessage | HookMessage;
-				if (custom.role === "custom" && custom.excludeFromContext) break;
+				if (custom.role === "custom" && custom.excludeFromContext) {
+					if (opts?.includeAgyActivity && custom.customType === "omp-agy-action" && custom.details !== undefined) {
+						lines.push(contentToText(custom.content), boundedFencedToolContext(JSON.stringify(custom.details, null, 2), "json").content, "");
+						lastWatchedLabel = undefined;
+					}
+					break;
+				}
 				if (
 					custom.display === false &&
 					!PRIMARY_CONTEXT_CUSTOM_TYPES.has(custom.customType) &&
