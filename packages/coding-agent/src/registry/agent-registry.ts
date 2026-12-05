@@ -46,6 +46,8 @@ export interface AgentRunLifecycle {
 
 /** Historical identity and telemetry that remain available after the live session is disposed. */
 export interface AgentHistorySummary {
+	/** The previous process ended this run; a parked transcript can still be revived. */
+	interruptedByRestart?: boolean;
 	agent?: string;
 	modelRole?: string;
 	resolvedModel?: string;
@@ -327,6 +329,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			if (status !== "running") ref.activity = undefined;
 			ref.lastActivity = Date.now();
 			if (status === "running") {
+				if (ref.history?.interruptedByRestart) delete ref.history.interruptedByRestart;
 				// Milestones are run-scoped. A ref reused by a follow-up or wake
 				// turn must not carry the previous run's response/acceptance into
 				// the new run, or a later yield-less turn would look accepted.

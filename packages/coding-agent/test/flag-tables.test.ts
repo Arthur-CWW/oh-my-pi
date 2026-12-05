@@ -313,6 +313,12 @@ describe("restartArgv (/restart relaunch argv)", () => {
 		).toEqual(["--no-tools"]);
 	});
 
+	it("carries strict lease admission with the restored journal, not a fork", () => {
+		const argv = ["--resume", "/sessions/parent.jsonl", "--require-lease"];
+		expect(restartArgv(argv, "/sessions/parent.jsonl")).toEqual(["--require-lease", "--restore", "/sessions/parent.jsonl"]);
+		expect(restartArgv(argv, undefined)).toEqual([]);
+	});
+
 	it("omits --restore for a session that never materialized on disk", () => {
 		expect(restartArgv(["--no-session", "hello"], undefined)).toEqual(["--no-session"]);
 	});

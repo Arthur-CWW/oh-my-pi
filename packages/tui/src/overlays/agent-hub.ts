@@ -1370,6 +1370,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		if (showParent && ref.parentId && ref.parentId !== MAIN_AGENT_ID) {
 			label.push(span(`  ↳ ${sanitizeDisplaySingleLine(ref.parentId)}`, "dim"));
 		}
+		if (ref.status === "parked" && ref.history?.interruptedByRestart) label.push(span("  interrupted", "warning"));
 		if (ref.observation?.status === "unconfirmed") label.push(span("  unconfirmed", "dim"));
 		if (ref.observation) label.push(span(`  ${sanitizeDisplaySingleLine(ref.observation.source)}`, "dim"));
 		if (ref.kind === "advisor" || ref.observation) label.push(span("  read-only", "warning"));
@@ -2329,6 +2330,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		if (this.#viewMode === "roster" && ref.parentId && ref.parentId !== MAIN_AGENT_ID) {
 			fields.push(theme.fg("dim", `↳ ${sanitizeDisplaySingleLine(ref.parentId)}`));
 		}
+		if (ref.status === "parked" && ref.history?.interruptedByRestart) fields.push(theme.fg("warning", "interrupted"));
 		if (ref.observation?.status === "unconfirmed") fields.push(theme.fg("muted", "unconfirmed"));
 		if (ref.observation) fields.push(theme.fg("dim", sanitizeDisplaySingleLine(ref.observation.source)));
 		if (ref.kind === "advisor" || ref.observation) fields.push(theme.fg("warning", "read-only"));

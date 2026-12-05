@@ -1,6 +1,48 @@
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import type { SessionEntry } from "./session-entries";
+
+export const RESTART_INTERRUPTION_ENTRY = "restart-interruption";
+export const RESTART_INTERRUPTION_REVIEWED_ENTRY = "restart-interruption-reviewed";
+
+const restartInterruption = type({
+	turn: "boolean",
+	children: type({ id: "string", sessionId: "string" }).array(),
+});
+
+export type RestartInterruption = typeof restartInterruption.infer;
+
+export interface RestartInterruptions {
+	pending?: RestartInterruption;
+	children: Map<string, { sessionId: string; at: string }>;
+}
+
+export function readRestartInterruptions(branch: readonly SessionEntry[]): RestartInterruptions | undefined {
+	let result: RestartInterruptions | undefined;
+	let reviewed = false;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i]!;
+		if (entry.type !== "custom") continue;
+		if (entry.customType === RESTART_INTERRUPTION_REVIEWED_ENTRY) reviewed = true;
+		if (entry.customType !== RESTART_INTERRUPTION_ENTRY || !restartInterruption.allows(entry.data)) continue;
+		result ??= { pending: reviewed ? undefined : entry.data, children: new Map() };
+		for (const child of entry.data.children) {
+			if (!result.children.has(child.id)) result.children.set(child.id, { sessionId: child.sessionId, at: entry.timestamp });
+		}
+	}
+	return result;
+}
+
+export function formatRestartInterruption({ turn, children }: RestartInterruption): string {
+	const interrupted: string[] = [];
+	if (turn) interrupted.push("the main turn");
+	if (children.length > 0) {
+		const agents = children.length === 1 ? "subagent" : "subagents";
+		interrupted.push(`${agents} ${children.map(child => child.id).join(", ")}`);
+	}
+	return `Restart interrupted ${interrupted.join(" and ")}. Partial output remains in the session transcripts.`;
+}
 
 const RECEIPT_ENV = "OMP_NATIVE_RESTART_RECEIPT";
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;

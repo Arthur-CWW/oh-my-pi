@@ -16,6 +16,8 @@
 ### Fixed
 
 - Failed Task children park as soon as their run settles instead of keeping their journal open until the idle timeout. Their transcript and failure result remain available.
+- `/restart` names the main turn and subagents it interrupted. Their partial transcripts remain readable, and interrupted subagents stay parked for revival instead of starting work silently. Explicit-prompt providers receive the restart note with the next prompt.
+- Restarting a session launched with `--require-lease` still requires its OS writer lease.
 - OMP worker daemons are isolated by build, so development checkouts and older releases cannot serve a different release’s transcript queries. The transcript index rebuilds in a versioned database.
 - Resuming after an idle SIGTERM no longer records an interrupted assistant turn just because an undispatched developer reminder was in the journal.
 - Direct Oracle, Grok and web searches no longer call for spawning a subagent, even in eager delegation mode.

@@ -64,6 +64,7 @@ export interface AgentRecordLike {
 	lastActivity: number;
 	activity?: string;
 	history?: {
+		interruptedByRestart?: boolean;
 		agent?: string;
 		modelRole?: string;
 		resolvedModel?: string;

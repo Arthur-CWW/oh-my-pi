@@ -8727,7 +8727,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Tear down like {@link shutdown}, then relaunch the CLI with the original
 	 * launch argv (session-source flags and positional prompts stripped, see
 	 * {@link restartArgv}), restoring this session (`--restore`) when it exists on
-	 * disk: subagents the teardown cut off mid-turn go on in the new process.
+	 * disk. Record any work the restart interrupts before disposing the session.
 	 *
 	 * On POSIX the relaunch is a true `execvp(3)` image replacement: same PID,
 	 * same terminal, no lingering parent. Postmortem cleanups and stdout are
@@ -8765,6 +8765,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#beginClose();
 		this.session.restoreHeldComposerFollowUps();
 		try {
+			await this.session.recordRestartInterruption();
 			await this.#teardown();
 		} catch (error) {
 			this.#handleTeardownError("restart", error);

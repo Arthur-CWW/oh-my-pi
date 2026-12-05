@@ -24,7 +24,14 @@ import { isPromise } from "node:util/types";
 
 import { getLiveStructuredSubagents } from "../task/structured-subagent";
 import { emergencyShutdown } from "./emergency-shutdown";
-import { consumeRestartRecovery, createRestartHandoff, type RestartRecoveryReceipt } from "./restart-recovery";
+import {
+	consumeRestartRecovery,
+	createRestartHandoff,
+	formatRestartInterruption,
+	RESTART_INTERRUPTION_ENTRY,
+	type RestartInterruption,
+	type RestartRecoveryReceipt,
+} from "./restart-recovery";
 import {
 	type AfterToolCallContext,
 	type AfterToolCallResult,
@@ -267,6 +274,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { cfgSecretsEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
@@ -1868,7 +1876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Journal bounded context for explicit-prompt providers without entering the agent loop. */
-	#deferAgentTriggers(records: readonly AgentMessage[]): boolean {
+	#deferAgentTriggers(records: readonly AgentMessage[], notify = true): boolean {
 		if (!this.#modelRegistry.requiresExplicitUserPrompt?.(this.model)) return false;
 		for (const record of records) {
 			if (record.role === "custom" && record.excludeFromContext) continue;
@@ -1888,7 +1896,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const notice = { ...record, excludeFromContext: true };
 				if (this.isStreaming) this.#pendingExcludedRows.push(notice);
 				else this.#recordWithoutTurn([notice]);
-			} else {
+			} else if (notify) {
 				this.emitNotice("info", `${label} note queued for your next prompt.`, "agent-trigger");
 			}
 		}
@@ -4478,6 +4486,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (args) data.args = args;
 		if (event.intent) data.intent = event.intent;
 		this.sessionManager.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, data);
+	}
+
+	/** Preserve the restart's exact interrupted work before teardown cancels it. */
+	async recordRestartInterruption(): Promise<void> {
+		const file = this.sessionManager.getSessionFile();
+		if (!file || this.sessionManager.isOwnedElsewhere()) return;
+		const interruption: RestartInterruption = { turn: this.#turnInFlight, children: [] };
+		for (const ref of AgentRegistry.global().list()) {
+			if (ref.kind !== "sub" || !ref.session || !ref.sessionFile ||
+				(ref.status !== "running" && !ref.session.isStreaming) ||
+				!sessionFileBelongsToRoot(ref.sessionFile, file)) continue;
+			interruption.children.push({ id: ref.id, sessionId: ref.session.sessionManager.getSessionId() });
+		}
+		if (!interruption.turn && interruption.children.length === 0) return;
+		this.sessionManager.appendCustomEntry(RESTART_INTERRUPTION_ENTRY, interruption);
+		this.#deferAgentTriggers([{
+			role: "custom",
+			customType: RESTART_INTERRUPTION_ENTRY,
+			content: formatRestartInterruption(interruption),
+			display: false,
+			timestamp: Date.now(),
+		}], false);
+		await this.sessionManager.ensureOnDisk();
+		await this.sessionManager.flush();
 	}
 
 	#recordSessionExit(reason: postmortem.Reason | "dispose"): void {
@@ -15520,7 +15552,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const branch = this.sessionManager.getBranch();
 		if (this.isStreaming || !hasRestorableTurn(branch)) return false;
 		const model = this.model;
-		if (!model) return false;
+		if (!model || this.#modelRegistry.requiresExplicitUserPrompt?.(model)) return false;
 		const abort = createInterruptedTurnAbortMessage(
 			branch,
 			{ api: model.api, provider: model.provider, model: model.id },

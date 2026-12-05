@@ -4,9 +4,11 @@ import * as path from "node:path";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, isResumable, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { RESTART_INTERRUPTION_ENTRY } from "@oh-my-pi/pi-coding-agent/session/restart-recovery";
+import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
@@ -119,7 +121,7 @@ describe("restoreSession (omp --restore)", () => {
 		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(result);
 		const restoreTurn = vi.fn(async () => true);
 		const session = {
-			sessionManager: { getSessionFile: () => mainFile },
+			sessionManager: main,
 			asyncJobManager: manager,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: restoreTurn,
@@ -139,5 +141,47 @@ describe("restoreSession (omp --restore)", () => {
 		await manager.getJob("Cut")!.promise;
 		await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
 		expect(delivered).toEqual(["Cut"]);
+	});
+
+	it("reports an intentional interruption once and leaves the exact child parked with its transcript", async () => {
+		tempDir = TempDir.createSync("@pi-restart-interrupted-subagent-");
+		const cwd = tempDir.path();
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
+		const mainFile = main.getSessionFile()!;
+		const childFile = await writeSubagent(mainFile, cwd, "Cut", cutOff);
+		const sessionId = await readSessionHeaderId(childFile);
+		if (!sessionId) throw new Error("Missing interrupted child journal id");
+		const original = await Bun.file(childFile).text();
+		main.appendCustomEntry(RESTART_INTERRUPTION_ENTRY, { turn: true, children: [{ id: "Cut", sessionId }] });
+		await main.close();
+
+		const reopened = await SessionManager.open(mainFile);
+		try {
+			manager = new AsyncJobManager({});
+			const restoreTurn = vi.fn(async () => false);
+			const session = {
+				sessionManager: reopened,
+				asyncJobManager: manager,
+				settings: Settings.isolated(),
+				restoreInterruptedTurn: restoreTurn,
+			} as unknown as AgentSession;
+			const outcome = await restoreSession(session);
+			expect(outcome).toMatchObject({
+				turn: false,
+				subagents: [],
+				interruption: expect.stringContaining("the main turn and subagent Cut"),
+			});
+			expect(restoreTurn).not.toHaveBeenCalled();
+			const child = AgentRegistry.global().get("Cut");
+			expect(child).toMatchObject({ status: "parked", session: null, sessionFile: childFile, history: { interruptedByRestart: true } });
+			expect(isResumable(child)).toBe(true);
+			expect(manager.getJob("Cut")).toBeUndefined();
+			expect(await Bun.file(childFile).text()).toBe(original);
+			expect(await restoreSession(session)).toEqual({ turn: false, subagents: [] });
+			expect(manager.getJob("Cut")).toBeUndefined();
+		} finally {
+			await reopened.close();
+		}
 	});
 });

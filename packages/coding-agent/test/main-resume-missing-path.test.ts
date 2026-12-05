@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { restartArgv } from "@oh-my-pi/pi-coding-agent/cli/flag-tables";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { createSessionManager, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
@@ -136,6 +137,28 @@ describe("--require-lease --resume <path>", () => {
 		}
 		expect(isSessionLeaseHeld(id)).toBe(false);
 	});
+});
+
+it.skipIf(process.platform === "win32")("never restores a strict re-exec without its OS writer lease", async () => {
+	using tempDir = TempDir.createSync("@omp-restart-lease-");
+	const cwd = tempDir.path();
+	const id = Bun.randomUUIDv7();
+	const file = await makeSessionFile(cwd, id);
+	const original = await Bun.file(file).text();
+	const args = parseArgs(restartArgv(["--require-lease", "--resume", file], file));
+	const leaseDir = path.join(cwd, "lease-directory");
+	await Bun.write(leaseDir, "not a directory");
+	const previous = process.env.PI_TEST_SESSION_OWNERS_DIR;
+	process.env.PI_TEST_SESSION_OWNERS_DIR = leaseDir;
+	try {
+		expect(args.restore).toBe(true);
+		expect(isSessionLeaseHeld(id)).toBeNull();
+		await expect(createSessionManager(args, cwd, Settings.isolated())).rejects.toThrow("Cannot acquire the writer lease");
+		expect(await Bun.file(file).text()).toBe(original);
+	} finally {
+		if (previous === undefined) delete process.env.PI_TEST_SESSION_OWNERS_DIR;
+		else process.env.PI_TEST_SESSION_OWNERS_DIR = previous;
+	}
 });
 
 describe("--resume <path> — existing path (#13928)", () => {

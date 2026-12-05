@@ -1,7 +1,7 @@
 /**
- * `omp --restore`: a session goes on with what its last process left unfinished when
- * it ended ({@link restoreSession}): the turn it was in
- * ({@link AgentSession.restoreInterruptedTurn}) and the subagents it was running.
+ * `omp --restore` goes on with work cut off by a crash. An intentional restart
+ * records the active work so the replacement can show what it stopped and leave
+ * those in-process subagents parked for explicit revival.
  *
  * Every persisted subagent transcript under the session ({@link collectSubSessions})
  * that its process left mid-turn ({@link hasRestorableTurn}), was not killed (no
@@ -21,6 +21,12 @@ import { AgentRegistry } from "../registry/agent-registry";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import type { AgentSession } from "../session/agent-session";
 import { hasRestorableTurn } from "../session/exit-diagnostics";
+import {
+	formatRestartInterruption,
+	readRestartInterruptions,
+	RESTART_INTERRUPTION_REVIEWED_ENTRY,
+	type RestartInterruptions,
+} from "../session/restart-recovery";
 import { extractSessionInit } from "../session/session-manager";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
@@ -42,6 +48,8 @@ export interface RestoreOutcome {
 	turn: boolean;
 	/** Ids of the subagents that go on with theirs, parents before their children. */
 	subagents: string[];
+	/** The work an intentional restart interrupted, shown once on startup. */
+	interruption?: string;
 }
 
 /**
@@ -50,9 +58,13 @@ export interface RestoreOutcome {
  * a resumed turn waiting on such a job finds it), then its own interrupted turn.
  */
 export async function restoreSession(session: AgentSession, options: RestoreOptions = {}): Promise<RestoreOutcome> {
-	const subagents = await restoreSubagents(session, options);
-	const turn = await session.restoreInterruptedTurn();
-	return { turn, subagents };
+	const interruptions = readRestartInterruptions(session.sessionManager.getBranch());
+	const subagents = await restoreSubagents(session, options, interruptions);
+	const pending = interruptions?.pending;
+	const turn = !pending?.turn && await session.restoreInterruptedTurn();
+	if (!pending) return { turn, subagents };
+	session.sessionManager.appendCustomEntry(RESTART_INTERRUPTION_REVIEWED_ENTRY);
+	return { turn, subagents, interruption: formatRestartInterruption(pending) };
 }
 
 /**
@@ -61,10 +73,14 @@ export async function restoreSession(session: AgentSession, options: RestoreOpti
  * without background jobs (the `async.enabled` setting off), which could not deliver
  * the results.
  */
-async function restoreSubagents(session: AgentSession, options: RestoreOptions): Promise<string[]> {
+async function restoreSubagents(
+	session: AgentSession,
+	options: RestoreOptions,
+	interruptions: RestartInterruptions | undefined,
+): Promise<string[]> {
 	const sessionFile = session.sessionManager.getSessionFile();
 	const manager = session.asyncJobManager;
-	if (!sessionFile || !manager) return [];
+	if (!sessionFile || (!manager && !interruptions?.children.size)) return [];
 	const registry = AgentRegistry.global();
 	await ensurePersistedRoster(registry, sessionFile);
 	const subSessions = await collectSubSessions(sessionFile, {
@@ -78,6 +94,16 @@ async function restoreSubagents(session: AgentSession, options: RestoreOptions):
 		if (sub.aborted) continue;
 		const id = sub.agentId;
 		const ref = registry.get(id);
+		const interruption = interruptions?.children.get(id);
+		if (interruption && sub.header?.id === interruption.sessionId && !sub.entries.some(entry =>
+			entry.timestamp > interruption.at && (entry.type === "custom_message" && entry.customType === "irc:incoming" ||
+				entry.type === "message" && (entry.message.role === "user" ||
+					entry.message.role === "assistant" && entry.message.stopReason === "stop")))) {
+			const childFile = path.join(sessionFile.slice(0, -".jsonl".length), `${key}.jsonl`);
+			if (ref?.status === "parked") registry.setHistory(id, { interruptedByRestart: true }, childFile);
+			continue;
+		}
+		if (!manager) continue;
 		const init = extractSessionInit(sub.entries);
 		if (!ref?.sessionFile || ref.kind !== "sub" || !init || init.isolated) {
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });

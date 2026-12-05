@@ -877,17 +877,21 @@ async function runInteractiveMode(
 
 	if (startupRestore) {
 		try {
-			const { turn, subagents } = await startupRestore();
-			const agents = subagents.length === 1 ? "1 subagent" : `${subagents.length} subagents`;
-			mode.showStatus(
-				turn && subagents.length > 0
-					? `Restored: going on with the interrupted turn and ${agents}.`
-					: turn
-						? "Restored: going on with the interrupted turn."
-						: subagents.length > 0
-							? `Restored: ${agents} going on with their interrupted turns.`
-							: "Restored: nothing was left unfinished.",
-			);
+			const { turn, subagents, interruption } = await startupRestore();
+			if (interruption) {
+				mode.showWarning(interruption);
+			} else {
+				const agents = subagents.length === 1 ? "1 subagent" : `${subagents.length} subagents`;
+				mode.showStatus(
+					turn && subagents.length > 0
+						? `Restored: going on with the interrupted turn and ${agents}.`
+						: turn
+							? "Restored: going on with the interrupted turn."
+							: subagents.length > 0
+								? `Restored: ${agents} going on with their interrupted turns.`
+								: "Restored: nothing was left unfinished.",
+				);
+			}
 		} catch (error: unknown) {
 			mode.showError(error instanceof Error ? error.message : "Unknown error occurred");
 		}
@@ -1342,10 +1346,10 @@ export async function createSessionManager(
 		const file = parsed.resume;
 		if (
 			typeof file !== "string" || !path.isAbsolute(file) || !file.endsWith(".jsonl") ||
-			parsed.noSession || parsed.fork || parsed.continue || parsed.restore || parsed.fromClaude || parsed.fromCodex || parsed.join
+			parsed.noSession || parsed.fork || parsed.continue || parsed.fromClaude || parsed.fromCodex || parsed.join
 		) {
 			throw new SessionResolutionError(
-				"--require-lease requires --resume with an absolute journal path and no other session selector",
+				"--require-lease requires --resume or --restore with an absolute journal path and no conflicting session selector",
 			);
 		}
 		try {

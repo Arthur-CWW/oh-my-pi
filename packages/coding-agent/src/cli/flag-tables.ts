@@ -441,7 +441,6 @@ export function flagConsumesValue(flag: string, next: string | undefined): boole
  */
 const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--resume": true,
-	"--require-lease": true,
 	"-r": true,
 	"--restore": true,
 	"--session": true,
@@ -470,8 +469,8 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
  * its value token with it and an unknown extension flag keeps its value.
  * `restoreSessionSource` is a session ID or file path, omitted for a session that
  * never materialized on disk; the relaunch then starts fresh with the same configuration.
- * The session is reopened with `--restore`, so the subagent turns the relaunch cut
- * off go on (see `task/restore.ts`).
+ * The session is reopened with `--restore`, preserving strict writer lease
+ * admission if requested. Forks launch separately and do not inherit that flag.
  */
 export function restartArgv(
 	argv: string[],
@@ -485,7 +484,11 @@ export function restartArgv(
 		if (!arg.startsWith("-")) continue; // positional: prompt message, @file, or subcommand
 		const consumesNext = flagConsumesValue(arg, argv[i + 1]);
 		const flag = arg.startsWith("--") ? arg.split("=", 1)[0] : arg;
-		if (Object.hasOwn(ONE_SHOT_LAUNCH_FLAGS, flag) || (drop !== undefined && Object.hasOwn(drop, flag))) {
+		if (
+			Object.hasOwn(ONE_SHOT_LAUNCH_FLAGS, flag) ||
+			(flag === "--require-lease" && restoreSessionSource === undefined) ||
+			(drop !== undefined && Object.hasOwn(drop, flag))
+		) {
 			if (consumesNext) i++;
 			continue;
 		}
