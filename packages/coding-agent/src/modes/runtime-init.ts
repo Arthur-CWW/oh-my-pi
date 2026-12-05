@@ -142,6 +142,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		// ExtensionContextActions
 		{
 			getModel: () => session.model,
+			getToolApprovalState: () => session.getToolApprovalState(),
 			isIdle: () => !session.isStreaming,
 			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
 			hasPendingMessages: () => session.queuedMessageCount > 0,

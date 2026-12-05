@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Failed Task children park as soon as their run settles instead of keeping their journal open until the idle timeout. Their transcript and failure result remain available.
 - OMP worker daemons are isolated by build, so development checkouts and older releases cannot serve a different release’s transcript queries. The transcript index rebuilds in a versioned database.
 - Resuming after an idle SIGTERM no longer records an interrupted assistant turn just because an undispatched developer reminder was in the journal.
 - Direct Oracle, Grok and web searches no longer call for spawning a subagent, even in eager delegation mode.

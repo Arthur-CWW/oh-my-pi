@@ -1578,11 +1578,21 @@ export class SessionTools {
 	}
 
 	getToolApprovalState() {
-		const { userPolicies } = resolveApprovalFromContext({ settings: this.#host.settings });
+		const { settings, sessionManager } = this.#host;
+		const { userPolicies } = resolveApprovalFromContext({ settings });
 		return {
 			userPolicies,
 			explicitAutoApprove: this.#isExplicitAutoApproveMode(),
-			restricted: approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd()) !== undefined,
+			restricted: approvalRestrictions(settings, sessionManager.getCwd()) !== undefined,
+			allowsUnattendedToolCall: (name: string, args: unknown): boolean => {
+				const tool = this.#toolRegistry.get(name);
+				if (!tool || !this.getEnabledToolNames().includes(name)) return false;
+				const { approvalMode, userPolicies } = resolveApprovalFromContext({ settings, autoApprove: this.#autoApprove });
+				return resolveApproval(tool, args, approvalMode, userPolicies,
+					getApprovalGrants(settings.getAgentDir(), sessionManager.getSessionId()),
+					approvalRestrictions(settings, sessionManager.getCwd()),
+				).policy === "allow";
+			},
 		};
 	}
 

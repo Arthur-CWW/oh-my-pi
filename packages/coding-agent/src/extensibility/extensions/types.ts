@@ -985,6 +985,8 @@ export interface ExtensionContext {
 		explicitAutoApprove: boolean;
 		userPolicies: Readonly<Record<string, unknown>>;
 		restricted: boolean;
+		/** Check a specific call against the enabled tool and its normal approval policy, without running it. */
+		allowsUnattendedToolCall?: (name: string, args: unknown) => boolean;
 	} | undefined;
 	/** Whether the agent is idle (not streaming) */
 	isIdle(): boolean;
@@ -1444,6 +1446,8 @@ export interface TurnWorkers {
 	readonly agents: readonly Readonly<{ name: string; description: string }>[];
 	/** This host can pin a new worker to the parent's exact active model. */
 	readonly supportsModelInheritance?: true;
+	/** This host can refuse restricted agent types before starting a native worker. */
+	readonly supportsUnrestrictedModelInheritance?: true;
 	/** Aborted when the turn ends or is invalidated. */
 	readonly signal: AbortSignal;
 	delegate(
@@ -1451,6 +1455,8 @@ export interface TurnWorkers {
 		assignment: TurnWorkerAssignment,
 		onUpdate?: (update: TurnWorkerUpdate) => void,
 		inherit?: {
+			/** Refuse to start if the agent type has an explicit tool roster or a constrained workspace policy. */
+			requiresUnrestrictedTools?: true;
 			/** Trusted extension state, persisted in the child before its startup hooks run. Never take this from model tool input. */
 			journalEntry?: { customType: string; data: unknown };
 		},

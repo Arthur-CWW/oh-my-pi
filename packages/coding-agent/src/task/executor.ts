@@ -3926,6 +3926,7 @@ interface FinalizeSubagentLifecycleArgs {
 	/** Which watchdog (if any) requested the abort; `shutdown` releases instead of adopting. */
 	abortKind?: AbortReason;
 	keepAlive: boolean;
+	failed?: boolean;
 	isolated: boolean;
 	agentIdleTtlMs: number;
 	reviveSession: AgentReviver | null;
@@ -4104,7 +4105,8 @@ async function finalizeSubagentLifecycleNow(args: FinalizeSubagentLifecycleArgs)
 		await releaseOwnedResources();
 		return;
 	}
-	AgentLifecycleManager.global().adopt(
+	const lifecycle = AgentLifecycleManager.global();
+	lifecycle.adopt(
 		args.id,
 		{
 			idleTtlMs: args.agentIdleTtlMs,
@@ -4113,6 +4115,9 @@ async function finalizeSubagentLifecycleNow(args: FinalizeSubagentLifecycleArgs)
 		},
 		ref,
 	);
+	// A failed child is still available to inspect or revive, but should not
+	// retain an open journal (and be counted as open) for the idle TTL.
+	if (args.failed) await lifecycle.park(args.id);
 }
 
 /** Options for {@link runSubagentFollowUpTurn}. */
@@ -5835,6 +5840,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					aborted,
 					abortKind: monitor.abortKind(),
 					keepAlive: options.keepAlive !== false,
+					failed: !aborted && (exitCode !== 0 || error !== undefined),
 					isolated: worktree !== undefined,
 					agentIdleTtlMs,
 					reviveSession,

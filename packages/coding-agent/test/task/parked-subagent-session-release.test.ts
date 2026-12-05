@@ -100,7 +100,7 @@ function writeAndObserveLiveSettings(id: string): WeakRef<Settings> {
 }
 
 /** Runs `AGENT_ID` to a finished keep-alive state; `release` drops the mock's session-bound recordings. */
-async function runKeptAliveSubagent(): Promise<{ release(): void; close(): void }> {
+async function runKeptAliveSubagent(fail = false): Promise<{ release(): void; close(): void }> {
 	// Under the isolated HOME: project discovery walks up from cwd and stops at os.homedir(). On Windows
 	// os.tmpdir() lives under the real home, so a cwd outside the fake HOME would walk into the real
 	// ~/.omp and load the developer's installed plugins as project plugins.
@@ -114,7 +114,8 @@ async function runKeptAliveSubagent(): Promise<{ release(): void; close(): void 
 	const modelRegistry = new ModelRegistry(authStorage);
 	const mock = createMockModel({
 		handler: context =>
-			(context.tools ?? []).some(tool => tool.name === "yield")
+			fail ? { stopReason: "error", errorMessage: "Terminal worker provider error" }
+			: (context.tools ?? []).some(tool => tool.name === "yield")
 				? { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] }
 				: { content: ["label"] },
 	});
@@ -148,20 +149,42 @@ async function runKeptAliveSubagent(): Promise<{ release(): void; close(): void 
 			enableMCP: false,
 			enableIrc: false,
 		});
-		expect(result.exitCode).toBe(0);
+		if (fail) {
+			expect(result.exitCode).toBe(1);
+			expect(result.output + result.error).toContain("Terminal worker provider error");
+		} else {
+			expect(result.exitCode).toBe(0);
+		}
 	} catch (error) {
 		authStorage.close();
 		throw error;
 	}
 	return {
 		// Recorded mock calls carry stream options with closures bound to the session.
-		release: () => {
-			mock.reset();
+		release: () => mock.reset(),
+		close: () => {
 			availableSpy.mockRestore();
+			authStorage.close();
 		},
-		close: () => authStorage.close(),
 	};
 }
+
+it("parks failed tasks without waiting for the idle TTL", async () => {
+	const run = await runKeptAliveSubagent(true);
+	try {
+		expect(AgentRegistry.global().get(AGENT_ID)).toMatchObject({ status: "parked", session: null,
+			sessionFile: expect.stringContaining(`${AGENT_ID}.jsonl`),
+		});
+		if (process.platform === "linux") {
+			const descriptors = await fs.readdir("/proc/self/fd");
+			const paths = await Promise.all(descriptors.map(fd => fs.readlink(`/proc/self/fd/${fd}`).catch(() => "")));
+			expect(paths.some(file => file.includes(`${AGENT_ID}.jsonl`))).toBe(false);
+		}
+	} finally {
+		run.release();
+		run.close();
+	}
+});
 
 it("releases a parked keep-alive subagent's session while the agent stays revivable", async () => {
 	const run = await runKeptAliveSubagent();

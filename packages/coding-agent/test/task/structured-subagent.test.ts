@@ -196,6 +196,11 @@ describe("structured subagent primitive", () => {
 			]);
 		}
 		const journalEntry = { customType: "provider-account", data: { account: "test-profile" } };
+		expect(workers.supportsUnrestrictedModelInheritance).toBe(true);
+		const started = run.mock.calls.length;
+		await expect(workers.delegate("scout", { name: "RestrictedScout", task: "Run a native-preapproved shell command: pwd." },
+			undefined, { requiresUnrestrictedTools: true, journalEntry })).rejects.toThrow("restricted tool policy");
+		expect(run.mock.calls).toHaveLength(started);
 		const inherited = await workers.delegate("scout", { name: "InheritedScout", task: "Inspect the target." }, undefined, { journalEntry });
 		await workers.result(inherited);
 		expect(run.mock.lastCall?.[0]).toMatchObject({

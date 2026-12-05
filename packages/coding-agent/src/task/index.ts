@@ -981,6 +981,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return {
 			agents: Object.freeze(agents),
 			supportsModelInheritance: true,
+			supportsUnrestrictedModelInheritance: true,
 			signal,
 			delegate: async (agent, { name, context, task, solutionSpace }, onUpdate, inherit) => {
 				check();
@@ -1004,6 +1005,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					if (inherit && !model) throw new Error("The parent has no active model to inherit.");
 					const route = model ? { model, journalEntry: inherit?.journalEntry } : true;
 					const policy = await this.#resolveSpawnPreflight(params, route);
+					if (inherit?.requiresUnrestrictedTools && (policy.effectiveAgent.tools !== undefined || this.session.restrictToolNames || policy.planMode)) {
+						throw new Error(`Agent type "${agent}" has a restricted tool policy that the inherited native model cannot enforce. Omit model: "inherit" to use the normal OMP route.`);
+					}
 					const manager = inherit && !policy.effectiveAgent.blocking && cfgAsyncEnabled.get(settings)
 						? this.session.asyncJobManager : undefined;
 					const child = await this.#outputManager().allocate(name ?? generateTaskName());
