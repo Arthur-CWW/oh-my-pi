@@ -17,6 +17,7 @@ export interface IrcBridgeHost {
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	planModeEnabled(): boolean;
+	requiresExplicitPrompt?(): boolean;
 	deferAgentTriggers?(records: readonly AgentMessage[]): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
@@ -26,6 +27,8 @@ export interface IrcBridgeHost {
 export class IrcBridge {
 	/** Tracks parent IRC steers by object identity without trusting prompt text or publication on receipt. */
 	readonly #parentSteers = new WeakSet<AgentMessage>();
+	/** Direct assignments from this child's recorded parent, not relays or progress. */
+	readonly #ownerPrompts = new WeakSet<AgentMessage>();
 	/** A subagent's records from anyone but its parent: answered in their own turn, never by
 	 *  extending a finished one (whose text is the subagent's result). */
 	readonly #peerMessages = new WeakSet<AgentMessage>();
@@ -51,6 +54,10 @@ export class IrcBridge {
 	/** Identifies a consumed user-role steer as an actual parent IRC request, not another agent-authored steer. */
 	isParentSteer(message: AgentMessage): boolean {
 		return this.#parentSteers.has(message);
+	}
+
+	isOwnerPrompt(record: AgentMessage): record is CustomMessage {
+		return this.#ownerPrompts.has(record);
 	}
 
 	/** Whether `record` came to a subagent from anyone but its parent, or as a broadcast leg. */
@@ -213,11 +220,13 @@ export class IrcBridge {
 			seen.add(id);
 		}
 		const peerMessage = parentId !== undefined && (msg.broadcast === true || (!fromParent && !fromDescendant));
+		const ownerPrompt = fromParent && msg.to !== MAIN_AGENT_ID && !msg.broadcast && !msg.progress && !msg.wakeRelay &&
+			this.#host.requiresExplicitPrompt?.() === true;
 		// An idle subagent runs a monitored wake turn whose output is relayed
 		// back to the sender (task executor `relayWakeTurnOutput`); the main
 		// agent, mid-turn asides, relays, broadcast legs and progress notes have no such relay.
 		const relayOnStop =
-			!streaming &&
+			(!streaming || ownerPrompt) &&
 			!planModeIdle &&
 			msg.to !== MAIN_AGENT_ID &&
 			msg.wakeRelay !== true &&
@@ -240,12 +249,12 @@ export class IrcBridge {
 				message: envelopeBody,
 				replyTo: msg.replyTo ?? "",
 				progress: msg.progress === true,
-				interrupting: streaming && !quiet,
+				interrupting: streaming && !quiet && !ownerPrompt,
 				relayOnStop,
 			}),
-			// The parent steer becomes the transcript card when consumed; keep this
-			// observation available to listeners without also painting a live card.
-			display: !(streaming && fromParent && !peerMessage),
+			// A parent steer becomes its own transcript card when consumed. An
+			// explicit owner prompt is not a steer and keeps the IRC card instead.
+			display: ownerPrompt || !(streaming && fromParent && !peerMessage),
 			details: {
 				id: msg.id,
 				from: msg.from,
@@ -261,8 +270,13 @@ export class IrcBridge {
 			timestamp: msg.ts,
 		};
 		if (peerMessage) this.#peerMessages.add(record);
+		if (ownerPrompt) this.#ownerPrompts.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
-		if (this.#host.deferAgentTriggers?.([record])) return "injected";
+		if (!ownerPrompt && this.#host.deferAgentTriggers?.([record])) return "injected";
+		if (streaming && ownerPrompt) {
+			this.queueDeferredWake([record]);
+			return "injected";
+		}
 		if (streaming) {
 			if (fromParent && !peerMessage) {
 				const steer: AgentMessage = {

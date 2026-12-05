@@ -126,7 +126,7 @@ interface RecordedRequest {
 }
 
 /** Runs `AGENT_ID` to a finished keep-alive state with `registersAtFirstTurn` loaded, then parks it. */
-async function spawnAndPark() {
+async function spawnAndPark(explicitPromptOnly = false) {
 	turnStartReasons.length = 0;
 	const cwd = path.join(root, "home", "work");
 	const artifactsDir = path.join(root, "artifacts");
@@ -136,6 +136,7 @@ async function spawnAndPark() {
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage);
+	if (explicitPromptOnly) vi.spyOn(modelRegistry, "requiresExplicitUserPrompt").mockReturnValue(true);
 	const requests: RecordedRequest[] = [];
 	let requested = Promise.withResolvers<void>();
 	const mock = createMockModel({
@@ -178,6 +179,7 @@ async function spawnAndPark() {
 			task: "report done",
 			index: 0,
 			id: AGENT_ID,
+			parentAgentId: explicitPromptOnly ? "Main" : undefined,
 			modelOverride: "mock/mock-model",
 			authStorage,
 			modelRegistry,
@@ -195,6 +197,7 @@ async function spawnAndPark() {
 	}
 	return {
 		parked: requests.at(-1)!,
+		requests,
 		/** The reviver a restarted process builds for the parked agent from its session file. */
 		async coldRevive(): Promise<AgentSession> {
 			const owner = {
@@ -248,6 +251,30 @@ it("warm-revives with the tools an extension registered at its first turn", asyn
 		expect(lateToolOutput(revived)).toBe("late_tool ok");
 		// The spawn's prompt, then the revive's replay; the wake turn fires none.
 		expect(turnStartReasons).toEqual(["prompt", "revive"]);
+	} finally {
+		run.close();
+	}
+}, 30_000);
+
+it("prepares an explicit-prompt child’s owner wake, but queues peers and owner progress", async () => {
+	const run = await spawnAndPark(true);
+	try {
+		expect(AgentRegistry.global().get(AGENT_ID)?.status).toBe("parked");
+		const revived = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
+		const prior = run.requests.length;
+		for (const [from, progress] of [["OutsidePeer", false], ["Main", true]] as const) {
+			expect(await revived.deliverIrcMessage({ id: from, from, to: AGENT_ID, body: `note from ${from}`, ts: 1, progress }))
+				.toBe("injected");
+		}
+		await revived.waitForIdle();
+		expect(run.requests).toHaveLength(prior);
+		expect(revived.sessionManager.getBranch().filter(entry => entry.type === "custom" && entry.customType === "agent-trigger:queued"))
+			.toHaveLength(2);
+
+		const wake = await run.wake(revived);
+		expect(wake.tools).toContain("late_tool");
+		expect(turnStartReasons).toEqual(["prompt", "revive", "prompt"]);
+		expect(lateToolOutput(revived)).toBe("late_tool ok");
 	} finally {
 		run.close();
 	}

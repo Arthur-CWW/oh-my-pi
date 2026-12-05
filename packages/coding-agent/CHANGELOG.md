@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- A direct IRC message from a Task child’s owner starts a prepared turn on explicit-prompt providers such as Antigravity. Messages from other agents, broadcasts, and progress notes remain queued. Top-level explicit-prompt sessions still wait for human input.
 - Failed Task children park as soon as their run settles instead of keeping their journal open until the idle timeout. Their transcript and failure result remain available.
 - `/restart` names the main turn and subagents it interrupted. Their partial transcripts remain readable, and interrupted subagents stay parked for revival instead of starting work silently. Explicit-prompt providers receive the restart note with the next prompt.
 - Restarting a session launched with `--require-lease` still requires its OS writer lease.

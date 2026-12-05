@@ -1964,13 +1964,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  because #canAutoContinueForFollowUp suppresses follow-up auto-resume while a user interrupt is
 	 *  in effect, even though the wake left a provider-valid tail. */
 	#wakeForIrc(wakeRecords: AgentMessage[]): void {
-		if (this.#deferAgentTriggers(wakeRecords)) return;
+		const explicitOwnerPrompt = this.#modelRegistry.requiresExplicitUserPrompt?.(this.model) === true;
+		if (explicitOwnerPrompt) {
+			const owner: AgentMessage[] = [];
+			const contextual: AgentMessage[] = [];
+			for (const record of wakeRecords) (this.#irc.isOwnerPrompt(record) ? owner : contextual).push(record);
+			if (contextual.length) this.#deferAgentTriggers(contextual);
+			if (owner.length === 0) return;
+			wakeRecords = owner;
+		}
+		const postpone = (records: AgentMessage[]) => {
+			if (explicitOwnerPrompt) this.#irc.queueDeferredWake(records);
+			else this.#irc.queueAside(records);
+		};
 		if (
 			this.#preparedModelControlInProgress ||
 			this.#modeExitDrainSuppressionDepth > 0 ||
 			this.#taskDetachStopped
 		) {
-			this.#irc.queueAside(wakeRecords);
+			postpone(wakeRecords);
 			return;
 		}
 		// The owner has not prompted the assignment yet: a wake turn now would run on the
@@ -1979,7 +1991,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// a peer's keep a wake turn of their own once that run allows it, as under a hold.
 		if (this.#ircAwaitingAssignment) {
 			for (const record of wakeRecords) {
-				if (this.#irc.isPeerMessage(record)) this.#irc.queueDeferredWake([record]);
+				if (explicitOwnerPrompt || this.#irc.isPeerMessage(record)) this.#irc.queueDeferredWake([record]);
 				else this.#irc.queueAside([record]);
 			}
 			return;
@@ -2008,7 +2020,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (this.hasAdmittedSubmission) {
 						// Input admitted during the compaction goes first. Prompt setup folds pending IRC
 						// into its turn; whatever is still pending once it settles wakes as usual.
-						this.#irc.queueAside(wakeRecords);
+						postpone(wakeRecords);
 						await this.waitForAdmittedSubmissions();
 						this.#resumeStrandedIrcAsides();
 						return;
@@ -2017,7 +2029,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						// An abort during the wait never saw this wake start, so it does not cancel it: the records
 						// take the stranded-aside path, which wakes for IRC messages as a delivery right after the
 						// abort would, and folds other asides while the user's interrupt holds.
-						this.#irc.queueAside(wakeRecords);
+						postpone(wakeRecords);
 						this.#resumeStrandedIrcAsides();
 						return;
 					}
@@ -2034,6 +2046,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// as the run's result: park a non-parent message for a turn of its own.
 		let records = wakeRecords;
 		if (this.#ircWakeHolds > 0) {
+			if (explicitOwnerPrompt) {
+				this.#irc.queueDeferredWake(records);
+				return;
+			}
 			const held = records.filter(record => this.#irc.isPeerMessage(record));
 			if (held.length > 0) {
 				this.#irc.queueDeferredWake(held);
@@ -2068,15 +2084,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// progress to this now-dead wake monitor.
 		const generation = this.#promptGeneration;
 		const inFlightEpoch = this.#beginInFlight();
+		const ownerSetup = explicitOwnerPrompt ? new AbortController() : undefined;
+		if (ownerSetup) this.#promptSetupAbortController = ownerSetup;
 		let turnError: unknown;
 		// A pooled-turn yield transition (item-set mutation + prompt rebuild) may be
 		// in flight when the wake lands. Starting the turn on the stale prompt would
 		// advertise one yield schema while the runtime enforces the other, so join
 		// the transition before building the turn from a consistent contract.
 		void this.whenWorkPoolYieldSettled()
-			.then(() => {
+			.then(async () => {
 				if (this.#taskDetachStopped) {
-					this.#irc.queueAside(records);
+					postpone(records);
 					return;
 				}
 				// Synchronous ownership check, atomic with the dispatch below:
@@ -2094,12 +2112,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 				if (this.agent.state.isStreaming) {
-					this.#irc.queueAside(records);
+					postpone(records);
 					logger.debug("IRC wake turn deferred behind the running turn");
 					return;
 				}
+				let messages = records;
+				if (ownerSetup) {
+					const sessionGeneration = this.#sessionGeneration;
+					const prompt = records.filter(record => record.role === "custom")
+						.map(record => this.#getCustomMessageTextContent(record)).join("\n\n");
+					const preparation = await this.#prepareAgentStart(records[0]!, prompt, undefined, generation, ownerSetup.signal, "queued");
+					if (this.#isDisposed || this.#sessionGeneration !== sessionGeneration) return;
+					if (this.agent.state.isStreaming || this.#workPoolYieldItems.length > 0) {
+						postpone(records);
+						return;
+					}
+					const additional = preparation.commit();
+					if (!additional) {
+						this.#recordWithoutTurn(records);
+						return;
+					}
+					if (additional.length) messages = [...records, ...additional];
+				}
 				observation = this.#startTurnObservation(records);
-				return this.agent.prompt(records);
+				return this.agent.prompt(messages);
 			})
 			.catch(error => {
 				if (error instanceof AgentBusyError) {
@@ -2110,7 +2146,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#irc.queueDeferredWake(records);
 						logger.debug("IRC wake turn parked while pooled");
 					} else {
-						this.#irc.queueAside(records);
+						postpone(records);
 						logger.debug("IRC wake turn deferred behind the running turn");
 					}
 					return;
@@ -2131,6 +2167,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						[...this.#releaseHeldQueuedMessages(parkedFollowUps), ...this.agent.peekFollowUpQueue()],
 					);
 					this.#queuedMessageDrainBlocked ||= parkedQueueDrainBlocked;
+				}
+				if (ownerSetup && this.#promptSetupAbortController === ownerSetup) {
+					this.#tools.clearTurnSystemPromptOverride();
+					this.#promptSetupAbortController = undefined;
 				}
 				// Release the in-flight bracket BEFORE settling owned async work.
 				this.#endInFlight(inFlightEpoch);
@@ -2448,6 +2488,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isStreaming: () => this.isStreaming,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
+			requiresExplicitPrompt: () => this.#modelRegistry.requiresExplicitUserPrompt?.(this.model) === true,
 			deferAgentTriggers: records => this.#deferAgentTriggers(records),
 			wakeForIrc: records => this.#wakeForIrc(records),
 		};
