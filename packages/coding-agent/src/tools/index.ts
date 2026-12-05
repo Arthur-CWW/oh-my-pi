@@ -1,4 +1,4 @@
-import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ToolConversationState } from "./tool-state";
 import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -533,6 +533,8 @@ export interface ToolSession {
 	getWorkPoolYieldItems?: () => readonly WorkPoolYieldItem[];
 	/** The `i` intent the model wrote on a tool call of the current turn, by call ID. */
 	getToolCallIntent?: (toolCallId: string) => string | undefined;
+	/** Publish the normal Task progress event for a detached extension call. */
+	reportExtensionTaskUpdate?: (toolCallId: string, result: AgentToolResult) => void;
 	/**
 	 * What the agent is doing at a tool call, as the Spotlight experiment ranks output for it: the session's task,
 	 * the call's intent, the turn's text before the call and the last bash commands, each cut to

@@ -3,7 +3,14 @@ import type { DisplayToolContent } from "@oh-my-pi/pi-ai";
 import { span, text } from "../native/describe";
 import { tryFileUri } from "../render/hyperlink";
 import { displayPath } from "../tools/native-view";
-import { ToolExecutionComponent, type ToolExecutionUi } from "./tool-execution";
+import {
+	isSettledJobFrame,
+	parksAsBackground,
+	settleWithJobFrame,
+	ToolExecutionComponent,
+	type ToolExecutionUi,
+	type ToolResultFrame,
+} from "./tool-execution";
 
 /** A transcript-only tool card. It never resolves a tool from the registry. */
 export class DisplayToolCard extends ToolExecutionComponent {
@@ -25,6 +32,18 @@ export class DisplayToolCard extends ToolExecutionComponent {
 			frame.cwd,
 			frame.id,
 		);
+	}
+
+	/** Reattach the standard Task job frame after the provider's call has returned. */
+	attachBackgroundTask(frame: DisplayToolContent, update?: ToolResultFrame): boolean {
+		if (frame.name !== "task" || !frame.result || !parksAsBackground(frame.name, frame.result.details)) return false;
+		if (update && isSettledJobFrame(update.details)) {
+			settleWithJobFrame(this, update, frame.id);
+			return false;
+		}
+		this.updateResult(update ?? frame.result, true, frame.id);
+		this.parkAsBackground();
+		return true;
 	}
 
 	sync(frame: DisplayToolContent, final = false): void {

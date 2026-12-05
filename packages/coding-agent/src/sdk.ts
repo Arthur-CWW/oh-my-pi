@@ -3053,6 +3053,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			commitTodoPhases: phases => session.commitTodoPhases(phases),
 			getWorkPoolYieldItems: () => session?.getWorkPoolYieldItems() ?? [],
 			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),
+			reportExtensionTaskUpdate: (toolCallId, partialResult) =>
+				agent?.emitExternalEvent({ type: "tool_execution_update", toolCallId, toolName: "task", args: undefined, partialResult }),
 			getCallContext: (toolCallId, source) => {
 				const messages = session?.messages ?? [];
 				return buildCallContext(messages, toolCallId, source, resolveToolCallIntent(messages, toolCallId));

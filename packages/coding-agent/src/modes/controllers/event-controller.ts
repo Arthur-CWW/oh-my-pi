@@ -776,16 +776,22 @@ export class EventController {
 
 	#syncDisplayTool(frame: DisplayToolContent, final = false): void {
 		const existing = this.#toolTimelineComponents.get(frame.id);
-		if (existing instanceof DisplayToolCard) {
-			existing.sync(frame, final);
-			return;
+		const card = existing instanceof DisplayToolCard
+			? existing
+			: new DisplayToolCard(frame, this.ctx.ui, cfgTerminalShowImages.get(settings));
+		if (card !== existing) {
+			this.#resetReadGroup();
+			card.setExpanded(this.ctx.toolOutputExpanded);
+			this.ctx.chatContainer.addChild(card);
+			this.#toolTimelineComponents.set(frame.id, card);
 		}
-		this.#resetReadGroup();
-		const card = new DisplayToolCard(frame, this.ctx.ui, cfgTerminalShowImages.get(settings));
-		card.setExpanded(this.ctx.toolOutputExpanded);
 		card.sync(frame, final);
-		this.ctx.chatContainer.addChild(card);
-		this.#toolTimelineComponents.set(frame.id, card);
+		if (!final || frame.name !== "task" || frame.status !== "completed" || !parksAsBackground(frame.name, frame.result?.details)) return;
+		const update = this.ctx.viewSession.activeToolExecutionUpdates?.().find(event => event.toolCallId === frame.id);
+		if (card.attachBackgroundTask(frame, update?.partialResult)) {
+			this.ctx.pendingTools.set(frame.id, card);
+			this.#backgroundCallIds.add(frame.id);
+		}
 	}
 
 	#clearReadToolCall(toolCallId: string): void {

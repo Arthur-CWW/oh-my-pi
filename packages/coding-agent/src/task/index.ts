@@ -1019,6 +1019,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					});
 					const run = this.#launch({ toolCallId: id, params, agentId: child, index: 0, detached: manager !== undefined, extensionWorker: route });
 					let cancelJob: (() => void) | undefined;
+					let reportFinished: ((payload: AgentToolResult<TaskToolDetails>) => void) | undefined;
 					if (manager) {
 						const startedAt = Date.now();
 						const progress: AgentProgress = {
@@ -1035,8 +1036,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						try {
 							jobId = this.#registerSpawnJob({ manager, toolCallId: id, spawnParams: params, agentId: child, run,
 								progress, ircEnabled: policy.enableIrc, buildDetails, onUpdate: update => {
+									if (update.details?.async?.state !== "running") return;
+									this.session.reportExtensionTaskUpdate?.(id, update);
 									if (state.status === "queued" || state.status === "running") notify?.(update);
 								} });
+							reportFinished = payload => {
+								const finalState = state.status === "completed" ? "completed" : state.status === "cancelled" ? "cancelled" : "failed";
+								this.session.reportExtensionTaskUpdate?.(id, {
+									...payload,
+									details: { ...buildDetails(), ...payload.details, async: { state: finalState, jobId, type: "task" } },
+								});
+							};
 							cancelJob = () => { manager.cancel(jobId); };
 							notify?.({ content: [{ type: "text", text: `Background task ${child} queued.` }], details: buildDetails() });
 						} catch (error) {
@@ -1057,11 +1067,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						state.status = state.status === "cancelled" || row?.aborted ? "cancelled"
 							: !row || payload.isError || row.exitCode !== 0 || row.error ? "failed" : "completed";
 						state.text = row?.output || payload.content.find(part => part.type === "text")?.text || "";
-						notify?.(payload);
+						if (reportFinished) reportFinished(payload);
+						else notify?.(payload);
 						return state;
 					}, () => {
 						state.status = "cancelled";
-						notify?.();
+						if (reportFinished) reportFinished(createTaskModeError("Task was cancelled."));
+						else notify?.();
 						return state;
 					});
 					issued.set(id, { run, child, state, result, cancelJob });

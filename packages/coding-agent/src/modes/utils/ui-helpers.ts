@@ -993,6 +993,13 @@ export class UiHelpers {
 						const card = new DisplayToolCard(content, this.ctx.ui, cfgTerminalShowImages.get(this.ctx.settings));
 						card.setExpanded(this.ctx.toolOutputExpanded);
 						card.sync(content, !live);
+						if (content.name === "task" && content.status === "completed" && parksAsBackground(content.name, content.result?.details)) {
+							const update = activeToolExecutionUpdates.find(event => event.toolCallId === content.id);
+							if (update && card.attachBackgroundTask(content, update.partialResult)) {
+								this.ctx.pendingTools.set(content.id, card);
+								backgroundCallIds.add(content.id);
+							}
+						}
 						this.ctx.chatContainer.addChild(card);
 						const segment = appendAssistantSegment(content.id);
 						if (live) this.ctx.eventController?.inheritDisplayTool(content.id, card, segment);
