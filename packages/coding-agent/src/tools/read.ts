@@ -844,6 +844,7 @@ interface LocatedRead {
 
 interface FilesystemReadOptions {
 	located?: LocatedRead;
+	documentOnly?: boolean;
 	question?: string;
 	/** Model-facing path for `?q=` hints; defaults to the displayed file path. */
 	questionPath?: string;
@@ -901,6 +902,9 @@ const MAX_IMAGE_SIZE = MAX_IMAGE_INPUT_BYTES;
 
 const readSchema = type({
 	path: type("string").describe("Local path, internal URI, or URL; selectors inline."),
+	"extendedOnly?": type("boolean").describe(
+		"Require a web URL, converted document, or real archive; never fall back to an ordinary file read.",
+	),
 });
 
 export type ReadToolInput = typeof readSchema.infer;
@@ -2140,14 +2144,18 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		readPath = recoverConflictUriPrefix(readPath).path;
 		// A `;` list mixing URLs with local paths must split before URL detection
 		// claims the whole string as one fetch or one internal/MCP resource.
-		const mixedParts = await splitMixedUrlPathList(
-			readPath,
-			this.session.cwd,
-			part => parseReadUrlTarget(part) !== null || InternalUrlRouter.instance().canResolve(part),
-		);
-		if (mixedParts) return this.#readDelimitedParts(mixedParts, signal, toolContext);
-		const queryParts = await splitQueryPathList(readPath, this.session.cwd);
-		if (queryParts) return this.#readDelimitedParts(queryParts, signal, toolContext);
+		if (!params.extendedOnly) {
+			const mixedParts = await splitMixedUrlPathList(
+				readPath,
+				this.session.cwd,
+				part => parseReadUrlTarget(part) !== null || InternalUrlRouter.instance().canResolve(part),
+			);
+			if (mixedParts) return this.#readDelimitedParts(mixedParts, signal, toolContext);
+			const queryParts = await splitQueryPathList(readPath, this.session.cwd);
+			if (queryParts) return this.#readDelimitedParts(queryParts, signal, toolContext);
+		} else if (readPath.includes(";")) {
+			throw new ToolError("An extended read takes one URL, document, or archive target.");
+		}
 		// Filesystem-backed reads choose JSON versus image questions after resolving
 		// the literal file and sniffing its content, not from its final extension.
 		// A `local://` URL is resolved by its handler first, so a question
@@ -2194,6 +2202,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				return selected();
 			}
 			return executeReadUrl(this.session, { path: parsedUrlTarget.path, raw: urlRaw }, signal);
+		}
+
+		if (params.extendedOnly) {
+			if (scheme) throw new ToolError("An extended read takes one web URL, document, or archive target.");
+			return this.#readFilesystemPath(readPath, { documentOnly: true, signal, toolContext });
 		}
 
 		// Handle native OMP URLs and custom-scheme resources advertised by MCP servers.
@@ -2387,7 +2400,27 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					signal,
 				);
 			}
+		}
 
+		if (options.documentOnly) {
+			const absolutePath = await resolveReadPathAsync(literalSplit.path, this.session.cwd);
+			const ext = path.extname(absolutePath).toLowerCase();
+			if (!CONVERTIBLE_EXTENSIONS.has(ext) || !(await Bun.file(absolutePath).stat()).isFile()) {
+				throw new ToolError("This path is not a converted document or real archive.");
+			}
+			const converted = await convertFileWithMarkit(absolutePath, signal);
+			if (!converted.ok) throw new ToolError(converted.error || `Cannot convert ${ext} document.`);
+			return buildInMemorySelectorResult(this.session, converted.content, parseSel(literalSplit.sel), {
+				details: {
+					resolvedPath: absolutePath,
+					contentType: cfgReadRenderMarkdown.get(this.session.settings) ? "text/markdown" : undefined,
+				},
+				sourcePath: absolutePath,
+				entityLabel: "document",
+			});
+		}
+
+		if (!rawPathIsLiteral) {
 			const sqlitePath = await resolveSqliteReadPath(this.session, readPath, suffixCache, signal);
 			// A disassembler database stored as SQLite (Binary Ninja `.bndb`) belongs to its backend:
 			// views take the disassembler route below and a bare read shows database metadata.

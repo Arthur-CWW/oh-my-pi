@@ -6003,6 +6003,60 @@ describe("agentLoopContinue with AgentMessage", () => {
 		}
 	});
 
+	it("dispatches offered provider tools through the loop without journaling a duplicate pair", async () => {
+		const schema = type({ value: "string" });
+		const executions: string[] = [];
+		const tool: AgentTool<typeof schema> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo tool",
+			parameters: schema,
+			strict: true,
+			async execute(_id, { value }) {
+				executions.push(value);
+				return { content: [{ type: "text", text: value }], details: {} };
+			},
+		};
+		const hidden = { ...tool, name: "not_offered" };
+		const mock = createMockModel({ responses: [{ content: ["done"] }] });
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			getToolContext: () => ({}),
+			beforeToolCall: ({ args }) =>
+				args.value === "deny" ? { block: true, reason: "operator policy" } : { args: { value: "revised" } },
+		};
+		const context: AgentContext = { systemPrompt: [], messages: [], tools: [tool, hidden] };
+		const noUpdate = () => {};
+		let callAfterTurn: (() => Promise<unknown>) | undefined;
+		let reachedProvider = false;
+		const run = agentLoop(
+			[createUserMessage("use tool")],
+			context,
+			config,
+			undefined,
+			async (model, input, options) => {
+				reachedProvider = true;
+				const dispatch = options!.hostToolCalls!;
+				expect(dispatch.definitions(["echo", "unavailable"]).map(tool => tool.name)).toEqual(["echo"]);
+				await expect(dispatch.execute("not_offered", { value: "no" }, noUpdate)).rejects.toThrow("not available");
+				const blocked = await dispatch.execute("echo", { value: "deny" }, noUpdate);
+				expect(blocked).toMatchObject({ isError: true, content: [{ text: "operator policy" }] });
+				const validated = await dispatch.execute("echo", {}, noUpdate);
+				expect(validated.isError).toBe(true);
+				const result = await dispatch.execute("echo", { value: "ok" }, noUpdate);
+				expect(result).toMatchObject({ isError: false, content: [{ text: "revised" }] });
+				callAfterTurn = () => dispatch.execute("echo", { value: "late" }, noUpdate);
+				return mock.stream(model, input, options);
+			},
+		);
+		const messages = await run.result();
+		expect(reachedProvider).toBe(true);
+		expect(executions).toEqual(["revised"]);
+		expect(messages.map(message => message.role)).toEqual(["user", "assistant"]);
+		await expect(callAfterTurn!()).rejects.toThrow();
+	});
+
 	it("passes beforeToolCall args mutations into tool.execute without revalidation", async () => {
 		const toolSchema = type({ value: "string" });
 		const executed: Array<string | number> = [];

@@ -7,6 +7,7 @@
 - The local Subagent Hub displays read-only external agent observations from extensions' `omp-observed-agent` journal entries. These transcripts never create messageable or revivable OMP agents.
 - Interactive extensions can read the host's effective tool approval policy and distinguish explicit auto-approval from the built-in default.
 - Providers can stream display-only tool cards in the same transcript order as their thinking and prose. Cards survive resume, never run a local tool, and can opt in to historical tool results when switching to another provider API.
+- Local provider adapters that own their inference loop can dispatch offered OMP tools during a stream. Calls use normal tool validation, hooks and approval. Extended reads can require URL, document or archive routing without a plain-file fallback.
 - OMP sessions write local JSONL lifecycle, model-swap, turn-outcome and tool-completion events to `$XDG_STATE_HOME/omp/events` (default `~/.local/state/omp/events`). Events omit input and output content. Extensions can observe model transitions with `model_change`.
 - Extension compaction reports whether a rewrite was appended and synced. An optional foreground callback can guard a model swap against the refreshed target's prompt budget before queued input is released. Extensions can restrict summarization to the active provider and cap the retained tail per call.
 

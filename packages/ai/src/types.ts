@@ -878,8 +878,25 @@ export interface LiveSteerClaim {
 	reject(): void;
 }
 
+/** Tool dispatch for a local provider that owns its own inference loop. Never serialized to a provider. */
+export interface HostToolCalls {
+	definitions(
+		names: readonly string[],
+	): Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+	/** Execute once through the agent's normal validation, hooks, and approval pipeline. */
+	execute(
+		name: string,
+		args: Record<string, unknown>,
+		onUpdate: (id: string, args: unknown, partial?: Pick<ToolResultMessage, "content" | "details">) => void,
+		/** Narrow a tool's scope after host hooks have revised the arguments, before execution. */
+		assertArgs?: (args: Record<string, unknown>) => void,
+	): Promise<ToolResultMessage>;
+}
+
 // Unified options with reasoning passed to streamSimple() and completeSimple()
 export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
+	/** Available only during a tool-enabled agent stream; the transport owns result delivery and display. */
+	hostToolCalls?: HostToolCalls;
 	/**
 	 * API key for the request: either a static bearer string, or an
 	 * {@link ApiKeyResolver} that mints/rotates the key across the central

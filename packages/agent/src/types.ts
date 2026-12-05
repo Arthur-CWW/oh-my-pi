@@ -707,6 +707,8 @@ export interface ToolCallContext {
 	index: number;
 	total: number;
 	toolCalls: Array<{ id: string; name: string }>;
+	/** The local provider displays this call, so there is no loop-published approval preview to await. */
+	providerManaged?: true;
 	/** This call opted into the host preparation-token protocol, not merely an Agent loop. */
 	preparedExecution?: true;
 	/** Opaque host-owned, single-use preparation state; never serialized into model messages. */

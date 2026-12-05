@@ -12,6 +12,7 @@ import {
 	type ComputerSafetyCheck,
 	type Context,
 	EventStream,
+	type HostToolCalls,
 	isApiKeyResolver,
 	type Model,
 	resolveApiKeyOnce,
@@ -2296,6 +2297,17 @@ async function streamAssistantResponse(
 		});
 	};
 
+	const hostToolScope = config.getToolContext && effectiveToolChoice !== "none" ? new AbortController() : undefined;
+	const hostToolCalls =
+		hostToolScope &&
+		openHostToolCalls(
+			context,
+			config,
+			model,
+			finalRequestSignal ? AbortSignal.any([finalRequestSignal, hostToolScope.signal]) : hostToolScope.signal,
+			telemetry,
+			invokeAgentSpan,
+		);
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
 			onProviderStart?.();
@@ -2312,6 +2324,7 @@ async function streamAssistantResponse(
 				signal: finalRequestSignal,
 				onResponse: captureOnResponse,
 				cursorOnToolResult: collectCursorToolResult,
+				hostToolCalls,
 				liveSteering: providerCall.liveSteering,
 			});
 			if (promptToolWireTools && ownedDialect) {
@@ -2798,7 +2811,82 @@ async function streamAssistantResponse(
 			baseUrl: model.baseUrl,
 		});
 		throw err;
+	} finally {
+		hostToolScope?.abort();
 	}
+}
+
+function openHostToolCalls(
+	context: AgentContext,
+	config: AgentLoopConfig,
+	model: Model,
+	signal: AbortSignal,
+	telemetry: AgentTelemetry | undefined,
+	span: Span | undefined,
+): HostToolCalls {
+	const offered = new Set<string>();
+	const resolve = (name: string) => {
+		const tool =
+			context.tools?.find(tool => tool.name === name) ?? config.resolveFallbackTool?.(name, context.tools ?? []);
+		return tool?.name === name ? tool : undefined;
+	};
+	return {
+		definitions(names) {
+			signal.throwIfAborted();
+			return names.flatMap(name => {
+				const tool = resolve(name);
+				if (!tool || tool.native) return [];
+				offered.add(name);
+				return [{ name, description: tool.description, inputSchema: toolWireSchema(tool) }];
+			});
+		},
+		async execute(name, args, onUpdate, assertArgs) {
+			signal.throwIfAborted();
+			const tool = offered.has(name) ? resolve(name) : undefined;
+			if (!tool || tool.native) throw new Error(`OMP tool "${name}" is not available in this turn.`);
+			const call: AgentToolCall = { type: "toolCall", id: Bun.randomUUIDv7(), name, arguments: args };
+			const assistant: AssistantMessage = {
+				role: "assistant",
+				content: [call],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: Date.now(),
+			};
+			// Route only display/progress back to the local transport. The external agent already has
+			// the result in its own context. Inserting another pair here would duplicate the exchange.
+			const { toolResults } = await executeToolCalls(
+				{ ...context, tools: [tool] },
+				assistant,
+				signal,
+				{
+					get done() {
+						return signal.aborted;
+					},
+					push(event) {
+						if (signal.aborted) return;
+						if (event.type === "tool_execution_start") onUpdate(call.id, event.args);
+						if (event.type === "tool_execution_update") onUpdate(call.id, event.args, event.partialResult);
+					},
+				},
+				config,
+				telemetry,
+				span,
+				[],
+				{ assertArgs },
+			);
+			return toolResults[0]!;
+		},
+	};
 }
 
 function retainCompletedToolCalls(
@@ -3398,13 +3486,14 @@ async function executeToolCalls(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
 	signal: AbortSignal | undefined,
-	stream: EventStream<AgentEvent, AgentMessage[]>,
+	stream: Pick<EventStream<AgentEvent, AgentMessage[]>, "done" | "push">,
 	config: AgentLoopConfig,
 	telemetry: AgentTelemetry | undefined,
 	invokeAgentSpan: Span | undefined,
 	// Steering the provider took off the queue during the response that emitted
 	// this batch; it injects at this batch's boundary like queued steering.
 	liveSteering: readonly AgentMessage[],
+	providerManaged?: { assertArgs?: (args: Record<string, unknown>) => void },
 ): Promise<{ toolResults: ToolResultMessage[]; additionalContext?: string }> {
 	const tools = currentContext.tools;
 	const {
@@ -3768,6 +3857,7 @@ async function executeToolCalls(
 					record.executionArgs ??
 					(transformToolCallArguments ? transformToolCallArguments(effectiveArgs, toolCall.name) : effectiveArgs);
 				record.args = executionArgs;
+				providerManaged?.assertArgs?.(executionArgs);
 				// A transform or awaited claim can cancel the external run after
 				// a queued wake already fixed the combined signal's reason.
 				if (abortBeforeToolExecution()) return;
@@ -3802,6 +3892,7 @@ async function executeToolCalls(
 						toolCalls: toolCallInfos,
 						steeringSignal: steeringSoftController.signal,
 						providerMetadata: toolCall.providerMetadata,
+						...(providerManaged ? { providerManaged: true } : {}),
 						preparedExecution: record.preparedExecution,
 						executionToken: record.executionToken,
 						...(earlierEffectsSettled ? { earlierEffectsSettled } : {}),

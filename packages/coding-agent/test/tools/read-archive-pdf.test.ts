@@ -86,6 +86,19 @@ describe("PDF archive members", () => {
 		await temp.remove();
 	});
 
+	it("pins an extended read to real archive and document handlers", async () => {
+		await fs.mkdir(temp.join("x.zip"));
+		await Bun.write(temp.join("x.zip", "ordinary.txt"), "file text must not escape");
+		const tool = new ReadTool(makeSession(temp.path()));
+		await expect(tool.execute("extended-dir", { path: "x.zip/ordinary.txt", extendedOnly: true })).rejects.toThrow(
+			"not a converted document or real archive",
+		);
+		const archivePath = temp.join("real.zip");
+		await ar.writeArchive(archivePath, "zip", [["member.txt", Buffer.from("real archive result")]]);
+		const result = await tool.execute("extended-archive", { path: `${archivePath}:member.txt`, extendedOnly: true });
+		expect(textOf(result)).toContain("real archive result");
+	});
+
 	for (const format of ["zip", "tar"] as const) {
 		it(`extracts a text-bearing PDF in ${format} with spaces and immutable member provenance`, async () => {
 			const archivePath = temp.join(`documents.${format}`);
