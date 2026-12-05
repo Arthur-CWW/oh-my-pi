@@ -2886,7 +2886,8 @@ export class ExtensionRunner {
 	async emitInput(
 		text: string,
 		images: ImageContent[] | undefined,
-		source: "interactive" | "rpc" | "extension",
+		source: InputEvent["source"],
+		delivery?: InputEvent["delivery"],
 	): Promise<InputEventResult> {
 		if (!this.hasHandlers("input")) return {};
 		const ctx = this.createContext();
@@ -2895,12 +2896,12 @@ export class ExtensionRunner {
 
 		for (const ext of this.extensions) {
 			for (const handler of ext.handlers.get("input") ?? []) {
-				const event: InputEvent = { type: "input", text: currentText, images: currentImages, source };
+				const event: InputEvent = { type: "input", text: currentText, images: currentImages, source, ...(delivery && { delivery }) };
 				const result = (await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs)) as
 					| InputEventResult
 					| undefined;
 				if (result?.holdFollowUp !== undefined) {
-					if (source === "interactive") {
+					if (source === "interactive" || source === "collab") {
 						return { holdFollowUp: result.holdFollowUp, holdFollowUpSignal: result.holdFollowUpSignal };
 					}
 					// Non-composer callers cannot take ownership of a draft. Observe a

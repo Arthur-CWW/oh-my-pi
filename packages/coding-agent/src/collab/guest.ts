@@ -32,6 +32,7 @@ import { fromWireEvent } from "../session/loop-end-wire";
 import type { SessionEntry } from "../session/session-entries";
 import { mintSessionId, SessionManager } from "../session/session-manager";
 import { FileSessionStorage } from "../session/session-storage";
+import { restoreDetachedDraft } from "../slash-commands/helpers/draft";
 import { shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 import { emitSubagentFrame } from "../utils/event-bus";
 import { GuestLifecycleEmitter } from "../extensibility/extensions/lifecycle-mirror";
@@ -488,9 +489,9 @@ export class CollabGuestLink {
 		await this.#restoreLocalSession();
 	}
 
-	sendPrompt(text: string, images?: ImageContent[]): void {
+	sendPrompt(text: string, images?: ImageContent[], followUp = false): void {
 		if (this.#rejectReadOnly()) return;
-		this.#socket?.send({ t: "prompt", text, images: images && images.length > 0 ? images : undefined });
+		this.#socket?.send({ t: "prompt", text, images: images?.length ? images : undefined, followUp: followUp || undefined });
 	}
 
 	sendAbort(): void {
@@ -734,6 +735,9 @@ export class CollabGuestLink {
 				break;
 			}
 			case "error":
+				for (const draft of frame.drafts?.toReversed() ?? []) {
+					restoreDetachedDraft(this.#ctx.editor, draft.text, draft.images);
+				}
 				this.#ctx.showError(`Collab host: ${frame.message}`);
 				break;
 			default:
@@ -769,7 +773,7 @@ export class CollabGuestLink {
 				}
 			}
 			this.#streamedSnapshot = event.message;
-		} else if (event.type === "message_end") {
+		} else if (event.type === "message_end" && event.message.role === "assistant") {
 			this.#streamedSnapshot = undefined;
 		}
 		this.#mirrorEvent(event);

@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Enter can steer a running Antigravity turn, and the follow-up key queues a separate turn, including from a writable collab guest. The transcript shows an acknowledged steer; unconfirmed steers return to the composer.
 - Antigravity can delegate to approved, pinned worker agents without conflicting with the generic Task model override.
 - Auto-Compact no longer runs threshold compaction (pre-prompt, mid-turn or after a turn) while the active model holds its conversation natively (Antigravity CLI). There only the window guard bounds the omp branch near the model's window, so `compaction.enabled: true` can stay on for other models.
 - Fixed the agent hub freezing the UI while it refreshes agent activity. Transcript syncs now run one agent at a time on separate event-loop turns, and a transcript that grew past the 256 KiB activity window restarts from that tail instead of parsing the whole gap.

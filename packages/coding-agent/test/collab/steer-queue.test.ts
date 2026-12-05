@@ -16,7 +16,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { InputEvent, InputEventResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { ComposerSnapshot, HeldComposerAdmission } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { installTestCollabHome, uninstallTestCollabHome } from "./helpers/in-memory-relay";
 
 interface RelayData {
@@ -31,7 +33,7 @@ function startTestRelay(): { url: string; stop(): void } {
 	let host: RelaySocket | null = null;
 	const guests = new Map<number, RelaySocket>();
 	let nextPeerId = 1;
-	const server = Bun.serve({
+	const server = Bun.serve<RelayData>({
 		port: 0,
 		fetch(req, srv): Response | undefined {
 			const role = new URL(req.url).searchParams.get("role") === "host" ? "host" : "guest";
@@ -88,7 +90,10 @@ interface StreamingHostHarness {
 }
 
 /** Context double for a host whose agent is mid-turn (isStreaming === true). */
-function makeStreamingHostContext(): StreamingHostHarness {
+function makeStreamingHostContext(input?: {
+	handle: (source: InputEvent["source"], delivery: InputEvent["delivery"]) => InputEventResult;
+	hold: HeldComposerAdmission;
+}): StreamingHostHarness {
 	const prompts: CapturedPrompt[] = [];
 	const promptWaiters: ((prompt: CapturedPrompt) => void)[] = [];
 	const ctx = {
@@ -103,6 +108,12 @@ function makeStreamingHostContext(): StreamingHostHarness {
 			onEntryAppended: undefined,
 		},
 		session: {
+			extensionRunner: input && {
+				hasHandlers: () => true,
+				emitInput: (_text: unknown, _images: unknown, source: InputEvent["source"], delivery: InputEvent["delivery"]) =>
+					Promise.resolve(input.handle(source, delivery)),
+			},
+			captureHeldComposerFollowUp: () => input?.hold,
 			isStreaming: true,
 			get queuedMessageCount(): number {
 				return prompts.filter(prompt => prompt.options?.queueChipText).length;
@@ -185,6 +196,47 @@ afterEach(async () => {
 });
 
 describe("collab mid-turn guest prompts", () => {
+	it("holds a guest follow-up without waiting for an earlier guest steer to be acknowledged", async () => {
+		const relay = startTestRelay();
+		cleanups.push(relay.stop);
+		const steer = Promise.withResolvers<{ delivered: { text: string } }>();
+		const followUp = Promise.withResolvers<boolean>();
+		const held = Promise.withResolvers<void>();
+		const seen: [InputEvent["source"], InputEvent["delivery"]][] = [];
+		const admitted: { draft: ComposerSnapshot; outcome: Parameters<HeldComposerAdmission>[1] }[] = [];
+		const harness = makeStreamingHostContext({
+			handle(source, delivery) {
+				seen.push([source, delivery]);
+				return { holdFollowUp: delivery === "steer" ? steer.promise : followUp.promise };
+			},
+			hold(draft, outcome) {
+				admitted.push({ draft, outcome });
+				if (admitted.length === 2) held.resolve();
+				return true;
+			},
+		});
+		const host = new CollabHost(harness.ctx);
+		await host.start(relay.url);
+		cleanups.push(() => host.stop("test done"));
+		const guest = await joinAsGuest(host.link, "writer");
+		cleanups.push(() => guest.socket.close());
+		expect((await guest.nextFrame()).t).toBe("welcome");
+		guest.socket.send({ t: "prompt", text: "steer now" });
+		guest.socket.send({ t: "prompt", text: "run next", followUp: true });
+
+		await held.promise;
+		expect(seen).toEqual([["collab", "steer"], ["collab", "followUp"]]);
+		expect(admitted.map(({ draft }) => draft)).toMatchObject([
+			{ text: "steer now", customPrompt: { details: { from: "writer" } } },
+			{ text: "run next", customPrompt: { details: { from: "writer" } } },
+		]);
+		expect(admitted[0]?.outcome).toBe(steer.promise);
+		expect(admitted[1]?.outcome).toBe(followUp.promise);
+		expect(harness.prompts).toEqual([]);
+		steer.resolve({ delivered: { text: "steer now" } });
+		followUp.resolve(true);
+	});
+
 	it("registers the steer as a queued message and reports it to guests via state", async () => {
 		const relay = startTestRelay();
 		cleanups.push(relay.stop);

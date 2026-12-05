@@ -1104,6 +1104,7 @@ export class InputController {
 		text: string,
 		snapshot: ComposerSnapshot,
 		admit: HeldComposerAdmission | undefined,
+		delivery: "steer" | "followUp",
 		detach?: () => void,
 	): Promise<ComposerSnapshot | undefined> {
 		let { images, imageLinks } = snapshot;
@@ -1111,6 +1112,7 @@ export class InputController {
 			text,
 			images?.map(image => ({ ...image })),
 			"interactive",
+			delivery,
 		);
 		if (result?.holdFollowUp !== undefined) {
 			detach?.();
@@ -1226,11 +1228,11 @@ export class InputController {
 			try {
 				await earlier;
 				// A startup-deferred extension's input hook must see the first submission.
-				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
-				if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
+				if (!this.ctx.collabGuest && this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
+				if (!this.ctx.collabGuest && this.ctx.session.extensionRunner?.hasHandlers("input")) {
 					let detached = false;
 					const input = await this.#runInputHandlers(
-						text, { text: rawText, images: inputImages, imageLinks: inputImageLinks }, admitHeld,
+						text, { text: rawText, images: inputImages, imageLinks: inputImageLinks }, admitHeld, "steer",
 						() => {
 							detached = true;
 							this.#dropSubmittedPending(inputImages);
@@ -2243,10 +2245,10 @@ export class InputController {
 			this.#submissionHookOrder = hooksDone.promise;
 			try {
 				await earlier;
-				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
-				if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
+				if (!this.ctx.collabGuest && this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
+				if (!this.ctx.collabGuest && this.ctx.session.extensionRunner?.hasHandlers("input")) {
 					try {
-						const input = await this.#runInputHandlers(text, { text: rawText, images, imageLinks }, admitHeld);
+						const input = await this.#runInputHandlers(text, { text: rawText, images, imageLinks }, admitHeld, "followUp");
 						if (!input) return;
 						({ text, images, imageLinks } = input);
 					} catch (error) {
@@ -2323,6 +2325,17 @@ export class InputController {
 				this.ctx.showError(error instanceof Error ? error.message : String(error));
 				return;
 			}
+		}
+
+		if (this.ctx.collabGuest) {
+			const guest = this.ctx.collabGuest;
+			if (guest.readOnly || text.startsWith("/") || text.startsWith("!") || parsePythonCommandInput(text)) {
+				restoreSideDraft.restore();
+				this.ctx.showStatus(guest.readOnly ? "This collab link is read-only — prompting is disabled" : "Commands are host-only during a collab session");
+				return;
+			}
+			guest.sendPrompt(text, images, true);
+			return;
 		}
 
 		if (text && (await this.#runSideFileCommand(text, restoreSideDraft))) return;

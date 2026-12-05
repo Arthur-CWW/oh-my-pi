@@ -1354,9 +1354,24 @@ export class EventController {
 		}
 	}
 
+	#appendInputMessage(message: AgentMessage, beforeStream: boolean): void {
+		const container = this.ctx.chatContainer;
+		const streaming = beforeStream ? this.ctx.streamingComponent : undefined;
+		let index = streaming ? container.children.indexOf(streaming) : -1;
+		const end = container.children.length;
+		this.ctx.addMessageToChat(message);
+		if (index < 0) return;
+		for (const component of container.children.slice(end)) {
+			container.removeChild(component);
+			container.insertChildAt(component, index++);
+		}
+	}
+
 	async #startMessage(event: Extract<AgentSessionEvent, { type: "message_start" }>): Promise<void> {
 		this.#ensureWorkingLoaderWhileStreaming();
 		if (event.message.role === "hookMessage" || event.message.role === "custom") {
+			const liveSteered = event.message.role === "custom" && event.message.attribution === "user" &&
+				isRecord(event.message.details) && event.message.details.liveSteered === true;
 			if (event.message.role === "custom" && !this.ctx.initialChatRendered && !this.ctx.viewSession.isStreaming) {
 				// Idle custom append while no transcript render has committed (e.g. a startup
 				// display:true sendMessage before renderInitialMessages): AgentSession persists the
@@ -1376,7 +1391,7 @@ export class EventController {
 			// A directly-invoked `/skill:` or writable-collab custom prompt is the
 			// run's initiating message (user attribution): seed the prompt→yield
 			// delta from it, the same as a user message.
-			if (event.message.role === "custom" && isUserTurnInitiator(event.message)) {
+			if (!liveSteered && event.message.role === "custom" && isUserTurnInitiator(event.message)) {
 				this.#turnStartedAt = event.message.timestamp;
 				this.#turnUsage.reset();
 			}
@@ -1395,7 +1410,7 @@ export class EventController {
 				// "Background job completed" rows.
 				this.ctx.showStatus(taskJobToast);
 			} else {
-				this.ctx.addMessageToChat(event.message);
+				this.#appendInputMessage(event.message, liveSteered);
 			}
 			// Queued custom-message chips are derived from the agent queue; refresh the
 			// pending bar when the queued custom is consumed so the chip disappears
@@ -1443,7 +1458,7 @@ export class EventController {
 				// start/end) append their components first and scramble transcript order /
 				// live-region block boundaries. addMessageToChat materializes clickable image
 				// links via the synchronous putBlobSync fallback, so no await is needed here.
-				this.ctx.addMessageToChat(event.message);
+				this.#appendInputMessage(event.message, event.message.liveSteered === true);
 			}
 
 			this.liveTranscript?.recordLiveTranscriptMessage(event.message);

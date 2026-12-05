@@ -273,6 +273,8 @@ export class CollabHost {
 	#stopped = false;
 	/** Bumped on every `message_start`; keys a streaming message's superseding updates. */
 	#messageSeq = 0;
+	#promptAdmissions = Promise.resolve();
+	readonly #restorePromptByPeer = new WeakMap<object, (drafts: { text: string; images?: ImageContent[] }[]) => void>();
 
 	constructor(ctx: InteractiveModeContext, options: CollabHostOptions = {}) {
 		this.#ctx = ctx;
@@ -811,7 +813,7 @@ export class CollabHost {
 
 	/** Broadcast one session event, bounded and serialized exactly once. */
 	#broadcastEvent(event: AgentSessionEvent): void {
-		if (event.type === "message_start") this.#messageSeq++;
+		if (event.type === "message_start" && event.message.role === "assistant") this.#messageSeq++;
 		if (!this.#broadcastAllowed()) return;
 		const frame = encodeEventFrame(serializeReplicatedEvent(event).json);
 		// Each update carries the whole message so far, so a newer one supersedes
@@ -1158,10 +1160,50 @@ export class CollabHost {
 			this.#rejectReadOnly("prompting", fromPeer);
 			return;
 		}
-		const name = peer.name;
+		// Serialize admission, not the turns themselves: a second guest frame may
+		// have to steer the turn started by the first.
+		const admit = this.#promptAdmissions.then(async () => {
+			if (!this.#guestTrafficAllowed() || this.#peers.get(fromPeer) !== peer) return;
+			const session = this.#ctx.session;
+			const delivery = followUp ? "followUp" : "steer";
+			const details: CollabPromptDetails = { from: peer.name };
+			const customPrompt = { customType: COLLAB_PROMPT_MESSAGE_TYPE, details };
+			const runner = session.extensionRunner;
+			if (session.isStreaming && runner?.hasHandlers("input") && !/^[\/!$]/.test(text.trimStart())) {
+				const hold = session.captureHeldComposerFollowUp();
+				const result = await runner.emitInput(text, images?.map(image => ({ ...image })), "collab", delivery);
+				if (result.holdFollowUp !== undefined) {
+					let restore = this.#restorePromptByPeer.get(peer);
+					if (!restore) {
+						restore = drafts => {
+							if (this.#peers.get(fromPeer) !== peer) return;
+							this.#send({ t: "error", message: "Held follow-ups returned to the editor", drafts: drafts.map(({ text, images }) => ({ text, images })) }, fromPeer);
+						};
+						this.#restorePromptByPeer.set(peer, restore);
+					}
+					const draft = { text, images, customPrompt };
+					if (!hold(draft, result.holdFollowUp, restore, result.holdFollowUpSignal)) restore([draft]);
+					this.#ctx.updatePendingMessagesDisplay();
+					this.#ctx.ui.requestRender();
+					this.#scheduleStateBroadcast();
+					return;
+				}
+				if (result.handled) return;
+				text = result.text ?? text;
+				images = result.images ?? images;
+				if (!this.#guestTrafficAllowed() || this.#peers.get(fromPeer) !== peer) return;
+			}
+			this.#dispatchGuestPrompt(text, images, delivery, details, fromPeer);
+		});
+		this.#promptAdmissions = admit.catch(err => {
+			logger.warn("collab guest input failed", { error: String(err) });
+			this.#send({ t: "error", message: `prompt failed: ${String(err)}` }, fromPeer);
+		});
+	}
+
+	#dispatchGuestPrompt(text: string, images: ImageContent[] | undefined, delivery: "steer" | "followUp", details: CollabPromptDetails, fromPeer: number): void {
 		const content: string | (TextContent | ImageContent)[] =
 			images && images.length > 0 ? [{ type: "text", text }, ...images] : text;
-		const details: CollabPromptDetails = { from: name };
 		if (this.#ctx.session.isStreaming) {
 			this.#ctx.updatePendingMessagesDisplay();
 			this.#ctx.ui.requestRender();
@@ -1176,7 +1218,7 @@ export class CollabHost {
 					details,
 					attribution: "user",
 				},
-				{ streamingBehavior: followUp ? "followUp" : "steer", queueChipText: text },
+				{ streamingBehavior: delivery, queueChipText: text },
 			)
 			.then(dispatched => {
 				if (dispatched === false) return this.#notifyPromptDropped(fromPeer);

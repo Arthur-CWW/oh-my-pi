@@ -1326,6 +1326,13 @@ export class Agent {
 		this.#emit(event);
 	}
 
+	/** Record input already delivered by the transport without touching the in-flight assistant. */
+	appendDeliveredInput(message: AgentMessage): void {
+		this.#emit({ type: "message_start", message });
+		this.appendMessage(message);
+		this.#emit({ type: "message_end", message });
+	}
+
 	// State mutators
 	setSystemPrompt(v: string[] | string) {
 		this.#state.systemPrompt = typeof v === "string" ? [v] : v;

@@ -40,7 +40,8 @@ import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
 import type { MCPLoadResult } from "../mcp";
 import type { CacheWarmer } from "./cache-warmer";
-import type { ContextUsage } from "../extensibility/extensions/types";
+import type { CustomMessage } from "./messages";
+import type { ContextUsage, HeldComposerOutcome } from "../extensibility/extensions/types";
 import type { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
@@ -680,11 +681,15 @@ export type DequeuedMessage = ComposerSnapshot & {
 };
 
 /** Text and pending attachments owned by a detached composer submission. */
-export type ComposerSnapshot = RestoredQueuedMessage & { imageLinks?: (string | undefined)[] };
+export type ComposerSnapshot = RestoredQueuedMessage & {
+	imageLinks?: (string | undefined)[];
+	/** A writable collaborator's user input retains the host transcript's author badge. */
+	customPrompt?: Pick<CustomMessage, "customType" | "details">;
+};
 
 export type HeldComposerAdmission = (
 	snapshot: ComposerSnapshot,
-	completion: PromiseLike<boolean>,
+	completion: PromiseLike<HeldComposerOutcome>,
 	restore: (drafts: ComposerSnapshot[]) => void,
 	signal?: AbortSignal,
 ) => boolean;

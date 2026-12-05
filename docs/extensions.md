@@ -398,6 +398,15 @@ export default function (pi: ExtensionAPI) {
 
 ### Message delivery semantics
 
+Composer `input` events carry `delivery: "steer" | "followUp"`. For an active
+collaboration host, writable guests' plain prompts run the host input hooks with
+`source: "collab"`. A provider extension can return `holdFollowUp` with a promise
+without blocking later composer submissions. Resolve it with `{ delivered: { text,
+images } }` after the active native transport acknowledges a steer. OMP records
+that input without sending it again. Resolve `true` to release the original draft
+as a separate turn, or `false` (or reject) to restore it. Resolve `{ unconfirmed:
+warning }` to restore it with a warning that the transport may have received it.
+
 `pi.sendMessage(message, options)` supports:
 
 - `deliverAs: "steer"` (default while streaming) — steers the current run

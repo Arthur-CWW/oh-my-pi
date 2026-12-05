@@ -187,6 +187,39 @@ describe("queued user delivery policy", () => {
 		expect(restore).not.toHaveBeenCalled();
 	});
 
+	it("records acknowledged held input without submitting a second turn", async () => {
+		const { delivered, manager, requests } = setup();
+		const acknowledgement = Promise.withResolvers<{ delivered: { text: string } }>();
+		const restore = vi.fn();
+		const admit = session.captureHeldComposerFollowUp();
+		expect(admit({ text: "typed steer" }, acknowledgement.promise, restore)).toBe(true);
+		expect(delivered).toEqual([]);
+		acknowledgement.resolve({ delivered: { text: "acknowledged steer" } });
+		await setImmediate();
+		await session.awaitJournalPersistence();
+		expect(session.getQueuedMessages().followUp).toEqual([]);
+		expect(delivered).toMatchObject([{ role: "user", content: "acknowledged steer" }]);
+		expect(manager.getBranch()).toContainEqual(expect.objectContaining({ type: "message", message: delivered[0] }));
+		expect(requests).toEqual([]);
+		expect(restore).not.toHaveBeenCalled();
+	});
+
+	it("returns the exact draft and warns if a steer transport exits before acknowledgement", async () => {
+		const { delivered, requests } = setup();
+		const acknowledgement = Promise.withResolvers<{ unconfirmed: string }>();
+		const restore = vi.fn();
+		const notices: string[] = [];
+		session.subscribe(event => { if (event.type === "notice") notices.push(event.message); });
+		const snapshot = { text: "  possibly delivered  " };
+		expect(session.captureHeldComposerFollowUp()(snapshot, acknowledgement.promise, restore)).toBe(true);
+		acknowledgement.resolve({ unconfirmed: "No acknowledgement; the steer may have arrived." });
+		await setImmediate();
+		expect(restore).toHaveBeenCalledWith([snapshot]);
+		expect(notices).toContain("No acknowledgement; the steer may have arrived.");
+		expect(delivered).toEqual([]);
+		expect(requests).toEqual([]);
+	});
+
 	it("returns held input if the active prompt fails before the extension driver starts", async () => {
 		const { events, registry, requests } = setup();
 		const entered = Promise.withResolvers<void>();

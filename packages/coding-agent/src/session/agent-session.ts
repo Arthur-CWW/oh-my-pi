@@ -193,6 +193,7 @@ import type {
 	CompactOptions,
 	ContextUsage,
 	ExtensionCompactResult,
+	HeldComposerOutcome,
 	ModelAdmission,
 	PreparedShutdownAdmission,
 	SetModelOptions,
@@ -10317,7 +10318,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					synthetic: true,
 					userInitiated: options?.userInitiated === true ? true : undefined,
 				}
-			: { role: "user" as const, content: userContent, attribution: promptAttribution, timestamp: submittedAt };
+			: heldComposer?.role === "custom"
+				? { ...heldComposer, content: userContent, timestamp: submittedAt }
+				: { role: "user" as const, content: userContent, attribution: promptAttribution, timestamp: submittedAt };
 
 		const preludeMessages: AgentMessage[] = [];
 		if (eagerTodoPrelude) {
@@ -11950,6 +11953,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		previous.abort();
 	}
 
+	#composerMessage(snapshot: ComposerSnapshot): UserMessage | CustomMessage {
+		const { text, images, customPrompt } = snapshot;
+		const content = images?.length ? [{ type: "text" as const, text }, ...images] : text;
+		const timestamp = Date.now();
+		if (customPrompt) return { role: "custom", ...customPrompt, content, timestamp, attribution: "user", display: true };
+		return { role: "user", content, timestamp, attribution: "user" };
+	}
+
+	#appendAcknowledgedSteer(snapshot: ComposerSnapshot): void {
+		const message = this.#composerMessage(snapshot);
+		if (message.role === "user") message.liveSteered = true;
+		else message.details = { ...(isRecord(message.details) ? message.details : {}), liveSteered: true };
+		this.agent.appendDeliveredInput(message);
+	}
+
 	/** Capture the journal, model and prompt generation before an asynchronous TUI input hook. */
 	captureHeldComposerFollowUp(): HeldComposerAdmission {
 		const sessionId = this.sessionManager.getSessionId();
@@ -11967,12 +11985,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				void Promise.resolve(completion).catch(() => {});
 				return false;
 			}
-			const message: AgentMessage = {
-				role: "user",
-				content: snapshot.images?.length ? [{ type: "text", text: snapshot.text }, ...snapshot.images] : snapshot.text,
-				attribution: "user",
-				timestamp: Date.now(),
-			};
+			const message = this.#composerMessage(snapshot);
 			const onAbort = signal ? () => {
 				this.restoreHeldComposerFollowUps();
 				this.#scheduleQueuedMessageDrain();
@@ -11997,18 +12010,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.restoreHeldComposerFollowUps();
 	}
 
-	#observeHeldComposerCompletion(message: AgentMessage, completion: PromiseLike<boolean>): void {
+	#observeHeldComposerCompletion(message: AgentMessage, completion: PromiseLike<HeldComposerOutcome>): void {
 		// A plugin may never settle a superseded promise. It must not retain the old composer or session.
 		const sessionRef = new WeakRef(this);
 		const messageRef = new WeakRef(message);
-		const settle = (success: boolean) => {
+		const settle = (outcome: HeldComposerOutcome) => {
 			const session = sessionRef.deref();
 			const record = messageRef.deref();
 			if (!session || !record) return;
 			const held = session.#heldComposerFollowUps.get(record);
 			if (!held) return;
-			if (success === true) held.ready = true;
-			else session.restoreHeldComposerFollowUps();
+			if (outcome === true) held.ready = true;
+			else if (outcome && typeof outcome === "object" && "delivered" in outcome) {
+				const { text, images } = outcome.delivered;
+				session.#forgetHeldComposerEntry(record);
+				session.agent.replaceQueue("followUp", session.agent.peekFollowUpQueue().filter(message => message !== record));
+				session.#appendAcknowledgedSteer({ text, images, customPrompt: held.snapshot.customPrompt });
+			} else {
+				if (outcome && typeof outcome === "object" && typeof outcome.unconfirmed === "string") {
+					session.emitNotice("warning", outcome.unconfirmed, "composer-delivery");
+				}
+				session.restoreHeldComposerFollowUps();
+			}
 			session.#scheduleQueuedMessageDrain();
 		};
 		void Promise.resolve(completion).then(settle, () => settle(false));
