@@ -26,6 +26,7 @@ import {
 	openSqliteDatabaseSync,
 	type SqliteFileIdentity,
 	sqliteFileIdentity,
+	TRANSCRIPT_INDEX_VERSION,
 	tryAcquireFileLock,
 } from "@oh-my-pi/pi-utils";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
@@ -73,7 +74,6 @@ const ROLE_PROBE_BYTES = 1024;
 /** Characters a match snippet keeps on each side of the hit. */
 const SNIPPET_CONTEXT = 100;
 
-const PROJECTION_VERSION = 2;
 const NEWLINE = 0x0a;
 const decoder = new TextDecoder();
 /** Entry type at the head of a line; spaced JSON (`{"type": "message"`) included. */
@@ -217,7 +217,9 @@ export function isTranscriptIndexFresh(maxAgeMs: number): boolean {
 	const db = openTranscriptIndex();
 	if (!db) return false;
 	try {
-		const synced = db.query<{ value: number }, []>("SELECT value FROM meta WHERE key = 'synced_at'").get();
+		const synced = db.query<{ value: number }, [number]>(
+			"SELECT value FROM meta WHERE key = 'synced_at' AND (SELECT value FROM meta WHERE key = 'projection_version') = ?",
+		).get(TRANSCRIPT_INDEX_VERSION);
 		return synced !== null && Date.now() - synced.value < maxAgeMs;
 	} catch (error) {
 		logger.debug("Transcript index query failed", { error: String(error) });
@@ -242,10 +244,10 @@ export async function syncTranscriptIndex(options: TranscriptSyncOptions = {}): 
 	}
 	try {
 		const version = db.query<{ value: number }, []>("SELECT value FROM meta WHERE key = 'projection_version'").get();
-		if (version?.value !== PROJECTION_VERSION) {
+		if (version?.value !== TRANSCRIPT_INDEX_VERSION) {
 			db.transaction(() => {
 				db.run("DELETE FROM messages; DELETE FROM files; DELETE FROM meta WHERE key = 'synced_at';");
-				db.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('projection_version', ?)", [PROJECTION_VERSION]);
+				db.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('projection_version', ?)", [TRANSCRIPT_INDEX_VERSION]);
 			})();
 		}
 		const known = new Map<string, IndexedFile>();

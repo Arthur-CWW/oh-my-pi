@@ -42,6 +42,8 @@ export interface SessionExitData {
 	reason: string;
 	kind: "normal" | "signal" | "fatal" | "process_exit";
 	recordedAt: string;
+	/** Whether a dispatched agent turn was still open when the exit was recorded. */
+	turnInFlight?: boolean;
 	pendingToolCalls?: PendingToolCallDiagnostic[];
 }
 
@@ -96,6 +98,7 @@ function readSessionExit(entry: SessionEntry): SessionExitData | undefined {
 		reason,
 		kind,
 		recordedAt,
+		turnInFlight: typeof entry.data.turnInFlight === "boolean" ? entry.data.turnInFlight : undefined,
 		pendingToolCalls: readPendingToolCalls(entry.data.pendingToolCalls),
 	};
 }
@@ -178,9 +181,12 @@ function findUnfinishedTurn(
 	if (!exit || tailIndex > exitIndex) {
 		if (!options?.assumeExit) return undefined;
 		exit = { reason: "restore", kind: "process_exit", recordedAt: new Date().toISOString() };
-	} else if (exit.kind === "normal" && !exit.pendingToolCalls?.length) {
+	} else if ((exit.kind === "normal" || exit.turnInFlight === false) && !exit.pendingToolCalls?.length) {
 		return undefined;
 	}
+	// Reminders and other developer context can be persisted without a model turn.
+	// Older exit records and unrecorded crashes cannot establish that this tail ran.
+	if (tail.role === "developer" && exit.turnInFlight !== true && !exit.pendingToolCalls?.length) return undefined;
 	if (tail.role === "assistant" && !tail.content.some(isToolCallContent)) return undefined;
 
 	let previousAssistant: AssistantMessage | undefined;

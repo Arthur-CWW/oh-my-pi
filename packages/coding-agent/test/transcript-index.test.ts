@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -10,7 +11,7 @@ import {
 	syncTranscriptIndex,
 	transcriptSessionIds,
 } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
-import { getConfigRootDir, getSessionsDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, getSessionsDir, getTranscriptIndexDbPath, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 let root: string;
@@ -113,6 +114,23 @@ it("indexes user and assistant text as session files grow, shrink, and vanish", 
 	await syncTranscriptIndex();
 	expect(sessionsMatching("fresh")).toEqual([]);
 	expect(sessionsMatching("widget")).toEqual(["s2"]);
+});
+
+it("uses a separate database from old workers and rejects fresh timestamps on stale projections", async () => {
+	const file = path.join(bucket, "2024-01-01T00-00-00-000Z_fresh.jsonl");
+	fs.writeFileSync(file, header("fresh") + line(message("user", "version marker")));
+	const dbPath = getTranscriptIndexDbPath();
+	const legacyPath = path.join(path.dirname(dbPath), "transcripts.db");
+	const legacy = await syncTranscriptIndex({ dbPath: legacyPath });
+	expect(legacy.messages).toBe(1);
+	expect(isTranscriptIndexFresh(60_000)).toBe(false);
+	await syncTranscriptIndex();
+	expect(isTranscriptIndexFresh(60_000)).toBe(true);
+	using db = new Database(dbPath);
+	db.run("UPDATE meta SET value = 1 WHERE key = 'projection_version'");
+	expect(isTranscriptIndexFresh(60_000)).toBe(false);
+	expect((await syncTranscriptIndex()).messages).toBe(1);
+	expect(sessionsMatching("version marker")).toEqual(["fresh"]);
 });
 
 it("indexes Antigravity thinking, display cards, and raw ACP activity without counting it as turns", async () => {

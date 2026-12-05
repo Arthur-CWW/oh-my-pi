@@ -1011,9 +1011,12 @@ export function getHistoryDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "history.db", "data");
 }
 
-/** Get the path to transcripts.db (full-text index of session transcripts). */
+/** Transcript projection version. Different versions must not write the same derived database. */
+export const TRANSCRIPT_INDEX_VERSION = 3;
+
+/** Get the versioned full-text index of session transcripts. */
 export function getTranscriptIndexDbPath(agentDir?: string): string {
-	return dirs.agentSubdir(agentDir, "transcripts.db", "data");
+	return dirs.agentSubdir(agentDir, `transcripts-v${TRANSCRIPT_INDEX_VERSION}.db`, "data");
 }
 
 /** Get the path to models.db (model cache database). */

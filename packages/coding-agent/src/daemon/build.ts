@@ -13,6 +13,24 @@ import { isCompiledBinary, logger, VERSION } from "@oh-my-pi/pi-utils";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 
 let cached: string | undefined;
+let scope: string | undefined;
+
+/** Default daemon namespace: identical releases share it; source checkouts never do so with releases. */
+export function daemonBuildScope(): string {
+	if (scope !== undefined) return scope;
+	const source = !isCompiledBinary();
+	const location = source ? import.meta.dir : process.execPath;
+	const identity = [source ? "source" : "release", location, source ? sourceRevision() : "", daemonBuildId()];
+	scope = Bun.hash.wyhash(JSON.stringify(identity)).toString(16);
+	return scope;
+}
+
+function sourceRevision(): string {
+	if (process.env.OMP_DEV_REV) return process.env.OMP_DEV_REV;
+	if (import.meta.dir.startsWith("/nix/store/") || !Bun.which("git")) return "";
+	const result = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: import.meta.dir, stderr: "ignore" });
+	return result.success ? result.stdout.toString().trim() : "";
+}
 
 function buildFiles(): string[] {
 	if (isCompiledBinary()) return [process.execPath];

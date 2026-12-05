@@ -52,4 +52,25 @@ describe("daemon build identity", () => {
 		if (exitCode !== 0) throw new Error(`build id probe failed (${exitCode}): ${stderr}`);
 		expect(compareDaemonBuilds(stdout, own)).toBe(0);
 	}, 30_000);
+
+	it("shares an endpoint only between processes of the same source checkout revision", async () => {
+		const pathsModule = path.join(import.meta.dir, "../../src/daemon/paths.ts");
+		const endpoint = async (revision: string) => {
+			const child = Bun.spawn(
+				[
+					process.execPath,
+					"-e",
+					`import { daemonDir } from ${JSON.stringify(pathsModule)}; process.stdout.write(daemonDir());`,
+				],
+				{ env: { ...process.env, OMP_DEV_REV: revision, OMP_DAEMON_DIR: "" }, stdout: "pipe", stderr: "inherit" },
+			);
+			const [dir, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+			expect(exitCode).toBe(0);
+			return dir;
+		};
+		const [first, same, other] = await Promise.all([endpoint("first"), endpoint("first"), endpoint("next")]);
+		expect(first).toBe(same);
+		expect(first).not.toBe(other);
+		expect(path.dirname(first)).toBe(path.dirname(other));
+	}, 30_000);
 });

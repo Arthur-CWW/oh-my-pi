@@ -1,9 +1,9 @@
 /**
- * Client side of the single per-user omp daemon: one process-shared control
+ * Client side of the build-scoped omp daemon: one process-shared control
  * connection ({@link daemonClient}) plus per-unit tunnels from `attach`.
  *
- * The client spawns the daemon when nothing answers, asks an older daemon to
- * re-exec into this build, and reconnects when the daemon restarts. Leases are
+ * The client spawns its own build when nothing answers, can upgrade an older
+ * daemon on an explicit endpoint, and reconnects on restart. Leases are
  * connection-bound: after a reconnect they are gone and `onReconnect` sinks
  * retake them.
  */
@@ -13,7 +13,7 @@ import * as path from "node:path";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
 import { isEexist, isEnoent, isPidAlive, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { resolveCliEntryCmd, resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
-import { daemonBuildId } from "./build";
+import { daemonBuildId, daemonBuildScope } from "./build";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
 import {
 	compareDaemonBuilds,
@@ -566,8 +566,10 @@ class DaemonConnection implements DaemonClient {
 				else settle(new Error(`Daemon attach connection closed${reason ? `: ${reason}` : ""}`));
 			},
 		}).then(
-			() => {
-				if (!settled) conn.send(JSON.stringify({ id, op: "attach", unit, channel }));
+			({ welcome }) => {
+				if (welcome.daemon.buildScope !== daemonBuildScope()) {
+					settle(new DaemonRejectedError("The answering omp daemon belongs to a different build"));
+				} else if (!settled) conn.send(JSON.stringify({ id, op: "attach", unit, channel }));
 			},
 			(error: unknown) => settle(toError(error)),
 		);
@@ -664,8 +666,14 @@ class DaemonConnection implements DaemonClient {
 			token = existing;
 		}
 		let link = await this.#establish(token, this.#options.spawn ? "start" : "probe");
-		if (this.#options.upgrade && isOlderBuild(link.welcome.daemon.build)) {
-			link = await this.#upgrade(link, token);
+		if (link.welcome.daemon.buildScope !== daemonBuildScope()) {
+			if (this.#options.upgrade && (process.env[DAEMON_DIR_ENV] || daemonTcpAddress()) && isOlderBuild(link.welcome.daemon.build)) {
+				link = await this.#upgrade(link, token);
+			}
+			if (link.welcome.daemon.buildScope !== daemonBuildScope()) {
+				link.conn.destroy();
+				throw new DaemonRejectedError("The answering omp daemon belongs to a different build");
+			}
 		}
 		const reconnected = this.#connectedOnce;
 		this.#connectedOnce = true;

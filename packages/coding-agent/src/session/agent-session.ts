@@ -1195,6 +1195,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#cancelExitRecorder?: () => void;
 	#cancelFatalRecoveryHint?: () => void;
 	#exitRecorded = false;
+	#turnInFlight = false;
 	/** Last observed `workspace.additionalDirectories`, diffed on change to add/remove only settings-seeded roots. */
 	#settingsWorkspaceDirectories: readonly string[] = [];
 	/** Last observed auto-QA gate; the system prompt advertises `report_issue` only while it holds. */
@@ -4478,6 +4479,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#exitRecorded = true;
 		const pendingToolCalls = collectPendingToolCalls(this.sessionManager.getBranch());
 		if (
+			!this.#turnInFlight &&
 			pendingToolCalls.length === 0 &&
 			!this.sessionManager.getEntries().some(entry => entry.type === "message" && entry.message.role === "assistant")
 		) {
@@ -4500,6 +4502,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			reason,
 			kind,
 			recordedAt: new Date().toISOString(),
+			turnInFlight: this.#turnInFlight,
 		};
 		if (pendingToolCalls.length > 0) data.pendingToolCalls = pendingToolCalls;
 		try {
@@ -4637,7 +4640,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * event/persistence pipeline during teardown.
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
-		if (event.type === "turn_end" || event.type === "agent_end") this.#revokeTurnWorkers();
+		if (event.type === "turn_start") this.#turnInFlight = true;
+		if (event.type === "turn_end" || event.type === "agent_end") {
+			this.#turnInFlight = false;
+			this.#revokeTurnWorkers();
+		}
 		const processing = this.#dispatchAgentEvent(event);
 		this.#inFlightEventHandlers.add(processing);
 		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => {});

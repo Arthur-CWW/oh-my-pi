@@ -16,6 +16,7 @@ import {
 	describePendingToolCalls,
 	hasRestorableTurn,
 	SESSION_EXIT_CUSTOM_TYPE,
+	type SessionExitData,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
 	type ToolExecutionStartData,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
@@ -590,6 +591,27 @@ describe("session exit diagnostics", () => {
 			model: pendingAssistant.model,
 			stopReason: "aborted",
 		});
+	});
+
+	it.each([undefined, false, true])("recovers a developer wake only with a dispatched turn (%s)", turnInFlight => {
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage({ ...pendingAssistant, content: [], stopReason: "stop" });
+		sessionManager.appendMessage({
+			role: "developer",
+			content: [{ type: "text", text: "There are unfinished todos." }],
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+		sessionManager.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+			reason: "SIGTERM",
+			kind: "signal",
+			recordedAt: "2026-07-11T02:20:08.800Z",
+			turnInFlight,
+		} satisfies SessionExitData);
+
+		const branch = sessionManager.getBranch();
+		expect(createInterruptedTurnAbortMessage(branch)?.stopReason).toBe(turnInFlight ? "aborted" : undefined);
+		expect(hasRestorableTurn(branch)).toBe(turnInFlight === true);
 	});
 
 	it("does not reconstruct clean, completed, or superseded exits", () => {

@@ -1,5 +1,5 @@
 /**
- * Wire protocol and client surface of the single per-user omp daemon.
+ * Wire protocol and client surface of the build-scoped omp daemon.
  *
  * One daemon owns every background process omp shares between sessions. It
  * listens on one endpoint (Unix socket / named pipe, or TCP when
@@ -60,7 +60,7 @@ export interface DaemonHello {
 /** Reply to {@link DaemonHello}. */
 export interface DaemonWelcome {
 	v: number;
-	daemon: { pid: number; build: string; startedAt: number };
+	daemon: { pid: number; build: string; buildScope?: string; startedAt: number };
 	/** Module kind -> module protocol version. */
 	caps: Record<string, number>;
 }

@@ -14,6 +14,8 @@
 
 ### Fixed
 
+- OMP worker daemons are isolated by build, so development checkouts and older releases cannot serve a different release’s transcript queries. The transcript index rebuilds in a versioned database.
+- Resuming after an idle SIGTERM no longer records an interrupted assistant turn just because an undispatched developer reminder was in the journal.
 - Direct Oracle, Grok and web searches no longer call for spawning a subagent, even in eager delegation mode.
 - Enter can steer a running Antigravity turn, and the follow-up key queues a separate turn, including from a writable collab guest. The transcript shows an acknowledged steer; unconfirmed steers return to the composer.
 - Turn-scoped extension workers use an allowlist of standard Task agent types and their normal model routing instead of dedicated model pins. They report native Task progress and results to the extension.

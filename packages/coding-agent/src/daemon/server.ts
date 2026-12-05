@@ -1,13 +1,13 @@
 /**
- * The single per-user omp daemon process (`__omp_worker_daemon`): one
- * listener, hello/token auth, control-op dispatch into the {@link UnitTable},
- * raw tunnels after `attach`, board/completion fan-out, idle exit, and in-place
+ * The build-scoped omp daemon process (`__omp_worker_daemon`): one listener,
+ * hello/token auth, dispatch into the {@link UnitTable}, raw tunnels after
+ * `attach`, board/completion fan-out, and idle exit. Explicit endpoints can
  * re-exec into a newer client's build on `upgrade`.
  */
 import * as fs from "node:fs/promises";
 import { execReplace, FileLock, type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import { isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
-import { daemonBuildId } from "./build";
+import { daemonBuildId, daemonBuildScope } from "./build";
 import { isSameProcess, processStartTime } from "./children";
 import type { ModuleClient, ModuleTunnel } from "./module";
 import { DAEMON_MODULES } from "./modules";
@@ -22,6 +22,7 @@ import {
 } from "./paths";
 import {
 	compareDaemonBuilds,
+	DAEMON_DIR_ENV,
 	DAEMON_IDLE_EXIT_GRACE_ENV,
 	DAEMON_IDLE_EXIT_GRACE_MS,
 	DAEMON_PROTOCOL_VERSION,
@@ -287,7 +288,7 @@ class Daemon {
 				};
 				const welcome: DaemonWelcome = {
 					v: DAEMON_PROTOCOL_VERSION,
-					daemon: { pid: process.pid, build: daemonBuildId(), startedAt: this.#startedAt },
+					daemon: { pid: process.pid, build: daemonBuildId(), buildScope: daemonBuildScope(), startedAt: this.#startedAt },
 					caps: this.#units.caps(),
 				};
 				state.connection.send(JSON.stringify(welcome));
@@ -407,7 +408,9 @@ class Daemon {
 
 	#upgrade(state: DaemonConnection): DaemonResults["upgrade"] {
 		const hello = state.hello;
-		if (!hello || hello.client.exe.length === 0) return { reexec: false };
+		if (!hello || hello.client.exe.length === 0 || (!process.env[DAEMON_DIR_ENV] && !daemonTcpAddress())) {
+			return { reexec: false };
+		}
 		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false };
 		this.#closing = true;
 		return { reexec: true };
