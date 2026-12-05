@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Direct Oracle, Grok and web searches no longer call for spawning a subagent, even in eager delegation mode.
 - Enter can steer a running Antigravity turn, and the follow-up key queues a separate turn, including from a writable collab guest. The transcript shows an acknowledged steer; unconfirmed steers return to the composer.
 - Antigravity can delegate to approved, pinned worker agents without conflicting with the generic Task model override.
 - Auto-Compact no longer runs threshold compaction (pre-prompt, mid-turn or after a turn) while the active model holds its conversation natively (Antigravity CLI). There only the window guard bounds the omp branch near the model's window, so `compaction.enabled: true` can stay on for other models.

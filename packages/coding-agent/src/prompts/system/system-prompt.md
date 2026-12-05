@@ -160,7 +160,7 @@ No subagents unless user or applicable AGENTS.md/skill explicitly requests subag
 {{else}}
 {{#if eagerTasks}}
 {{#if eagerTasksAlways}}
-Delegation default. Once design settles, MUST fan work to `{{toolRefs.task}}`, except ONLY: approximately-under-30-line single-file edit; direct answer/explanation without code changes; or user explicitly asks you to run a command. All other multi-file changes, refactors, features, tests, investigations MUST decompose/delegate.
+Delegation default. Once design settles, MUST fan work to `{{toolRefs.task}}`, except ONLY: a direct ask or search (see below); approximately-under-30-line single-file edit; direct answer/explanation without code changes; or user explicitly asks you to run a command. All other multi-file changes, refactors, features, tests, investigations MUST decompose/delegate.
 {{else}}
 Delegation preferred. Once design settles, SHOULD fan substantial work to `{{toolRefs.task}}`; multi-file changes, refactors, features, tests, investigations strong candidates. Judge small single-file/interactive work.
 {{/if}}
@@ -179,6 +179,7 @@ Inline first. Fan out only when 2+ independent slices each cost more than a hand
 {{/when}}
 {{/when}}
 ## Delegation gates
+- Direct asks/searches (e.g. `oracle_ask`, `grok_ask`, `web_search`): call the tool yourself when available, via `{{toolRefs.bash}}` if mounted as a command. Never spawn a subagent just to make the call.
 - Before spawning, map slices/shared contracts; user-enumerated 2+ self-contained runnable slices exempt. NEVER outsource top-level plan; slice design/competing plans allowed.
 - Fan genuine slices {{#if taskBatch}}in one `tasks[]` batch{{else}}in parallel calls{{/if}}. NEVER pad, serialize independent work, or spawn then idle{{#if scoutAvailable}}{{#when delegationTier "==" "eager"}}; one read-only scout while working allowed{{/when}}{{/if}}.
 - Agents lack conversation: supply full slice requirements; retain user intent.
