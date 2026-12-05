@@ -14,6 +14,7 @@ export class DisplayToolCard extends ToolExecutionComponent {
 				showImages,
 				useBuiltInRenderer: frame.useBuiltInRenderer === true,
 				transcriptPresenters: false,
+				initialShellView: "raw",
 			},
 			undefined,
 			ui,
@@ -28,6 +29,7 @@ export class DisplayToolCard extends ToolExecutionComponent {
 		this.#frame = frame;
 		if (previous && previous.arguments !== frame.arguments) this.updateArgs(frame.arguments);
 		if (frame.status === "completed") {
+			this.setArgsComplete();
 			this.updateResult(frame.result ?? { content: [] });
 			this.#settled = true;
 		} else if (final || frame.status === "unconfirmed") {

@@ -1,10 +1,11 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, DisplayToolContent, ImageContent } from "@oh-my-pi/pi-ai";
 import type { ShellTrace, ShellVizPresentation, TspKind, TspSpan } from "@oh-my-pi/pi-wire";
 import { AssistantMessageComponent } from "../src/chat/assistant-message";
 import { BashExecutionComponent } from "../src/chat/bash-execution";
+import { DisplayToolCard } from "../src/chat/display-tool-card";
 import { ReadToolGroupComponent } from "../src/chat/read-tool-group";
 import { ToolExecutionComponent } from "../src/chat/tool-execution";
 import type { DescribeContext, NativeChild, NativeNode } from "../src/native/node";
@@ -869,6 +870,30 @@ describe("user shell runs", () => {
 describe("bash call still streaming", () => {
 	beforeAll(async () => {
 		setThemeInstance((await getThemeByName("dark"))!);
+	});
+
+	it("starts transcript-only Bash in the original command view", () => {
+		const ui = { requestRender: () => {}, requestComponentRender: () => {}, resetDisplay: () => {} };
+		const command = "printf 'literal shell\\n'";
+		const frame: DisplayToolContent = {
+			type: "displayTool",
+			id: "shell",
+			name: "bash",
+			arguments: { command },
+			useBuiltInRenderer: true,
+			status: "completed",
+			result: { content: [{ type: "text", text: "literal shell" }] },
+		};
+		const tool = new DisplayToolCard(frame, ui, false);
+		try {
+			tool.sync(frame, true);
+			const shell = collect([tool.describe(cx(["tool", "shell", "ansi", "code"]))], "shell")[0];
+			expect((props(shell).presentation as ShellVizPresentation).preferences.view).toBe("raw");
+			const text = Bun.stripANSI(tool.render(100).join("\n"));
+			expect(text).toContain(command);
+		} finally {
+			tool.dispose();
+		}
 	});
 
 	it("draws an unfinished command as it will continue only while its arguments stream", () => {

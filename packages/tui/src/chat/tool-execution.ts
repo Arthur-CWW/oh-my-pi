@@ -270,6 +270,8 @@ export interface ToolExecutionOptions {
 	useBuiltInRenderer?: boolean;
 	/** Ask the extension transcript presenters; false for a replayed transcript (overlays). Default: true. */
 	transcriptPresenters?: boolean;
+	/** Initial shell inspector view; the user can still switch views on the card. */
+	initialShellView?: ShellVizPreferences["view"];
 }
 
 /** A tool result or progress frame as a card shows it. */
@@ -626,6 +628,9 @@ export class ToolExecutionComponent extends Container {
 		ensureThemeSync();
 		this.#toolCallId = toolCallId;
 		this.#toolName = toolName;
+		if (toolName === "bash" && options.initialShellView !== undefined) {
+			this.#shellPreferences = { ...this.#shellPreferences, view: options.initialShellView };
+		}
 		this.#toolLabel = tool?.label ?? toolName;
 		this.#renderer = options.useBuiltInRenderer === false ? undefined : toolRenderers[toolName];
 		this.#showImages = options.showImages ?? true;
