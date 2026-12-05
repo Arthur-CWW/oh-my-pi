@@ -1,6 +1,7 @@
 import type {
 	AssistantMessage,
 	AssistantMessageEventStream as AssistantMessageEventStreamType,
+	DisplayToolContent,
 	TextContent,
 	ThinkingContent,
 	ToolCall,
@@ -116,6 +117,11 @@ export function wrapInbandToolStream(
 					case "image_end":
 						projector?.keep(event.content);
 						break;
+					case "display_tool": {
+						const block = event.partial.content[event.contentIndex];
+						if (block?.type === "displayTool") projector?.displayTool(event.contentIndex, block);
+						break;
+					}
 					case "text_delta":
 						// `text()` returns true once the model starts fabricating its own
 						// tool result. In abort mode we cut the turn immediately so the
@@ -190,6 +196,7 @@ class InbandStreamProjector {
 	// first real call so the other is dropped — no double-dispatch, and no
 	// guessing from emptiness. Nameless "ghost" parts never lock a channel.
 	#nativeBlocks = new Map<number, { index: number; block: StreamingToolCall }>();
+	#displayToolIndexes = new Map<number, number>();
 	#toolChannel: "native" | "inband" | undefined;
 
 	constructor(
@@ -224,6 +231,19 @@ class InbandStreamProjector {
 				partial: this.#partial,
 			});
 		}
+	}
+
+	displayTool(srcIndex: number, block: DisplayToolContent): void {
+		if (this.#stopped) return;
+		let index = this.#displayToolIndexes.get(srcIndex);
+		if (index === undefined) {
+			this.keep(block);
+			index = this.#partial.content.length - 1;
+			this.#displayToolIndexes.set(srcIndex, index);
+		} else {
+			this.#partial.content[index] = block;
+		}
+		if (this.#emitEvents) this.#out.push({ type: "display_tool", contentIndex: index, partial: this.#partial });
 	}
 
 	// Forward a native tool call's lifecycle live. `source` comes from the inner

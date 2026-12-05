@@ -51,6 +51,22 @@ export const messageDefs = {
 		"customWireName?": "string",
 		"providerMetadata?": JSON_OBJECT,
 	},
+	DisplayToolResult: { content: "UserContent[]", "details?": "unknown", "isError?": "boolean" },
+	DisplayToolReplay: { source: "string", arguments: JSON_OBJECT, output: "string" },
+	DisplayToolContent: doc(
+		{
+			type: "'displayTool'",
+			id: "string",
+			name: "string",
+			"arguments?": "unknown",
+			"useBuiltInRenderer?": "boolean",
+			"cwd?": "string",
+			status: "'running' | 'completed' | 'unconfirmed'",
+			"result?": "DisplayToolResult",
+			"replay?": "DisplayToolReplay",
+		},
+		"Display-only provider tool activity; never an executable tool call.",
+	),
 	FallbackContent: doc(
 		{ type: "'fallback'", from: JSON_OBJECT, to: JSON_OBJECT },
 		"Anthropic server-side fallback boundary marker; consumers other than Anthropic ignore it.",
@@ -59,7 +75,7 @@ export const messageDefs = {
 	UserContent: "TextContent | ImageContent",
 	MessageContent: doc("string | UserContent[]", "Message content: plain text or content blocks."),
 	AssistantContent:
-		"TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall",
+		"TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall | DisplayToolContent",
 
 	UsageCost: {
 		input: "number",
@@ -262,10 +278,11 @@ export const messageDefs = {
 		toolCall: "ToolCall",
 		partial: "AssistantMessage",
 	},
+	AssistantDisplayToolEvent: { type: "'display_tool'", contentIndex: "number.integer", partial: "AssistantMessage" },
 	AssistantDoneEvent: { type: "'done'", reason: "'stop' | 'length' | 'toolUse'", message: "AssistantMessage" },
 	AssistantErrorEvent: { type: "'error'", reason: "'aborted' | 'error'", error: "AssistantMessage" },
 	AssistantMessageEvent: doc(
-		"AssistantStartEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDoneEvent | AssistantErrorEvent",
+		"AssistantStartEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDisplayToolEvent | AssistantDoneEvent | AssistantErrorEvent",
 		"Streaming update for one assistant message, discriminated by `type`.",
 	),
 } satisfies WireDefs;

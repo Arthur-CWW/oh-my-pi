@@ -5,6 +5,7 @@ import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	Context,
+	DisplayToolContent,
 	FetchImpl,
 	Model,
 	TextContent,
@@ -96,6 +97,32 @@ async function nextToolSnapshot(iterator: AsyncIterator<AssistantMessageEvent>):
 withOfficialAnthropicEndpoint();
 
 describe("wrapLeakedThinkingStream", () => {
+	it("keeps display-only activity in order when a later result replaces its frame", async () => {
+		const running: DisplayToolContent = { type: "displayTool", id: "vendor-call", name: "bash", status: "running" };
+		const completed: DisplayToolContent = {
+			...running,
+			status: "completed",
+			result: { content: [{ type: "text", text: "vendor output" }] },
+		};
+		const before: TextContent = { type: "text", text: "Before the action." };
+		const after: TextContent = { type: "text", text: "After the action." };
+		const { events, result } = await runWrapper(inner => {
+			inner.push({ type: "start", partial: msg() });
+			inner.push({ type: "text_delta", contentIndex: 0, delta: before.text, partial: msg({ content: [before] }) });
+			inner.push({ type: "display_tool", contentIndex: 1, partial: msg({ content: [before, running] }) });
+			inner.push({
+				type: "text_delta",
+				contentIndex: 2,
+				delta: after.text,
+				partial: msg({ content: [before, running, after] }),
+			});
+			const settled = msg({ content: [before, completed, after] });
+			inner.push({ type: "display_tool", contentIndex: 1, partial: settled });
+			inner.push({ type: "done", reason: "stop", message: settled });
+		});
+		expect(events.flatMap(event => (event.type === "display_tool" ? [event.contentIndex] : []))).toEqual([1, 1]);
+		expect(result.content).toEqual([before, completed, after]);
+	});
 	async function runLeakedText(chunks: readonly string[]): Promise<{
 		events: AssistantMessageEvent[];
 		result: AssistantMessage;

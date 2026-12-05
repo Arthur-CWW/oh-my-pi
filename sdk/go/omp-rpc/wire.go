@@ -252,6 +252,135 @@ func (v ToolCall) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"toolCall"`, v.Extra)
 }
 
+type DisplayToolResult struct {
+	Content []UserContent   `json:"content"`
+	Details json.RawMessage `json:"details,omitempty"`
+	IsError *bool           `json:"isError,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *DisplayToolResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DisplayToolResult", v.decodeFrom)
+}
+
+func (v *DisplayToolResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out DisplayToolResult
+	d := fieldDecoder{raw: raw, owner: "DisplayToolResult", open: true}
+	d.required("content", &out.Content)
+	d.optional("details", &out.Details)
+	d.optional("isError", &out.IsError)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v DisplayToolResult) MarshalJSON() ([]byte, error) {
+	type plain DisplayToolResult
+	return encodeObject(plain(v), "", v.Extra)
+}
+
+type DisplayToolReplay struct {
+	Source    string                     `json:"source"`
+	Arguments map[string]json.RawMessage `json:"arguments"`
+	Output    string                     `json:"output"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *DisplayToolReplay) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DisplayToolReplay", v.decodeFrom)
+}
+
+func (v *DisplayToolReplay) decodeFrom(raw map[string]json.RawMessage) error {
+	var out DisplayToolReplay
+	d := fieldDecoder{raw: raw, owner: "DisplayToolReplay", open: true}
+	d.required("source", &out.Source)
+	d.required("arguments", &out.Arguments)
+	d.required("output", &out.Output)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v DisplayToolReplay) MarshalJSON() ([]byte, error) {
+	type plain DisplayToolReplay
+	return encodeObject(plain(v), "", v.Extra)
+}
+
+// Display-only provider tool activity; never an executable tool call.
+type DisplayToolContent struct {
+	ID                 string                   `json:"id"`
+	Name               string                   `json:"name"`
+	Status             DisplayToolContentStatus `json:"status"`
+	Arguments          json.RawMessage          `json:"arguments,omitempty"`
+	UseBuiltInRenderer *bool                    `json:"useBuiltInRenderer,omitempty"`
+	Cwd                *string                  `json:"cwd,omitempty"`
+	Result             *DisplayToolResult       `json:"result,omitempty"`
+	Replay             *DisplayToolReplay       `json:"replay,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *DisplayToolContent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DisplayToolContent", v.decodeFrom)
+}
+
+func (v *DisplayToolContent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out DisplayToolContent
+	d := fieldDecoder{raw: raw, owner: "DisplayToolContent", open: true}
+	d.constant("type", "displayTool")
+	d.required("id", &out.ID)
+	d.required("name", &out.Name)
+	d.required("status", &out.Status)
+	d.optional("arguments", &out.Arguments)
+	d.optional("useBuiltInRenderer", &out.UseBuiltInRenderer)
+	d.optional("cwd", &out.Cwd)
+	d.optional("result", &out.Result)
+	d.optional("replay", &out.Replay)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v DisplayToolContent) MarshalJSON() ([]byte, error) {
+	type plain DisplayToolContent
+	return encodeObject(plain(v), `"type":"displayTool"`, v.Extra)
+}
+
+type DisplayToolContentStatus string
+
+const (
+	DisplayToolContentStatusRunning     DisplayToolContentStatus = "running"
+	DisplayToolContentStatusCompleted   DisplayToolContentStatus = "completed"
+	DisplayToolContentStatusUnconfirmed DisplayToolContentStatus = "unconfirmed"
+)
+
+func (v *DisplayToolContentStatus) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "DisplayToolContentStatus")
+	if err != nil {
+		return err
+	}
+	switch value := DisplayToolContentStatus(s); value {
+	case DisplayToolContentStatusRunning, DisplayToolContentStatusCompleted, DisplayToolContentStatusUnconfirmed:
+		*v = value
+		return nil
+	}
+	return unknownValue("DisplayToolContentStatus", s)
+}
+
 // Anthropic server-side fallback boundary marker; consumers other than Anthropic ignore it.
 type FallbackContent struct {
 	From map[string]json.RawMessage `json:"from"`
@@ -407,6 +536,7 @@ func (FallbackContent) isAssistantContent()            {}
 func (AnthropicServerToolContent) isAssistantContent() {}
 func (ImageContent) isAssistantContent()               {}
 func (ToolCall) isAssistantContent()                   {}
+func (DisplayToolContent) isAssistantContent()         {}
 
 func (v AssistantContent) MarshalJSON() ([]byte, error) {
 	return encodeVariant("AssistantContent", v.Value)
@@ -437,6 +567,8 @@ func (v *AssistantContent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[ImageContent](raw)
 	case "toolCall":
 		value, err = decodeVariant[ToolCall](raw)
+	case "displayTool":
+		value, err = decodeVariant[DisplayToolContent](raw)
 	default:
 		return unknownValue("AssistantContent.type", tag)
 	}
@@ -1512,6 +1644,37 @@ func (v AssistantToolCallEndEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"toolcall_end"`, v.Extra)
 }
 
+type AssistantDisplayToolEvent struct {
+	ContentIndex int64            `json:"contentIndex"`
+	Partial      AssistantMessage `json:"partial"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *AssistantDisplayToolEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AssistantDisplayToolEvent", v.decodeFrom)
+}
+
+func (v *AssistantDisplayToolEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AssistantDisplayToolEvent
+	d := fieldDecoder{raw: raw, owner: "AssistantDisplayToolEvent", open: true}
+	d.constant("type", "display_tool")
+	d.required("contentIndex", &out.ContentIndex)
+	d.required("partial", &out.Partial)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AssistantDisplayToolEvent) MarshalJSON() ([]byte, error) {
+	type plain AssistantDisplayToolEvent
+	return encodeObject(plain(v), `"type":"display_tool"`, v.Extra)
+}
+
 type AssistantDoneEvent struct {
 	Reason  AssistantDoneEventReason `json:"reason"`
 	Message AssistantMessage         `json:"message"`
@@ -1637,6 +1800,7 @@ func (AssistantImageEndEvent) isAssistantMessageEvent()      {}
 func (AssistantToolCallStartEvent) isAssistantMessageEvent() {}
 func (AssistantToolCallDeltaEvent) isAssistantMessageEvent() {}
 func (AssistantToolCallEndEvent) isAssistantMessageEvent()   {}
+func (AssistantDisplayToolEvent) isAssistantMessageEvent()   {}
 func (AssistantDoneEvent) isAssistantMessageEvent()          {}
 func (AssistantErrorEvent) isAssistantMessageEvent()         {}
 
@@ -1677,6 +1841,8 @@ func (v *AssistantMessageEvent) decodeFrom(raw map[string]json.RawMessage) error
 		value, err = decodeVariant[AssistantToolCallDeltaEvent](raw)
 	case "toolcall_end":
 		value, err = decodeVariant[AssistantToolCallEndEvent](raw)
+	case "display_tool":
+		value, err = decodeVariant[AssistantDisplayToolEvent](raw)
 	case "done":
 		value, err = decodeVariant[AssistantDoneEvent](raw)
 	case "error":

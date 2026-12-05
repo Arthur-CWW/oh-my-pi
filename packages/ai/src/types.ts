@@ -1173,6 +1173,25 @@ export interface ToolCall {
 	providerMetadata?: ToolCallProviderMetadata;
 }
 
+/** Journaled transcript activity for a tool executed entirely by the provider.
+ * The block itself is never executable or sent to a model. */
+export interface DisplayToolContent {
+	type: "displayTool";
+	id: string;
+	name: string;
+	arguments?: unknown;
+	useBuiltInRenderer?: boolean;
+	cwd?: string;
+	status: "running" | "completed" | "unconfirmed";
+	/** Explicit opt-in to historical context on other APIs, with bounded provider-facing output. */
+	replay?: { source: string; arguments: Record<string, unknown>; output: string };
+	result?: {
+		content: (TextContent | ImageContent)[];
+		details?: unknown;
+		isError?: boolean;
+	};
+}
+
 export type StopReason = "stop" | "length" | "toolUse" | "error" | "aborted";
 
 export interface OpenAIResponsesHistoryPayload {
@@ -1462,6 +1481,7 @@ export interface AssistantMessage {
 		| AnthropicFallbackContent
 		| AnthropicServerToolContent
 		| ImageContent
+		| DisplayToolContent
 		| ToolCall
 	)[];
 	api: Api;
@@ -1901,6 +1921,7 @@ export type AssistantMessageEvent =
 	| { type: "thinking_delta"; contentIndex: number; delta: string; partial: AssistantMessage }
 	| { type: "thinking_end"; contentIndex: number; content: string; partial: AssistantMessage }
 	| { type: "image_end"; contentIndex: number; content: ImageContent; partial: AssistantMessage }
+	| { type: "display_tool"; contentIndex: number; partial: AssistantMessage }
 	| { type: "toolcall_start"; contentIndex: number; partial: AssistantMessage }
 	| { type: "toolcall_delta"; contentIndex: number; delta: string; partial: AssistantMessage }
 	| { type: "toolcall_end"; contentIndex: number; toolCall: ToolCall; partial: AssistantMessage }

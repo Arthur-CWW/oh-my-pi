@@ -44,6 +44,46 @@ function idsOf(frames: RpcProjectedSessionEventFrame[]): Array<[string, string |
 }
 
 describe("RpcSessionEventForwarder", () => {
+	test("delta display updates replace the whole block at its original index", () => {
+		const message: AssistantMessage = makeAssistantMessage();
+		const running = {
+			type: "displayTool" as const,
+			id: "native-1",
+			name: "read",
+			status: "running" as const,
+			arguments: { path: "file" },
+			cwd: "/work",
+			useBuiltInRenderer: true,
+		};
+		const completed = {
+			...running,
+			status: "completed" as const,
+			result: { content: [{ type: "text" as const, text: "contents" }], details: { count: 1 } },
+			replay: { source: "provider", arguments: { path: "file" }, output: "contents" },
+		};
+		message.content = [{ type: "text", text: "before" }, running, { type: "text", text: "after" }];
+		const frames: RpcProjectedSessionEventFrame[] = [];
+		const forwarder = new RpcSessionEventForwarder(frame => frames.push(structuredClone(frame)));
+		forwarder.setFilter(null, "delta");
+		const send = () =>
+			forwarder.forward({
+				type: "message_update",
+				message,
+				assistantMessageEvent: { type: "display_tool", contentIndex: 1, partial: message },
+			});
+		send();
+		message.content[1] = completed;
+		send();
+		expect(frames.map(frame => (frame.type === "message_update" ? frame.assistantMessageEvent : undefined))).toEqual([
+			{ type: "display_tool", contentIndex: 1, block: running },
+			{ type: "display_tool", contentIndex: 1, block: completed },
+		]);
+		const rebuilt: AssistantMessage = makeAssistantMessage();
+		rebuilt.content = [{ type: "text", text: "before" }, running, { type: "text", text: "after" }];
+		for (const frame of frames) applyDelta(rebuilt, frame as RpcDeltaMessageUpdateFrame);
+		expect(rebuilt.content).toEqual(message.content);
+	});
+
 	test("delta updates preserve each streaming subtype without mutating shared events", () => {
 		const message = makeAssistantMessage();
 		const toolCall = { type: "toolCall" as const, id: "call-1", name: "read", arguments: { path: "file" } };
@@ -310,6 +350,7 @@ function applyDelta(message: AssistantMessage, event: RpcDeltaMessageUpdateFrame
 		case "text_start":
 		case "thinking_start":
 		case "toolcall_start":
+		case "display_tool":
 			message.content[index] = structuredClone(update.block!);
 			break;
 		case "text_delta":

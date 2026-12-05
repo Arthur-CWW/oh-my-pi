@@ -589,6 +589,17 @@ function obfuscateAssistantContentForReplay(
 			replayStateChanged = true;
 			return { ...block, arguments: args, intent, rawBlock, thoughtSignature: undefined };
 		}
+		if (block.type === "displayTool" && block.replay) {
+			// Wire projection runs after provider transforms know the final tool catalog.
+			// Redact the opt-in replay envelope, not the UI's arguments or result.
+			const { replay } = block;
+			const args = mapJsonStrings(replay.arguments as JsonValue, obfuscate) as Record<string, unknown>;
+			const source = obfuscate(replay.source);
+			const output = obfuscate(replay.output);
+			if (args === replay.arguments && source === replay.source && output === replay.output) return block;
+			changed = true;
+			return { ...block, replay: { arguments: args, source, output } };
+		}
 		return block;
 	});
 	if (!changed) return content;
@@ -659,6 +670,12 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
 					}
 					addText(block.intent);
 					addText(block.rawBlock);
+				} else if (block.type === "displayTool" && block.replay) {
+					for (const value of collectJsonRegexSecretValues(obfuscator, block.replay.arguments as JsonValue)) {
+						values.add(value);
+					}
+					addText(block.replay.source);
+					addText(block.replay.output);
 				}
 			}
 			continue;

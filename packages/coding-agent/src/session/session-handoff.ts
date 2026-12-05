@@ -13,6 +13,7 @@ import {
 	generateHandoffFromContext,
 	renderHandoffPrompt,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { projectDisplayToolHistory } from "@oh-my-pi/pi-agent-core/display-tool-replay";
 import type { AssistantMessage, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
@@ -140,7 +141,7 @@ export class SessionHandoff {
 			);
 			throwIfHandoffAborted(signal);
 			const rawHandoffText = await generateHandoffFromContext(
-				obfuscateProviderContext(this.#host.obfuscator(), handoffContext),
+				obfuscateProviderContext(this.#host.obfuscator(), projectDisplayToolHistory(handoffContext, model)),
 				model,
 				{
 					streamOptions: handoffStreamOptions,

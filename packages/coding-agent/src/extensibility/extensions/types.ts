@@ -2167,6 +2167,8 @@ export interface ExtensionAPI {
 	readonly supportsToolCallShellEnvironment: true;
 	/** This host supports turn-scoped task workers in before_agent_start. */
 	readonly supportsTurnWorkers: true;
+	/** This host accepts displayTool assistant blocks and their display_tool updates. */
+	readonly supportsDisplayTools?: true;
 	// =========================================================================
 	// Module Access
 	// =========================================================================

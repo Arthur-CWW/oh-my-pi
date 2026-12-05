@@ -1,6 +1,7 @@
 import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, DisplayToolContent, ImageContent } from "@oh-my-pi/pi-ai";
+import { DisplayToolCard } from "@oh-my-pi/pi-tui/chat/display-tool-card";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type Component, Loader, TERMINAL } from "@oh-my-pi/pi-tui";
@@ -768,6 +769,25 @@ export class EventController {
 		else this.#readToolCallAssistantComponents.delete(toolCallId);
 	}
 
+	inheritDisplayTool(id: string, card: DisplayToolCard, segment?: AssistantMessageComponent): void {
+		this.#toolTimelineComponents.set(id, card);
+		if (segment) this.#postToolAssistantComponents.set(id, segment);
+	}
+
+	#syncDisplayTool(frame: DisplayToolContent, final = false): void {
+		const existing = this.#toolTimelineComponents.get(frame.id);
+		if (existing instanceof DisplayToolCard) {
+			existing.sync(frame, final);
+			return;
+		}
+		this.#resetReadGroup();
+		const card = new DisplayToolCard(frame, this.ctx.ui, cfgTerminalShowImages.get(settings));
+		card.setExpanded(this.ctx.toolOutputExpanded);
+		card.sync(frame, final);
+		this.ctx.chatContainer.addChild(card);
+		this.#toolTimelineComponents.set(frame.id, card);
+	}
+
 	#clearReadToolCall(toolCallId: string): void {
 		this.#readToolCallArgs.delete(toolCallId);
 		this.#readToolCallAssistantComponents.delete(toolCallId);
@@ -1504,6 +1524,9 @@ export class EventController {
 			}
 			this.#finalizeAbandonedPostToolSegments();
 			this.#sealOrphanedToolCards(event.message.content.length === 0);
+			for (const card of this.#toolTimelineComponents.values()) {
+				if (card instanceof DisplayToolCard && !card.isTranscriptBlockFinalized()) card.seal();
+			}
 			this.#lastVisibleBlockCount = 0;
 			this.#streamedToolCallIdByIndex.clear();
 			this.ctx.streamingComponent = createAssistantMessageComponent(this.ctx);
@@ -1801,10 +1824,7 @@ export class EventController {
 			// stream (a big write/edit/eval) sits below a still-live block and
 			// can never reach native scrollback: the head of the preview is
 			// neither committed nor on screen and the transcript reads as cut.
-			if (
-				this.ctx.streamingMessage.content.some(content => content.type === "toolCall") &&
-				!this.ctx.streamingComponent.isTranscriptBlockFinalized()
-			) {
+			if (timeline.hasToolCalls && !this.ctx.streamingComponent.isTranscriptBlockFinalized()) {
 				const linkTargets = await refreshAssistantMessageLinkTargets(this.ctx, [timeline.beforeTools]);
 				// A focus switch reset the view during link resolution (it waits
 				// behind this run): the streaming state below is gone or the next
@@ -1819,6 +1839,21 @@ export class EventController {
 			this.#reconcileStreamedToolCallIds(this.ctx.streamingMessage.content);
 			for (let contentIndex = 0; contentIndex < this.ctx.streamingMessage.content.length; contentIndex++) {
 				const content = this.ctx.streamingMessage.content[contentIndex]!;
+				if (content.type === "displayTool") {
+					this.#syncDisplayTool(content);
+					// A paint may coalesce multiple cards into one snapshot. Mount any prose
+					// after this card before the next card can enter the transcript.
+					if (!this.#postToolAssistantComponents.has(content.id)) {
+						this.#upsertPostToolAssistantSegment(
+							content.id,
+							timeline.afterToolCalls.get(content.id),
+							timeline.contentOffsets.get(content.id),
+							undefined,
+							{ transient: true },
+						);
+					}
+					continue;
+				}
 				if (content.type !== "toolCall") continue;
 				const tool = this.ctx.viewSession.getToolByName(content.name);
 				const renderToolName = toolRenderName(content.name, tool);
@@ -2114,7 +2149,12 @@ export class EventController {
 			this.ctx.streamingComponent.setServedModelMismatch(this.ctx.servedModelTracker.check(event.message));
 			this.ctx.streamingComponent.markTranscriptBlockFinalized();
 			let lastPostToolAssistantComponent: AssistantMessageComponent | undefined;
-			for (const [toolCallId, segment] of displayTimeline.afterToolCalls) {
+			for (const block of displayMessage.content) {
+				if (block.type === "displayTool") this.#syncDisplayTool(block, true);
+				if (block.type !== "toolCall" && block.type !== "displayTool") continue;
+				const toolCallId = block.id;
+				const segment = displayTimeline.afterToolCalls.get(toolCallId);
+				if (!segment) continue;
 				const component = this.#upsertPostToolAssistantSegment(
 					toolCallId,
 					segment,

@@ -297,6 +297,7 @@ function appendAssistantMessageEntries(
 	}
 	let thinkingIndex = 0;
 	for (const [blockIndex, block] of message.content.entries()) {
+		if (block.type === "displayTool") continue;
 		if (block.type === "anthropicServerTool") {
 			appendServerToolEntry(
 				state,

@@ -249,6 +249,31 @@ class ToolCall(TypedDict):
     providerMetadata: NotRequired[JsonObject]
 
 
+class DisplayToolResult(TypedDict):
+    content: list[UserContent]
+    details: NotRequired[JsonValue]
+    isError: NotRequired[bool]
+
+
+class DisplayToolReplay(TypedDict):
+    source: str
+    arguments: JsonObject
+    output: str
+
+
+class DisplayToolContent(TypedDict):
+    """Display-only provider tool activity; never an executable tool call."""
+    type: Literal["displayTool"]
+    id: str
+    name: str
+    status: Literal["running", "completed", "unconfirmed"]
+    arguments: NotRequired[JsonValue]
+    useBuiltInRenderer: NotRequired[bool]
+    cwd: NotRequired[str]
+    result: NotRequired[DisplayToolResult]
+    replay: NotRequired[DisplayToolReplay]
+
+
 FallbackContent = TypedDict("FallbackContent", {"type": "Literal[\"fallback\"]", "from": "JsonObject", "to": "JsonObject"})
 """Anthropic server-side fallback boundary marker; consumers other than Anthropic ignore it."""
 
@@ -491,6 +516,12 @@ class AssistantToolCallEndEvent(TypedDict):
     type: Literal["toolcall_end"]
     contentIndex: int
     toolCall: ToolCall
+    partial: AssistantMessage
+
+
+class AssistantDisplayToolEvent(TypedDict):
+    type: Literal["display_tool"]
+    contentIndex: int
     partial: AssistantMessage
 
 
@@ -1788,14 +1819,14 @@ class LogoutResult:
 UserContent: TypeAlias = TextContent | ImageContent
 
 
-AssistantContent: TypeAlias = TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall
+AssistantContent: TypeAlias = TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall | DisplayToolContent
 
 
 AgentMessage: TypeAlias = UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage | BashExecutionMessage | PythonExecutionMessage | CustomMessage | HookMessage | BranchSummaryMessage | CompactionSummaryMessage | FileMentionMessage
 """A transcript message, discriminated by `role`."""
 
 
-AssistantMessageEvent: TypeAlias = AssistantStartEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDoneEvent | AssistantErrorEvent
+AssistantMessageEvent: TypeAlias = AssistantStartEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDisplayToolEvent | AssistantDoneEvent | AssistantErrorEvent
 """Streaming update for one assistant message, discriminated by `type`."""
 
 
@@ -1833,6 +1864,18 @@ parse_image_content = cast("Decoder[ImageContent]", open_record("type", frozense
 
 parse_tool_call = cast("Decoder[ToolCall]", open_record("type", frozenset({"toolCall"})))
 """Decodes a `ToolCall` open record: checks the discriminator and keeps every key."""
+
+
+parse_display_tool_result = cast("Decoder[DisplayToolResult]", open_record(None, None))
+"""Decodes a `DisplayToolResult` open record: checks the discriminator and keeps every key."""
+
+
+parse_display_tool_replay = cast("Decoder[DisplayToolReplay]", open_record(None, None))
+"""Decodes a `DisplayToolReplay` open record: checks the discriminator and keeps every key."""
+
+
+parse_display_tool_content = cast("Decoder[DisplayToolContent]", open_record("type", frozenset({"displayTool"})))
+"""Decodes a `DisplayToolContent` open record: checks the discriminator and keeps every key."""
 
 
 parse_fallback_content = cast("Decoder[FallbackContent]", open_record("type", frozenset({"fallback"})))
@@ -1947,6 +1990,10 @@ parse_assistant_tool_call_end_event = cast("Decoder[AssistantToolCallEndEvent]",
 """Decodes a `AssistantToolCallEndEvent` open record: checks the discriminator and keeps every key."""
 
 
+parse_assistant_display_tool_event = cast("Decoder[AssistantDisplayToolEvent]", open_record("type", frozenset({"display_tool"})))
+"""Decodes a `AssistantDisplayToolEvent` open record: checks the discriminator and keeps every key."""
+
+
 parse_assistant_done_event = cast("Decoder[AssistantDoneEvent]", open_record("type", frozenset({"done"})))
 """Decodes a `AssistantDoneEvent` open record: checks the discriminator and keeps every key."""
 
@@ -1963,7 +2010,7 @@ parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset(
 """Decodes a `UserContent` open record: checks the discriminator and keeps every key."""
 
 
-parse_assistant_content = cast("Decoder[AssistantContent]", open_record("type", frozenset({"text", "thinking", "redactedThinking", "fallback", "anthropicServerTool", "image", "toolCall"})))
+parse_assistant_content = cast("Decoder[AssistantContent]", open_record("type", frozenset({"text", "thinking", "redactedThinking", "fallback", "anthropicServerTool", "image", "toolCall", "displayTool"})))
 """Decodes a `AssistantContent` open record: checks the discriminator and keeps every key."""
 
 
@@ -1971,7 +2018,7 @@ parse_agent_message = cast("Decoder[AgentMessage]", open_record("role", frozense
 """Decodes a `AgentMessage` open record: checks the discriminator and keeps every key."""
 
 
-parse_assistant_message_event = cast("Decoder[AssistantMessageEvent]", open_record("type", frozenset({"start", "text_start", "text_delta", "text_end", "thinking_start", "thinking_delta", "thinking_end", "image_end", "toolcall_start", "toolcall_delta", "toolcall_end", "done", "error"})))
+parse_assistant_message_event = cast("Decoder[AssistantMessageEvent]", open_record("type", frozenset({"start", "text_start", "text_delta", "text_end", "thinking_start", "thinking_delta", "thinking_end", "image_end", "toolcall_start", "toolcall_delta", "toolcall_end", "display_tool", "done", "error"})))
 """Decodes a `AssistantMessageEvent` open record: checks the discriminator and keeps every key."""
 
 
@@ -4202,6 +4249,7 @@ __all__ = [
     "AskQuestion",
     "AskUiRequest",
     "AssistantContent",
+    "AssistantDisplayToolEvent",
     "AssistantDoneEvent",
     "AssistantErrorEvent",
     "AssistantImageEndEvent",
@@ -4257,6 +4305,9 @@ __all__ = [
     "DictationEndEvent",
     "DictationStateEvent",
     "DictationTranscriptEvent",
+    "DisplayToolContent",
+    "DisplayToolReplay",
+    "DisplayToolResult",
     "EditorUiRequest",
     "Effort",
     "ExtensionError",
@@ -4410,6 +4461,7 @@ __all__ = [
     "parse_ask_question",
     "parse_ask_ui_request",
     "parse_assistant_content",
+    "parse_assistant_display_tool_event",
     "parse_assistant_done_event",
     "parse_assistant_error_event",
     "parse_assistant_image_end_event",
@@ -4456,6 +4508,9 @@ __all__ = [
     "parse_dictation_end_event",
     "parse_dictation_state_event",
     "parse_dictation_transcript_event",
+    "parse_display_tool_content",
+    "parse_display_tool_replay",
+    "parse_display_tool_result",
     "parse_editor_ui_request",
     "parse_extension_error",
     "parse_extension_ui_request",

@@ -31,7 +31,7 @@ const NON_WHITESPACE_RE = /\S/;
 export function hasVisibleAssistantContent(message: AssistantMessage): boolean {
 	for (const block of message.content) {
 		if (block.type === "image") return true;
-		if (block.type === "toolCall") return true;
+		if (block.type === "toolCall" || block.type === "displayTool") return true;
 		if (block.type === "text" && NON_WHITESPACE_RE.test(block.text)) return true;
 	}
 	return false;
@@ -48,6 +48,7 @@ function isMeaningfulCompletionEvent(event: AssistantMessageEvent): boolean {
 		case "thinking_end":
 			return event.content.length > 0;
 		case "image_end":
+		case "display_tool":
 			return true;
 		case "toolcall_start":
 		case "toolcall_end":

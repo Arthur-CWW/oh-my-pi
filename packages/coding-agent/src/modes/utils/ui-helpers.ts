@@ -37,6 +37,7 @@ import {
 	createHandoffSummaryMessageComponent,
 } from "@oh-my-pi/pi-tui/chat/compaction-summary-message";
 import { CustomMessageComponent } from "@oh-my-pi/pi-tui/chat/custom-message";
+import { DisplayToolCard } from "@oh-my-pi/pi-tui/chat/display-tool-card";
 import { DynamicBorder } from "@oh-my-pi/pi-tui/chrome/dynamic-border";
 import { EvalExecutionComponent } from "@oh-my-pi/pi-tui/chat/eval-execution";
 import {
@@ -980,10 +981,23 @@ export class UiHelpers {
 					);
 					this.ctx.chatContainer.addChild(component);
 					lastSegment = component;
+					return component;
 				};
 
 				// Render tool call components
 				for (const content of message.content) {
+					if (content.type === "displayTool") {
+						readGroup?.seal();
+						readGroup = null;
+						const live = i === count - 1 && this.ctx.viewSession.isStreaming;
+						const card = new DisplayToolCard(content, this.ctx.ui, cfgTerminalShowImages.get(this.ctx.settings));
+						card.setExpanded(this.ctx.toolOutputExpanded);
+						card.sync(content, !live);
+						this.ctx.chatContainer.addChild(card);
+						const segment = appendAssistantSegment(content.id);
+						if (live) this.ctx.eventController?.inheritDisplayTool(content.id, card, segment);
+						continue;
+					}
 					if (content.type !== "toolCall") {
 						continue;
 					}

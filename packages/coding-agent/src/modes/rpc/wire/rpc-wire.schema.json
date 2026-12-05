@@ -1022,6 +1022,90 @@
 			],
 			"x-open": true
 		},
+		"DisplayToolResult": {
+			"type": "object",
+			"properties": {
+				"content": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/UserContent"
+					}
+				},
+				"details": {},
+				"isError": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"content"
+			],
+			"x-open": true
+		},
+		"DisplayToolReplay": {
+			"type": "object",
+			"properties": {
+				"source": {
+					"type": "string"
+				},
+				"arguments": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
+				},
+				"output": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"source",
+				"arguments",
+				"output"
+			],
+			"x-open": true
+		},
+		"DisplayToolContent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "displayTool"
+				},
+				"id": {
+					"type": "string"
+				},
+				"name": {
+					"type": "string"
+				},
+				"status": {
+					"enum": [
+						"running",
+						"completed",
+						"unconfirmed"
+					],
+					"type": "string"
+				},
+				"arguments": {},
+				"useBuiltInRenderer": {
+					"type": "boolean"
+				},
+				"cwd": {
+					"type": "string"
+				},
+				"result": {
+					"$ref": "#/$defs/DisplayToolResult"
+				},
+				"replay": {
+					"$ref": "#/$defs/DisplayToolReplay"
+				}
+			},
+			"required": [
+				"type",
+				"id",
+				"name",
+				"status"
+			],
+			"description": "Display-only provider tool activity; never an executable tool call.",
+			"x-open": true
+		},
 		"FallbackContent": {
 			"type": "object",
 			"properties": {
@@ -1111,6 +1195,9 @@
 				},
 				{
 					"$ref": "#/$defs/ToolCall"
+				},
+				{
+					"$ref": "#/$defs/DisplayToolContent"
 				}
 			]
 		},
@@ -1977,6 +2064,26 @@
 			],
 			"x-open": true
 		},
+		"AssistantDisplayToolEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "display_tool"
+				},
+				"contentIndex": {
+					"type": "integer"
+				},
+				"partial": {
+					"$ref": "#/$defs/AssistantMessage"
+				}
+			},
+			"required": [
+				"type",
+				"contentIndex",
+				"partial"
+			],
+			"x-open": true
+		},
 		"AssistantDoneEvent": {
 			"type": "object",
 			"properties": {
@@ -2060,6 +2167,9 @@
 				},
 				{
 					"$ref": "#/$defs/AssistantToolCallEndEvent"
+				},
+				{
+					"$ref": "#/$defs/AssistantDisplayToolEvent"
 				},
 				{
 					"$ref": "#/$defs/AssistantDoneEvent"

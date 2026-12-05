@@ -60,6 +60,7 @@ import {
 	createHandoffSummaryMessageComponent,
 } from "./compaction-summary-message";
 import { CustomMessageComponent } from "./custom-message";
+import { DisplayToolCard } from "./display-tool-card";
 import { EvalExecutionComponent } from "./eval-execution";
 import {
 	type LateDiagnosticsFile,
@@ -485,6 +486,16 @@ export class ChatTranscriptBuilder {
 		};
 
 		for (const content of message.content) {
+			if (content.type === "displayTool") {
+				this.#readGroup?.seal();
+				this.#readGroup = null;
+				const card = new DisplayToolCard(content, this.#deps.ui, displayPreferences.showImages);
+				card.sync(content, true);
+				this.#trackExpandable(card);
+				this.container.addChild(card);
+				appendAssistantSegment(content.id, timeline.afterToolCalls.get(content.id));
+				continue;
+			}
 			if (content.type !== "toolCall") continue;
 			// Mirror the live path (event-controller/ui-helpers): look the registry
 			// entry up by the wire name, then route and construct the card under

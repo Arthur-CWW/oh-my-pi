@@ -57,6 +57,7 @@ import {
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
 import { cloneJsonTree, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { projectDisplayToolHistory } from "./display-tool-replay";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
@@ -429,6 +430,13 @@ function snapshotAssistantContentBlock(block: AssistantContentBlock): AssistantC
 			return { ...block };
 		case "anthropicServerTool":
 			return { ...block, block: cloneJsonTree(block.block) };
+		case "displayTool":
+			return {
+				...block,
+				arguments: cloneJsonTree(block.arguments),
+				result: cloneJsonTree(block.result),
+				replay: cloneJsonTree(block.replay),
+			};
 		case "fallback":
 			return { ...block, from: { ...block.from }, to: { ...block.to } };
 		case "toolCall": {
@@ -537,6 +545,7 @@ function snapshotAssistantMessageEvent(
 		case "text_start":
 		case "text_delta":
 		case "text_end":
+		case "display_tool":
 		case "image_end":
 		case "thinking_start":
 		case "thinking_delta":
@@ -2095,6 +2104,9 @@ async function prepareProviderCallUntraced(
 		llmContext = await config.transformProviderContext(llmContext, model);
 	}
 
+	// In-band dialects send no native tools. Project as text before their
+	// history encoder combines the text and tool calls of each turn.
+	if (ownedDialect) llmContext = projectDisplayToolHistory(llmContext, model, false);
 	const nativeMessages = llmContext.messages;
 	let promptToolWireTools: Context["tools"];
 	if (ownedDialect && llmContext.tools && llmContext.tools.length > 0) {
@@ -2118,6 +2130,9 @@ async function prepareProviderCallUntraced(
 		// The transformed standby definitions, when no request has declared tools yet.
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
+	// Keep synthetic history outside the append-only log and request preparation's
+	// native source messages, and use the tool catalog that will actually go out.
+	if (!ownedDialect) llmContext = projectDisplayToolHistory(llmContext, model);
 	return { model, context: llmContext, promptToolWireTools, ownedDialect };
 }
 
@@ -2574,6 +2589,7 @@ async function streamAssistantResponse(
 						case "text_start":
 						case "text_delta":
 						case "text_end":
+						case "display_tool":
 						case "image_end":
 						case "thinking_start":
 						case "thinking_delta":

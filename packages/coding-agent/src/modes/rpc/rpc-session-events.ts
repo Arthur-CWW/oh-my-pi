@@ -61,6 +61,11 @@ function toDelta(event: AssistantMessageEvent): RpcDeltaAssistantMessageEvent {
 			const { thinking: _thinking, ...meta } = block;
 			return { ...rest, block: meta };
 		}
+		case "display_tool": {
+			const { partial, ...rest } = event;
+			const block = partial.content[event.contentIndex];
+			return block?.type === "displayTool" ? { ...rest, block } : rest;
+		}
 		case "image_end":
 		case "toolcall_end": {
 			// `content` / `toolCall` is the whole block.

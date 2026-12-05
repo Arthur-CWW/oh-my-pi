@@ -520,6 +520,40 @@ describe("SecretObfuscator regex behavior", () => {
 		}
 	});
 
+	it("redacts opted-in display tool arguments and output without changing the journaled card", () => {
+		const secret = "SUPER_SECRET_TOKEN_12345";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const message: AssistantMessage = {
+			role: "assistant",
+			api: "antigravity-acp",
+			provider: "antigravity",
+			model: "native-model",
+			content: [
+				{
+					type: "displayTool",
+					id: "run-1",
+					name: "bash",
+					status: "completed",
+					replay: { source: "Antigravity", arguments: { command: `echo ${secret}` }, output: secret },
+				},
+			],
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1,
+		};
+		const saved = JSON.stringify(message);
+		const [obfuscated] = obfuscateMessages(obfuscator, [message]);
+		expect(JSON.stringify(obfuscated)).not.toContain(secret);
+		expect(JSON.stringify(message)).toBe(saved);
+	});
+
 	it("obfuscates file metadata on a replayed compaction payload but keeps the block verbatim", () => {
 		const secret = "SUPER_SECRET_TOKEN_12345";
 		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);

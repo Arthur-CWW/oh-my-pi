@@ -63,6 +63,7 @@ import {
 	generateBranchSummary,
 	type ShakeConfig,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { projectDisplayToolHistory } from "@oh-my-pi/pi-agent-core/display-tool-replay";
 import type {
 	AnthropicFallbackCreditHandle,
 	AssistantMessage,
@@ -15834,10 +15835,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				`Model ${modelDescription} cannot support tools: false with historical tool calls. Omit tools: false or start from tool-free history.`,
 			);
 		}
-		// Apply after context transforms, without mutating a potentially shared context.
+		// Project only once the outbound tool catalog is final. Opt-out turns use
+		// text for provider-executed actions, not synthetic tool history.
 		const context = obfuscateProviderContext(
 			this.#obfuscator,
-			args.tools === false ? { ...sideContext, tools: [] } : sideContext,
+			projectDisplayToolHistory(args.tools === false ? { ...sideContext, tools: [] } : sideContext, model),
 		);
 		if (
 			args.maxContextBytes !== undefined &&

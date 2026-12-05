@@ -48,6 +48,31 @@ export interface ToolCall {
 	providerMetadata?: Record<string, unknown>;
 }
 
+export interface DisplayToolResult {
+	content: UserContent[];
+	details?: unknown;
+	isError?: boolean;
+}
+
+export interface DisplayToolReplay {
+	source: string;
+	arguments: Record<string, unknown>;
+	output: string;
+}
+
+/** Display-only provider tool activity; never an executable tool call. */
+export interface DisplayToolContent {
+	type: "displayTool";
+	id: string;
+	name: string;
+	status: "running" | "completed" | "unconfirmed";
+	arguments?: unknown;
+	useBuiltInRenderer?: boolean;
+	cwd?: string;
+	result?: DisplayToolResult;
+	replay?: DisplayToolReplay;
+}
+
 /** Anthropic server-side fallback boundary marker; consumers other than Anthropic ignore it. */
 export interface FallbackContent {
 	type: "fallback";
@@ -65,7 +90,7 @@ export type UserContent = TextContent | ImageContent;
 /** Message content: plain text or content blocks. */
 export type MessageContent = string | UserContent[];
 
-export type AssistantContent = TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall;
+export type AssistantContent = TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall | DisplayToolContent;
 
 export interface UsageCost {
 	input: number;
@@ -310,6 +335,12 @@ export interface AssistantToolCallEndEvent {
 	partial: AssistantMessage;
 }
 
+export interface AssistantDisplayToolEvent {
+	type: "display_tool";
+	contentIndex: number;
+	partial: AssistantMessage;
+}
+
 export interface AssistantDoneEvent {
 	type: "done";
 	reason: "stop" | "length" | "toolUse";
@@ -323,7 +354,7 @@ export interface AssistantErrorEvent {
 }
 
 /** Streaming update for one assistant message, discriminated by `type`. */
-export type AssistantMessageEvent = AssistantStartEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDoneEvent | AssistantErrorEvent;
+export type AssistantMessageEvent = AssistantStartEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDisplayToolEvent | AssistantDoneEvent | AssistantErrorEvent;
 
 export type Effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 

@@ -424,6 +424,184 @@ impl<'de> Deserialize<'de> for ToolCall {
 	}
 }
 
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DisplayToolResult {
+	pub content: Option<Vec<UserContent>>,
+	pub details: Option<Value>,
+	pub is_error: Option<bool>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for DisplayToolResult {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.content {
+			map.serialize_entry("content", value)?;
+		}
+		if let Some(value) = &self.details {
+			map.serialize_entry("details", value)?;
+		}
+		if let Some(value) = &self.is_error {
+			map.serialize_entry("isError", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"content" if self.content.is_some() => continue,
+				"details" if self.details.is_some() => continue,
+				"isError" if self.is_error.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for DisplayToolResult {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			content: take(&mut extra, "content"),
+			details: take(&mut extra, "details"),
+			is_error: take(&mut extra, "isError"),
+			extra,
+		})
+	}
+}
+
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DisplayToolReplay {
+	pub source: Option<String>,
+	pub arguments: Option<Map<String, Value>>,
+	pub output: Option<String>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for DisplayToolReplay {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.source {
+			map.serialize_entry("source", value)?;
+		}
+		if let Some(value) = &self.arguments {
+			map.serialize_entry("arguments", value)?;
+		}
+		if let Some(value) = &self.output {
+			map.serialize_entry("output", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"source" if self.source.is_some() => continue,
+				"arguments" if self.arguments.is_some() => continue,
+				"output" if self.output.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for DisplayToolReplay {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			source: take(&mut extra, "source"),
+			arguments: take(&mut extra, "arguments"),
+			output: take(&mut extra, "output"),
+			extra,
+		})
+	}
+}
+
+/// Display-only provider tool activity; never an executable tool call.
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DisplayToolContent {
+	pub id: Option<String>,
+	pub name: Option<String>,
+	pub status: Option<DisplayToolContentStatus>,
+	pub arguments: Option<Value>,
+	pub use_built_in_renderer: Option<bool>,
+	pub cwd: Option<String>,
+	pub result: Option<DisplayToolResult>,
+	pub replay: Option<DisplayToolReplay>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for DisplayToolContent {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.id {
+			map.serialize_entry("id", value)?;
+		}
+		if let Some(value) = &self.name {
+			map.serialize_entry("name", value)?;
+		}
+		if let Some(value) = &self.status {
+			map.serialize_entry("status", value)?;
+		}
+		if let Some(value) = &self.arguments {
+			map.serialize_entry("arguments", value)?;
+		}
+		if let Some(value) = &self.use_built_in_renderer {
+			map.serialize_entry("useBuiltInRenderer", value)?;
+		}
+		if let Some(value) = &self.cwd {
+			map.serialize_entry("cwd", value)?;
+		}
+		if let Some(value) = &self.result {
+			map.serialize_entry("result", value)?;
+		}
+		if let Some(value) = &self.replay {
+			map.serialize_entry("replay", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"id" if self.id.is_some() => continue,
+				"name" if self.name.is_some() => continue,
+				"status" if self.status.is_some() => continue,
+				"arguments" if self.arguments.is_some() => continue,
+				"useBuiltInRenderer" if self.use_built_in_renderer.is_some() => continue,
+				"cwd" if self.cwd.is_some() => continue,
+				"result" if self.result.is_some() => continue,
+				"replay" if self.replay.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for DisplayToolContent {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			id: take(&mut extra, "id"),
+			name: take(&mut extra, "name"),
+			status: take(&mut extra, "status"),
+			arguments: take(&mut extra, "arguments"),
+			use_built_in_renderer: take(&mut extra, "useBuiltInRenderer"),
+			cwd: take(&mut extra, "cwd"),
+			result: take(&mut extra, "result"),
+			replay: take(&mut extra, "replay"),
+			extra,
+		})
+	}
+}
+
 /// Anthropic server-side fallback boundary marker; consumers other than Anthropic ignore it.
 ///
 /// Open record: declared fields are decoded leniently (a value that does not fit stays
@@ -562,6 +740,8 @@ pub enum AssistantContent {
 	/// Inline image; also the shape hosts send with prompts.
 	Image(ImageContent),
 	ToolCall(ToolCall),
+	/// Display-only provider tool activity; never an executable tool call.
+	DisplayTool(DisplayToolContent),
 }
 
 impl AssistantContent {
@@ -575,6 +755,7 @@ impl AssistantContent {
 			Some("anthropicServerTool") => |value| serde_json::from_value(value).map(Self::AnthropicServerTool),
 			Some("image") => |value| serde_json::from_value(value).map(Self::Image),
 			Some("toolCall") => |value| serde_json::from_value(value).map(Self::ToolCall),
+			Some("displayTool") => |value| serde_json::from_value(value).map(Self::DisplayTool),
 			other => {
 				return Err(serde_json::Error::custom(format!("unknown AssistantContent type {other:?}")));
 			}
@@ -593,6 +774,7 @@ impl Serialize for AssistantContent {
 			Self::AnthropicServerTool(member) => serialize_tagged(member, &[("type", "anthropicServerTool")], serializer),
 			Self::Image(member) => serialize_tagged(member, &[("type", "image")], serializer),
 			Self::ToolCall(member) => serialize_tagged(member, &[("type", "toolCall")], serializer),
+			Self::DisplayTool(member) => serialize_tagged(member, &[("type", "displayTool")], serializer),
 		}
 	}
 }
@@ -2319,6 +2501,49 @@ impl<'de> Deserialize<'de> for AssistantToolCallEndEvent {
 /// Open record: declared fields are decoded leniently (a value that does not fit stays
 /// in `extra`) and every other key is kept in `extra`.
 #[derive(Debug, Clone, PartialEq, Default)]
+pub struct AssistantDisplayToolEvent {
+	pub content_index: Option<i64>,
+	pub partial: Option<AssistantMessage>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for AssistantDisplayToolEvent {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.content_index {
+			map.serialize_entry("contentIndex", value)?;
+		}
+		if let Some(value) = &self.partial {
+			map.serialize_entry("partial", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"contentIndex" if self.content_index.is_some() => continue,
+				"partial" if self.partial.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for AssistantDisplayToolEvent {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			content_index: take(&mut extra, "contentIndex"),
+			partial: take(&mut extra, "partial"),
+			extra,
+		})
+	}
+}
+
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct AssistantDoneEvent {
 	pub reason: Option<AssistantDoneEventReason>,
 	pub message: Option<AssistantMessage>,
@@ -2415,6 +2640,7 @@ pub enum AssistantMessageEvent {
 	ToolcallStart(AssistantToolCallStartEvent),
 	ToolcallDelta(AssistantToolCallDeltaEvent),
 	ToolcallEnd(AssistantToolCallEndEvent),
+	DisplayTool(AssistantDisplayToolEvent),
 	Done(AssistantDoneEvent),
 	Error(AssistantErrorEvent),
 }
@@ -2434,6 +2660,7 @@ impl AssistantMessageEvent {
 			Some("toolcall_start") => |value| serde_json::from_value(value).map(Self::ToolcallStart),
 			Some("toolcall_delta") => |value| serde_json::from_value(value).map(Self::ToolcallDelta),
 			Some("toolcall_end") => |value| serde_json::from_value(value).map(Self::ToolcallEnd),
+			Some("display_tool") => |value| serde_json::from_value(value).map(Self::DisplayTool),
 			Some("done") => |value| serde_json::from_value(value).map(Self::Done),
 			Some("error") => |value| serde_json::from_value(value).map(Self::Error),
 			other => {
@@ -2458,6 +2685,7 @@ impl Serialize for AssistantMessageEvent {
 			Self::ToolcallStart(member) => serialize_tagged(member, &[("type", "toolcall_start")], serializer),
 			Self::ToolcallDelta(member) => serialize_tagged(member, &[("type", "toolcall_delta")], serializer),
 			Self::ToolcallEnd(member) => serialize_tagged(member, &[("type", "toolcall_end")], serializer),
+			Self::DisplayTool(member) => serialize_tagged(member, &[("type", "display_tool")], serializer),
 			Self::Done(member) => serialize_tagged(member, &[("type", "done")], serializer),
 			Self::Error(member) => serialize_tagged(member, &[("type", "error")], serializer),
 		}
@@ -5943,6 +6171,27 @@ impl<'de> Deserialize<'de> for LitToolCall {
 			Ok(Self)
 		} else {
 			Err(D::Error::custom(format!("expected \"toolCall\", got {value}")))
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DisplayToolContentStatus {
+	#[serde(rename = "running")]
+	Running,
+	#[serde(rename = "completed")]
+	Completed,
+	#[serde(rename = "unconfirmed")]
+	Unconfirmed,
+}
+
+impl DisplayToolContentStatus {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Running => "running",
+			Self::Completed => "completed",
+			Self::Unconfirmed => "unconfirmed",
 		}
 	}
 }

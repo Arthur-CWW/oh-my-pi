@@ -209,6 +209,7 @@ class ProtocolParsingTests(unittest.TestCase):
             "text_start": common,
             "thinking_start": common,
             "toolcall_start": common,
+            "display_tool": common,
             "text_delta": {**common, "delta": "text"},
             "thinking_delta": {**common, "delta": "thought"},
             "toolcall_delta": {**common, "delta": "arguments"},

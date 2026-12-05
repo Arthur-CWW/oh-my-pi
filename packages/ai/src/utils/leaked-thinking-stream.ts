@@ -38,6 +38,7 @@ import { isAnthropicServerToolHistoryBlock } from "../providers/anthropic-wire";
 import type {
 	AnthropicServerToolContent,
 	AssistantMessage,
+	DisplayToolContent,
 	ImageContent,
 	Model,
 	TextContent,
@@ -131,6 +132,12 @@ export function wrapLeakedThinkingStream(inner: AssistantMessageEventStream): As
 						projector ??= new LeakedThinkingProjector(out, event.partial);
 						projector.image(event.contentIndex, event.content);
 						break;
+					case "display_tool": {
+						projector ??= new LeakedThinkingProjector(out, event.partial);
+						const block = event.partial.content[event.contentIndex];
+						if (block?.type === "displayTool") projector.displayTool(event.contentIndex, block);
+						break;
+					}
 					case "toolcall_start": {
 						projector ??= new LeakedThinkingProjector(out, event.partial);
 						const block = event.partial.content[event.contentIndex];
@@ -212,6 +219,7 @@ class LeakedThinkingProjector {
 	#textBlocksBySource = new Map<number, TextContent[]>();
 	/** Forwarded native tool calls, keyed by the inner stream's `contentIndex`. */
 	#toolBlocks = new Map<number, { index: number; block: StreamingToolCall }>();
+	#displayToolIndexes = new Map<number, number>();
 	/** Projected native thinking blocks, keyed by the inner stream's `contentIndex`. */
 	#thinkingBlocks = new Map<number, number>();
 	/** Native thinking blocks whose projected `thinking_end` awaits the source end event. */
@@ -335,6 +343,24 @@ class LeakedThinkingProjector {
 		});
 	}
 
+	displayTool(srcIndex: number, block: DisplayToolContent): void {
+		let index = this.#displayToolIndexes.get(srcIndex);
+		if (index === undefined) {
+			this.#flushHealer();
+			this.#closeText();
+			this.#closeThinking();
+			index = this.#partial.content.push(block) - 1;
+			this.#displayToolIndexes.set(srcIndex, index);
+		} else {
+			const previous = this.#partial.content[index];
+			if (previous === block) return;
+			if (previous) this.#sourceAnchors.delete(previous);
+			this.#partial.content[index] = block;
+		}
+		this.#anchor(index, srcIndex);
+		this.#out.push({ type: "display_tool", contentIndex: index, partial: this.#partial });
+	}
+
 	/**
 	 * Stamp a source text block's completed signature onto every block projected
 	 * from it. Gemini signs a reply with an empty part after its last text chunk,
@@ -418,6 +444,7 @@ class LeakedThinkingProjector {
 		}
 		for (let srcIndex = 0; srcIndex < message.content.length; srcIndex++) {
 			const block = message.content[srcIndex];
+			if (block?.type === "displayTool") this.displayTool(srcIndex, block);
 			if (block?.type !== "text") continue;
 			this.textEnd(srcIndex, block.textSignature);
 			const fedLength = this.#fedTextLengths.get(srcIndex) ?? 0;

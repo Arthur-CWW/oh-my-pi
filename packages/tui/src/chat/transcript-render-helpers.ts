@@ -387,7 +387,7 @@ export function splitAssistantMessageToolTimeline(message: AssistantAgentMessage
 
 	for (let index = 0; index < message.content.length; index++) {
 		const content = message.content[index]!;
-		if (content.type === "toolCall") {
+		if (content.type === "toolCall" || content.type === "displayTool") {
 			flushPendingAfterTool();
 			sawToolCall = true;
 			lastToolCallId = content.id;

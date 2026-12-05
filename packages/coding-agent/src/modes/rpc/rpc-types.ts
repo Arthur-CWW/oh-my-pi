@@ -766,11 +766,13 @@ type DeltaOf<Type extends AssistantMessageEvent["type"]> = WithoutPartial<
  * the deltas that follow apply cleanly); `text_end`/`thinking_end` carry the rest of the block (everything but the text
  * their `content` already holds); `image_end` and `toolcall_end` carry the whole block as `content` / `toolCall`. A
  * re-`start` carries the whole message it restarts from; that snapshot may already be ahead of the stream, so each
- * block's `*_end` is authoritative. `block` is absent only if the provider's `contentIndex` points at no block.
+ * block's `*_end` is authoritative. `display_tool` carries the entire current display block on every update; replace
+ * the block at `contentIndex`, never execute it. `block` is absent only if the provider's index points at no block.
  */
 export type RpcDeltaAssistantMessageEvent =
 	| DeltaOf<"text_delta" | "thinking_delta" | "toolcall_delta" | "image_end" | "toolcall_end">
 	| (DeltaOf<"text_start" | "thinking_start" | "toolcall_start"> & { block?: AssistantMessage["content"][number] })
+	| (DeltaOf<"display_tool"> & { block?: Extract<AssistantMessage["content"][number], { type: "displayTool" }> })
 	| (DeltaOf<"text_end"> & { block?: Omit<TextContent, "text"> })
 	| (DeltaOf<"thinking_end"> & { block?: Omit<ThinkingContent, "thinking"> })
 	| (DeltaOf<"start"> & { message: AssistantMessage })
