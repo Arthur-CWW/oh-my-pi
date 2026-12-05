@@ -154,9 +154,11 @@ describe("restoreSession (omp --restore)", () => {
 		if (!sessionId) throw new Error("Missing interrupted child journal id");
 		const original = await Bun.file(childFile).text();
 		main.appendCustomEntry(RESTART_INTERRUPTION_ENTRY, { turn: true, children: [{ id: "Cut", sessionId }] });
+		// Like the restart writer, persist even if the main turn never emitted an assistant message.
+		await main.ensureOnDisk();
 		await main.close();
 
-		const reopened = await SessionManager.open(mainFile);
+		const reopened = await SessionManager.open(mainFile, undefined, undefined, { throwIfMissing: true });
 		try {
 			manager = new AsyncJobManager({});
 			const restoreTurn = vi.fn(async () => false);
