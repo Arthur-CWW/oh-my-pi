@@ -20,7 +20,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentCompactionThresholdOverride } from "@oh-my-pi/pi-coding-agent/config/compaction-threshold";
-import type { BeforeSubagentSpawnEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { BeforeSubagentSpawnEvent, TurnWorkerUpdate } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import {
 	artifactsDirsFromRegistry,
 	resetRegisteredArtifactDirsForTests,
@@ -51,7 +51,7 @@ import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, TempDir } f
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { cfgTaskAgentModelOverrides, cfgTaskEnableEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgTaskAgentModelOverrides, cfgTaskEnableEffort, cfgTaskExtensionWorkerRoles } from "@oh-my-pi/pi-coding-agent/task/settings";
 
 const AGENT: AgentDefinition = {
 	name: "worker",
@@ -141,44 +141,83 @@ afterEach(() => {
 });
 
 describe("structured subagent primitive", () => {
-	const workerRole = "native-worker-astra";
-	const workerAgent: AgentDefinition = { ...AGENT, name: workerRole, source: "user", model: ["mock/target"] };
-	const workerRequest = (overrides: Record<string, string> = { task: "@task" }) =>
-		request({
-			agent: workerRole,
-			extensionWorkerRole: workerRole,
-			session: session({
-				settings: Settings.isolated({
-					"task.extensionWorkerRoles": [workerRole],
-					"task.agentModelOverrides": overrides,
-					"task.perCallModel": "off",
-					modelRoles: { task: "mock/other", [workerRole]: "mock/target" },
-				}),
-			}),
+	it("routes allowed Task types and supplies the native progress and result for each handle", async () => {
+		using cwd = TempDir.createSync("extension-workers");
+		const settings = Settings.isolated({
+			"task.agentModelOverrides": { scout: "@smol" },
+			"task.perCallModel": "off",
+			modelRoles: { task: "mock/target", smol: "mock/other" },
 		});
-
-	it("selects the pinned user agent without treating the role as a per-call model", async () => {
-		mockDiscovery(workerAgent);
-		const policy = await resolveEffectiveSubagentPolicy(workerRequest());
-		expect(policy.agent).toBe(workerAgent);
-		expect(policy.modelOverride).toEqual(["mock/target"]);
-		expect(policy.perCallModelGrants?.extensionWorker).toEqual({ role: workerRole, model: "mock/target" });
-	});
-
-	it("rejects project shadowing and mismatched agent pins", async () => {
-		for (const agent of [
-			{ ...workerAgent, source: "project" as const },
-			{ ...workerAgent, model: ["mock/other"] },
-		]) {
-			mockDiscovery(agent);
-			await expect(resolveEffectiveSubagentPolicy(workerRequest())).rejects.toThrow("requires a same-named user agent");
+		const owner = session({ cwd: cwd.path(), settings });
+		const agents: AgentDefinition[] = [
+			{ ...AGENT, name: "task", description: "Core implementation", model: ["@task"] },
+			{ ...AGENT, name: "scout", description: "Read-only discovery", model: ["@task"] },
+			{ ...AGENT, name: "daybreak" },
+		];
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents, projectAgentsDir: null });
+		const run = vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			const agent = options.agent.name;
+			const model = agent === "scout" ? "mock/other" : "mock/target";
+			const row = { ...result(), id: options.id, agent, resolvedModel: model };
+			options.onProgress?.({
+				index: 0, id: row.id, agent, agentSource: "bundled", task: row.task, status: "running",
+				resolvedModel: model, recentTools: [], recentOutput: [], toolCount: 0, requests: 0, tokens: 0,
+				cost: 0, durationMs: 0,
+			});
+			return row;
+		});
+		const workers = TaskTool.withAgents(owner, agents).openTurnWorkers(new AbortController().signal, () => true)!;
+		expect(workers.agents).toEqual([
+			{ name: "task", description: "Core implementation" },
+			{ name: "scout", description: "Read-only discovery" },
+		]);
+		await expect(workers.delegate("daybreak", { task: "Do not spawn" })).rejects.toThrow('Worker agent type "daybreak" is not authorized');
+		expect(run).not.toHaveBeenCalled();
+		for (const [agent, model] of [["scout", "mock/other"], ["task", "mock/target"]] as const) {
+			const updates: TurnWorkerUpdate[] = [];
+			const name = agent === "scout" ? "FindTarget" : "ImplementTarget";
+			const id = await workers.delegate(agent, {
+				name, context: "# Goal\nInspect the target.", task: "Inspect the target.", solutionSpace: "Inspect only.",
+			}, update => updates.push(update));
+			expect(await workers.result(id)).toEqual({ status: "completed", text: result().output });
+			expect(run.mock.lastCall?.[0]).toMatchObject({
+				id: name, agent: { name: agent }, modelOverride: [model], context: "# Goal\nInspect the target.",
+			});
+			expect(updates).toEqual([
+				expect.objectContaining({ id, status: "queued" }),
+				expect.objectContaining({ id, result: expect.objectContaining({ details: expect.objectContaining({
+					progress: [expect.objectContaining({ agent, resolvedModel: model })],
+				}) }) }),
+				expect.objectContaining({ id, status: "completed", result: expect.objectContaining({ details: expect.objectContaining({
+					results: [expect.objectContaining({ agent, resolvedModel: model })],
+				}) }) }),
+			]);
 		}
 	});
 
-	it("rejects an ordinary override that would reroute an extension worker", async () => {
-		mockDiscovery(workerAgent);
-		await expect(resolveEffectiveSubagentPolicy(workerRequest({ [workerRole]: "@task" }))).rejects.toThrow(
-			"reroute extension worker",
+	it("does not let project or session settings widen the operator's worker allowlist", async () => {
+		const operator = Settings.isolated({ "task.extensionWorkerRoles": ["worker", "daybreak", "lead", "m1"] });
+		const settings = operator.overlay({ "task.extensionWorkerRoles": ["worker", "scout", "daybreak", "lead", "m1"] }, { derived: true });
+		const owner = session({ settings });
+		const agents = [AGENT, ...["scout", "daybreak", "lead", "m1"].map(name => ({ ...AGENT, name }))];
+		const workers = TaskTool.withAgents(owner, agents).openTurnWorkers(new AbortController().signal, () => true)!;
+		expect(workers.agents.map(agent => agent.name)).toEqual(["worker"]);
+		const run = vi.spyOn(executorModule, "runSubprocess");
+		for (const agent of ["scout", "daybreak", "lead", "m1"]) {
+			await expect(workers.delegate(agent, { task: "Do not spawn" })).rejects.toThrow("not authorized");
+		}
+		cfgTaskExtensionWorkerRoles.override(operator, []);
+		await expect(workers.delegate("worker", { task: "Do not spawn" })).rejects.toThrow("not authorized");
+		expect(run).not.toHaveBeenCalled();
+	});
+
+	it("rejects project agent definitions and a model supplied by the extension worker call", async () => {
+		mockDiscovery({ ...AGENT, source: "project" });
+		await expect(resolveEffectiveSubagentPolicy(request({ extensionWorker: true }))).rejects.toThrow(
+			"requires a user or bundled definition",
+		);
+		await expect(resolveEffectiveSubagentPolicy(request({ extensionWorker: true, model: "mock/other" }))).rejects.toThrow(
+			"configured model",
 		);
 	});
 

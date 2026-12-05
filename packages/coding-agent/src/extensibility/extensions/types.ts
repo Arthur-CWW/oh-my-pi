@@ -43,6 +43,7 @@ import type {
 	ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
+import type { TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
 import type { ContextUsage } from "@oh-my-pi/pi-tui/status-line/types";
 import type { LoopConditionConfig } from "@oh-my-pi/pi-tui/status-line/loop";
 import type { LivePhase } from "@oh-my-pi/pi-tui/apps/live-visualizer";
@@ -1424,12 +1425,26 @@ export interface BeforeAgentStartEvent {
 
 export type TurnWorkerStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
+export interface TurnWorkerAssignment {
+	name?: string;
+	context?: string;
+	task: string;
+	solutionSpace?: string;
+}
+
+export interface TurnWorkerUpdate {
+	id: string;
+	status: TurnWorkerStatus;
+	/** Unmodified Task tool progress or final payload for the native renderer. */
+	result?: AgentToolResult<TaskToolDetails>;
+}
+
 /** A turn-scoped capability, not a general tool registry. IDs work only on the issuer. */
 export interface TurnWorkers {
-	readonly roles: readonly string[];
+	readonly agents: readonly Readonly<{ name: string; description: string }>[];
 	/** Aborted when the turn ends or is invalidated. */
 	readonly signal: AbortSignal;
-	delegate(role: string, task: string): Promise<string>;
+	delegate(agent: string, assignment: TurnWorkerAssignment, onUpdate?: (update: TurnWorkerUpdate) => void): Promise<string>;
 	status(id: string): TurnWorkerStatus;
 	result(id: string): Promise<{ status: TurnWorkerStatus; text: string }>;
 	message(id: string, text: string): Promise<void>;

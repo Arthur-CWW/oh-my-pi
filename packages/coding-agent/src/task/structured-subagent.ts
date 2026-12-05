@@ -84,11 +84,11 @@ import {
 	cfgTaskIsolationMerge,
 	cfgTaskMaxRecursionDepth,
 	cfgTaskPerCallModel,
+	isExtensionWorkerAgentAllowed,
 	perCallModelEnabled,
 } from "./settings";
 import {
 	assertPerCallModelApproved,
-	getExtensionWorkerModel,
 	parentModelGrantPattern,
 	PerCallModelError,
 	type PerCallModelGrants,
@@ -153,8 +153,8 @@ export interface StructuredSubagentRequest {
 	 * operator-approved models.
 	 */
 	perCallModel?: string;
-	/** Operator-authorized role for a turn-owned extension worker; never model input. */
-	extensionWorkerRole?: string;
+	/** Apply the turn-scoped agent allowlist in addition to ordinary Task admission. */
+	extensionWorker?: boolean;
 
 	/** Presence, rather than truthiness, makes this the highest-priority schema. */
 	outputSchema?: unknown;
@@ -449,7 +449,6 @@ function captureExactModelGrant(
 	modelSelector: string,
 	agent: AgentDefinition,
 	parentModelPattern?: string,
-	extensionWorker?: PerCallModelGrants["extensionWorker"],
 ): PerCallModelGrants {
 	const grants: PerCallModelGrants = {
 		settings,
@@ -458,7 +457,6 @@ function captureExactModelGrant(
 		agentSource: agent.source,
 		parentModelPattern,
 		matchPreferences: structuredClone(getModelMatchPreferences(settings.grantAuthority())),
-		extensionWorker,
 	};
 	// A cold registry is checked again in the executor once models are loaded.
 	const available = modelRegistry?.getAvailable("all");
@@ -529,9 +527,9 @@ export async function resolveEffectiveSubagentPolicy(
 	const diagnosticData = diagnosticEnabled ? { agent: request.agent ?? null } : undefined;
 	const settingsStart = diagnosticEnter("omp.task.admission.settings", diagnosticData);
 	try {
-		// Model grants are approved against the operator settings behind any overlay, so reload those too.
+		// Grants are approved against the operator settings behind any overlay, so reload those too.
 		await request.session.settings.reloadFromDisk({
-			includeParents: request.perCallModel !== undefined || request.extensionWorkerRole !== undefined,
+			includeParents: request.perCallModel !== undefined || request.extensionWorker === true,
 		});
 	} finally {
 		diagnosticExit("omp.task.admission.settings", settingsStart, diagnosticData);
@@ -539,6 +537,14 @@ export async function resolveEffectiveSubagentPolicy(
 	const spawnPolicy = resolveSpawnPolicy(request.session.getSessionSpawns());
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
 	const planMode = request.session.getPlanModeState?.()?.enabled === true;
+	if (request.extensionWorker) {
+		if (planMode || !isExtensionWorkerAgentAllowed(request.session.settings, agentName)) {
+			throw new StructuredSubagentError("preflight", `Worker agent type "${agentName}" is not authorized.`);
+		}
+		if (request.model !== undefined || request.perCallModel !== undefined) {
+			throw new StructuredSubagentError("preflight", "Extension workers use the agent type's configured model.");
+		}
+	}
 	assertPlanControlsAllowed(request, planMode);
 	assertDepthAndSpawnAllowed(request, agentName);
 
@@ -571,6 +577,9 @@ export async function resolveEffectiveSubagentPolicy(
 			`Agent "${agentName}" is disabled in settings. Enable it via /agents, or use a different agent type.${enabled.length > 0 ? ` Available: ${enabled.join(", ")}` : ""}`,
 		);
 	}
+	if (request.extensionWorker && (agent.source === "project" || sessionAgents.includes(agent))) {
+		throw new StructuredSubagentError("preflight", `Worker agent type "${agentName}" requires a user or bundled definition.`);
+	}
 	const effectiveAgent = planMode ? createPlanModeAgent(agent) : agent;
 	// An agent declaring `structured: true` keeps its result contract when the caller opts out (`task.structured` off).
 	const schema = resolveSchema(
@@ -602,19 +611,6 @@ export async function resolveEffectiveSubagentPolicy(
 		: undefined;
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
 	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
-	const workerRole = request.extensionWorkerRole;
-	const workerModel = workerRole === undefined ? undefined : getExtensionWorkerModel(request.session.settings, workerRole);
-	if (workerRole !== undefined) {
-		if (!workerModel || request.perCallModel !== undefined || request.model !== undefined) {
-			throw new StructuredSubagentError("preflight", `Extension worker role @${workerRole} is not authorized.`);
-		}
-		if (agent.name !== workerRole || agent.source !== "user" || agent.model?.length !== 1 || agent.model[0] !== workerModel) {
-			throw new StructuredSubagentError(
-				"preflight",
-				`Extension worker role @${workerRole} requires a same-named user agent pinned to ${workerModel}.`,
-			);
-		}
-	}
 	const perCallSelector = request.perCallModel;
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTaggedEffort =
@@ -622,7 +618,7 @@ export async function resolveEffectiveSubagentPolicy(
 		agent.thinkingLevel !== undefined &&
 		agent.thinkingLevel !== AUTO_THINKING &&
 		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
-	const callerModelGrants =
+	const perCallModelGrants =
 		perCallSelector === undefined
 			? undefined
 			: preflightPerCallModel(
@@ -636,7 +632,7 @@ export async function resolveEffectiveSubagentPolicy(
 						? parentModelGrantPattern(parentActiveModel)
 						: request.session.getActiveModelString?.(),
 				);
-	const parentActiveModelPattern = callerModelGrants || workerModel ? undefined : request.session.getActiveModelString?.();
+	const parentActiveModelPattern = perCallModelGrants ? undefined : request.session.getActiveModelString?.();
 	const modelResolution = {
 		requestModel: request.model,
 		settingsOverride: agentModelOverrides[agentName],
@@ -653,16 +649,6 @@ export async function resolveEffectiveSubagentPolicy(
 		perCallSelector === undefined
 			? resolveAgentModelSelection(modelResolution)
 			: { patterns: [perCallSelector.trim()], role: undefined, explicit: true };
-	let perCallModelGrants = callerModelGrants;
-	if (workerRole !== undefined && workerModel !== undefined) {
-		if (modelOverride.length !== 1 || modelOverride[0] !== workerModel) {
-			throw new StructuredSubagentError("preflight", `Task settings reroute extension worker @${workerRole} from ${workerModel}.`);
-		}
-		perCallModelGrants = captureExactModelGrant(request.session, workerModel, agent, undefined, {
-			role: workerRole,
-			model: workerModel,
-		});
-	}
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
 	if (isIsolated && !isolationEnabled) {
@@ -740,10 +726,6 @@ async function applySpawnHook(
 	if (spawnResult?.model === undefined) return policy;
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
 	if (replacement.length === 0) return policy;
-	const worker = policy.perCallModelGrants?.extensionWorker;
-	if (worker && (replacement.length !== 1 || replacement[0] !== worker.model)) {
-		throw new StructuredSubagentError("preflight", `A spawn hook cannot reroute extension worker @${worker.role}.`);
-	}
 	return {
 		...policy,
 		modelOverride: replacement,

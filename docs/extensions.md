@@ -17,16 +17,19 @@ For packaged user-facing extension CLIs/features, see [`user-facing-packages.md`
 ## Turn-scoped Task workers
 
 `before_agent_start` may expose `event.workers` on a main turn when the native
-`task` tool is active. The operator must list allowed roles under
-`task.extensionWorkerRoles`; each must name exactly one `provider/model` under
-`modelRoles` in operator configuration. Project configuration cannot add roles,
-change their model, or extend the grant. The usual Task policy and semaphore
-still apply, including `before_subagent_spawn` blocks. A hook cannot reroute an
-extension worker outside its role.
+`task` tool is active. `workers.agents` lists the available standard types and
+Task descriptions. The default `task.extensionWorkerRoles` allowlist is
+`task`, `worker`, `scout`, `reviewer`, `research-critic`, `ui`, and
+`computer-use`. Operator and project settings can narrow it, not add types.
+A project agent cannot replace one of the authorized worker definitions.
+The usual Task routing, spawn hooks, and semaphore apply; the extension selects
+an agent type, not a model.
 
-Use `delegate(role, task)` after the prepared prompt starts, and use the returned
-handle for `status`, `result`, `message`, and `cancel`. A handle cannot be used
-on a different turn. The capability aborts with the turn, including workers
+Use `delegate(agent, { name?, context?, task, solutionSpace? }, onUpdate?)`
+after the prepared prompt starts. `name` is a CamelCase child ID of at most 32
+characters. The optional observer receives native Task progress and results
+for display. Use the returned handle for `status`, `result`, `message`, and
+`cancel`. A handle cannot be used on a different turn. The capability aborts with the turn, including workers
 that have not finished. It is not available for revived child contexts or plan mode.
 Check `pi.supportsTurnWorkers` when loading the same extension on older hosts.
 

@@ -53,7 +53,7 @@ import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { type DiscoveryResult, discoverAgents } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
-import { getExtensionWorkerModel, getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
+import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
@@ -81,7 +81,6 @@ import {
 	cfgTaskBatch,
 	cfgTaskDisabledAgents,
 	cfgTaskEnableEffort,
-	cfgTaskExtensionWorkerRoles,
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskMaxConcurrency,
@@ -90,6 +89,7 @@ import {
 	cfgTaskSpeculativeLaunch,
 	cfgTaskSteps,
 	cfgTaskStructured,
+	isExtensionWorkerAgentAllowed,
 	perCallModelEnabled,
 } from "./settings";
 
@@ -938,8 +938,23 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	/** Issue scoped handles, but launch through the same Task permit and run path. */
 	openTurnWorkers(signal: AbortSignal, isCurrent: () => boolean): TurnWorkers | undefined {
 		const settings = this.session.settings;
-		const roles = cfgTaskExtensionWorkerRoles.get(settings).filter(role => getExtensionWorkerModel(settings, role));
-		if (!roles.length || this.session.getPlanModeState?.()?.enabled) return undefined;
+		if (this.session.getPlanModeState?.()?.enabled ||
+			!canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(settings), this.session.taskDepth ?? 0)) return undefined;
+		const spawnPolicy = resolveSpawnPolicy(this.session.getSessionSpawns());
+		if (!spawnPolicy.enabled) return undefined;
+		const disabled = cfgTaskDisabledAgents.get(settings);
+		const discovered =
+			discoverySnapshots.get(discoveryCacheKey(this.session.cwd, this.session.effectiveExtensionRoots?.())) ??
+			this.#discoveredAgents;
+		const agents: TurnWorkers["agents"][number][] = [];
+		for (const { name, description, source } of discovered) {
+			if (source !== "project" && name !== this.#blockedAgent && !disabled.includes(name) &&
+				(spawnPolicy.allowedAgents === null || spawnPolicy.allowedAgents.includes(name)) &&
+				isExtensionWorkerAgentAllowed(settings, name)) {
+				agents.push(Object.freeze({ name, description }));
+			}
+		}
+		if (agents.length === 0) return undefined;
 		const owner = this.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		const registry = this.session.agentRegistry ?? AgentRegistry.global();
 		type State = { status: TurnWorkerStatus; text: string };
@@ -963,32 +978,59 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			return text.trim();
 		};
 		return {
-			roles: Object.freeze(roles),
+			agents: Object.freeze(agents),
 			signal,
-			delegate: async (role, text) => {
+			delegate: async (agent, { name, context, task, solutionSpace }, onUpdate) => {
 				check();
-				const task = boundedText(text);
-				if (!roles.includes(role) || !getExtensionWorkerModel(settings, role)) throw new Error("Worker role is not authorized.");
+				if (!agents.some(candidate => candidate.name === agent) || !isExtensionWorkerAgentAllowed(settings, agent)) {
+					throw new Error(`Worker agent type "${agent}" is not authorized.`);
+				}
+				if (name !== undefined && !/^[A-Z][A-Za-z0-9]{0,31}$/.test(name)) {
+					throw new Error("Worker name must be CamelCase, at most 32 characters.");
+				}
+				const params: TaskParams = {
+					agent,
+					name,
+					task: boundedText(task),
+					context: context === undefined ? undefined : boundedText(context),
+					solutionSpace: solutionSpace === undefined ? undefined : boundedText(solutionSpace),
+				};
 				if (pending + issued.size >= 16) throw new Error("This turn has reached its task worker limit.");
 				pending++;
 				try {
-					const params = { agent: role, task };
-					await this.#resolveSpawnPreflight(params, role);
-					const child = await this.#outputManager().allocate(generateTaskName());
+					await this.#resolveSpawnPreflight(params, true);
+					const child = await this.#outputManager().allocate(name ?? generateTaskName());
 					check();
 					const id = Bun.randomUUIDv7();
-					const run = this.#launch({ toolCallId: id, params, agentId: child, index: 0, detached: false, extensionWorkerRole: role });
-					run.attach({ signal });
 					const state: State = { status: "queued", text: "" };
-					void run.started.then(() => { if (state.status === "queued") state.status = "running"; }, () => {});
+					const notify = onUpdate && ((result?: AgentToolResult<TaskToolDetails>) => {
+						try {
+							onUpdate({ id, status: state.status, result });
+						} catch (error) {
+							logger.warn("Extension worker progress observer failed", { id, error });
+						}
+					});
+					const run = this.#launch({ toolCallId: id, params, agentId: child, index: 0, detached: false, extensionWorker: true });
+					void run.started.then(() => {
+						if (state.status === "queued") state.status = "running";
+					}, () => {});
 					const result = run.result.then(payload => {
 						const row = payload.details?.results[0];
 						state.status = state.status === "cancelled" || row?.aborted ? "cancelled"
 							: !row || payload.isError || row.exitCode !== 0 || row.error ? "failed" : "completed";
 						state.text = row?.output || payload.content.find(part => part.type === "text")?.text || "";
+						notify?.(payload);
 						return state;
-					}, () => { state.status = "cancelled"; return state; });
+					}, () => {
+						state.status = "cancelled";
+						notify?.();
+						return state;
+					});
 					issued.set(id, { run, child, state, result });
+					notify?.();
+					run.attach({ signal, onUpdate: notify && (payload => {
+						if (state.status !== "cancelled") notify(payload);
+					}) });
 					return id;
 				} finally {
 					pending--;
@@ -1027,7 +1069,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number;
 		agentId?: string;
 		detached: boolean;
-		extensionWorkerRole?: string;
+		extensionWorker?: boolean;
 	}): SpawnRun {
 		return new SpawnRun(
 			this.#permit,
@@ -1043,7 +1085,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					run.timing,
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
-					spawn.extensionWorkerRole,
+					spawn.extensionWorker,
 				),
 			{ agentId: spawn.agentId, detached: spawn.detached },
 		);
@@ -1094,13 +1136,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * normalized task params rather than smuggling internal policy over the
 	 * task wire contract.
 	 */
-	#resolveSpawnPreflight(params: TaskParams, extensionWorkerRole?: string) {
+	#resolveSpawnPreflight(params: TaskParams, extensionWorker?: boolean) {
 		return resolveEffectiveSubagentPolicy({
 			session: this.session,
 			invocationKind: "task",
-			extensionWorkerRole,
+			extensionWorker,
 			assignment: spawnAssignment(params),
-			context: this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined,
+			context: extensionWorker || this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined,
 			agent: params.agent,
 			...spawnModelFields(params),
 			...this.#resultParams(params),
@@ -1960,17 +2002,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		launchTiming?: { invokedAt: number; acquiredAt: number },
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
-		extensionWorkerRole?: string,
+		extensionWorker?: boolean,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
-		const context = this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined;
+		const context = extensionWorker || this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined;
 		let latestProgress: AgentProgress | undefined;
 		try {
 			const execution = await runStructuredSubagent({
 				session: this.session,
 				invocationKind: "task",
-				extensionWorkerRole,
+				extensionWorker,
 				assignment,
 				context,
 				steps: params.steps,

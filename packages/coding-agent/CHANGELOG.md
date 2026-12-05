@@ -13,7 +13,7 @@
 
 - Direct Oracle, Grok and web searches no longer call for spawning a subagent, even in eager delegation mode.
 - Enter can steer a running Antigravity turn, and the follow-up key queues a separate turn, including from a writable collab guest. The transcript shows an acknowledged steer; unconfirmed steers return to the composer.
-- Antigravity can delegate to approved, pinned worker agents without conflicting with the generic Task model override.
+- Turn-scoped extension workers use an allowlist of standard Task agent types and their normal model routing instead of dedicated model pins. They report native Task progress and results to the extension.
 - Auto-Compact no longer runs threshold compaction (pre-prompt, mid-turn or after a turn) while the active model holds its conversation natively (Antigravity CLI). There only the window guard bounds the omp branch near the model's window, so `compaction.enabled: true` can stay on for other models.
 - Fixed the agent hub freezing the UI while it refreshes agent activity. Transcript syncs now run one agent at a time on separate event-loop turns, and a transcript that grew past the 256 KiB activity window restarts from that tail instead of parsing the whole gap.
 - A branch larger than the active model's window is compacted before any prompt, retry, compaction retry or tree-navigation continue is sent, even with `compaction.enabled: false` or a server-only `methodOrder`; folded `soft` summarization is the guaranteed last resort and a branch that still cannot fit is refused instead of looping on provider 400s (switching from a long Antigravity stretch to a smaller Claude window no longer traps the session).
