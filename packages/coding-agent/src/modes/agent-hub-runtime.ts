@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import type { AgentHubDeps, AgentHubRemote } from "@oh-my-pi/pi-tui/overlays/agent-hub";
-import type { AgentRecordLike } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
+import { OBSERVED_AGENT_ENTRY, type AgentRecordLike } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import { type AgentCostSnapshot, aggregateCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
 import type { AgentTranscriptSource } from "@oh-my-pi/pi-tui/overlays/agent-transcript-viewer";
 import type { ObservableSession, SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
@@ -12,6 +12,8 @@ import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { registerPersistedSubagents, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
+import type { SessionManager } from "../session/session-manager";
+import { ObservedAgents } from "./observed-agents";
 
 /** Filesystem and parser used by local and host-backed transcript viewers. */
 export const agentTranscriptSource: AgentTranscriptSource = {
@@ -37,6 +39,7 @@ export function createAgentHubRuntime(
 		remote?: AgentHubRemote;
 		settings?: Settings;
 		sessionFile?: string | null;
+		sessionManager?: Pick<SessionManager, "getBranchView" | "onCustomEntry">;
 	} = {},
 ): Pick<
 	AgentHubDeps<AgentRef>,
@@ -53,8 +56,20 @@ export function createAgentHubRuntime(
 	const registry = options.registry ?? AgentRegistry.global();
 	const rootSessionFile = options.sessionFile?.endsWith(".jsonl") ? options.sessionFile : undefined;
 	const copied = new Set<AgentRecordLike>();
+	const journal = options.remote ? undefined : options.sessionManager;
+	const observed = journal && new ObservedAgents(journal);
 	return {
-		registry,
+		registry: observed && journal ? {
+			list: () => [...registry.list(), ...observed.rows.values()],
+			get: id => registry.get(id) ?? observed.rows.get(id),
+			onChange(listener) {
+				const offRegistry = registry.onChange(listener);
+				const offJournal = journal.onCustomEntry(OBSERVED_AGENT_ENTRY, () => {
+					if (observed.refresh()) listener();
+				});
+				return () => { offRegistry(); offJournal(); };
+			},
+		} : registry,
 		// Local roster only: a collab guest mirrors the host's registry, whose
 		// transcript paths never sit under the guest's replica session.
 		inSession:

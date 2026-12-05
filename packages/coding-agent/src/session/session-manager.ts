@@ -1144,6 +1144,7 @@ export class SessionManager {
 	 * in-memory (pre-blob-externalization) entry, so inline images survive.
 	 */
 	onEntryAppended?: (entry: SessionEntry) => void;
+	readonly #customEntryObservers = new Map<string, Set<() => void>>();
 
 	#turnBudgetTotal: number | null = null;
 	#turnBudgetHard = false;
@@ -2693,6 +2694,18 @@ export class SessionManager {
 	}
 
 	#notifyEntryAppended(entry: SessionEntry): void {
+		if (entry.type === "custom") {
+			const listeners = this.#customEntryObservers.get(entry.customType);
+			if (listeners) {
+				for (const listener of listeners) {
+					try {
+						listener();
+					} catch (error) {
+						logger.warn("Custom journal observer failed", { error: String(error) });
+					}
+				}
+			}
+		}
 		const callback = this.onEntryAppended;
 		if (callback) {
 			try {
@@ -4590,6 +4603,19 @@ export class SessionManager {
 		const entry: ResetBoundaryEntry = { type: "reset_boundary", ...this.#freshEntryFields() };
 		this.#recordEntry(entry);
 		return entry.id;
+	}
+
+	/** Observe in-memory custom entries, including journals which have not reached the disk gate. */
+	onCustomEntry(customType: string, listener: () => void): () => void {
+		const listeners = this.#customEntryObservers.get(customType) ?? new Set();
+		listeners.add(listener);
+		this.#customEntryObservers.set(customType, listeners);
+		return () => {
+			listeners.delete(listener);
+			if (listeners.size === 0 && this.#customEntryObservers.get(customType) === listeners) {
+				this.#customEntryObservers.delete(customType);
+			}
+		};
 	}
 
 	appendCustomEntry(customType: string, data?: unknown): string {

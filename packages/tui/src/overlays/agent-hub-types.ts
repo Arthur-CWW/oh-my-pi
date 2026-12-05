@@ -35,8 +35,24 @@ export interface AgentHubSession {
 	};
 	abort(options?: { reason?: string }): Promise<void>;
 }
+/** Extension journal snapshots, appended as custom entries (never sent to the model). */
+export const OBSERVED_AGENT_ENTRY = "omp-observed-agent";
+export interface ObservedAgentSnapshot {
+	/** UUID scoped to the invocation, stable across successive snapshots. */
+	id: string;
+	source: string;
+	name: string;
+	status: "running" | "idle" | "aborted";
+	activity: string;
+	prompt?: string;
+	result?: string;
+	progress?: string;
+}
+
 /** Structural view of an agent-registry record. */
 export interface AgentRecordLike {
+	/** Read-only journal projection, not a session or peer. */
+	observation?: ObservedAgentSnapshot;
 	id: string;
 	displayName: string;
 	kind: "main" | "sub" | "advisor";

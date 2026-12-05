@@ -419,6 +419,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		aliases: ["models"],
 		icon: "model",
 		description: "Switch model for this session",
+		inlineHint: "[model[:level]]",
+		allowArgs: true,
 		acpDescription: "Show current model selection",
 		getTuiAutocompleteDescription: runtime => {
 			const model = runtime.ctx.viewSession.model;
@@ -453,9 +455,26 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			);
 			return commandConsumed();
 		},
-		handleTui: (_command, runtime) => {
-			runtime.ctx.showModelSelector();
+		handleTui: async (command, runtime) => {
 			clearSubmittedText(runtime);
+			const selector = command.args.trim();
+			if (!selector) {
+				runtime.ctx.showModelSelector();
+				return;
+			}
+			const { ctx } = runtime;
+			const resolved = resolveSessionModelSelector(selector, ctx.session, ctx.settings);
+			if (!resolved.model) {
+				ctx.showError(`Unknown model: ${selector}`);
+				return;
+			}
+			try {
+				await ctx.session.setModel(resolved.model);
+				if (resolved.thinkingLevel !== undefined) ctx.session.setThinkingLevel(resolved.thinkingLevel);
+				ctx.showStatus(resolved.warning ?? `Model set to ${formatModelString(resolved.model)}.`);
+			} catch (err) {
+				ctx.showError(`Failed to set model: ${errorMessage(err)}`);
+			}
 		},
 	},
 	{

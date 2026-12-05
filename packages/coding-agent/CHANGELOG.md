@@ -4,6 +4,8 @@
 
 ### Added
 
+- The local Subagent Hub displays read-only external agent observations from extensions' `omp-observed-agent` journal entries. These transcripts never create messageable or revivable OMP agents.
+- Interactive extensions can read the host's effective tool approval policy and distinguish explicit auto-approval from the built-in default.
 - OMP sessions write local JSONL lifecycle, model-swap, turn-outcome and tool-completion events to `$XDG_STATE_HOME/omp/events` (default `~/.local/state/omp/events`). Events omit input and output content. Extensions can observe model transitions with `model_change`.
 - Extension compaction reports whether a rewrite was appended and synced. An optional foreground callback can guard a model swap against the refreshed target's prompt budget before queued input is released. Extensions can restrict summarization to the active provider and cap the retained tail per call.
 

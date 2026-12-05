@@ -2688,6 +2688,7 @@ export class SelectorController {
 				settings: this.ctx.settings,
 				registry: this.ctx.collabGuest?.agentRegistry,
 				remote: this.ctx.collabGuest?.hubRemote,
+				sessionManager: this.ctx.collabGuest ? undefined : this.ctx.sessionManager,
 				sessionFile: this.ctx.sessionManager.getSessionFile() ?? null,
 			}),
 			observers,

@@ -1577,6 +1577,15 @@ export class SessionTools {
 		}) as T;
 	}
 
+	getToolApprovalState() {
+		const { userPolicies } = resolveApprovalFromContext({ settings: this.#host.settings });
+		return {
+			userPolicies,
+			explicitAutoApprove: this.#isExplicitAutoApproveMode(),
+			restricted: approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd()) !== undefined,
+		};
+	}
+
 	#isExplicitAutoApproveMode(): boolean {
 		return (
 			this.#autoApprove ||

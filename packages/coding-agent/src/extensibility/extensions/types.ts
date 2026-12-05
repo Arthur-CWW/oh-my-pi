@@ -979,6 +979,12 @@ export interface ExtensionContext {
 	model: Model | undefined;
 	/** Read-only model query facade: list / current / resolve / family. */
 	models: ExtensionModelQuery;
+	/** Tool policy for external runtimes. The host's implicit yolo default does not authorize bypass. */
+	getToolApprovalState?(): {
+		explicitAutoApprove: boolean;
+		userPolicies: Readonly<Record<string, unknown>>;
+		restricted: boolean;
+	} | undefined;
 	/** Whether the agent is idle (not streaming) */
 	isIdle(): boolean;
 	/** Abort the current agent operation */
@@ -2796,6 +2802,7 @@ export interface ExtensionActions {
 
 /** Actions for ExtensionContext (ctx.* in event handlers). */
 export interface ExtensionContextActions {
+	getToolApprovalState?: ExtensionContext["getToolApprovalState"];
 	distress?: ExtensionDistressAPI;
 	scheduleTreeNavigation?: (targetId: string, options: ScheduleTreeNavigationOptions) => void;
 	getModel: () => Model | undefined;

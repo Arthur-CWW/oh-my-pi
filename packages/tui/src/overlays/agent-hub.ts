@@ -963,7 +963,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 
 	#agentPickerProps(): PickerBody {
 		const selected = this.#rows[this.#selectedRow];
-		const readOnly = selected?.kind === "advisor" ? "Read-only advisor transcript" : undefined;
+		const readOnly = selected?.kind === "advisor" || selected?.observation ? "Read-only transcript" : undefined;
 		const actions: TspPickerAction[] = [
 			{
 				id: "open",
@@ -1050,7 +1050,8 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			const info = this.#getRoleInfo(modelRole);
 			badges.push({ text: sanitizeDisplaySingleLine(info.tag ?? info.name ?? modelRole), title: "Model role" });
 		}
-		if (ref.kind === "advisor") badges.push({ text: "read-only", tone: "warning" });
+		if (ref.observation) badges.push({ text: sanitizeDisplaySingleLine(ref.observation.source), tone: "muted" });
+		if (ref.kind === "advisor" || ref.observation) badges.push({ text: "read-only", tone: "warning" });
 		const unread = this.#irc.unreadCount(ref.id);
 		if (unread > 0) badges.push({ text: `${unread} unread`, tone: "warning" });
 		if (this.#viewMode === "roster" && ref.parentId && ref.parentId !== MAIN_AGENT_ID) {
@@ -1059,7 +1060,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const model = modelChip(ref, observed);
 		const item: TspPickerItem = {
 			id: ref.id,
-			label: sanitizeDisplaySingleLine(ref.id),
+			label: sanitizeDisplaySingleLine(ref.observation ? ref.displayName : ref.id),
 			mono: true,
 			dot: statusDot(ref.status),
 			detail: task ? taskSummary(task) : undefined,
@@ -1363,12 +1364,13 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const label = [
 			statusGlyphSpan(ref.status),
 			span(" "),
-			span(sanitizeDisplaySingleLine(ref.id), selected ? "accent strong" : "strong"),
+			span(sanitizeDisplaySingleLine(ref.observation ? ref.displayName : ref.id), selected ? "accent strong" : "strong"),
 		];
 		if (showParent && ref.parentId && ref.parentId !== MAIN_AGENT_ID) {
 			label.push(span(`  ↳ ${sanitizeDisplaySingleLine(ref.parentId)}`, "dim"));
 		}
-		if (ref.kind === "advisor") label.push(span("  read-only", "warning"));
+		if (ref.observation) label.push(span(`  ${sanitizeDisplaySingleLine(ref.observation.source)}`, "dim"));
+		if (ref.kind === "advisor" || ref.observation) label.push(span("  read-only", "warning"));
 		const unread = this.#irc.unreadCount(ref.id);
 		if (unread > 0) label.push(span(`  ⧉ ${unread}`, "warning"));
 		return label;
@@ -1501,6 +1503,16 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		observed: ObservableSession | undefined,
 		metrics: AgentMetrics | undefined,
 	): Array<{ k: string; v: TspSpan[] | string }> {
+		if (ref.observation) {
+			const { source, activity, prompt, progress } = ref.observation;
+			const facts = [
+				{ k: "Source", v: `${sanitizeDisplaySingleLine(source)} · read-only` },
+				{ k: "Current", v: taskSummary(activity) },
+			];
+			if (prompt) facts.push({ k: "Prompt", v: taskSummary(prompt) });
+			if (progress) facts.push({ k: "Progress", v: taskSummary(progress) });
+			return facts;
+		}
 		const progress = observed?.progress;
 		const children = this.#childrenByParent.get(ref.id) ?? [];
 		const dot = theme.sep.dot;
@@ -2305,15 +2317,14 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const branch = treeMode
 			? treeBranch(ref, max, this.#treeDepthById, this.#treeParentById, this.#treeLastSiblingById)
 			: "";
-		const id = sanitizeDisplaySingleLine(ref.id);
+		const id = sanitizeDisplaySingleLine(ref.observation ? ref.displayName : ref.id);
 		const styledId = theme.bold(selected ? theme.fg("accent", id) : agentColored(theme, ref.id, id));
 		const fields: string[] = [`${cursor} ${branch}${statusGlyph(ref.status)} ${styledId}`];
 		if (this.#viewMode === "roster" && ref.parentId && ref.parentId !== MAIN_AGENT_ID) {
 			fields.push(theme.fg("dim", `↳ ${sanitizeDisplaySingleLine(ref.parentId)}`));
 		}
-		if (ref.kind === "advisor") {
-			fields.push(theme.fg("warning", "read-only"));
-		}
+		if (ref.observation) fields.push(theme.fg("dim", sanitizeDisplaySingleLine(ref.observation.source)));
+		if (ref.kind === "advisor" || ref.observation) fields.push(theme.fg("warning", "read-only"));
 		const unread = this.#irc.unreadCount(ref.id);
 		if (unread > 0) {
 			fields.push(theme.fg("warning", `⧉ ${unread}`));
@@ -2647,9 +2658,8 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	#activateAgent(ref: TRecord): void {
 		this.#notice = undefined;
 		const focusAgent = this.#focusAgent;
-		// Advisor refs are read-only transcripts with no revivable session; open
-		// the in-hub viewer instead of failing ensureLive.
-		if (ref.kind === "advisor" || this.#remote || !focusAgent) {
+		// Read-only refs have no revivable session.
+		if (ref.kind === "advisor" || ref.observation || this.#remote || !focusAgent) {
 			this.openChat(ref.id);
 			return;
 		}
@@ -2667,8 +2677,8 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	#reviveSelected(): void {
 		const ref = this.#rows[this.#selectedRow];
 		if (!ref) return;
-		if (ref.kind === "advisor") {
-			this.#notice = `"${ref.id}" is a read-only advisor transcript — nothing to revive.`;
+		if (ref.kind === "advisor" || ref.observation) {
+			this.#notice = `"${ref.displayName}" is a read-only transcript — nothing to revive.`;
 			this.#requestRender();
 			return;
 		}
@@ -2696,8 +2706,8 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	#killSelected(): void {
 		const ref = this.#rows[this.#selectedRow];
 		if (!ref) return;
-		if (ref.kind === "advisor") {
-			this.#notice = `"${ref.id}" is a read-only advisor transcript — cannot be killed.`;
+		if (ref.kind === "advisor" || ref.observation) {
+			this.#notice = `"${ref.displayName}" is a read-only transcript — cannot be killed.`;
 			this.#requestRender();
 			return;
 		}

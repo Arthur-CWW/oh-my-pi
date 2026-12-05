@@ -12,7 +12,7 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { createAgentHubRuntime } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { copySessionArtifacts } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type AgentHubRemote, AgentHubOverlayComponent } from "@oh-my-pi/pi-tui/overlays/agent-hub";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
@@ -121,6 +121,33 @@ describe("Agent Hub session scope", () => {
 		expect(text).toContain("Memory");
 		expect(text).not.toContain("OldParked");
 		expect(text).not.toContain("OldNested");
+	});
+
+	it("projects live observed agents from the current branch without registering them as peers", () => {
+		const registry = new AgentRegistry();
+		const sessionManager = SessionManager.inMemory();
+		const base = sessionManager.appendCustomEntry("branch-point");
+		const hub = createAgentHubRuntime({ registry, sessionManager });
+		const changes = new Array<string>();
+		const dispose = hub.registry.onChange(() => changes.push(hub.registry.list()[0]!.status));
+		const start = {
+			id: "1383a211-0a5b-46fb-ab6c-46a1753f9ab4",
+			source: "External subagent",
+			name: "Reader",
+			status: "running",
+			activity: "Started",
+			prompt: "Read the source",
+		};
+		sessionManager.appendCustomEntry("omp-observed-agent", start);
+		const ref = hub.registry.list()[0]!;
+		expect(ref).toMatchObject({ session: null, observation: start });
+		sessionManager.appendCustomEntry("omp-observed-agent", { ...start, status: "idle", activity: "Done", result: "OK" });
+		expect(changes).toEqual(["running", "idle"]);
+		expect(hub.registry.get(ref.id)).toBe(ref);
+		expect(registry.list()).toEqual([]);
+		dispose();
+		sessionManager.branch(base);
+		expect(hub.registry.list()).toEqual([]);
 	});
 
 	it("keeps the host's full roster for a collab guest", async () => {

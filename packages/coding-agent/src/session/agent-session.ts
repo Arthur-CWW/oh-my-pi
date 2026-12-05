@@ -8689,6 +8689,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.attempt;
 	}
 
+	/** Effective approval policy for external tool runtimes. */
+	getToolApprovalState() {
+		return this.#tools.getToolApprovalState();
+	}
+
 	/** Names of tools currently exposed at the top level. */
 	getActiveToolNames(): string[] {
 		return this.#tools.getActiveToolNames();

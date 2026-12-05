@@ -24,9 +24,8 @@ import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
 import { formatKeyHint, formatKeyHints, type KeyId } from "../app-keybindings";
 import { editorKey } from "../chrome/keybinding-hints";
 import type { MessageRenderer } from "../chat/extension-types";
-import type { AgentLifecycleLike } from "./agent-hub-types";
-import type { AgentHubRegistry, AgentStatus } from "./agent-hub-types";
-import type { SessionMessageEntryLike } from "../chat/transcript-entry";
+import type { AgentHubRegistry, AgentLifecycleLike, AgentRecordLike, AgentStatus } from "./agent-hub-types";
+import type { SessionMessageEntryLike, TranscriptEntryLike } from "../chat/transcript-entry";
 import type { ObservableSession, SessionObserverRegistry } from "./session-observer-registry";
 import { getEditorTheme, theme } from "../theme/theme";
 import { matchesSelectDown, matchesSelectUp } from "../keybinding-matchers";
@@ -180,6 +179,7 @@ export class AgentTranscriptViewer implements Component {
 	#expanded = false;
 
 	#localState: LocalTranscriptState | undefined;
+	#observation?: AgentRecordLike["observation"];
 	#localUnavailable = "";
 	// Remote transcript state (incremental; the host caps each read).
 	#remoteBytes = 0;
@@ -235,10 +235,10 @@ export class AgentTranscriptViewer implements Component {
 		this.#pollTimer.unref?.();
 	}
 
-	/** Advisor transcripts are read-only; every other agent revives on send. */
+	/** Passive transcripts have no live session to prompt. */
 	get #sendable(): boolean {
 		const ref = this.#deps.registry.get(this.#deps.agentId);
-		if (!ref || ref.kind === "advisor") return false;
+		if (!ref || ref.kind === "advisor" || ref.observation) return false;
 		return Boolean(this.#deps.remote || this.#deps.lifecycle);
 	}
 
@@ -267,7 +267,27 @@ export class AgentTranscriptViewer implements Component {
 			return;
 		}
 		if (this.#localLoadInFlight) return;
-		const sessionFile = this.#deps.registry.get(this.#deps.agentId)?.sessionFile;
+		const ref = this.#deps.registry.get(this.#deps.agentId);
+		if (ref?.observation) {
+			const observation = ref.observation;
+			if (observation !== this.#observation) {
+				this.#observation = observation;
+				const { source, prompt, activity, progress, result } = observation;
+				this.#rebuild([{
+					type: "custom_message", customType: "observed-agent-transcript", id: ref.id, parentId: null,
+					timestamp: new Date(ref.lastActivity).toISOString(), display: true, excludeFromContext: true,
+					content: [
+						`**Prompt**\n\n${prompt ?? "Not reported by the provider."}`,
+						`**${sanitizeErrorLine(source, NATIVE_LINE_WIDTH)} activity**\n\nObserved at ${new Date(ref.createdAt).toISOString()}\n\n${activity}`,
+						`**Steps**\n\n${progress ?? "No child steps reported by the provider."}`,
+						`**Result**\n\n${result ?? "No child result reported by the provider."}`,
+					].join("\n\n"),
+				}]);
+			}
+			return;
+		}
+		this.#observation = undefined;
+		const sessionFile = ref?.sessionFile;
 		if (!sessionFile) {
 			this.#clearLocal("none");
 			return;
@@ -523,7 +543,7 @@ export class AgentTranscriptViewer implements Component {
 		return messages;
 	}
 
-	#rebuild(entries: SessionMessageEntryLike[]): void {
+	#rebuild(entries: TranscriptEntryLike[]): void {
 		this.#builder.rebuild(entries);
 		this.#deps.requestRender();
 	}
@@ -674,6 +694,7 @@ export class AgentTranscriptViewer implements Component {
 			ref?.status,
 			ref?.kind,
 			ref?.parentId,
+			ref?.observation ? [ref.displayName, ref.observation.source, ref.lastActivity] : undefined,
 			this.#model,
 			notice,
 			placeholder,
@@ -683,12 +704,14 @@ export class AgentTranscriptViewer implements Component {
 		const cached = this.#nativeCache;
 		if (cached?.signature === signature) return cached.node;
 
-		const id = this.#deps.agentId;
+		const id = ref?.observation ? sanitizeErrorLine(ref.displayName, NATIVE_LINE_WIDTH) : this.#deps.agentId;
 		const children: NativeChild[] = [];
 		// Top row: the agent's meta on the left, a clickable `esc` (close) on the right.
 		const top: NativeChild[] = [];
 		if (ref) {
-			const kindTag = ref.parentId ? `${ref.kind} ${theme.sep.dot} of ${ref.parentId}` : ref.kind;
+			const kindTag = ref.observation
+				? `${sanitizeErrorLine(ref.observation.source, NATIVE_LINE_WIDTH)} ${theme.sep.dot} read-only`
+				: ref.parentId ? `${ref.kind} ${theme.sep.dot} of ${ref.parentId}` : ref.kind;
 			const meta: NativeChild[] = [
 				text([span(id, "strong")]),
 				node("badge", { text: ref.status, tone: STATUS_TONE[ref.status] }),
@@ -779,7 +802,12 @@ export class AgentTranscriptViewer implements Component {
 		const { contentWidth, chromeWidth } = context;
 		const ref = this.#deps.registry.get(this.#deps.agentId);
 
-		const headerLines = this.#headerLines(ref?.status, ref?.kind, ref?.parentId);
+		const headerLines = ref?.observation
+			? [
+				theme.fg("accent", `Agent Hub ${theme.sep.dot} ${sanitizeErrorLine(ref.displayName, chromeWidth)}`),
+				`${statusBadge(ref.status)} ${theme.fg("dim", `${sanitizeErrorLine(ref.observation.source, chromeWidth)} ${theme.sep.dot} read-only`)}`,
+			]
+			: this.#headerLines(ref?.status, ref?.kind, ref?.parentId);
 		const footerLines = this.#footerLines();
 		const noticeLine = this.#notice
 			? theme.fg("error", sanitizeErrorLine(this.#notice, chromeWidth))
