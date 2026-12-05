@@ -60,6 +60,11 @@ export interface DisplayToolReplay {
 	output: string;
 }
 
+export interface DisplayToolLocation {
+	path: string;
+	line?: number;
+}
+
 /** Display-only provider tool activity; never an executable tool call. */
 export interface DisplayToolContent {
 	type: "displayTool";
@@ -69,6 +74,7 @@ export interface DisplayToolContent {
 	arguments?: unknown;
 	useBuiltInRenderer?: boolean;
 	cwd?: string;
+	locations?: DisplayToolLocation[];
 	result?: DisplayToolResult;
 	replay?: DisplayToolReplay;
 }

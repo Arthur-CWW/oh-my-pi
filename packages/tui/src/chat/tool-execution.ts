@@ -488,6 +488,15 @@ export class ToolExecutionComponent extends Container {
 	// previews, and Kitty PNG conversions. Folded into the dirty key so those
 	// updates are not swallowed by the memo (see #updateDisplay).
 	#displayInputVersion = 0;
+	#displayLocationLinks: readonly NativeChild[] | undefined;
+
+	protected setDisplayLocationLinks(links: readonly NativeChild[] | undefined): void {
+		if (links === this.#displayLocationLinks) return;
+		this.#displayLocationLinks = links;
+		this.#blockVersion++;
+		this.#displayInputVersion++;
+	}
+
 	// Set once #rebuildDisplay has populated the display. Replaces a
 	// #contentBox.children.length probe so the memo fast-path also covers the
 	// #contentText fallback path (which leaves #contentBox empty).
@@ -1475,6 +1484,7 @@ export class ToolExecutionComponent extends Container {
 		const head = view.tool;
 		const late = this.#lateDiagnosticsParts();
 		const body: NativeChild[] = [...(view.body ?? []), ...this.#nativeResultImages(view.body)];
+		if (this.#displayLocationLinks) body.push(...this.#displayLocationLinks);
 		if (late.section) body.push(late.section);
 		const inline = view.inline === true;
 		const hasBody = body.length > 0;
@@ -1563,6 +1573,7 @@ export class ToolExecutionComponent extends Container {
 			node("row", { gap: "sm", align: "baseline" }, headChildren, "head"),
 			...(view.body ?? []),
 			...this.#nativeResultImages(view.body),
+			...(this.#displayLocationLinks ?? []),
 			...(late.section ? [late.section] : []),
 		];
 		const role = `omp.tool.${this.#toolName}`;

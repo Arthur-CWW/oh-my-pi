@@ -53,6 +53,7 @@ export const messageDefs = {
 	},
 	DisplayToolResult: { content: "UserContent[]", "details?": "unknown", "isError?": "boolean" },
 	DisplayToolReplay: { source: "string", arguments: JSON_OBJECT, output: "string" },
+	DisplayToolLocation: { path: "string", "line?": "number" },
 	DisplayToolContent: doc(
 		{
 			type: "'displayTool'",
@@ -61,6 +62,7 @@ export const messageDefs = {
 			"arguments?": "unknown",
 			"useBuiltInRenderer?": "boolean",
 			"cwd?": "string",
+			"locations?": "DisplayToolLocation[]",
 			status: "'running' | 'completed' | 'unconfirmed'",
 			"result?": "DisplayToolResult",
 			"replay?": "DisplayToolReplay",

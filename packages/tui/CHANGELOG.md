@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Show provider-reported file locations as links on display-only tool cards.
+
 ### Fixed
 
 - Start transcript-only shell cards in the original command view instead of pseudocode, and finalize renderer arguments when the provider confirms completion.

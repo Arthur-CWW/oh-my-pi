@@ -1,4 +1,8 @@
+import * as path from "node:path";
 import type { DisplayToolContent } from "@oh-my-pi/pi-ai";
+import { span, text } from "../native/describe";
+import { tryFileUri } from "../render/hyperlink";
+import { displayPath } from "../tools/native-view";
 import { ToolExecutionComponent, type ToolExecutionUi } from "./tool-execution";
 
 /** A transcript-only tool card. It never resolves a tool from the registry. */
@@ -27,6 +31,15 @@ export class DisplayToolCard extends ToolExecutionComponent {
 		if (this.#settled || (frame === this.#frame && !final)) return;
 		const previous = this.#frame;
 		this.#frame = frame;
+		if (previous?.locations !== frame.locations || previous?.cwd !== frame.cwd) {
+			this.setDisplayLocationLinks(frame.locations?.map(location => {
+				const { path: file, line } = location;
+				const absolute = path.isAbsolute(file) ? file : frame.cwd ? path.resolve(frame.cwd, file) : undefined;
+				const href = absolute ? tryFileUri(absolute, { line }) : undefined;
+				const label = displayPath(absolute ?? file) + (line !== undefined ? `:${line}` : "");
+				return text([span(label, "path", href ? { href } : undefined)]);
+			}));
+		}
 		if (previous && previous.arguments !== frame.arguments) this.updateArgs(frame.arguments);
 		if (frame.status === "completed") {
 			this.setArgsComplete();

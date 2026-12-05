@@ -896,6 +896,25 @@ describe("bash call still streaming", () => {
 		}
 	});
 
+	it("links late provider locations in both native tool layouts", () => {
+		const ui = { requestRender: () => {}, requestComponentRender: () => {}, resetDisplay: () => {} };
+		const cwd = os.tmpdir();
+		const frame: DisplayToolContent = { type: "displayTool", id: "locations", name: "Inspect", cwd, status: "running" };
+		const tool = new DisplayToolCard(frame, ui, false);
+		try {
+			tool.sync(frame);
+			expect(JSON.stringify(tool.describe(cx(["tool"])))).not.toContain("note.txt");
+			tool.sync({ ...frame, locations: [{ path: "note.txt", line: 8 }] });
+			for (const kinds of [["tool"], ["card"]] as const) {
+				const rendered = JSON.stringify(tool.describe(cx([...kinds])));
+				expect(rendered).toContain("note.txt:8");
+				expect(rendered).toContain(`file://${path.join(cwd, "note.txt")}`);
+			}
+		} finally {
+			tool.dispose();
+		}
+	});
+
 	it("draws an unfinished command as it will continue only while its arguments stream", () => {
 		const ui = { requestRender: () => {}, requestComponentRender: () => {}, resetDisplay: () => {} };
 		const tool = new ToolExecutionComponent("bash", { command: 'cd /tmp && rg -n "va' }, {}, undefined, ui);

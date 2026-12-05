@@ -1063,6 +1063,21 @@
 			],
 			"x-open": true
 		},
+		"DisplayToolLocation": {
+			"type": "object",
+			"properties": {
+				"path": {
+					"type": "string"
+				},
+				"line": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"path"
+			],
+			"x-open": true
+		},
 		"DisplayToolContent": {
 			"type": "object",
 			"properties": {
@@ -1089,6 +1104,12 @@
 				},
 				"cwd": {
 					"type": "string"
+				},
+				"locations": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/DisplayToolLocation"
+					}
 				},
 				"result": {
 					"$ref": "#/$defs/DisplayToolResult"

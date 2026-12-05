@@ -1199,6 +1199,8 @@ export interface DisplayToolContent {
 	arguments?: unknown;
 	useBuiltInRenderer?: boolean;
 	cwd?: string;
+	/** Provider-reported source locations, displayed as links but not replayed to models. */
+	locations?: { path: string; line?: number }[];
 	status: "running" | "completed" | "unconfirmed";
 	/** Explicit opt-in to historical context on other APIs, with bounded provider-facing output. */
 	replay?: { source: string; arguments: Record<string, unknown>; output: string };
