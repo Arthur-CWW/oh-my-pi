@@ -10998,6 +10998,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		generation: number,
 		signal: AbortSignal | undefined,
 		origin: "direct" | "queued",
+		fileMentions?: FileMentionMessage["files"],
 	): Promise<QueuedMessagePreparation & { baseToolCommandCatalogDelivered: boolean }> {
 		const sessionGeneration = this.#sessionGeneration;
 		const alreadyDisposing = this.#isDisposed && origin === "direct";
@@ -11034,6 +11035,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				basePreparation.systemPrompt,
 				"prompt",
 				workers,
+				fileMentions,
 			);
 			if (!isCurrent()) return cancelled;
 			// Overrides are opaque replacements, not string patches. Re-run only policy preparation
@@ -11262,6 +11264,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pendingNextTurnMessages = [];
 
 			// Auto-read @filepath mentions
+			let admittedFiles: FileMentionMessage["files"] | undefined;
 			const fileMentions = extractFileMentions(expandedText);
 			if (fileMentions.length > 0) {
 				const fileMentionMessages = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {
@@ -11275,7 +11278,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					signal: setupAbort.signal,
 				});
 				for (const fileMentionMessage of fileMentionMessages) {
-					messages.push(await this.#normalizeAgentMessageImages(fileMentionMessage));
+					const normalized = await this.#normalizeAgentMessageImages(fileMentionMessage);
+					messages.push(normalized);
+					(admittedFiles ??= []).push(...normalized.files);
 					// `@image.png` mentions are attachments too: a text-only model gets the
 					// same vision-description companion as `options.images`.
 					const mentionImages = fileMentionMessage.files.flatMap(file => (file.image ? [file.image] : []));
@@ -11288,7 +11293,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			beforeClaim?.();
 			const preparation = await logger.time("prompt:prepareAgentStart", () =>
-				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
+				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct", admittedFiles),
 			);
 			beforeClaim?.();
 			const preparedMessages = preparation.commit();

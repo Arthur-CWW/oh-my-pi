@@ -104,7 +104,7 @@ import type { NativeToolView } from "@oh-my-pi/pi-tui/tools/renderer";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compact-modes";
-import type { CustomMessagePayload } from "../../session/messages";
+import type { CustomMessagePayload, FileMentionMessage } from "../../session/messages";
 import type {
 	BranchDelivery,
 	JournalPersistenceReceipt,
@@ -1445,6 +1445,8 @@ export interface BeforeAgentStartEvent {
 	prompt: string;
 	/** Already-normalized user images in delivery order. */
 	images?: ImageContent[];
+	/** Files admitted from this input by the host, not paths parsed from model text or history. */
+	readonly fileMentions?: readonly Readonly<FileMentionMessage["files"][number]>[];
 	systemPrompt: string[];
 }
 

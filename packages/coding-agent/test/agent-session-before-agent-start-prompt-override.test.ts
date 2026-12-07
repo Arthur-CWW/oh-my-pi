@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
@@ -56,10 +59,11 @@ describe("AgentSession before_agent_start system prompt override", () => {
 	 */
 	function createSession(
 		responses: MockResponseSource,
-		options: { rebuildInWindow?: boolean } = {},
-	): { session: AgentSession; systemPrompts: string[][] } {
+		options: { rebuildInWindow?: boolean; cwd?: string } = {},
+	) {
 		const mock = createMockModel({ responses });
 		const systemPrompts: string[][] = [];
+		const admittedFiles: Parameters<ExtensionRunner["emitBeforeAgentStart"]>[5][] = [];
 
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -78,11 +82,15 @@ describe("AgentSession before_agent_start system prompt override", () => {
 
 		session = new AgentSession({
 			agent,
-			sessionManager: SessionManager.inMemory(),
+			sessionManager: SessionManager.inMemory(options.cwd),
 			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
 			modelRegistry: { getApiKey: async () => "test-key" } as never,
 			extensionRunner: {
-				emitBeforeAgentStart: async () => ({ systemPrompt: [OVERRIDE] }),
+				hasHandlers: (event: string) => event === "before_agent_start",
+				emitBeforeAgentStart: async (...args: Parameters<ExtensionRunner["emitBeforeAgentStart"]>) => {
+					admittedFiles.push(args[5]);
+					return { systemPrompt: [OVERRIDE] };
+				},
 				emit: async () => undefined,
 			} as unknown as ExtensionRunner,
 			rebuildSystemPrompt: async () => ({ systemPrompt: [REBUILT_BASE] }),
@@ -98,7 +106,7 @@ describe("AgentSession before_agent_start system prompt override", () => {
 			});
 		}
 
-		return { session, systemPrompts };
+		return { session, systemPrompts, admittedFiles };
 	}
 
 	it("keeps the override when a base rebuild fires in the prompt window", async () => {
@@ -111,6 +119,31 @@ describe("AgentSession before_agent_start system prompt override", () => {
 		// override must still reach the provider instead of the rebuilt base.
 		expect(systemPrompts).toHaveLength(1);
 		expect(systemPrompts[0]).toEqual([OVERRIDE]);
+	});
+
+	it("offers only this direct prompt's admitted files to the extension", async () => {
+		const cwd = await mkdtemp(join(tmpdir(), "omp-file-admission-"));
+		try {
+			await writeFile(join(cwd, "first.txt"), "first content");
+			await writeFile(join(cwd, "second.txt"), "second content");
+			const { session, admittedFiles } = createSession(
+				[{ content: ["First"] }, { content: ["Second"] }, { content: ["Third"] }],
+				{ cwd },
+			);
+			await session.prompt("Read @first.txt");
+			await session.waitForIdle();
+			await session.prompt("Now read @second.txt");
+			await session.waitForIdle();
+			await session.prompt("Done");
+			await session.waitForIdle();
+			expect(admittedFiles).toEqual([
+				[expect.objectContaining({ path: "first.txt", content: "first content" })],
+				[expect.objectContaining({ path: "second.txt", content: "second content" })],
+				undefined,
+			]);
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
 	});
 
 	it("falls back to the rebuilt base once the turn ends", async () => {

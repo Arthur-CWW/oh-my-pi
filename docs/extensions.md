@@ -500,6 +500,8 @@ Handlers and tool `execute` receive `ctx` with:
   Explicit paste requires `ctx.ui.supportsEditor === true`: the TUI and non-headless RPC expose composers; ACP and no-op UI contexts do not. Supplied diffs used for LLM review reject above 50,000 characters or 20 reviewable files before delivery, and `open` rejects such a patch before mounting the overlay; split larger patches into smaller requests. Notes-only submissions do not have this review-prompt bound.
 - `setInterval(fn, ms, ...args)` / `setTimeout(fn, ms, ...args)` / `clearTimer(timer)` — managed timers (see below)
 
+`before_agent_start.fileMentions` contains read-only file items that the host admitted for this input. A provider can project them into its own attachment protocol without parsing paths from model text or scanning older journal entries. Side and wake requests do not receive this direct-input attachment list.
+
 ### Ephemeral side turns (`ctx.runEphemeralTurn`)
 
 Run the same side-turn pipeline as `/btw` using the current model and conversational context. The question and response are not appended to session history, and the request can run while the main turn is active. The snapshot may include in-flight assistant text.

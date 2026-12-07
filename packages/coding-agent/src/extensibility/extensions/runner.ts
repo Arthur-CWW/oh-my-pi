@@ -3230,6 +3230,7 @@ export class ExtensionRunner {
 		systemPrompt: string[],
 		reason: BeforeAgentStartEvent["reason"] = "prompt",
 		workers?: BeforeAgentStartEvent["workers"],
+		fileMentions?: BeforeAgentStartEvent["fileMentions"],
 	): Promise<BeforeAgentStartCombinedResult | undefined> {
 		if (!this.hasHandlers("before_agent_start")) return undefined;
 		const ctx = this.createContext();
@@ -3248,6 +3249,7 @@ export class ExtensionRunner {
 					reason,
 					prompt,
 					images,
+					fileMentions,
 					systemPrompt: currentSystemPrompt,
 				};
 				const handlerResult = await this.#runHandlerWithTimeout(
