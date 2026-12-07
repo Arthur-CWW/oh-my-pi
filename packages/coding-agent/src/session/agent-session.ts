@@ -10983,15 +10983,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const model = this.model;
 			const workers =
 				task instanceof TaskTool && controller
-					? task.openTurnWorkers(
-							controller.signal,
-							() =>
+					? task.openTurnWorkers(controller.signal, () => {
+							const activeModel = this.model;
+							return (
 								this.#turnWorkersController === controller &&
 								isCurrent() &&
-								this.model === model &&
+								// Metadata refresh can replace the model object mid-turn without changing its route.
+								(activeModel === model ||
+									(activeModel?.api === model?.api && routedModelsAreEqual(activeModel, model))) &&
 								this.agent.state.isStreaming &&
-								!this.isSessionTransitioning,
-						)
+								!this.isSessionTransitioning
+							);
+						})
 					: undefined;
 			const result = await this.#extensionRunner?.emitBeforeAgentStart(
 				prompt,
