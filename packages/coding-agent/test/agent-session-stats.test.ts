@@ -285,6 +285,59 @@ describe("AgentSession session stats", () => {
 		}
 	});
 
+	const assistantWith = (source: Model, contextTokens: number, content: AssistantMessage["content"]) => ({
+		role: "assistant" as const,
+		api: source.api,
+		provider: source.provider,
+		model: source.id,
+		content,
+		usage: {
+			input: contextTokens,
+			output: 50,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: contextTokens + 50,
+			contextTokens,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop" as const,
+		timestamp: 2,
+	});
+	const opus = getBundledModel("anthropic", "claude-opus-5-5");
+	const neon: Model = { ...opus, provider: "antigravity-cli", api: "antigravity-acp", id: "gemini-4-neon" };
+	const toolCard = (output: string) =>
+		({
+			type: "displayTool",
+			id: "agy-read-1",
+			name: "read",
+			status: "completed",
+			replay: { source: "Antigravity", arguments: { path: "notes.md" }, output },
+		}) as const;
+
+	it("after a switch, measures the target's next request instead of the source model's usage", () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		// Neon reported 340k for its own native conversation; the transcript holds 20k characters of tool output.
+		manager.appendMessage(assistantWith(neon, 340_000, [toolCard("x".repeat(20_000)), { type: "text", text: "hi" }]));
+		session = createStatsSession(manager, opus);
+		const usage = session.getContextUsage();
+		// Opus is sent the transcript, tool card included: thousands of tokens, never Neon's 340k.
+		expect(usage?.tokens).toBeGreaterThan(5_000);
+		expect(usage?.tokens).toBeLessThan(40_000);
+		expect(usage).not.toHaveProperty("transcriptTokens");
+	});
+
+	it("on a provider that keeps its own conversation, shows its occupancy and what a switch would send", () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		manager.appendMessage(assistantWith(neon, 80_000, [toolCard("x".repeat(200_000)), { type: "text", text: "hi" }]));
+		session = createStatsSession(manager, neon);
+		const usage = session.getContextUsage();
+		expect(usage?.tokens).toBe(80_000);
+		// The 200k-character tool card Neon read reaches another model in full.
+		expect(usage?.transcriptTokens).toBeGreaterThan(40_000);
+	});
+
 	it("treats persisted assistant messages without usage as zero-cost history", async () => {
 		const model = modelRegistry.getAll().find(candidate => candidate.contextWindow && candidate.contextWindow > 0);
 		if (!model) {

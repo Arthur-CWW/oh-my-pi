@@ -2417,6 +2417,8 @@ type ContextUsage struct {
 	ContextWindow       int64   `json:"contextWindow"`
 	Percent             float64 `json:"percent"`
 	NativeContextTokens *int64  `json:"nativeContextTokens,omitempty"`
+	// Set when the active provider keeps its own conversation: the transcript another model would be sent on a switch.
+	TranscriptTokens *int64 `json:"transcriptTokens,omitempty"`
 }
 
 func (v *ContextUsage) UnmarshalJSON(data []byte) error {
@@ -2430,6 +2432,7 @@ func (v *ContextUsage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("contextWindow", &out.ContextWindow)
 	d.required("percent", &out.Percent)
 	d.optional("nativeContextTokens", &out.NativeContextTokens)
+	d.optional("transcriptTokens", &out.TranscriptTokens)
 	if d.err != nil {
 		return d.err
 	}

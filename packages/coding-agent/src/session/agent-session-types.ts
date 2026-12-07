@@ -616,6 +616,11 @@ export interface RoleModelCycle {
 export interface ContextUsageBreakdown {
 	contextWindow: number;
 	anchored: boolean;
+	/**
+	 * Set when the active provider keeps its own conversation (its occupancy is `usedTokens`):
+	 * the transcript another model would be sent on a switch.
+	 */
+	transcriptTokens?: number;
 	usedTokens: number;
 	systemPromptTokens: number;
 	systemToolsTokens: number;

@@ -1,4 +1,4 @@
-import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
 	calculatePromptTokens,
 	findTranscriptUsageAnchor,
@@ -98,6 +98,8 @@ export class SessionStatsTracker {
 	#pendingContextSnapshot: PendingContextSnapshot | undefined;
 	#contextUsageRevision = 0;
 	#compactionEpoch = 0;
+	/** Counts the transcript as a reader on another API receives it (provider-run tool cards included). */
+	#transcriptTokenizer: Tokenizer | undefined;
 
 	constructor(host: SessionStatsTrackerHost) {
 		this.#host = host;
@@ -312,6 +314,15 @@ export class SessionStatsTracker {
 		}
 
 		const activeMessages = this.#host.agent.state.messages;
+		const model = this.#host.model();
+		// A provider's usage describes the request it was sent; another model's next request
+		// is built from the transcript, so after a switch the estimate stands until it answers.
+		if (
+			anchorEntry?.message.role === "assistant" &&
+			(anchorEntry.message.provider !== model?.provider || anchorEntry.message.api !== model?.api)
+		) {
+			anchorEntry = undefined;
+		}
 		let anchorIndex = -1;
 		let anchorAssistant: AssistantMessage | undefined;
 		if (anchorEntry?.message.role === "assistant") {
@@ -354,7 +365,7 @@ export class SessionStatsTracker {
 
 		if (!anchored && !pending && branchEntries.length === 0) {
 			const liveAnchor = findTranscriptUsageAnchor(activeMessages);
-			if (liveAnchor) {
+			if (liveAnchor && liveAnchor.message.provider === model?.provider && liveAnchor.message.api === model?.api) {
 				usedTokens = this.#anchoredUsedTokens(
 					correctedPromptTokens(liveAnchor.message),
 					liveAnchor.message.contextSnapshot ?? current,
@@ -369,9 +380,20 @@ export class SessionStatsTracker {
 		if (!anchored) {
 			usedTokens = current.nonMessageTokens + this.#tokenizer.countMessages(activeMessages) + pendingTokens;
 		}
+		// A provider that keeps its own conversation (Antigravity) reports the occupancy of that
+		// conversation; the transcript another model would be sent on a switch is counted beside it.
+		let transcriptTokens: number | undefined;
+		if (model && this.#host.modelRegistry.getSessionCapabilities?.(model).contextOwner === "native") {
+			if (this.#transcriptTokenizer?.encoding !== this.#tokenizer.encoding) {
+				this.#transcriptTokenizer = new Tokenizer({ tokenizer: model.tokenizer });
+			}
+			transcriptTokens =
+				current.nonMessageTokens + this.#transcriptTokenizer.countMessages(activeMessages) + pendingTokens;
+		}
 		return {
 			contextWindow,
 			anchored,
+			...(transcriptTokens !== undefined ? { transcriptTokens } : {}),
 			usedTokens,
 			systemPromptTokens,
 			systemToolsTokens: toolsTokens,
@@ -390,6 +412,7 @@ export class SessionStatsTracker {
 			tokens: breakdown.usedTokens,
 			contextWindow: breakdown.contextWindow,
 			percent: breakdown.contextWindow > 0 ? (breakdown.usedTokens / breakdown.contextWindow) * 100 : 0,
+			...(breakdown.transcriptTokens !== undefined ? { transcriptTokens: breakdown.transcriptTokens } : {}),
 		};
 	}
 

@@ -460,6 +460,8 @@ export interface ContextUsage {
 	contextWindow: number;
 	percent: number;
 	nativeContextTokens?: number;
+	/** Set when the active provider keeps its own conversation: the transcript another model would be sent on a switch. */
+	transcriptTokens?: number;
 }
 
 /** Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. */

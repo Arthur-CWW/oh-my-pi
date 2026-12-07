@@ -16,6 +16,8 @@ export interface ContextUsage {
 	percent: number;
 	/** Occupancy reported by the active native conversation, distinct from the transcript estimate. */
 	nativeContextTokens?: number;
+	/** Set when the active provider keeps its own conversation: the transcript another model would be sent on a switch. */
+	transcriptTokens?: number;
 }
 
 /** Debounced footer snapshot a collab host broadcasts to guests. */
@@ -149,6 +151,11 @@ export interface SegmentContext {
 	contextPercent: number | null;
 	contextTokens: number;
 	contextWindow: number;
+	/**
+	 * Set when the active provider keeps its own conversation (`contextTokens` is then its
+	 * occupancy): what another model would be sent of this conversation.
+	 */
+	contextTranscriptTokens?: number;
 	autoCompactEnabled: boolean;
 	/** Background speculative-compaction state (async compaction). */
 	compactionSpeculation: "idle" | "running" | "armed";

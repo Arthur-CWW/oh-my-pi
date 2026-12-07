@@ -616,6 +616,8 @@ class ContextUsage:
     context_window: int
     percent: float
     native_context_tokens: int | None = None
+    transcript_tokens: int | None = None
+    """Set when the active provider keeps its own conversation: the transcript another model would be sent on a switch."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2115,6 +2117,7 @@ def parse_context_usage(value: object, path: str = "ContextUsage") -> ContextUsa
         context_window=required(payload, "contextWindow", decode_int, path),
         percent=required(payload, "percent", decode_float, path),
         native_context_tokens=optional(payload, "nativeContextTokens", decode_int, path),
+        transcript_tokens=optional(payload, "transcriptTokens", decode_int, path),
     )
 
 

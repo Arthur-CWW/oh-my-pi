@@ -213,6 +213,7 @@ export interface ContextUsage {
 	contextWindow: number | null;
 	percent: number | null;
 	nativeContextTokens?: number;
+	transcriptTokens?: number;
 }
 
 export interface Participant {

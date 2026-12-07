@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- The context meter measures the next request of the model you switched to. It no longer reuses the previous model's reported usage until the new model answers. That showed Antigravity's ~89K native occupancy for an Opus request of 2.4M. On a provider that keeps its own conversation (Antigravity), the meter also shows what a switch would send another model ("89K/1M · 2.4M on switch").
 - An accepted quiescent remote close now completes normal interactive teardown and releases the journal writer lease. Extensions can include the reason for a veto in the control reply.
 - The Antigravity quota footer follows the selected named account and model family; `/usage` still shows every reported bucket.
 - Extensions can veto a nonforced restart or a durable quiescent remote close, including when a worker session still owns live work. Explicit force still bypasses the veto.

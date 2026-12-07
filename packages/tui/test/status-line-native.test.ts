@@ -215,8 +215,14 @@ function sessionStatusLine(
 	return new StatusLineComponent(session, host);
 }
 
-const NATIVE_GEMINI = { ...getBundledModel("google-antigravity", "claude-opus-4-6"),
-	provider: "antigravity-cli", api: "antigravity-acp", id: "gemini-4-neon", name: "Gemini 4 Neon", contextWindow: 1_000_000 } as const;
+const NATIVE_GEMINI = {
+	...getBundledModel("google-antigravity", "claude-opus-4-6"),
+	provider: "antigravity-cli",
+	api: "antigravity-acp",
+	id: "gemini-4-neon",
+	name: "Gemini 4 Neon",
+	contextWindow: 1_000_000,
+} as const;
 
 it("shows only measured Antigravity occupancy, even with no billed tokens yet", () => {
 	const model = NATIVE_GEMINI;
@@ -257,27 +263,64 @@ it("shows only measured Antigravity occupancy, even with no billed tokens yet", 
 	}
 });
 
+it("beside a plugin provider's native occupancy, shows what a switch would send another model", () => {
+	const model = { ...NATIVE_GEMINI, api: "omp-agy-acp" } as const;
+	const line = sessionStatusLine({ preset: "default" }, () => undefined, undefined, {
+		state: { messages: [], model },
+		getContextUsage: () => ({ tokens: 88_806, contextWindow: 1_000_000, percent: 8.88, transcriptTokens: 2_420_000 }),
+		contextUsageRevision: 0,
+	});
+	try {
+		setNativeRendering(true);
+		const { context } = line.describeComposerFacts();
+		expect(context.p).toMatchObject({ label: "89K (9%)" });
+		expect(context.p?.title).toContain("Another model would be sent ~2.4M tokens");
+		setNativeRendering(false);
+		expect(Bun.stripANSI(line.renderBottomBar(140, "full"))).toContain("89K/1M (8.9%) · 2.4M on switch");
+	} finally {
+		line.dispose();
+	}
+});
+
 it("selects both native quota windows by exact account and model family", async () => {
 	vi.useFakeTimers();
 	const gemini = NATIVE_GEMINI;
 	const state: StatusLineSession["state"] = { messages: [], model: gemini };
 	const provider = "antigravity-cli";
 	const limits: UsageReport["limits"] = [];
-	for (const [account, offset] of [["primary", 0], ["secondary", 4]] as const) {
-		for (const [modelFamily, used] of [["gemini", 15], ["third-party", 55]] as const) {
-			for (const [windowId, durationMs, extra] of [["5h", 18_000_000, 0], ["weekly", 604_800_000, 10]] as const) {
-				limits.push({ id: `${account}:${modelFamily}:${windowId}`, label: windowId,
+	for (const [account, offset] of [
+		["primary", 0],
+		["secondary", 4],
+	] as const) {
+		for (const [modelFamily, used] of [
+			["gemini", 15],
+			["third-party", 55],
+		] as const) {
+			for (const [windowId, durationMs, extra] of [
+				["5h", 18_000_000, 0],
+				["weekly", 604_800_000, 10],
+			] as const) {
+				limits.push({
+					id: `${account}:${modelFamily}:${windowId}`,
+					label: windowId,
 					scope: { provider, accountId: account, modelFamily, windowId },
-					window: { id: windowId, label: windowId, durationMs }, amount: { unit: "percent", usedFraction: (used + offset + extra) / 100 },
+					window: { id: windowId, label: windowId, durationMs },
+					amount: { unit: "percent", usedFraction: (used + offset + extra) / 100 },
 				});
 			}
 		}
 	}
-	const line = sessionStatusLine({ preset: "custom", leftSegments: ["usage"], rightSegments: [] }, () => undefined, undefined, { state, getContextUsage: () => undefined }, {
-		canFetchUsageReports: () => true,
-		fetchUsageReports: async () => [{ provider, limits, fetchedAt: Date.now() }],
-		limitMatchesActiveAccount: (_report, limit, identity) => limit.scope.accountId === identity?.accountId,
-	});
+	const line = sessionStatusLine(
+		{ preset: "custom", leftSegments: ["usage"], rightSegments: [] },
+		() => undefined,
+		undefined,
+		{ state, getContextUsage: () => undefined },
+		{
+			canFetchUsageReports: () => true,
+			fetchUsageReports: async () => [{ provider, limits, fetchedAt: Date.now() }],
+			limitMatchesActiveAccount: (_report, limit, identity) => limit.scope.accountId === identity?.accountId,
+		},
+	);
 	try {
 		setNativeRendering(true);
 		for (const [id, account, expected] of [
@@ -294,7 +337,9 @@ it("selects both native quota windows by exact account and model family", async 
 			vi.advanceTimersByTime(1);
 			await updated.promise;
 			const usage = facts(line).find(segment => segment.key === "usage");
-			expect(Array.from(JSON.stringify(usage)?.match(/\d+%/g) ?? [])).toEqual(expected.map(fraction => `${fraction}%`));
+			expect(Array.from(JSON.stringify(usage)?.match(/\d+%/g) ?? [])).toEqual(
+				expected.map(fraction => `${fraction}%`),
+			);
 		}
 		line.setUsageAccount("", provider, undefined);
 		expect(facts(line).find(segment => segment.key === "usage")).toBeUndefined();

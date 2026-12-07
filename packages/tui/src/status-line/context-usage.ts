@@ -20,6 +20,7 @@ export function contextUsageForStatus(
 		tokens: nativeTokens ?? 0,
 		contextWindow,
 		percent: nativeTokens !== undefined && contextWindow > 0 ? (nativeTokens / contextWindow) * 100 : null,
+		...(usage?.transcriptTokens !== undefined ? { transcriptTokens: usage.transcriptTokens } : {}),
 	};
 }
 

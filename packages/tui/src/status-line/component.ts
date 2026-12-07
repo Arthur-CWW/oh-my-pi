@@ -49,7 +49,7 @@ import { canReuseCachedPr, createPrCacheContext, isSamePrCacheContext, type PrCa
 import { GitStatusPolicy } from "./git-status-policy";
 import { summarizeUsageResetCredits } from "../overlays/usage-display";
 import { getPreset } from "./presets";
-import { describeSegment, renderSegment, type SegmentContext } from "./segments";
+import { describeSegment, renderSegment, type SegmentContext, showsNativeOccupancy } from "./segments";
 import { promptCacheBrief } from "./prompt-cache";
 import type { TspMeterMark, TspProps } from "@oh-my-pi/pi-wire";
 import type { NativeNode, NativeUiEvent } from "../native/node";
@@ -419,6 +419,8 @@ interface StatusContextBreakdown {
 	readonly contextWindow: number;
 	/** Capacity is known, but there is no occupancy to display. */
 	readonly percentUnknown?: true;
+	/** What another model would be sent, beside a native occupancy. */
+	readonly transcriptTokens?: number;
 }
 
 interface ContextUsageMemo {
@@ -645,7 +647,7 @@ function removeContextSegments(parts: string[], segments: StatusLineSegmentId[])
 
 function formatEmbeddedContextLabel(ctx: SegmentContext, percent: number): string {
 	const share = `${percent > 0 && percent < 1 ? percent.toFixed(1) : Math.round(percent)}%`;
-	return ctx.session.state.model?.api === "antigravity-acp" ? `${formatNumber(ctx.contextTokens)} (${share})` : share;
+	return showsNativeOccupancy(ctx) ? `${formatNumber(ctx.contextTokens)} (${share})` : share;
 }
 
 /** Gap width the embedded gauge needs for its labels; unknown usage shows the window label alone. */
@@ -2159,7 +2161,8 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	setUsageAccount(sessionId: string, provider: string, accountId: string | undefined): void {
 		const previous = this.#usageAccount;
 		if (accountId) {
-			if (previous?.sessionId === sessionId && previous.provider === provider && previous.accountId === accountId) return;
+			if (previous?.sessionId === sessionId && previous.provider === provider && previous.accountId === accountId)
+				return;
 			this.#usageAccount = { sessionId, provider, accountId };
 		} else {
 			if (!previous || previous.provider !== provider) return;
@@ -2396,8 +2399,11 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		const resetReports: UsageReport[] = [];
 		const activeModelId = normalizeUsageScopeValue(context.modelId);
 		const nativeAntigravity = context.provider === "antigravity-cli";
-		const nativeFamily = activeModelId?.startsWith("gemini-") ? "gemini"
-			: /^(?:claude|gpt)-/.test(activeModelId ?? "") ? "third-party" : undefined;
+		const nativeFamily = activeModelId?.startsWith("gemini-")
+			? "gemini"
+			: /^(?:claude|gpt)-/.test(activeModelId ?? "")
+				? "third-party"
+				: undefined;
 		const activeAntigravityCounter =
 			context.provider === "google-antigravity" ? getAntigravityCounterKeyForModel(context.modelId) : undefined;
 		const monthlySubscriptionProvider =
@@ -2448,7 +2454,10 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				// The matcher only reads scope identity fields, whose object boundary
 				// is validated above; other required UsageLimit fields are irrelevant.
 				const usageLimit = limit as UsageLimit;
-				if (nativeAntigravity && (!context.identity || !nativeFamily || usageLimit.scope.modelFamily !== nativeFamily))
+				if (
+					nativeAntigravity &&
+					(!context.identity || !nativeFamily || usageLimit.scope.modelFamily !== nativeFamily)
+				)
 					continue;
 				if (context.identity && !this.host.limitMatchesActiveAccount(usageReport, usageLimit, context.identity))
 					continue;
@@ -2662,6 +2671,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			usedTokens: usage?.tokens ?? 0,
 			contextWindow: usage?.contextWindow ?? modelContextWindow,
 			...(usage?.percent === null ? { percentUnknown: true } : {}),
+			...(usage?.transcriptTokens !== undefined ? { transcriptTokens: usage.transcriptTokens } : {}),
 		};
 		this.#contextUsageCache = {
 			breakdown,
@@ -2785,6 +2795,9 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			contextPercent,
 			contextTokens,
 			contextWindow,
+			...(breakdown.transcriptTokens !== undefined && !collabState?.contextUsage
+				? { contextTranscriptTokens: breakdown.transcriptTokens }
+				: {}),
 			autoCompactEnabled: this.#autoCompactEnabled,
 			compactionSpeculation,
 			speculationBlinkOn: this.#speculationBlinkOn,
@@ -3963,6 +3976,9 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		if (window <= 0) lines.push("No context window");
 		else if (pct === null) lines.push(`${formatNumber(window)} token window`);
 		else lines.push(`${formatNumber(ctx.contextTokens)} of ${formatNumber(window)} tokens`);
+		if (ctx.contextTranscriptTokens !== undefined) {
+			lines.push(`Another model would be sent ~${formatNumber(ctx.contextTranscriptTokens)} tokens`);
+		}
 		if (boundaries) lines.push(`Auto-compact at ${Math.round(boundaries.thresholdPercent)}%`);
 		const speculation = ctx.compactionSpeculation;
 		if (speculation === "running") lines.push("Compaction summary in progress");
@@ -4004,10 +4020,9 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				...(pct === null
 					? {}
 					: {
-							label:
-								ctx.session.state.model?.api === "antigravity-acp"
-									? `${formatNumber(ctx.contextTokens)} (${Math.round(pct)}%)`
-									: `${Math.round(pct)}%`,
+							label: showsNativeOccupancy(ctx)
+								? `${formatNumber(ctx.contextTokens)} (${Math.round(pct)}%)`
+								: `${Math.round(pct)}%`,
 						}),
 				...(window > 0 ? { total: formatNumber(window) } : {}),
 				title: lines.join("\n"),

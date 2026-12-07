@@ -42,6 +42,10 @@ export const stateDefs = {
 		contextWindow: "number.integer",
 		percent: "number",
 		"nativeContextTokens?": "number.integer",
+		"transcriptTokens?": doc(
+			"number.integer",
+			"Set when the active provider keeps its own conversation: the transcript another model would be sent on a switch.",
+		),
 	},
 	QueuedMessagesState: doc(
 		{

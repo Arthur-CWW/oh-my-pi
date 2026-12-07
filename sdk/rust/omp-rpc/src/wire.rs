@@ -3236,6 +3236,9 @@ pub struct ContextUsage {
 	pub percent: f64,
 	#[serde(rename = "nativeContextTokens", default, skip_serializing_if = "Option::is_none")]
 	pub native_context_tokens: Option<i64>,
+	/// Set when the active provider keeps its own conversation: the transcript another model would be sent on a switch.
+	#[serde(rename = "transcriptTokens", default, skip_serializing_if = "Option::is_none")]
+	pub transcript_tokens: Option<i64>,
 }
 
 /// Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`.

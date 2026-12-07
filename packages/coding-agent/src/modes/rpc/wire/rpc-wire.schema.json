@@ -2581,6 +2581,10 @@
 				},
 				"nativeContextTokens": {
 					"type": "integer"
+				},
+				"transcriptTokens": {
+					"type": "integer",
+					"description": "Set when the active provider keeps its own conversation: the transcript another model would be sent on a switch."
 				}
 			},
 			"required": [

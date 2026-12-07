@@ -848,6 +848,24 @@ const costSegment: StatusLineSegment = {
 	},
 };
 
+/** The active provider keeps its own conversation: the meter shows its reported occupancy in tokens. */
+export function showsNativeOccupancy(ctx: SegmentContext): boolean {
+	return ctx.session.state.model?.api === "antigravity-acp" || ctx.contextTranscriptTokens !== undefined;
+}
+
+/** The context figure, and beside a native occupancy what another model would be sent on a switch. */
+function contextUsageText(ctx: SegmentContext): string {
+	const pct = ctx.contextPercent;
+	const window = ctx.contextWindow;
+	const usage =
+		pct === null && window > 0
+			? formatNumber(window)
+			: formatContextUsage(pct, window, ctx.contextTokens, showsNativeOccupancy(ctx));
+	return ctx.contextTranscriptTokens === undefined
+		? usage
+		: `${usage} · ${formatNumber(ctx.contextTranscriptTokens)} on switch`;
+}
+
 const contextPctSegment: StatusLineSegment = {
 	id: "context_pct",
 	render(ctx) {
@@ -872,12 +890,7 @@ const contextPctSegment: StatusLineSegment = {
 			}`;
 		}
 		// A known window with unknown usage (startup prepaint) shows the window alone.
-		const text = theme.fg(
-			color,
-			pct === null && window > 0
-				? formatNumber(window)
-				: formatContextUsage(pct, window, ctx.contextTokens, ctx.session.state.model?.api === "antigravity-acp"),
-		);
+		const text = theme.fg(color, contextUsageText(ctx));
 		const content = withIcon(theme.icon.context, `${text}${autoIcon}`);
 
 		return { content, visible: true };
@@ -887,14 +900,7 @@ const contextPctSegment: StatusLineSegment = {
 		const window = ctx.contextWindow;
 		const level = getContextUsageLevel(pct ?? 0, window);
 		const color = getContextUsageThemeColor(level);
-		const spans: TspSpan[] = [
-			span(
-				pct === null && window > 0
-					? formatNumber(window)
-					: formatContextUsage(pct, window, ctx.contextTokens, ctx.session.state.model?.api === "antigravity-acp"),
-				color,
-			),
-		];
+		const spans: TspSpan[] = [span(contextUsageText(ctx), color)];
 		if (ctx.autoCompactEnabled && theme.icon.auto) {
 			// Async-compaction indicator: the terminal pulses the auto icon while a
 			// background speculation runs; an armed result holds it in accent.
