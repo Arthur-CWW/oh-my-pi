@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { collectUnadmittedInputs } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import { customMessageEntryMessage, isUserRequestEntry } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import {
 	canReplayRemoteCompaction,
@@ -198,6 +199,8 @@ export interface BuildSessionContextOptions {
 	 * transcripts.
 	 */
 	model?: Model;
+	/** Validated ids from the complete journal, when `entries` is only a branch or suffix. */
+	unadmittedInputs?: Pick<ReadonlySet<string>, "has"> | null;
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
@@ -335,6 +338,12 @@ export function buildSessionContext(
 		current = current.parentId ? byId.get(current.parentId) : undefined;
 	}
 	path.reverse();
+
+	const unadmittedInputs = options?.transcript
+		? undefined
+		: options?.unadmittedInputs === undefined
+			? collectUnadmittedInputs(entries, byId)
+			: options.unadmittedInputs;
 
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";
@@ -485,6 +494,7 @@ export function buildSessionContext(
 	}
 
 	const appendMessage = (entry: SessionEntry) => {
+		if (unadmittedInputs?.has(entry.id)) return;
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
 			if (
@@ -657,7 +667,7 @@ export function buildSessionContext(
 			const firstKeptIdx = path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
 			for (let i = compactionIdx - 1; i > resetBoundaryIdx; i--) {
 				const entry = path[i];
-				if (!isRolloverRequestEntry(entry)) continue;
+				if (unadmittedInputs?.has(entry.id) || !isRolloverRequestEntry(entry)) continue;
 				if (i < firstKeptIdx) appendMessage(entry);
 				break;
 			}

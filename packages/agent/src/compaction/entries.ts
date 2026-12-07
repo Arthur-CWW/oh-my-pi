@@ -1,5 +1,8 @@
 import type { ImageContent, MessageAttribution, ServiceTierByFamily, TextContent } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentMessage } from "../types";
+
+export const UNADMITTED_INPUT_CUSTOM_TYPE = "omp-unadmitted-input";
 
 export interface SessionEntryBase {
 	type: string;
@@ -149,6 +152,43 @@ export type SessionEntry =
 	| ModeChangeEntry
 	| ResetBoundaryEntry
 	| CustomCompactionSessionEntries[keyof CustomCompactionSessionEntries];
+
+/** A marker can reject only a user message on its own ancestry, never a sibling's row. */
+export function unadmittedInputTarget(
+	entry: SessionEntry,
+	byId: ReadonlyMap<string, SessionEntry>,
+): SessionMessageEntry | undefined {
+	if (entry.type !== "custom" || entry.customType !== UNADMITTED_INPUT_CUSTOM_TYPE) return undefined;
+	const data = entry.data;
+	if (!isRecord(data) || typeof data.entryId !== "string") return undefined;
+	const target = byId.get(data.entryId);
+	if (target?.type !== "message" || target.message.role !== "user") return undefined;
+	let parentId = entry.parentId;
+	for (let remaining = byId.size; parentId !== null && remaining > 0; remaining--) {
+		if (parentId === target.id) return target;
+		parentId = byId.get(parentId)?.parentId ?? null;
+	}
+	return undefined;
+}
+
+/** Valid markers by exact user-entry id; descendants prove the refusal even at an earlier selected leaf. */
+export function collectUnadmittedInputs(
+	entries: readonly SessionEntry[],
+	byId?: ReadonlyMap<string, SessionEntry>,
+): ReadonlyMap<string, CustomEntry> | undefined {
+	let markers: Map<string, CustomEntry> | undefined;
+	for (const entry of entries) {
+		if (entry.type !== "custom" || entry.customType !== UNADMITTED_INPUT_CUSTOM_TYPE) continue;
+		if (!byId) {
+			const index = new Map<string, SessionEntry>();
+			for (const row of entries) index.set(row.id, row);
+			byId = index;
+		}
+		const target = unadmittedInputTarget(entry, byId);
+		if (target) (markers ??= new Map()).set(target.id, entry);
+	}
+	return markers;
+}
 
 export interface ReadonlySessionManager {
 	getBranch(leafId?: string | null): SessionEntry[];

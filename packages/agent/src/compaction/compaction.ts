@@ -66,7 +66,7 @@ import {
 	storeCompactionV2PreserveData,
 	V2_RETAINED_MESSAGE_TOKEN_BUDGET,
 } from "./compaction-v2-streaming";
-import type { CompactionEntry, SessionEntry } from "./entries";
+import { collectUnadmittedInputs, type CompactionEntry, type SessionEntry } from "./entries";
 import { NativeCompactionError } from "./errors";
 import {
 	type ConvertToLlm,
@@ -1593,9 +1593,10 @@ export function prepareCompaction(
 	settings: CompactionSettings,
 	activeModel?: Model,
 	tokenizer: Tokenizer = new Tokenizer(activeModel),
+	unadmittedInputs?: Pick<ReadonlySet<string>, "has"> | null,
 ): CompactionPreparation | undefined {
 	return withLoopPhase("compaction.prepare", () =>
-		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer),
+		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer, unadmittedInputs),
 	);
 }
 
@@ -1604,6 +1605,7 @@ function prepareCompactionUnlabeled(
 	settings: CompactionSettings,
 	activeModel: Model | undefined,
 	tokenizer: Tokenizer,
+	unadmittedInputs: Pick<ReadonlySet<string>, "has"> | null | undefined,
 ): CompactionPreparation | undefined {
 	const lastEntry = pathEntries[pathEntries.length - 1];
 	// A speculative native record may leave uncovered messages before the record.
@@ -1679,8 +1681,10 @@ function prepareCompactionUnlabeled(
 	// and all three output regions share one sequence without journal metadata.
 	const compactionEntries: SessionEntry[] = [];
 	const compactionMessages: AgentMessage[] = [];
+	const excluded = unadmittedInputs === undefined ? collectUnadmittedInputs(pathEntries) : unadmittedInputs;
 	for (let i = boundaryStart; i < pathEntries.length; i++) {
 		const entry = pathEntries[i];
+		if (excluded?.has(entry.id)) continue;
 		const message = getMessageFromEntry(entry);
 		if (!message) continue;
 		compactionEntries.push(entry);

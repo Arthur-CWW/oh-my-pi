@@ -1,5 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import {
+	DEFAULT_COMPACTION_SETTINGS,
+	prepareBranchEntries,
+	prepareCompaction,
+} from "@oh-my-pi/pi-agent-core/compaction";
+import { UNADMITTED_INPUT_CUSTOM_TYPE } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { type CompactionSummaryMessage, INTERRUPTED_THINKING_MESSAGE_TYPE } from "../../src/session/messages";
@@ -274,6 +280,58 @@ function expectUserTail(messages: AgentMessage[], content: string): void {
 	}
 	expect(tail.content).toBe(content);
 }
+
+function unadmitted(id: string, parentId: string, entryId: string): SessionEntry {
+	return { type: "custom", id, parentId, timestamp, customType: UNADMITTED_INPUT_CUSTOM_TYPE, data: { entryId } };
+}
+
+describe("unadmitted input journal proofs", () => {
+	it("omits only proven user rows, even before the marker, without changing either transcript view", () => {
+		const entries = [
+			userEntry("first", null, "same input", 1),
+			unadmitted("first-proof", "first", "first"),
+			userEntry("same-text", "first-proof", "same input", 2),
+			userEntry("second", "same-text", "another refusal", 3),
+			unadmitted("second-proof", "second", "second"),
+			unadmitted("wrong-branch", "first", "same-text"),
+		];
+		const times = (messages: AgentMessage[]) => messages.map(message => message.timestamp);
+
+		expect(times(buildSessionContext(entries, "second-proof").messages)).toEqual([2]);
+		expect(times(buildSessionContext(entries, "first").messages)).toEqual([]);
+		for (const collapseCompactedHistory of [false, true]) {
+			const transcript = buildSessionContext(entries, "second-proof", undefined, {
+				transcript: true,
+				collapseCompactedHistory,
+			});
+			expect(times(transcript.messages)).toEqual([1, 2, 3]);
+		}
+	});
+
+	it("does not offer a rejected paste to compaction or branch summarization", () => {
+		const entries = [
+			userEntry("old", null, "earlier context", 1),
+			assistantEntry("answer", "old", "stop", "earlier answer", 2),
+			userEntry("paste", "answer", "rejected paste", 3),
+			unadmitted("proof", "paste", "paste"),
+			userEntry("now", "proof", "current request", 4),
+		];
+		const preparation = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 });
+		if (!preparation) throw new Error("Expected an earlier turn to compact");
+		const compactionInput = [
+			...preparation.messagesToSummarize,
+			...preparation.turnPrefixMessages,
+			...preparation.recentMessages,
+		];
+		const branchInput = prepareBranchEntries(entries, new Tokenizer()).messages;
+		for (const input of [compactionInput, branchInput]) {
+			expect(input.filter(message => message.role === "user").map(message => message.content)).toEqual([
+				"earlier context",
+				"current request",
+			]);
+		}
+	});
+});
 
 describe("buildSessionContext failed replay tails", () => {
 	it("terminates on cyclic parent links and includes each reachable message once", () => {

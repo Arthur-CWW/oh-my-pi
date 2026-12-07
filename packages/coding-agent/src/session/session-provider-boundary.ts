@@ -233,7 +233,7 @@ export class SessionProviderBoundary {
 
 	/** Converts side-request messages through the session's secret boundary. */
 	convertToLlmForSideRequest(messages: AgentMessage[]): Message[] {
-		const converted = convertToLlm(messages);
+		const converted = convertToLlm(this.#host.sessionManager.filterUnadmittedMessages(messages));
 		const obfuscator = this.#host.obfuscator();
 		return obfuscator ? obfuscateMessages(obfuscator, converted) : converted;
 	}

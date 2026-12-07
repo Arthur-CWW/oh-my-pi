@@ -794,11 +794,22 @@ export class SessionMaintenance {
 		return this.#host.agent.tokenizer;
 	}
 
+	#prepareCompaction(entries: SessionEntry[], settings: EngineCompactionSettings, model: Model | undefined) {
+		return prepareCompaction(
+			entries,
+			settings,
+			model,
+			this.#tokenizer,
+			this.#host.sessionManager.getUnadmittedInputs(),
+		);
+	}
+
 	/** Frame budget, blob resolution and reading model that rebuild a branch's context as the live session sends it. */
 	get #contextBuildOptions(): BuildSessionContextOptions {
 		return {
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model),
 			resolveFrameData: data => this.#host.sessionManager.resolveFrameData(data),
+			unadmittedInputs: this.#host.sessionManager.getUnadmittedInputs(),
 			model: this.#model,
 		};
 	}
@@ -1861,11 +1872,10 @@ export class SessionMaintenance {
 				);
 			}
 			const pathEntries = snapshot?.entries ?? manager.getBranch();
-			const preparation = prepareCompaction(
+			const preparation = this.#prepareCompaction(
 				pathEntries,
 				clampManualCompactionTail(effectiveSettings, options?.keepRecentTokens),
 				activeModel,
-				this.#tokenizer,
 			);
 			if (!preparation) {
 				// Check why we can't compact
@@ -2314,7 +2324,7 @@ export class SessionMaintenance {
 	): Promise<CompactionResult> {
 		const entries = this.#host.sessionManager.getBranch();
 		const settings = clampManualCompactionTail(this.#compactionSettings, options?.keepRecentTokens);
-		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
+		const preparation = this.#prepareCompaction(entries, settings, model);
 		if (!preparation)
 			throw new ManualCompactionNoOpError("Nothing to compact (session too small or already rolled over)");
 
@@ -2416,7 +2426,7 @@ export class SessionMaintenance {
 		if (!model || this.isCompacting) return COMPACTION_CHECK_NONE;
 		const settings = this.#compactionSettings;
 		const branch = this.#host.sessionManager.getBranch();
-		const preparation = prepareCompaction(branch, settings, model, this.#tokenizer);
+		const preparation = this.#prepareCompaction(branch, settings, model);
 		if (!preparation) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 		const sourceLeafId = branch.at(-1)?.id;
 		const sourceSessionId = this.#host.sessionId();
@@ -3082,7 +3092,7 @@ export class SessionMaintenance {
 		const branch = pendingEntry < 0 ? fullBranch : fullBranch.slice(0, pendingEntry);
 		const snapshotLeafId = branch[branch.length - 1]?.id;
 		if (!snapshotLeafId) return clear();
-		const preparation = prepareCompaction(branch, effectiveSettings, model, this.#tokenizer);
+		const preparation = this.#prepareCompaction(branch, effectiveSettings, model);
 		if (!preparation) return clear();
 		const signal = run.controller.signal;
 		const onAttempt = (message: AssistantMessage) => {
@@ -3613,12 +3623,7 @@ export class SessionMaintenance {
 			return;
 		}
 		if (pendingMidTurnDeadEnd !== undefined) {
-			const prep = prepareCompaction(
-				this.#host.sessionManager.getBranch(),
-				compactionSettings,
-				model,
-				this.#tokenizer,
-			);
+			const prep = this.#prepareCompaction(this.#host.sessionManager.getBranch(), compactionSettings, model);
 			if (
 				prep === undefined ||
 				(pendingMidTurnDeadEnd !== null && prep.firstKeptEntryId === pendingMidTurnDeadEnd)
@@ -3824,7 +3829,7 @@ export class SessionMaintenance {
 			// and MUST re-arm rather than stay suppressed until provider overflow.
 			const deadEndFirstKeptId = this.#midTurnCompactionDeadEnds.get(activeMessages);
 			const prep = model
-				? prepareCompaction(this.#host.sessionManager.getBranch(), compactionSettings, model, this.#tokenizer)
+				? this.#prepareCompaction(this.#host.sessionManager.getBranch(), compactionSettings, model)
 				: undefined;
 			if (prep === undefined || (deadEndFirstKeptId !== null && prep.firstKeptEntryId === deadEndFirstKeptId)) {
 				return;
@@ -3874,7 +3879,7 @@ export class SessionMaintenance {
 		});
 		if (result.automaticContinuationBlocked) {
 			const deadEndFirstKeptId = model
-				? (prepareCompaction(this.#host.sessionManager.getBranch(), compactionSettings, model, this.#tokenizer)
+				? (this.#prepareCompaction(this.#host.sessionManager.getBranch(), compactionSettings, model)
 						?.firstKeptEntryId ?? null)
 				: null;
 			this.#midTurnCompactionDeadEnds.set(activeMessages, deadEndFirstKeptId);
@@ -4017,11 +4022,10 @@ export class SessionMaintenance {
 					if (!isCompactionMethodUsable(candidate, "overflow", payloadModel, payloadCompactionSettings, true))
 						return false;
 					if (candidate === "shake") return true;
-					const preparation = prepareCompaction(
+					const preparation = this.#prepareCompaction(
 						payloadBranch,
 						resolveMethodSettings(payloadCompactionSettings, candidate),
 						payloadModel,
-						this.#tokenizer,
 					);
 					return (
 						preparation?.messagesToSummarize.some(
@@ -5692,6 +5696,7 @@ export class SessionMaintenance {
 		// that tail instead.
 		let keptTailTokens = 0;
 		let inKeptRegion = false;
+		const unadmittedInputs = this.#host.sessionManager.getUnadmittedInputs();
 		for (const entry of branchEntries) {
 			if (entry.id === staleEntry.firstKeptEntryId) inKeptRegion = true;
 			if (entry.id === staleEntry.id) {
@@ -5699,9 +5704,9 @@ export class SessionMaintenance {
 				inKeptRegion = true;
 				continue;
 			}
-			if (!inKeptRegion) continue;
-			const message = (entry as { message?: AgentMessage }).message;
-			if (message) keptTailTokens += this.#tokenizer.countMessage(message);
+			if (inKeptRegion && entry.type === "message" && !unadmittedInputs?.has(entry.id)) {
+				keptTailTokens += this.#tokenizer.countMessage(entry.message);
+			}
 		}
 		const archive = snapcompact.getPreservedArchive(staleEntry.preserveData);
 		if (!archive || archive.frames.length <= 1) return undefined;
@@ -6861,7 +6866,7 @@ export class SessionMaintenance {
 			const pathEntries = this.#host.sessionManager.getBranch();
 
 			let pathEntriesForCompaction = pathEntries;
-			let preparation = prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model, this.#tokenizer);
+			let preparation = this.#prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model);
 			if (!preparation) {
 				// prepareCompaction found nothing to summarize because the kept region
 				// is a single oversized recent turn — findCutPoint never cuts inside a
@@ -6911,12 +6916,7 @@ export class SessionMaintenance {
 								// branch has been rewritten either way.
 								rescueRewroteHistory = true;
 								pathEntriesForCompaction = this.#host.sessionManager.getBranch();
-								preparation = prepareCompaction(
-									pathEntriesForCompaction,
-									effectiveSettings,
-									this.#model,
-									this.#tokenizer,
-								);
+								preparation = this.#prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model);
 								return preparation !== undefined;
 							},
 						});

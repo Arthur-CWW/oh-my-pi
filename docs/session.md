@@ -409,6 +409,8 @@ On resume, a valid latest `session_exit` after a non-terminal conversation tail 
 
 The strings in the table are reserved for their core consumers. Extensions MUST NOT use them. Use a namespaced identifier such as a reverse-domain or package-qualified name for extension records; a collision can cause core replay logic to interpret extension data as lifecycle state. Unknown namespaced values remain opaque to core session-context reconstruction.
 
+A provider adapter that refuses an input before dispatch can append `omp-unadmitted-input` with `data: { entryId: string }`, naming the exact persisted user message. The marker must descend from that message on the journal tree; a sibling marker or a marker naming another kind of entry is ignored. OMP preserves the user row in the transcript but excludes it from live context, model switches, and new summaries, including after resume or a fork at that row.
+
 ### `custom_message`
 
 Extension-provided message that participates in LLM context unless `excludeFromContext` is `true` (then it is only drawn and saved, like a `!!` bash row). `content` can be a string or text/image content blocks, and `attribution` records whether the user or agent initiated it.

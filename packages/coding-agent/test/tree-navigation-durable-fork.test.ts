@@ -1,6 +1,7 @@
 import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import { UNADMITTED_INPUT_CUSTOM_TYPE } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -77,5 +78,37 @@ it("a session-tree navigation survives a reload and a fork read from the journal
 		await session.dispose();
 		auth.close();
 		setAgentDir(previousAgentDir);
+	}
+});
+
+it("keeps a refused input transcript-only after forking at the exact rejected entry", async () => {
+	using root = TempDir.createSync("@omp-unadmitted-fork-");
+	const sessionDir = path.join(root.path(), "sessions");
+	const manager = SessionManager.create(root.path(), sessionDir);
+	const text = "refused paste";
+	const rejected = manager.appendMessage({ role: "user", content: text, timestamp: 1 });
+	manager.appendCustomEntry(UNADMITTED_INPUT_CUSTOM_TYPE, { entryId: rejected });
+	manager.appendMessage({ role: "user", content: "not inherited", timestamp: 2 });
+	try {
+		await manager.ensureOnDisk();
+		const childFile = manager.createBranchedSession(rejected);
+		if (!childFile) throw new Error("Expected a persistent fork");
+		const reopened = await SessionManager.open(childFile, sessionDir);
+		try {
+			expect(reopened.buildSessionContext().messages).toEqual([]);
+			const transcript = reopened.buildSessionContext({ transcript: true }).messages;
+			expect(transcript.map(message => (message.role === "user" ? message.content : message.role))).toEqual([text]);
+			const recopy = reopened.createBranchedSession(reopened.getLeafId()!);
+			expect(recopy).toBeDefined();
+			expect(
+				reopened
+					.getEntries()
+					.filter(entry => entry.type === "custom" && entry.customType === UNADMITTED_INPUT_CUSTOM_TYPE),
+			).toHaveLength(1);
+		} finally {
+			await reopened.close();
+		}
+	} finally {
+		await manager.close();
 	}
 });

@@ -1,5 +1,7 @@
 import type { Settings } from "../config/settings";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionSourceRange } from "@oh-my-pi/pi-agent-core/compaction/compaction";
+import { collectUnadmittedInputs, unadmittedInputTarget } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import { diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import * as fs from "node:fs";
@@ -603,6 +605,8 @@ export class SessionEntryIndex {
 	#entriesById = new Map<string, SessionEntry>();
 	#children = new Map<string | null, SessionEntry[]>();
 	#labels = new Map<string, string>();
+	#unadmittedInputs: Map<string, CustomEntry> | null = null;
+	#unadmittedMessages: WeakSet<AgentMessage> | undefined;
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
 	// Branch memo: getBranch() walks leaf-to-root per call (array + Set +
@@ -627,6 +631,8 @@ export class SessionEntryIndex {
 		this.#children.clear();
 		this.#withUserTurn.clear();
 		this.#labels.clear();
+		this.#unadmittedInputs = null;
+		this.#unadmittedMessages = undefined;
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
 		this.#generation++;
@@ -644,6 +650,13 @@ export class SessionEntryIndex {
 		const previousLeaf = this.#leaf;
 		const isNew = !this.#entriesById.has(entry.id);
 		this.#entriesById.set(entry.id, entry);
+		if (entry.type === "custom") {
+			const target = unadmittedInputTarget(entry, this.#entriesById);
+			if (target) {
+				(this.#unadmittedInputs ??= new Map()).set(target.id, entry);
+				(this.#unadmittedMessages ??= new WeakSet()).add(target.message);
+			}
+		}
 		// Late usage is physically last but replays to the active leaf captured at append time.
 		const nextLeaf = sessionEntryLeafId(entry);
 		this.#leaf = nextLeaf;
@@ -701,6 +714,23 @@ export class SessionEntryIndex {
 	 */
 	entriesById(): Map<string, SessionEntry> {
 		return this.#entriesById;
+	}
+
+	unadmittedInputs(): ReadonlyMap<string, CustomEntry> | null {
+		return this.#unadmittedInputs;
+	}
+
+	/** Drop the exact journal message instances from a live loop or session snapshot. */
+	filterUnadmittedMessages(messages: AgentMessage[]): AgentMessage[] {
+		const excluded = this.#unadmittedMessages;
+		if (!excluded) return messages;
+		let kept: AgentMessage[] | undefined;
+		for (let i = 0; i < messages.length; i++) {
+			const message = messages[i];
+			if (excluded.has(message)) kept ??= messages.slice(0, i);
+			else kept?.push(message);
+		}
+		return kept ?? messages;
 	}
 
 	leafId(): string | null {
@@ -5087,6 +5117,16 @@ export class SessionManager {
 		return this.#index.branchView();
 	}
 
+	/** Validated refusal markers, including proofs after a selected historical leaf. */
+	getUnadmittedInputs(): ReadonlyMap<string, CustomEntry> | null {
+		return this.#index.unadmittedInputs();
+	}
+
+	/** Drop the exact journal message instances from a live loop or session snapshot. */
+	filterUnadmittedMessages(messages: AgentMessage[]): AgentMessage[] {
+		return this.#index.filterUnadmittedMessages(messages);
+	}
+
 	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path.
@@ -5096,6 +5136,7 @@ export class SessionManager {
 		try {
 			return buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
 				resolveFrameData: data => this.resolveFrameData(data),
+				unadmittedInputs: this.#index.unadmittedInputs(),
 				...options,
 			});
 		} finally {
@@ -5333,6 +5374,16 @@ export class SessionManager {
 			entriesToKeep.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
 		}
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));
+		const unadmitted = this.#index.unadmittedInputs();
+		if (unadmitted) {
+			const keptProofs = collectUnadmittedInputs(entriesToKeep, this.#index.entriesById());
+			for (const [targetId, proof] of unadmitted) {
+				if (!keptIds.has(targetId) || keptProofs?.has(targetId)) continue;
+				const parentId = entriesToKeep.at(-1)?.id ?? null;
+				entriesToKeep.push({ ...proof, parentId, activeLeafId: undefined });
+				keptIds.add(proof.id);
+			}
+		}
 		const labelsToCarry: Array<{ targetId: string; label: string }> = [];
 		for (const [targetId, label] of this.#index.labelsInEffect()) {
 			if (keptIds.has(targetId)) labelsToCarry.push({ targetId, label });

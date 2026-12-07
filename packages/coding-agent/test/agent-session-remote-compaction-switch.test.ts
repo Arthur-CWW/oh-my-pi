@@ -11,6 +11,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
+import { UNADMITTED_INPUT_CUSTOM_TYPE } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -93,7 +94,7 @@ function countFacts(text: string): number {
 	return text.match(new RegExp(`${FACT} \\d+`, "g"))?.length ?? 0;
 }
 
-describe("switch after an OpenAI remote compaction", () => {
+describe("cross-provider session switches", () => {
 	const originalEnv = {
 		PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
 		PI_PROFILE: process.env.PI_PROFILE,
@@ -130,8 +131,8 @@ describe("switch after an OpenAI remote compaction", () => {
 		sessionManager: SessionManager,
 		model: Model,
 		settings: Settings,
+		mock = createMockModel({ handler: { content: ["ok"] } }),
 	): { session: AgentSession; mock: MockModel } {
-		const mock = createMockModel({ handler: { content: ["ok"] } });
 		const agent = new Agent({
 			initialState: {
 				model,
@@ -146,6 +147,36 @@ describe("switch after an OpenAI remote compaction", () => {
 		sessions.push(session);
 		return { session, mock };
 	}
+
+	it("keeps a locally refused input out of the next Claude request even without a context rebuild", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const rejectedText = "REJECTED oversized input";
+		const refusal = "Input too large; no prompt was sent.";
+		const input = Promise.withResolvers<string>();
+		sessionManager.onEntryAppended = entry => {
+			if (entry.type === "message" && entry.message.role === "user") input.resolve(entry.id);
+		};
+		const mock = createMockModel({
+			responses: [
+				async () => {
+					sessionManager.appendCustomEntry(UNADMITTED_INPUT_CUSTOM_TYPE, { entryId: await input.promise });
+					return { stopReason: "error", errorMessage: refusal };
+				},
+			],
+			handler: { content: ["ok"] },
+		});
+		const { session } = startSession(sessionManager, gpt, Settings.isolated({ "compaction.enabled": false }), mock);
+		await session.prompt(rejectedText);
+		expect(session.getLastAssistantMessage()?.errorMessage).toBe(refusal);
+		await session.setModel(claude);
+		await session.prompt("Small request for Claude.");
+
+		const toClaude = requestText(mock.calls[1]?.context);
+		expect(toClaude).toContain("Small request for Claude.");
+		expect(toClaude).not.toContain(rejectedText);
+		expect(toClaude).not.toContain(refusal);
+		expect(JSON.stringify(session.buildTranscriptSessionContext().messages)).toContain(rejectedText);
+	});
 
 	it("sends Claude a portable summary of what GPT compacted, and GPT its native payload after a switch back", async () => {
 		const sessionManager = SessionManager.inMemory();

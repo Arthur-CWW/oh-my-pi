@@ -5717,6 +5717,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Check auto-retry and auto-compaction after agent completes
 		if (event.type === "agent_end") {
 			const settledMessages = event.messages;
+			const beforeAdmissionFilter = this.agent.state.messages;
+			const admitted = this.sessionManager.filterUnadmittedMessages(beforeAdmissionFilter);
+			if (admitted !== beforeAdmissionFilter) {
+				const input = settledMessages.findLast(message => message.role === "user");
+				const tail = admitted.at(-1);
+				if (
+					input &&
+					beforeAdmissionFilter.includes(input) &&
+					!admitted.includes(input) &&
+					tail?.role === "assistant" &&
+					tail.stopReason === "error" &&
+					isEmptyErrorTurn(tail) &&
+					tail === this.#lastAssistantMessage
+				) {
+					// The adapter's diagnostic is visible and journaled like any terminal error, not assistant history.
+					this.#prunedTerminalFailure = tail;
+					admitted.pop();
+				}
+				this.agent.replaceMessages(admitted);
+			}
 			const activeMessages = this.agent.state.messages;
 			// TTSR retry work runs concurrently and clears the live flag before
 			// maintenance can emit agent_end, so preserve the state at settle entry.
@@ -17755,6 +17775,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.sessionManager,
 			oldLeafId,
 			summaryAnchorId,
+			this.sessionManager.getUnadmittedInputs(),
 		);
 
 		// Prepare event data

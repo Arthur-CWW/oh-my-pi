@@ -13,7 +13,7 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { Tokenizer } from "../tokenizer";
 import type { AgentMessage } from "../types";
-import type { ReadonlySessionManager, SessionEntry } from "./entries";
+import { collectUnadmittedInputs, type ReadonlySessionManager, type SessionEntry } from "./entries";
 import {
 	type ConvertToLlm,
 	createBranchSummaryMessage,
@@ -119,6 +119,7 @@ export function collectEntriesForBranchSummary(
 	session: ReadonlySessionManager,
 	oldLeafId: string | null,
 	targetId: string,
+	unadmittedInputs?: Pick<ReadonlySet<string>, "has"> | null,
 ): CollectEntriesResult {
 	// If no old position, nothing to summarize
 	if (!oldLeafId) {
@@ -126,7 +127,9 @@ export function collectEntriesForBranchSummary(
 	}
 
 	// Find common ancestor (deepest node that's on both paths)
-	const oldPath = new Set(session.getBranch(oldLeafId).map(e => e.id));
+	const oldBranch = session.getBranch(oldLeafId);
+	const oldPath = new Set(oldBranch.map(e => e.id));
+	const excluded = unadmittedInputs === undefined ? collectUnadmittedInputs(oldBranch) : unadmittedInputs;
 	const targetPath = session.getBranch(targetId);
 
 	// targetPath is root-first, so iterate backwards to find deepest common ancestor
@@ -145,7 +148,7 @@ export function collectEntriesForBranchSummary(
 	while (current && current !== commonAncestorId) {
 		const entry = session.getEntry(current);
 		if (!entry) break;
-		entries.push(entry);
+		if (!excluded?.has(entry.id)) entries.push(entry);
 		current = entry.parentId;
 	}
 
@@ -270,8 +273,10 @@ export function prepareBranchEntries(
 	}
 
 	// Second pass: walk from newest to oldest, adding messages until token budget
+	const excluded = collectUnadmittedInputs(entries);
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
+		if (excluded?.has(entry.id)) continue;
 		const message = getMessageFromEntry(entry);
 		if (!message) continue;
 
