@@ -278,7 +278,7 @@ export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration:
 	if (job.completionPercent !== undefined) parts.push(`~${job.completionPercent}%`);
 	if (job.stage) parts.push(`stage: ${job.stage.replace(/\s+/g, " ")}`);
 	if (parts.length === 0) return "";
-	if (options.duration) parts.unshift(formatDuration(job.durationMs));
+	if (options.duration && job.durationMs !== undefined) parts.unshift(formatDuration(job.durationMs));
 	return ` — ${parts.join(" · ")}`;
 }
 

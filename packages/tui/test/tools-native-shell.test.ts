@@ -896,6 +896,96 @@ describe("bash call still streaming", () => {
 		}
 	});
 
+	it("renders a bridged Wait through the native card in Neon and terminal fallback", () => {
+		const ui = { requestRender: () => {}, requestComponentRender: () => {}, resetDisplay: () => {} };
+		const result = {
+			content: [{ type: "text" as const, text: '{"id":"Verifier","status":"completed","text":"Database check passed"}' }],
+			details: {
+				op: "wait",
+				workerSelection: true,
+				jobs: [
+					{
+						type: "task",
+						id: "Verifier",
+						label: "Verifier",
+						status: "completed",
+						resultText: "Database check passed",
+					},
+					...Array.from({ length: 6 }, (_, index) => ({
+						type: "task",
+						id: `Worker${index + 1}`,
+						label: `Worker${index + 1}`,
+						status: "running",
+					})),
+				],
+			},
+		};
+		const args = { i: "Wait for the database check" };
+		const frame: DisplayToolContent = {
+			type: "displayTool",
+			id: "wait-compare",
+			name: "wait",
+			arguments: args,
+			useBuiltInRenderer: true,
+			status: "completed",
+			result,
+		};
+		const bridged = new DisplayToolCard(frame, ui, false);
+		const native = new ToolExecutionComponent(
+			"wait",
+			args,
+			{ useBuiltInRenderer: true },
+			undefined,
+			ui,
+			undefined,
+			frame.id,
+		);
+		try {
+			native.setArgsComplete();
+			native.updateResult(result);
+			bridged.sync(frame, true);
+			const context = cx(["tool", "card", "code", "row", "text"]);
+			const described = bridged.describe(context);
+			const normal = native.describe(context);
+			expect(described.c).toEqual(normal.c);
+			const { title, intent, name } = props(described);
+			expect({ title, intent, name }).toMatchInlineSnapshot(`
+				{
+				  "intent": "Wait for the database check",
+				  "name": "wait",
+				  "title": [
+				    {
+				      "s": "toolTitle strong",
+				      "t": "Wait · 7 agents",
+				    },
+				    {
+				      "s": "success",
+				      "t": " 1 done",
+				    },
+				  ],
+				}
+			`);
+			const collapsed = collect(described.c, "card").filter(card => props(card).collapsed === true);
+			expect(collapsed.map(card => JSON.stringify(props(card).head))).toEqual([
+				expect.stringContaining("Verifier result"),
+				expect.stringContaining("Raw workspace result"),
+			]);
+			for (const width of [52, 108]) {
+				for (const tool of [native, bridged]) tool.setExpanded(false);
+				const lines = Bun.stripANSI(bridged.render(width).join("\n"));
+				expect(lines).toEqual(Bun.stripANSI(native.render(width).join("\n")));
+				expect(lines).toContain("Wait · 7 agents");
+				expect(lines).not.toContain("Raw workspace result");
+				expect(lines).not.toContain("timeoutSeconds");
+			}
+			bridged.setExpanded(true);
+			expect(Bun.stripANSI(bridged.render(108).join("\n"))).toContain("Raw workspace result");
+		} finally {
+			bridged.dispose();
+			native.dispose();
+		}
+	});
+
 	it("links late provider locations in both native tool layouts", () => {
 		const ui = { requestRender: () => {}, requestComponentRender: () => {}, resetDisplay: () => {} };
 		const cwd = os.tmpdir();

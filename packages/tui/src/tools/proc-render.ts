@@ -180,7 +180,7 @@ function jobRow(job: JobSnapshot, theme: Theme): string {
 					: "success",
 		theme,
 	);
-	return `${icon} ${formatBadge(job.type, job.status === "failed" ? "error" : job.status === "cancelled" ? "warning" : "accent", theme)} ${theme.fg("toolOutput", safe(job.id))} ${theme.fg("dim", safe(jobDisplayLabel(job)))} ${theme.fg("dim", formatDuration(job.durationMs))}`;
+	return `${icon} ${formatBadge(job.type, job.status === "failed" ? "error" : job.status === "cancelled" ? "warning" : "accent", theme)} ${theme.fg("toolOutput", safe(job.id))} ${theme.fg("dim", safe(jobDisplayLabel(job)))}${job.durationMs === undefined ? "" : ` ${theme.fg("dim", formatDuration(job.durationMs))}`}`;
 }
 
 /** Render live and completed process writes with the URL-selected operation. */
@@ -336,7 +336,11 @@ function jobItem(job: JobSnapshot, badge?: { text: string; tone: TspTone }): Nat
 		{
 			label: [span(job.type, "accent"), span(" "), span(safe(job.id), "toolOutput")],
 			detail: [span(safe(jobDisplayLabel(job)), "muted")],
-			value: badge ? [span(badge.text, badge.tone)] : [span(formatDuration(job.durationMs), "muted")],
+			value: badge
+				? [span(badge.text, badge.tone)]
+				: job.durationMs === undefined
+					? undefined
+					: [span(formatDuration(job.durationMs), "muted")],
 			tone: badge?.tone ?? jobTone(job.status),
 		},
 		undefined,

@@ -31,7 +31,7 @@ import { describeJobTiles, type JobTile, type JobWidgetView, renderJobTileLines 
 import type { RenderResultOptions, ToolRenderer, ToolActivitySummary } from "./renderer";
 import { readIrcSenderLinks, type IrcDeliveryReceipt, type IrcSenderLink } from "./irc";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { card as cardNode, compact, elapsed, keyed, md, node, row, span, text } from "../native/describe";
+import { card as cardNode, code, compact, elapsed, keyed, md, node, row, span, text } from "../native/describe";
 import type { NativeNode } from "../native/node";
 import { OwnerMemo } from "../native/memo";
 import { plainText } from "../native/spans";
@@ -79,7 +79,8 @@ export interface JobSnapshot {
 	label: string;
 	/** What the job is for, in the model's words (a process job's `label` is its command line). */
 	intent?: string;
-	durationMs: number;
+	/** Omitted when a worker selection reports status but no job timing. */
+	durationMs?: number;
 	/**
 	 * When the run settled (epoch ms); absent while it is still running. Lets a
 	 * snapshot tell a result that finished during the call from one recovered
@@ -177,6 +178,8 @@ export interface CoordinationDetails {
 	to?: string;
 	receipts?: IrcDeliveryReceipt[];
 	jobs?: JobSnapshot[];
+	/** Wait targeted a named set of workers; content holds the original workspace reply. */
+	workerSelection?: true;
 	cancelled?: { id: string; status: CancelStatus }[];
 	/** Running subagents not represented by a job row in this result. */
 	agents?: AgentActivitySnapshot[];
@@ -329,8 +332,10 @@ function jobsRenderResult(
 	const headerIcon: ToolUIStatus =
 		counts.failed > 0 ? "warning" : counts.running > 0 || agents.length > 0 ? "info" : "success";
 	const jobsNoun = jobs.length === 1 ? "job" : "jobs";
-	const description =
-		jobs.length === 0
+	const selection = result.details?.workerSelection === true;
+	const description = selection
+		? `Wait · ${jobs.length} agent${jobs.length === 1 ? "" : "s"}`
+		: jobs.length === 0
 			? `${agents.length} running agent${agents.length === 1 ? "" : "s"} — no jobs`
 			: counts.running > 0
 				? counts.running === jobs.length
@@ -368,7 +373,7 @@ function jobsRenderResult(
 	const sortedJobs = [...jobs].sort((a, b) => {
 		const diff = statusOrder[a.status] - statusOrder[b.status];
 		if (diff !== 0) return diff;
-		return b.durationMs - a.durationMs;
+		return (b.durationMs ?? 0) - (a.durationMs ?? 0);
 	});
 
 	let cached: RenderCache | undefined;
@@ -426,7 +431,7 @@ function jobsRenderResult(
 					: "";
 			// The outcome (status, exit, duration) is reserved first; a long id
 			// gives way so a failure is never cut off the row.
-			const outcome = ` ${uiTheme.fg(statusToColor(job.status), word)}${exit}${uiTheme.sep.dot}${uiTheme.fg("dim", formatDuration(job.durationMs))}`;
+			const outcome = ` ${uiTheme.fg(statusToColor(job.status), word)}${exit}${job.durationMs === undefined ? "" : `${uiTheme.sep.dot}${uiTheme.fg("dim", formatDuration(job.durationMs))}`}`;
 			const id = truncateToWidth(
 				replaceTabs(job.id).replace(/\s+/g, " "),
 				Math.max(1, width - visibleWidth(`${icon} `) - visibleWidth(outcome)),
@@ -468,7 +473,7 @@ function jobsRenderResult(
 			const icon = formatStatusIcon("running", uiTheme, live ? options.spinnerFrame : undefined);
 			const meta = compact([
 				job.completionPercent !== undefined ? uiTheme.fg("accent", `${job.completionPercent}%`) : undefined,
-				uiTheme.fg("dim", formatDuration(job.durationMs)),
+				job.durationMs === undefined ? undefined : uiTheme.fg("dim", formatDuration(job.durationMs)),
 			]).join(" ");
 			lines.push(
 				...renderJobTileLines(jobTile(job, live), width, uiTheme, {
@@ -508,7 +513,7 @@ function jobsRenderResult(
 				.digest();
 			if (!shimmerActive && cached?.key === key) return cached.lines;
 
-			const compactView = !expanded && jobs.length > 0;
+			const compactView = !selection && !expanded && jobs.length > 0;
 			const itemLines = compactView
 				? compactJobLines(width, counts.running > 0 && options.spinnerFrame !== undefined)
 				: renderTreeList<JobSnapshot>(
@@ -530,7 +535,7 @@ function jobsRenderResult(
 									job.status === "running" && job.completionPercent !== undefined
 										? `${uiTheme.sep.dot}${uiTheme.fg("accent", `${job.completionPercent}%`)}`
 										: "";
-								const durationSuffix = `${completion}${uiTheme.sep.dot}${uiTheme.fg("dim", formatDuration(job.durationMs))}`;
+								const durationSuffix = `${completion}${job.durationMs === undefined ? "" : `${uiTheme.sep.dot}${uiTheme.fg("dim", formatDuration(job.durationMs))}`}`;
 								const displayId = truncateToWidth(
 									replaceTabs(job.id).replace(/\s+/g, " "),
 									Math.max(0, rowWidth - visibleWidth(`${icon} ${typeBadge} ${durationSuffix}`)),
@@ -554,7 +559,9 @@ function jobsRenderResult(
 										job.status === "running" && job.completionPercent !== undefined
 											? uiTheme.fg("accent", `${job.completionPercent}%`)
 											: undefined,
-										uiTheme.fg("dim", formatDuration(job.durationMs)),
+										job.durationMs === undefined
+											? undefined
+											: uiTheme.fg("dim", formatDuration(job.durationMs)),
 									]).join(" ");
 									lines.push(
 										...renderJobTileLines(jobTile(job, live), rowWidth, uiTheme, {
@@ -670,6 +677,10 @@ function jobsRenderResult(
 				all.push(uiTheme.fg("warning", formatArtifactErrorNotice(aggregateArtifactError)));
 			}
 			all.push(...itemLines, ...agentLines);
+			if (selection && expanded) {
+				const raw = resultText(result);
+				if (raw) all.push(uiTheme.fg("muted", "Raw workspace result"), ...wrapTextWithAnsi(plainText(raw), width));
+			}
 			for (let i = 0; i < all.length; i++) all[i] = truncateToWidth(all[i]!, width, Ellipsis.Unicode);
 			cached = { key, lines: all };
 			return all;
@@ -866,8 +877,10 @@ function describeJobsResult(
 	const counts = { completed: 0, failed: 0, cancelled: 0, running: 0 };
 	for (const job of jobs) counts[job.status]++;
 	const noun = jobs.length === 1 ? "job" : "jobs";
-	const title =
-		jobs.length === 0
+	const selection = result.details?.workerSelection === true;
+	const title = selection
+		? `Wait · ${jobs.length} agent${jobs.length === 1 ? "" : "s"}`
+		: jobs.length === 0
 			? `${agents.length} running agent${agents.length === 1 ? "" : "s"} — no jobs`
 			: counts.running > 0
 				? counts.running === jobs.length
@@ -884,7 +897,9 @@ function describeJobsResult(
 		cancelled: 2,
 		completed: 3,
 	};
-	const sorted = [...jobs].sort((a, b) => order[a.status] - order[b.status] || b.durationMs - a.durationMs);
+	const sorted = [...jobs].sort(
+		(a, b) => order[a.status] - order[b.status] || (b.durationMs ?? 0) - (a.durationMs ?? 0),
+	);
 	// One frame of tiles: each job's status, title, figure and widget together. The job's output
 	// and errors fill the card of the call that started it (`parksAsBackground`), so no previews.
 	const body: NativeNode[] = [];
@@ -914,6 +929,22 @@ function describeJobsResult(
 				`agent:${agent.id}`,
 			),
 		);
+	}
+	if (selection) {
+		for (const job of sorted) {
+			const reply = job.errorText || job.resultText;
+			if (reply)
+				body.push(
+					cardNode({ head: [span(`${job.id} result`, "muted")], collapsible: true, collapsed: true }, [md(reply)]),
+				);
+		}
+		const raw = resultText(result);
+		if (raw)
+			body.push(
+				cardNode({ head: [span("Raw workspace result", "muted")], collapsible: true, collapsed: true }, [
+					code(raw, { lang: "json" }),
+				]),
+			);
 	}
 	return {
 		head,
