@@ -884,7 +884,7 @@ interface CommittedJournalState {
 
 /** A journal-only cursor for late messages belonging to a captured branch. */
 export interface BranchDelivery {
-	/** Queue journal appends without selecting the branch. Returns the last accepted entry ID, not a durability receipt. */
+	/** Queue appends on the captured branch. Returns the last accepted entry ID, not a durability receipt. */
 	append(messages: readonly (AssistantMessage | CustomMessage)[]): string | undefined;
 }
 
@@ -4637,8 +4637,33 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	#isBranchDeliveryTip(parent: SessionEntry, entry: SessionEntry | undefined): boolean {
+		// A title, usage record, or other journal metadata can extend the same turn.
+		// Never cross a message or a transcript-changing boundary to reach it.
+		for (let remaining = this.#entries.length; entry && remaining-- > 0; ) {
+			if (entry === parent) return true;
+			switch (entry.type) {
+				case "message":
+				case "custom_message":
+				case "branch_summary":
+				case "compaction":
+				case "reset_boundary":
+					return false;
+			}
+			entry = entry.parentId === null ? undefined : this.#index.get(entry.parentId);
+		}
+		return false;
+	}
+
 	/** Capture an exact loaded journal entry; never reopen or write to an archived session. */
-	captureBranchDelivery(entryId: string, isCurrent: () => boolean): BranchDelivery | undefined {
+	captureBranchDelivery(
+		entryId: string,
+		options: {
+			isCurrent: () => boolean;
+			canExtendActive: () => boolean;
+			publishActive: (messages: readonly (AssistantMessage | CustomMessage)[]) => void;
+		},
+	): BranchDelivery | undefined {
 		const anchor = this.#index.get(entryId);
 		const header = this.#header;
 		const sessionFile = this.#sessionFile;
@@ -4647,7 +4672,7 @@ export class SessionManager {
 		if (!anchor || !this.#persist || !sessionFile) return undefined;
 		let parent = anchor;
 		const canAppend = () =>
-			isCurrent() &&
+			options.isCurrent() &&
 			!this.#released &&
 			!this.#lifecycleMutationHold &&
 			!this.#atomicEntryBatch &&
@@ -4664,14 +4689,25 @@ export class SessionManager {
 				if (appending) return undefined;
 				appending = true;
 				let lastId: string | undefined;
+				let activeCount = 0;
+				let activeTip: SessionEntry | undefined;
 				try {
+					let extendActive = options.canExtendActive();
 					for (const message of messages) {
 						if (!canAppend()) break;
-						const id = this.appendMessageToBranch(message, parent.id);
+						extendActive &&= this.#isBranchDeliveryTip(parent, this.#index.leafEntry());
+						const id = extendActive ? this.appendMessage(message) : this.appendMessageToBranch(message, parent.id);
 						const delivered = this.#index.get(id);
 						if (!delivered) break;
 						parent = delivered;
 						lastId = id;
+						if (extendActive) {
+							activeCount++;
+							activeTip = delivered;
+						}
+					}
+					if (activeTip && options.isCurrent() && this.#isBranchDeliveryTip(activeTip, this.#index.leafEntry())) {
+						options.publishActive(activeCount === messages.length ? messages : messages.slice(0, activeCount));
 					}
 					return lastId;
 				} finally {

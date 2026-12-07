@@ -4822,14 +4822,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	captureBranchDelivery(entryId: string): BranchDelivery | undefined {
 		const manager = this.sessionManager;
 		const generation = this.#sessionGeneration;
-		return manager.captureBranchDelivery(
-			entryId,
-			() =>
+		return manager.captureBranchDelivery(entryId, {
+			isCurrent: () =>
 				!this.#isDisposed &&
 				!this.isSessionTransitioning &&
 				this.sessionManager === manager &&
 				this.#sessionGeneration === generation,
-		);
+			canExtendActive: () =>
+				!this.isStreaming &&
+				!this.hasAdmittedSubmission &&
+				!this.#abortInProgress &&
+				!this.isCompacting &&
+				!this.isBackgroundCompacting &&
+				this.#pendingMessageEndPersistence.size === 0,
+			publishActive: messages => {
+				// The journal is already updated. Install the whole batch before notifying
+				// listeners so a follow-up admitted from a callback sees the same context.
+				for (const message of messages) {
+					this.agent.appendMessage(message);
+					if (message.role === "assistant") this.#prunedTerminalFailure = undefined;
+				}
+				for (const message of messages) {
+					if (message.role === "custom" && !message.display) continue;
+					let displayed = message;
+					if (message.role === "assistant" && this.#obfuscator) {
+						const content = deobfuscateAssistantContent(this.#obfuscator, message.content);
+						if (content !== message.content) displayed = { ...message, content };
+					}
+					void this.#emitSessionEvent({ type: "message_start", message: displayed }, { detachExtensions: true });
+					void this.#emitSessionEvent({ type: "message_end", message: displayed }, { detachExtensions: true });
+				}
+			},
+		});
 	}
 
 	/** Acyclic read-only seam: message commits are queued before extension notification fan-out. */

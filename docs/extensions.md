@@ -465,7 +465,7 @@ Handlers and tool `execute` receive `ctx` with:
 - `hasUI`: whether this runner has a non-no-op UI context, not whether every UI method is supported
 - `cwd`
 - `sessionManager` (read-only)
-- `captureBranchDelivery?.(entryId)` binds a journal cursor to an exact entry of the loaded turn. Capture it when retaining the work, not when it finishes. `append(messages)` queues assistant/custom messages under that cursor and advances only the cursor; it never selects the branch, displays messages in the current transcript, or resumes the agent. Append returns the last accepted entry ID, not a durability receipt. A changed session, clear, or incompatible journal mutation can refuse delivery; there is no fallback to an archived session or the active leaf.
+- `captureBranchDelivery?.(entryId)` binds a journal cursor to an exact entry of the loaded turn. Capture it when retaining the work, not when it finishes. `append(messages)` queues assistant/custom messages under that cursor without selecting another branch or resuming the agent. When the same turn still owns the idle active tip, the messages also enter the live transcript and next prompt. Otherwise they stay on the captured branch. Append returns the last accepted entry ID, not a durability receipt. A changed session, clear, or incompatible journal mutation can refuse delivery; there is no fallback to an archived session or the active leaf.
 - `modelRegistry`, `model`
 - `models` (read-only model query — see below)
 - `localProtocolOptions` (optional calling-session `local://` root mapping for external tool bridges)
