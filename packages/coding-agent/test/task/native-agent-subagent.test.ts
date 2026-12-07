@@ -1,5 +1,5 @@
 /**
- * A child on an explicit-prompt provider runs its provider's own native agent. That agent never sees the
+ * A child on a prepared native adapter runs its provider's own agent. That agent never sees the
  * OMP system prompt, so the task's shared context reaches it as a journal entry. The entry also marks an
  * agent type with an explicit tool roster, which the provider plugin enforces natively.
  */
@@ -77,7 +77,12 @@ async function spawn(options: { nativeAgent: boolean; agent?: AgentDefinition } 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage);
-	vi.spyOn(modelRegistry, "requiresExplicitUserPrompt").mockReturnValue(nativeAgent);
+	if (nativeAgent) {
+		modelRegistry.registerProvider("mock", {
+			api: "mock",
+			sessionCapabilities: { contextOwner: "native", invocation: "prepared" },
+		});
+	}
 	let requests = 0;
 	const mock = createMockModel({
 		handler: context => {

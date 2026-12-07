@@ -1431,7 +1431,7 @@ export interface AfterProviderResponseEvent extends ProviderResponseMetadata {
  * Fired before an ordinary prompt or an actually dequeued user-containing batch reaches the provider
  * (`reason: "prompt"`), and once with an empty `prompt` when a parked subagent is revived
  * (`reason: "revive"`, result discarded). On a provider that runs only prepared turns
- * (`requiresExplicitUserPrompt`), it also fires before every other agent-loop request (`reason:
+ * (`sessionCapabilities.invocation: "prepared"`), it also fires before every other agent-loop request (`reason:
  * "wake"`: a wake for a result or message, a continuation, a later request of the same run), with
  * what arrived since the model last answered as `prompt`; only `systemPrompt` applies then, for
  * that one request.
@@ -2185,6 +2185,8 @@ export type { ToolResultEventResult } from "../shared-events";
 
 export interface BeforeAgentStartEventResult {
 	message?: CustomMessagePayload;
+	/** Opaque, process-local token for this request only; never part of the serialized prompt. */
+	requestToken?: string;
 	/** Replace policy for the next request and its continuations, until the next preparation. Extensions chain in order. */
 	systemPrompt?: string[];
 }
@@ -2295,6 +2297,10 @@ export interface ExtensionAPI {
 	readonly supportsToolCallShellEnvironment: true;
 	/** This host supports turn-scoped task workers in before_agent_start. */
 	readonly supportsTurnWorkers: true;
+	/** Native prepared providers receive an admitted `before_agent_start` on a host wake. */
+	readonly supportsPreparedWake?: true;
+	/** Carries before_agent_start request tokens to the local stream adapter. */
+	readonly supportsPreparedTurnTokens?: true;
 	/** This host accepts displayTool assistant blocks and their display_tool updates. */
 	readonly supportsDisplayTools?: true;
 	// =========================================================================
@@ -2748,7 +2754,7 @@ export interface ExtensionAPI {
  */
 export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
-	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "requiresExplicitUserPrompt"
+	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "sessionCapabilities"
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;

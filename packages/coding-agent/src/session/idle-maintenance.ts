@@ -440,13 +440,7 @@ export class IdleMaintenance {
 		const run = new AbortController();
 		this.#recapRun = run;
 		try {
-			// The optional detached recap bypasses the prepared native ACP prompt.
-			// Leave normal turns and idle compaction on their existing paths.
-			if (
-				!session.model ||
-				session.model.provider === "antigravity-cli" ||
-				!priorMessageWasGenerated(session.messages)
-			) {
+			if (!session.model || !priorMessageWasGenerated(session.messages)) {
 				this.#complete(pending, "recap");
 				return;
 			}

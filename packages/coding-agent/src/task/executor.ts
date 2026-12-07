@@ -5187,14 +5187,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					`${source} cannot resolve ${JSON.stringify(modelPatterns)} to an available model. Check the selector, disabled providers and provider credentials; refusing to substitute the parent/default model.`,
 				);
 			}
-			// An explicit-prompt provider runs its own native agent, which never sees this session's
-			// system prompt. Its provider plugin serves the child, so a session that loads no
-			// extensions (`restrictToolNames`) cannot run on it. An agent type's explicit tool roster
-			// is recorded for the plugin below, which enforces it natively.
-			const nativeAgent = model !== undefined && modelRegistry.requiresExplicitUserPrompt(model);
-			if (nativeAgent && restrictToolNames) {
+			// Prepared requests require the extension hook in the child session.
+			const sessionCapabilities = model && modelRegistry.getSessionCapabilities(model);
+			if (model && sessionCapabilities?.invocation === "prepared" && restrictToolNames) {
 				throw new Error(
-					`Agent type "${agent.name}" runs without extensions, so the native model ${model.provider}/${model.id} cannot serve it. Spawn it on a model OMP runs itself.`,
+					`Agent type "${agent.name}" runs without extensions, but ${model.provider}/${model.id} requires extension request preparation. Choose a model that can run without extensions.`,
 				);
 			}
 			if (modelResolutionWarning) {
@@ -5527,7 +5524,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const context = options.context?.trim();
 			const solutionSpace = options.solutionSpace?.trim();
 			const restrictedTools = agent.tools !== undefined;
-			if (nativeAgent && (context || solutionSpace || restrictedTools)) {
+			// A prepared native child receives this handoff from its extension rather than the OMP system prompt.
+			if (
+				sessionCapabilities?.contextOwner === "native" &&
+				sessionCapabilities.invocation === "prepared" &&
+				(context || solutionSpace || restrictedTools)
+			) {
 				const assignment: SubagentAssignmentEntry = {
 					...(context ? { context } : {}),
 					...(solutionSpace ? { solutionSpace } : {}),

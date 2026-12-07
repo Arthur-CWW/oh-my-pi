@@ -703,7 +703,7 @@ describe("AgentSession message pipeline", () => {
 		);
 		const registry = {
 			...createModelRegistryStub(),
-			requiresExplicitUserPrompt: vi.fn(() => true),
+			getSessionCapabilities: () => ({ contextOwner: "native", invocation: "prepared" }),
 		} as unknown as ModelRegistry;
 		const runner = new ExtensionRunner([extension], runtime, manager.getCwd(), manager, registry);
 		const systemPrompts: (string[] | undefined)[] = [];

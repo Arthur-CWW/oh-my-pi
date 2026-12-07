@@ -157,6 +157,7 @@ function withoutOperatorProvenance(
 
 /** Combined result from all before_agent_start handlers */
 interface BeforeAgentStartCombinedResult {
+	requestTokens?: readonly string[];
 	messages?: NonNullable<BeforeAgentStartEventResult["message"]>[];
 	systemPrompt?: string[];
 }
@@ -3235,6 +3236,7 @@ export class ExtensionRunner {
 		if (!this.hasHandlers("before_agent_start")) return undefined;
 		const ctx = this.createContext();
 		const messages: NonNullable<BeforeAgentStartEventResult["message"]>[] = [];
+		let requestTokens: string[] | undefined;
 		let currentSystemPrompt = systemPrompt;
 		let systemPromptModified = false;
 
@@ -3262,6 +3264,7 @@ export class ExtensionRunner {
 
 				if (handlerResult) {
 					const result = handlerResult as BeforeAgentStartEventResult;
+					if (result.requestToken) (requestTokens ??= []).push(result.requestToken);
 					if (result.message) {
 						messages.push(result.message);
 					}
@@ -3274,8 +3277,9 @@ export class ExtensionRunner {
 			}
 		}
 
-		if (messages.length > 0 || systemPromptModified) {
+		if (messages.length > 0 || systemPromptModified || requestTokens) {
 			return {
+				requestTokens,
 				messages: messages.length > 0 ? messages : undefined,
 				systemPrompt: systemPromptModified ? currentSystemPrompt : undefined,
 			};

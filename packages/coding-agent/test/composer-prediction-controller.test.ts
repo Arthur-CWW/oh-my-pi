@@ -214,12 +214,14 @@ describe("ComposerPredictionController", () => {
 		expect(blocked.map(h => h.turns.length)).toEqual([0, 0, 0, 0, 0]);
 	});
 
-	it("does not start detached prediction requests for native Antigravity sessions", () => {
-		const agy = harness({
+	it("offers predictions through the same ephemeral path on Antigravity", async () => {
+		const { controller, reply, turns } = harness({
 			model: { ...MODEL, provider: "antigravity-cli", id: "gemini-4-neon" },
 		});
-		agy.controller.request();
-		expect(agy.turns).toHaveLength(0);
+		controller.request();
+		expect(turns).toHaveLength(1);
+		await reply(0, "now run the tests");
+		expect(controller.choices).toEqual(["now run the tests"]);
 	});
 
 	it("sends the output cap only when it leaves the side request otherwise unchanged", () => {

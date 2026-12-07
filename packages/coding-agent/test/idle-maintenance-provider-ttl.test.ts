@@ -84,7 +84,7 @@ afterEach(() => {
 });
 
 describe("idle maintenance provider-TTL compaction", () => {
-	it("keeps normal recaps but does not start detached native Antigravity recaps", async () => {
+	it("sends recaps through the same ephemeral path on every provider", async () => {
 		const regular = harness({ touchedAt: now, recap: true });
 		const agy = harness({ touchedAt: now, recap: true, provider: "antigravity-cli" });
 		live.push(regular.maintenance, agy.maintenance);
@@ -93,7 +93,7 @@ describe("idle maintenance provider-TTL compaction", () => {
 		await flush();
 		await advance(1000);
 		expect(regular.runEphemeralTurn).toHaveBeenCalledTimes(1);
-		expect(agy.runEphemeralTurn).not.toHaveBeenCalled();
+		expect(agy.runEphemeralTurn).toHaveBeenCalledTimes(1);
 	});
 
 	it("compacts at the provider deadline, not before", async () => {

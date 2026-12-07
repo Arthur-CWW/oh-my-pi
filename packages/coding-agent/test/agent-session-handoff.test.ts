@@ -1083,7 +1083,7 @@ describe("AgentSession handoff", () => {
 	});
 
 	/** Rebuild the session so one terminal text turn crosses a 1% threshold with a `handoff` method order. */
-	async function createThresholdHandoffSession(autoContinue: boolean) {
+	async function createThresholdHandoffSession(autoContinue: boolean, activeModel = model) {
 		await session.dispose();
 		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		events = [];
@@ -1130,7 +1130,7 @@ describe("AgentSession handoff", () => {
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: {
-				model,
+				model: activeModel,
 				systemPrompt: ["Test"],
 				tools: [],
 				messages: [],
@@ -1194,6 +1194,26 @@ describe("AgentSession handoff", () => {
 		expect(endEvents[0]).toMatchObject({ type: "auto_compaction_end", action: "handoff", aborted: false });
 		expect(endEvents[0]).not.toMatchObject({ errorMessage: expect.any(String) });
 		expect(sessionManager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(1);
+	});
+
+	it("leaves threshold compaction to an arbitrary native context owner with direct invocation", async () => {
+		const nativeModel = { ...model, provider: "arbitrary-native-context" };
+		modelRegistry.registerProvider(nativeModel.provider, {
+			api: nativeModel.api,
+			apiKey: "test-key",
+			sessionCapabilities: { contextOwner: "native", invocation: "direct" },
+		});
+		try {
+			const { mock, generateHandoffSpy } = await createThresholdHandoffSession(false, nativeModel);
+			await session.prompt("Leave live context to the adapter");
+			await drainMaintenance();
+
+			expect(mock.calls).toHaveLength(1);
+			expect(generateHandoffSpy).not.toHaveBeenCalled();
+			expect(sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(false);
+		} finally {
+			modelRegistry.unregisterProvider(nativeModel.provider);
+		}
 	});
 
 	it("yields the run when a threshold auto-handoff after a final answer schedules no continuation", async () => {
@@ -1291,10 +1311,13 @@ describe("AgentSession handoff", () => {
 	});
 
 	describe("on a model that runs its own native agent", () => {
-		const explicitOnlyActiveModel = () =>
-			vi
-				.spyOn(modelRegistry, "requiresExplicitUserPrompt")
-				.mockImplementation(candidate => (candidate as Model | undefined)?.id === model.id);
+		beforeEach(() => {
+			vi.spyOn(modelRegistry, "getSessionCapabilities").mockImplementation(candidate =>
+				(candidate as Model | undefined)?.id === model.id
+					? { contextOwner: "native", invocation: "prepared" }
+					: { contextOwner: "host", invocation: "direct" },
+			);
+		});
 
 		it("lets before_side_request mark an operator-invoked handoff on the active model", async () => {
 			await session.dispose();
@@ -1339,7 +1362,6 @@ describe("AgentSession handoff", () => {
 				timestamp: 2,
 			});
 			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
-			explicitOnlyActiveModel();
 			const generate = vi
 				.spyOn(compactionModule, "generateHandoffFromContext")
 				.mockResolvedValue("## Goal\nContinue from here");
@@ -1359,7 +1381,6 @@ describe("AgentSession handoff", () => {
 		});
 
 		it("writes an extension- or auto-requested handoff with another model", async () => {
-			explicitOnlyActiveModel();
 			const generate = vi
 				.spyOn(compactionModule, "generateHandoffFromContext")
 				.mockResolvedValue("## Goal\nContinue from here");
@@ -1369,11 +1390,10 @@ describe("AgentSession handoff", () => {
 			expect(generate).toHaveBeenCalledTimes(1);
 			const requestModel = generate.mock.calls[0]![1];
 			expect(requestModel.id).not.toBe(model.id);
-			expect(modelRegistry.requiresExplicitUserPrompt(requestModel)).toBe(false);
+			expect(modelRegistry.getSessionCapabilities(requestModel).invocation).toBe("direct");
 		});
 
 		it("prefers another soft-compaction summarizer", async () => {
-			explicitOnlyActiveModel();
 			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
 				summary: "summary",
 				firstKeptEntryId: preparation.firstKeptEntryId,
@@ -1387,7 +1407,6 @@ describe("AgentSession handoff", () => {
 		});
 
 		it("writes the summary itself when no other summarizer is authenticated", async () => {
-			explicitOnlyActiveModel();
 			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
 			const generate = vi
 				.spyOn(compactionModule, "generateHandoffFromContext")

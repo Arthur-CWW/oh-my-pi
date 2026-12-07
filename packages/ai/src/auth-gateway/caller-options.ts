@@ -84,6 +84,7 @@ const OPTION_TIERS = {
 	minimizeEffort: "server",
 	liveSteering: "server",
 	hostToolCalls: "server",
+	extensionTurnTokens: "server",
 	maxInFlightRequests: "server",
 	beforeDispatch: "server",
 	waitForTerminalDrain: "server",

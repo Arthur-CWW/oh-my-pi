@@ -5,6 +5,7 @@
 ### Added
 
 - Extensions can use `session_prepare_fork` to snapshot provider state at an idle journal's fork point. The data is staged in the new journal and bound to its session ID, never appended to the source. Terminal forks take a writer lease on the prepared child just as in-place forks do.
+- Provider extensions register `sessionCapabilities` to declare who owns live conversation context and whether requests use extension preparation. Idle recaps and composer predictions use the same side-request path on every adapter.
 - `history://current/tool/<callId>` returns one tool call's full journaled output, searched only on the reader's current branch. When another model receives a provider-run tool card (Antigravity) shortened or pruned, the output names this reference so the model can read the rest.
 - The local Subagent Hub displays read-only external agent observations from extensions' `omp-observed-agent` journal entries. These transcripts never create messageable or revivable OMP agents. An invocation that reports no child outcome is shown as unconfirmed.
 - Turn-scoped extension workers can opt into inheriting the active parent model for a real Task run.

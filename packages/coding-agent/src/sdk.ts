@@ -5769,9 +5769,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight
 				// slot: the prompt cache entry's lifetime starts there, not here.
 				const dispatchOnPayload = merged.onPayload;
+				const extensionTurnTokens = session.takeRequestTurnTokens();
 				mainRequestProvider = streamModel.provider;
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
+					extensionTurnTokens,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 					...(streamModel.api === "antigravity-acp"
 						? { onAntigravityCliCancelledPrompt: journalAntigravityCancellation(sessionManager, streamModel) }

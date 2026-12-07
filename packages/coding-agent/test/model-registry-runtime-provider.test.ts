@@ -56,6 +56,58 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	test("resolves adapter session capabilities by registration, with native/direct ACP defaults", () => {
+		const model = { provider: "arbitrary-agent", api: "openai-responses" as const };
+		const host = { contextOwner: "host", invocation: "direct" } as const;
+		const native = { contextOwner: "native", invocation: "prepared" } as const;
+
+		expect(registry.getSessionCapabilities(model)).toEqual(host);
+		expect(registry.getSessionCapabilities({ ...model, api: "antigravity-acp" })).toEqual({
+			contextOwner: "native",
+			invocation: "direct",
+		});
+		registry.registerProvider(model.provider, { api: model.api, sessionCapabilities: native }, sourceIds[0]);
+		expect(registry.getSessionCapabilities(model)).toEqual(native);
+		expect(registry.getSessionCapabilities({ ...model, provider: "unrelated" })).toEqual(host);
+		expect(registry.getSessionCapabilities({ ...model, api: "anthropic-messages" })).toEqual(host);
+
+		registry.unregisterProvider(model.provider);
+		expect(registry.getSessionCapabilities(model)).toEqual(host);
+	});
+
+	test("binds custom API capabilities to its live stream across overlays and replacement", () => {
+		const model = { provider: "arbitrary-agent", api: "arbitrary-agent-stream" } as const;
+		const host = { contextOwner: "host", invocation: "direct" } as const;
+		const native = { contextOwner: "native", invocation: "prepared" } as const;
+		registry.registerProvider(
+			model.provider,
+			{ api: model.api, streamSimple, sessionCapabilities: native },
+			sourceIds[0],
+		);
+		registry.registerProvider(model.provider, { api: model.api, headers: { "X-Fixture": "overlay" } }, sourceIds[0]);
+		expect(registry.getSessionCapabilities(model)).toEqual(native);
+		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner: registry, fetch: offlineFetch });
+		const { snapshot, unsubscribe } = registry.subscribeMirror(batch => mirror.applyMirrorBatch(batch));
+		try {
+			mirror.applyMirrorBatch(snapshot);
+			expect(mirror.getSessionCapabilities(model)).toEqual(native);
+			registry.registerProvider(
+				"other-provider",
+				{
+					api: model.api,
+					streamSimple: () => {
+						throw new Error("Test does not dispatch a stream");
+					},
+				},
+				sourceIds[2],
+			);
+			expect(registry.getSessionCapabilities(model)).toEqual(host);
+			expect(mirror.getSessionCapabilities(model)).toEqual(host);
+		} finally {
+			unsubscribe();
+		}
+	});
+
 	const baseModel: NonNullable<ProviderConfigInput["models"]>[number] = {
 		id: "runtime-model",
 		name: "Runtime Model",

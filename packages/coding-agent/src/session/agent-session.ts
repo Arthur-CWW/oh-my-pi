@@ -1556,7 +1556,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#promptGeneration = 0;
 	#turnWorkersController?: AbortController;
 	/** A `before_agent_start` preparation was committed and its model request has not been sent yet. */
-	#nextRequestPrepared = false;
+	#nextRequestPrepared?: {
+		message: AgentMessage;
+		generation: number;
+		model: Model | undefined;
+		tokens?: readonly string[];
+	};
+	#requestTurnTokens?: readonly string[];
 	// abort() can finish in a message_end listener before queued settle work runs.
 	#activeAgentPromptGeneration = this.#promptGeneration;
 	/** Bumped by newSession()/switchSession() at the same point they clear the pending IRC/aside
@@ -3363,15 +3369,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#maintenance.renderArchiveForModel(context.messages),
 			),
 		);
-		// A provider that runs only prepared turns (`requiresExplicitUserPrompt`) still wakes like any
-		// other: every agent-loop request no `before_agent_start` preparation admitted (a wake turn,
-		// a continuation, a later request of the same run) is prepared here with reason "wake".
+		// Prepared adapters also serve wakes, continuations, and later requests of the same run.
+		// When no prompt preparation is pending, prepare the next request with reason "wake".
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook(async (signal, context) => {
 				const prepared = this.#nextRequestPrepared;
-				this.#nextRequestPrepared = false;
-				if (prepared || !this.#modelRegistry.requiresExplicitUserPrompt?.(this.model)) return;
-				await this.#prepareWakeRequest(context.messages, signal);
+				this.#nextRequestPrepared = undefined;
+				this.#requestTurnTokens = undefined;
+				if (
+					prepared &&
+					prepared.generation === this.#promptGeneration &&
+					prepared.model === this.model &&
+					context.messages.includes(prepared.message)
+				) {
+					this.#requestTurnTokens = prepared.tokens;
+					return;
+				}
+				if (this.#modelRegistry.getSessionCapabilities?.(this.model).invocation !== "prepared") return;
+				this.#requestTurnTokens = await this.#prepareWakeRequest(context.messages, signal);
 			}),
 		);
 		// A session that moves to another file gets a new id for the same list: no list write tells the todo backend.
@@ -10924,13 +10939,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return { controller, workers };
 	}
 
+	/** Take process-local extension tokens at the SDK main dispatch boundary. */
+	takeRequestTurnTokens(): readonly string[] | undefined {
+		const tokens = this.#requestTurnTokens;
+		this.#requestTurnTokens = undefined;
+		return tokens;
+	}
+
 	/**
 	 * Prepares one agent-loop request no prompt admitted, on a provider that runs only prepared turns:
 	 * `before_agent_start` (reason "wake") sees what arrived since the model last answered (the
 	 * messages after the last assistant message: results, IRC, reminders, steers) as its prompt,
 	 * and its system prompt applies to this request.
 	 */
-	async #prepareWakeRequest(messages: readonly AgentMessage[], signal: AbortSignal | undefined): Promise<void> {
+	async #prepareWakeRequest(
+		messages: readonly AgentMessage[],
+		signal: AbortSignal | undefined,
+	): Promise<readonly string[] | undefined> {
 		const runner = this.#extensionRunner;
 		if (!runner?.hasHandlers("before_agent_start")) return;
 		const generation = this.#promptGeneration;
@@ -10982,6 +11007,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#revokeTurnWorkers();
 		if (workers) this.#turnWorkersController = controller;
 		if (result?.systemPrompt !== undefined) this.#tools.setTurnSystemPromptOverride(result.systemPrompt, base);
+		return result?.requestTokens;
 	}
 
 	/**
@@ -11095,8 +11121,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (basePreparation.commit?.() === false) return undefined;
 					this.#revokeTurnWorkers();
 					if (workers) this.#turnWorkersController = controller;
-					// The next model request is this preparation's: it needs no wake admission.
-					this.#nextRequestPrepared = true;
+					// Only the request carrying this exact input can use its preparation.
+					this.#nextRequestPrepared = { message, generation, model: this.model, tokens: result?.requestTokens };
 					if (result?.systemPrompt !== undefined) {
 						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
 					} else {
@@ -11293,7 +11319,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			beforeClaim?.();
 			const preparation = await logger.time("prompt:prepareAgentStart", () =>
-				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct", admittedFiles),
+				this.#prepareAgentStart(
+					message,
+					expandedText,
+					options?.images,
+					generation,
+					setupAbort.signal,
+					"direct",
+					admittedFiles,
+				),
 			);
 			beforeClaim?.();
 			const preparedMessages = preparation.commit();

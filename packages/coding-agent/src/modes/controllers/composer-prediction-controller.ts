@@ -168,9 +168,6 @@ export class ComposerPredictionController {
 		// billed request either way.
 		const model = session.model;
 		if (!model || session.isStreaming || session.isCompacting || this.#ctx.editor.getText()) return;
-		// Detached prediction turns bypass the agy session's prepared ACP prompt;
-		// do not send its unrendered conversation as optional background inference.
-		if (model.provider === "antigravity-cli") return;
 		const abort = new AbortController();
 		this.#abort = abort;
 		const source: PredictionSource = {

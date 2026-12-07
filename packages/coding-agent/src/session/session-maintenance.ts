@@ -3780,28 +3780,18 @@ export class SessionMaintenance {
 		const compactionEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		const errorIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp < new Date(compactionEntry.timestamp).getTime();
-		const checkpointBudgetRejection =
-			sameModel &&
-			!errorIsFromBeforeCompaction &&
-			assistantMessage.provider === "antigravity-cli" &&
-			assistantMessage.stopReason === "error" &&
-			assistantMessage.errorMessage?.startsWith(
-				"Antigravity CLI checkpoint exceeds the safe ACP prompt limit (160 KB)",
-			) === true;
 		const payloadRejection =
-			checkpointBudgetRejection ||
-			(sameModel && !errorIsFromBeforeCompaction && AIError.isPayloadRejection(assistantMessage));
+			sameModel && !errorIsFromBeforeCompaction && AIError.isPayloadRejection(assistantMessage);
 		const ambiguousPayloadRejection =
 			payloadRejection && AIError.is(assistantMessage.errorId, AIError.Flag.ContextOverflow);
 		const storedTokens = payloadRejection && contextWindow > 0 ? this.#estimateStoredContextTokens() : 0;
 		const reportedInputTokens =
 			assistantMessage.usage.input + assistantMessage.usage.cacheRead + assistantMessage.usage.cacheWrite;
 		const trustedPayloadRejection =
-			checkpointBudgetRejection ||
-			(payloadRejection &&
-				contextWindow > 0 &&
-				reportedInputTokens <= contextWindow &&
-				storedTokens < contextWindow * PAYLOAD_REJECTION_OCCUPANCY_CEILING);
+			payloadRejection &&
+			contextWindow > 0 &&
+			reportedInputTokens <= contextWindow &&
+			storedTokens < contextWindow * PAYLOAD_REJECTION_OCCUPANCY_CEILING;
 		// Provider-reported usage above a known window is authoritative proof of a
 		// genuine token overflow (not a byte/media-only rejection), computed once
 		// up front so both the media-exclusion decision below and the terminal
@@ -3839,18 +3829,15 @@ export class SessionMaintenance {
 		// this function's later, unrelated threshold check.)
 		const payloadCompactionSettings = this.#compactionSettings;
 		const payloadModel = this.#model;
-		// The ACP checkpoint budget is independent of model tokens. Its recovery
-		// can use the same folded fallback that overflow dispatch adds to methodOrder.
 		const compactionAvailable =
-			checkpointBudgetRejection ||
-			(payloadCompactionSettings.enabled &&
-				(this.#usesExperimentalContextManagement() ||
-					hasUsableCompactionMethod(
-						"overflow",
-						payloadModel,
-						payloadCompactionSettings,
-						excludeMediaForPayloadRejection,
-					)));
+			payloadCompactionSettings.enabled &&
+			(this.#usesExperimentalContextManagement() ||
+				hasUsableCompactionMethod(
+					"overflow",
+					payloadModel,
+					payloadCompactionSettings,
+					excludeMediaForPayloadRejection,
+				));
 		// A cut point inside the failing turn is not older reclaimable history.
 		// Require a delivered assistant turn in the part being summarized;
 		// shake selects its own victims and has a no-progress guard.
@@ -3865,10 +3852,7 @@ export class SessionMaintenance {
 					entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "error",
 			) === true &&
 			(this.#usesExperimentalContextManagement() ||
-				(checkpointBudgetRejection
-					? windowGuardMethodOrder(resolveCompactionMethodOrder(payloadCompactionSettings.methodOrder), false)
-					: resolveCompactionMethodOrder(payloadCompactionSettings.methodOrder)
-				).some(candidate => {
+				resolveCompactionMethodOrder(payloadCompactionSettings.methodOrder).some(candidate => {
 					if (!isCompactionMethodUsable(candidate, "overflow", payloadModel, payloadCompactionSettings, true))
 						return false;
 					if (candidate === "shake") return true;
@@ -4409,18 +4393,15 @@ export class SessionMaintenance {
 		return candidate;
 	}
 
-	/**
-	 * Antigravity holds its conversation natively: the built-in transport sends
-	 * only new input and replays at most 160 KB of omp history, and a provider
-	 * that runs its own native agent (the omp-agy plugin) runs every turn in
-	 * its own native session. Routine compaction is left to the native
-	 * side; the omp branch is compacted on demand if a later model needs to
-	 * send it. Neither can summarize an oversized branch, and reported usage
-	 * measures the native conversation, not the omp branch, so it cannot
-	 * select a cut point.
-	 */
+	/** The adapter manages live context; its reported usage cannot select an OMP branch cut point. */
 	#holdsConversationNatively(source: Pick<Model, "api" | "provider">): boolean {
-		return source.api === "antigravity-acp" || this.#host.modelRegistry.requiresExplicitUserPrompt?.(source) === true;
+		return this.#host.modelRegistry.getSessionCapabilities?.(source).contextOwner === "native";
+	}
+
+	/** Prepared native adapters serve independent summaries in a fresh native conversation. */
+	#usesPreparedNativeConversation(model: Model): boolean {
+		const capabilities = this.#host.modelRegistry.getSessionCapabilities?.(model);
+		return capabilities?.contextOwner === "native" && capabilities.invocation === "prepared";
 	}
 
 	/**
@@ -4434,7 +4415,7 @@ export class SessionMaintenance {
 	async resolveSummaryModel(operatorInvoked: boolean): Promise<Model> {
 		const active = this.#model;
 		if (!active) throw new Error("No model selected for summary");
-		if (operatorInvoked || !this.#host.modelRegistry.requiresExplicitUserPrompt?.(active)) return active;
+		if (operatorInvoked || !this.#usesPreparedNativeConversation(active)) return active;
 		for (const candidate of this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable())) {
 			if (await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId())) return candidate;
 		}
@@ -4456,9 +4437,8 @@ export class SessionMaintenance {
 		const settings = this.#host.settings;
 		availableModels = availableModels.map(model => registry.fitContextWindow(model, settings));
 		const candidates: Model[] = [];
-		// A model that runs its own native agent (omp-agy) has a small native
-		// context and receives the summary request as a fresh conversation, so it
-		// summarizes only when no other candidate can.
+		// A prepared native adapter receives the summary in a fresh conversation;
+		// keep it available when no host-side candidate can summarize the branch.
 		const nativeAgents: Model[] = [];
 		const seen = new Set<string>();
 		const activeProvider = this.#model?.provider;
@@ -4466,7 +4446,6 @@ export class SessionMaintenance {
 		// Offline mode keeps auxiliary requests on the active provider.
 		const offlineBlocked = (model: Model): boolean =>
 			offline && (!activeProvider || model.provider !== activeProvider);
-		const nativeAgent = (model: Model): boolean => registry.requiresExplicitUserPrompt?.(model) === true;
 
 		const addCandidate = (model: Model | undefined): void => {
 			if (!model || offlineBlocked(model)) return;
@@ -4477,7 +4456,7 @@ export class SessionMaintenance {
 			// scan below doesn't reintroduce them; the filter just suppresses
 			// inclusion in this caller's candidate chain.
 			if (filter && !filter(model)) return;
-			(nativeAgent(model) ? nativeAgents : candidates).push(model);
+			(this.#usesPreparedNativeConversation(model) ? nativeAgents : candidates).push(model);
 		};
 
 		if (preferredModel) {
@@ -4495,7 +4474,7 @@ export class SessionMaintenance {
 			// Offline skips other providers' models without consuming the single
 			// largest-context slot, and so does a native-agent model, which is
 			// already a last resort; a caller-filter rejection still consumes it.
-			if (offlineBlocked(model) || nativeAgent(model)) continue;
+			if (offlineBlocked(model) || this.#usesPreparedNativeConversation(model)) continue;
 			if (!seen.has(`${model.provider}/${model.id}`)) {
 				addCandidate(model);
 				break;

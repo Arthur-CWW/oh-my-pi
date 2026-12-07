@@ -895,6 +895,8 @@ export interface HostToolCalls {
 
 // Unified options with reasoning passed to streamSimple() and completeSimple()
 export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
+	/** Admitted tokens for the current local agent-loop dispatch; never sent over the wire. */
+	extensionTurnTokens?: readonly string[];
 	/** Available only during a tool-enabled agent stream; the transport owns result delivery and display. */
 	hostToolCalls?: HostToolCalls;
 	/**

@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import type { ApiKeyResolver, FetchImpl, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
 import { type AuthApiKeyOptions, type AuthPeekOptions, oauthAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
-import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { getCustomApi, registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { registerOAuthProvider, unregisterOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
@@ -870,6 +870,7 @@ export class ModelRegistry {
 		switch (change.kind) {
 			case "register":
 				this.#registerProvider(change.name, change.config, change.sourceId);
+				this.#runtimeRegistrations.push(change);
 				return;
 			case "unregister":
 				this.#unregisterProvider(change.name);
@@ -4484,15 +4485,26 @@ export class ModelRegistry {
 		}
 	}
 
-	/** Whether the registered adapter for this model serves only requests prepared through `before_agent_start`. */
-	requiresExplicitUserPrompt(model: Pick<Model<Api>, "provider" | "api"> | undefined): boolean {
-		if (!model) return false;
-		return (
-			this.#runtimeRegistrations.findLast(
-				({ name, config }) =>
-					name === model.provider && config.api === model.api && config.requiresExplicitUserPrompt !== undefined,
-			)?.config.requiresExplicitUserPrompt === true
-		);
+	/** Resolve the session contract of the adapter serving this model. */
+	getSessionCapabilities(model: Pick<Model<Api>, "provider" | "api"> | undefined): ProviderSessionCapabilities {
+		if (!model) return HOST_SESSION_CAPABILITIES;
+		// The registry can replace a custom API implementation independently of provider overlays.
+		// Only a declaration from that actual stream (or a non-custom provider) controls dispatch.
+		const streamSimple = getCustomApi(model.api)?.streamSimple;
+		for (let i = this.#runtimeRegistrations.length - 1; i >= 0; i--) {
+			const { name, config } = this.#runtimeRegistrations[i]!;
+			if (
+				name === model.provider &&
+				(config.api === undefined || config.api === model.api) &&
+				config.streamSimple === streamSimple &&
+				config.sessionCapabilities !== undefined
+			) {
+				return config.sessionCapabilities;
+			}
+		}
+		return Object.hasOwn(BUILTIN_SESSION_CAPABILITIES, model.api)
+			? BUILTIN_SESSION_CAPABILITIES[model.api]!
+			: HOST_SESSION_CAPABILITIES;
 	}
 
 	/**
@@ -4959,15 +4971,25 @@ export interface ProviderDiscoveryContext {
 	fetch: FetchImpl;
 }
 
+/** Session mechanisms of a provider request adapter. */
+export interface ProviderSessionCapabilities {
+	/** Whether OMP or the adapter owns the main conversation's live context. */
+	readonly contextOwner: "host" | "native";
+	/** Whether agent-loop requests require extension preparation through `before_agent_start`. */
+	readonly invocation: "direct" | "prepared";
+}
+
+const HOST_SESSION_CAPABILITIES: ProviderSessionCapabilities = { contextOwner: "host", invocation: "direct" };
+const BUILTIN_SESSION_CAPABILITIES: Readonly<Partial<Record<Api, ProviderSessionCapabilities>>> = {
+	"antigravity-acp": { contextOwner: "native", invocation: "direct" },
+};
+
 /**
  * Input type for registerProvider API (from extensions).
  */
 export interface ProviderConfigInput {
-	/**
-	 * This registered API serves only requests OMP prepares through `before_agent_start`: prompts,
-	 * and wakes (`reason: "wake"`), which it runs like any other provider.
-	 */
-	requiresExplicitUserPrompt?: boolean;
+	/** Adapter session contract, scoped to `api` if specified. Independent requests use `before_side_request`. */
+	sessionCapabilities?: ProviderSessionCapabilities;
 	baseUrl?: string;
 	apiKey?: string;
 	api?: Api;

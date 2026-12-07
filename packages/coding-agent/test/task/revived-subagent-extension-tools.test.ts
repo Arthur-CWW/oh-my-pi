@@ -126,7 +126,7 @@ interface RecordedRequest {
 }
 
 /** Runs `AGENT_ID` to a finished keep-alive state with `registersAtFirstTurn` loaded, then parks it. */
-async function spawnAndPark(explicitPromptOnly = false) {
+async function spawnAndPark(preparedNative = false) {
 	turnStartReasons.length = 0;
 	const cwd = path.join(root, "home", "work");
 	const artifactsDir = path.join(root, "artifacts");
@@ -136,7 +136,12 @@ async function spawnAndPark(explicitPromptOnly = false) {
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage);
-	if (explicitPromptOnly) vi.spyOn(modelRegistry, "requiresExplicitUserPrompt").mockReturnValue(true);
+	if (preparedNative) {
+		modelRegistry.registerProvider("mock", {
+			api: "mock",
+			sessionCapabilities: { contextOwner: "native", invocation: "prepared" },
+		});
+	}
 	const requests: RecordedRequest[] = [];
 	let requested = Promise.withResolvers<void>();
 	const mock = createMockModel({
@@ -179,7 +184,7 @@ async function spawnAndPark(explicitPromptOnly = false) {
 			task: "report done",
 			index: 0,
 			id: AGENT_ID,
-			parentAgentId: explicitPromptOnly ? "Main" : undefined,
+			parentAgentId: preparedNative ? "Main" : undefined,
 			modelOverride: "mock/mock-model",
 			authStorage,
 			modelRegistry,
