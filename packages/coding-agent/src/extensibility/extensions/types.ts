@@ -889,6 +889,8 @@ export interface ExtensionDistressAPI {
 	readonly preparedShutdownDurability?: true;
 	/** Graceful recovered close uses the same final idle/admission fence without a no-cleanup exit. */
 	readonly preparedGracefulShutdownControl?: true;
+	/** After graceful admission, the host's ordinary shutdown can tear down the fenced session. */
+	readonly preparedGracefulShutdownTeardown?: true;
 	/** Prepare idle admission before audit. Graceful close asks extensions for a veto before returning.
 	 * Await prepareCommit() before the synchronous final callback; roll back abandoned preparations.
 	 * Graceful close leaves ordinary teardown to the host. */

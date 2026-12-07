@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- An accepted quiescent remote close now completes normal interactive teardown and releases the journal writer lease. Extensions can include the reason for a veto in the control reply.
 - The Antigravity quota footer follows the selected named account and model family; `/usage` still shows every reported bucket.
 - Extensions can veto a nonforced restart or a durable quiescent remote close, including when a worker session still owns live work. Explicit force still bypasses the veto.
 - Interrupting an Antigravity turn keeps it open until the native request settles, so late text and tool-card updates are recorded with the provider's final outcome. Direct API streams still abort immediately.

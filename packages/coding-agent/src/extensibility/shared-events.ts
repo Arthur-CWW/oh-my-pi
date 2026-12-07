@@ -613,6 +613,8 @@ export interface SessionCompactingResult {
 export interface SessionBeforeShutdownResult {
 	/** If true, cancel this shutdown attempt. */
 	cancel?: boolean;
+	/** Human-readable reason returned to a lifecycle control that was vetoed. */
+	reason?: string;
 }
 
 /** Return type for `session_stop` handlers */

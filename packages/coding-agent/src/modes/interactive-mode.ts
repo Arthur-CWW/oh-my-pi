@@ -8656,15 +8656,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		const signal = this.#beginClose();
 		// Reversible decisions first: nothing has been stopped yet, so a refusal
 		// leaves the session exactly as it was.
-		if (options?.cancellable !== false && !(await this.session.confirmClose(signal))) {
+		// An admitted graceful control has already fenced ingress and run the veto.
+		if (options?.cancellable !== false && !this.session.isDisposed && !(await this.session.confirmClose(signal))) {
 			this.#abandonClose();
 			this.showStatus("Session close cancelled");
 			// The refusal covers only this quit, not a pending `ctx.shutdown()`.
 			if (this.shutdownRequested) void this.checkShutdownRequested();
 			return;
 		}
-		// A signal teardown or stop() took over while extensions were asked.
-		if (this.session.isDisposed || this.#dialogLifetime.signal.aborted) return;
+		// A signal teardown or stop() may have taken over while extensions were asked.
+		// Committing lifecycle admission alone does not start teardown.
+		if (this.session.hasBegunDisposal || this.#dialogLifetime.signal.aborted) return;
 		this.session.restoreHeldComposerFollowUps();
 		const worktreePlan = await this.#planOwnedWorktreeExit(signal);
 		try {

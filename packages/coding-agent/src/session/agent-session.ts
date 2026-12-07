@@ -1385,6 +1385,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
+	#hasBegunDisposal = false;
 	#preparedShutdownHandler: (() => void) | undefined;
 	#canGracefullyShutdown: (() => boolean) | undefined;
 	#boundRestartIntent: string | undefined;
@@ -4064,6 +4065,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						preparedShutdownControl: true as const,
 						preparedShutdownDurability: true as const,
 						preparedGracefulShutdownControl: true as const,
+						preparedGracefulShutdownTeardown: true as const,
 						prepareShutdown: (options?: { graceful?: true }) => this.#prepareShutdown(options),
 					}
 				: {}),
@@ -7513,10 +7515,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** True once dispose() has begun; deferred background work (e.g. the deferred
-	 *  MCP discovery task in sdk.ts) must not touch the session past this point. */
+	/** True once lifecycle admission or teardown has fenced out new session work. */
 	get isDisposed(): boolean {
 		return this.#isDisposed;
+	}
+
+	/** A committed lifecycle admission fences work but does not itself begin teardown. */
+	get hasBegunDisposal(): boolean {
+		return this.#hasBegunDisposal;
 	}
 
 	/** Host registration never discovers or loads an exit implementation on the RAM path. */
@@ -8007,9 +8013,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (reservation !== undefined && admission?.token !== reservation) {
 			throw new Error("Lifecycle admission reservation changed");
 		}
-		if (!this.#hasCloseVeto()) return;
-		if (!(await this.confirmClose(AbortSignal.timeout(EXTENSION_HANDLER_TIMEOUT_MS)))) {
-			throw Object.assign(new Error("Session close cancelled by an extension"), { code: "shutdown-vetoed" });
+		const veto = await this.#closeVeto(AbortSignal.timeout(EXTENSION_HANDLER_TIMEOUT_MS));
+		if (veto) {
+			throw Object.assign(new Error(veto.reason || "Session close cancelled by an extension"), { code: "shutdown-vetoed" });
 		}
 	}
 
@@ -8025,9 +8031,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `signal` aborts keeps the session open; errors and timeouts proceed.
 	 */
 	async confirmClose(signal: AbortSignal): Promise<boolean> {
-		if (!this.#extensionRunner?.hasHandlers("session_before_shutdown")) return true;
+		return !(await this.#closeVeto(signal));
+	}
+
+	async #closeVeto(signal: AbortSignal): Promise<{ reason?: string } | undefined> {
+		if (!this.#extensionRunner?.hasHandlers("session_before_shutdown")) return;
 		const result = await this.#extensionRunner.emit({ type: "session_before_shutdown", signal });
-		return result?.cancel !== true || signal.aborted;
+		if (result?.cancel === true && !signal.aborted) return result;
 	}
 
 	/**
@@ -8051,6 +8061,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#controlResponseHolds > 0) {
 			throw Object.assign(new Error("Admitted control responses are still pending."), { code: "pending-response" });
 		}
+		this.#hasBegunDisposal = true;
 		this.#isDisposed = true;
 		this.restoreHeldComposerFollowUps();
 		this.#revokeTurnWorkers();

@@ -2559,10 +2559,11 @@ export class ExtensionRunner {
 					const handlerResult = await this.#runHandlerWithTimeout(handler, event, ctx, ext, timeoutMs);
 
 					if (this.#isSessionBeforeEvent(event) && handlerResult) {
-						result = handlerResult as SessionBeforeEventResult;
-						if (result.cancel) {
-							return result as RunnerEmitResult<TEvent>;
+						const before = handlerResult as SessionBeforeEventResult;
+						if (before.cancel) {
+							return before as RunnerEmitResult<TEvent>;
 						}
+						result = before;
 					}
 
 					if (event.type === "session.compacting" && handlerResult) {

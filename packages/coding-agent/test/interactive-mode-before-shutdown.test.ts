@@ -211,6 +211,22 @@ describe("InteractiveMode pre-quit extension gate", () => {
 		expect(shutdownEvents).toBe(1);
 	});
 
+	it.each(["extension request", "operator quit"] as const)(
+		"finishes teardown after graceful admission on %s",
+		async request => {
+			const admission = session.reserveLifecycleAdmission({ requireIdle: true });
+			session.finishLifecycleAdmission(admission, true);
+			expect(session.isDisposed).toBe(true);
+			expect(session.hasBegunDisposal).toBe(false);
+			if (request === "extension request") mode.requestShutdown();
+			else await mode.shutdown();
+			await quitCalled.promise;
+			expect(session.hasBegunDisposal).toBe(true);
+			expect(shutdownEvents).toBe(1);
+			expect(attempts).toBe(0);
+		},
+	);
+
 	it("keeps an extension shutdown requested during the prompt after the operator cancels", async () => {
 		const entered = Promise.withResolvers<ExtensionContext>();
 		const answer = Promise.withResolvers<SessionBeforeShutdownResult>();
