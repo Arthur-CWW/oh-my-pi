@@ -11,6 +11,8 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AsyncJobManagerApi } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import { loadExtensions } from "../../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
@@ -44,7 +46,7 @@ export interface AgentsProbe {
 	/** Build a real session (mock model) and register it as `id` in the (remote) registry. */
 	open(id: string, options: { sessionFile?: string; gated?: boolean; monitored?: boolean }): Promise<string>;
 	/** Native lifecycle-only session: real persistence/auth, no provider or API key. */
-	openNative(id: string, sessionDir: string): Promise<string>;
+	openNative(id: string, sessionDir: string, extensionPath?: string): Promise<string>;
 	executeNativeBash(id: string, command: string): Promise<string>;
 	appendJournal(id: string, customType: string): Promise<void>;
 	flushJournal(id: string): Promise<string | undefined>;
@@ -135,13 +137,22 @@ async function makeSession(id: string, gated: boolean): Promise<AgentSession> {
 	return session;
 }
 
-async function makeNativeSession(id: string, sessionDir: string): Promise<AgentSession> {
+async function makeNativeSession(id: string, sessionDir: string, extensionPath?: string): Promise<AgentSession> {
 	const authStorage = await AuthStorage.create(":memory:");
+	const sessionManager = SessionManager.create(sessionDir, sessionDir);
+	const modelRegistry = new ModelRegistry(authStorage);
+	let extensionRunner: ExtensionRunner | undefined;
+	if (extensionPath) {
+		const loaded = await loadExtensions([extensionPath], sessionDir);
+		if (loaded.errors.length) throw new Error(JSON.stringify(loaded.errors));
+		extensionRunner = new ExtensionRunner(loaded.extensions, loaded.runtime, sessionDir, sessionManager, modelRegistry);
+	}
 	const session = new AgentSession({
 		agent: new Agent({ initialState: { systemPrompt: ["Native lifecycle admission"], tools: [] }, convertToLlm }),
-		sessionManager: SessionManager.create(sessionDir, sessionDir),
+		sessionManager,
 		settings: Settings.isolated(),
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry,
+		extensionRunner,
 		agentId: id,
 		agentKind: "sub",
 		memoryEnabled: false,
@@ -180,8 +191,8 @@ const probe: AgentsProbe = {
 		}
 		return session.instanceKey;
 	},
-	openNative: async (id, sessionDir) => {
-		const session = await makeNativeSession(id, sessionDir);
+	openNative: async (id, sessionDir, extensionPath) => {
+		const session = await makeNativeSession(id, sessionDir, extensionPath);
 		const registry = AgentRegistry.global();
 		registry.register({
 			id,

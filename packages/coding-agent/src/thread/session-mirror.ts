@@ -236,6 +236,7 @@ export type SessionHostProtocol = {
 	waitForTaskDetach: RpcMethod<[], void>;
 	assertLifecycleAdmission: RpcMethod<[options: LifecycleAdmissionOptions, reservation?: number], void>;
 	reserveLifecycleAdmission: RpcMethod<[options: LifecycleAdmissionOptions], number>;
+	confirmLifecycleClose: RpcMethod<[reservation: number], void>;
 	finishLifecycleAdmission: RpcMethod<[reservation: number, commit: boolean], void>;
 	beginDispose: RpcMethod<[], void>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
@@ -320,6 +321,7 @@ export type SessionBridgeProtocol = {
 		void
 	>;
 	reserveLifecycleAdmission: RpcMethod<[session: AgentSessionHandle, options: LifecycleAdmissionOptions], number>;
+	confirmLifecycleClose: RpcMethod<[session: AgentSessionHandle, reservation: number], void>;
 	finishLifecycleAdmission: RpcMethod<[session: AgentSessionHandle, reservation: number, commit: boolean], void>;
 	beginDispose: RpcMethod<[session: AgentSessionHandle], void>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;

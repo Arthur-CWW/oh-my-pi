@@ -18,6 +18,7 @@ import { AgentRegistry, type AgentRef } from "../src/registry/agent-registry";
 // shell processes exercise the production guards without provider calls/mocks.
 async function scenario(
 	run: (sessions: AgentSession[], register: (session: AgentSession, parentId?: string) => AgentRef) => Promise<void>,
+	beforeShutdown?: () => { cancel: boolean },
 ) {
 	const dir = TempDir.createSync(path.join(tmpdir(), "omp-restart-admission-"));
 	const cwd = dir.path();
@@ -44,7 +45,7 @@ async function scenario(
 					model: getBundledModel("openai", "gpt-4o"),
 					sessionManager: manager,
 					disableExtensionDiscovery: true,
-					extensions: [],
+					extensions: i === 0 && beforeShutdown ? [pi => pi.on("session_before_shutdown", beforeShutdown)] : [],
 					customTools: [],
 					skills: [],
 					rules: [],
@@ -55,7 +56,7 @@ async function scenario(
 					enableIrc: false,
 					skipPythonPreflight: true,
 					toolNames: [],
-					restrictToolNames: true,
+					restrictToolNames: i !== 0 || !beforeShutdown,
 					preservePrompt: false,
 				});
 				sessions.push(session);
@@ -108,6 +109,32 @@ async function runningBash(session: AgentSession) {
 }
 
 describe("restart admission through the production SDK", () => {
+	it(
+		"refuses a nonforced restart veto without closing ingress, and does not ask on force",
+		async () => {
+			let vetoCalls = 0;
+			await scenario(
+				async ([session]) => {
+					await expect(Promise.resolve().then(() => session.acceptRestart())).rejects.toThrow(
+						"Session close cancelled by an extension",
+					);
+					expect(session.isDisposed).toBe(false);
+					const bash = await runningBash(session);
+					await bash.result;
+					expect(bash.output()).toContain("restart-completed");
+					await session.acceptRestart({ force: true });
+					expect(session.isDisposed).toBe(true);
+				},
+				() => {
+					vetoCalls++;
+					return { cancel: true };
+				},
+			);
+			expect(vetoCalls).toBe(1);
+		},
+		60_000,
+	);
+
 	it(
 		"refuses a live shell without disposing or interrupting its output",
 		() =>

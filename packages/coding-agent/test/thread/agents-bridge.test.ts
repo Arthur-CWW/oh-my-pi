@@ -329,12 +329,49 @@ describe("agent bridging across subagent workers", () => {
 		);
 	});
 
+	it("honors a real worker's shutdown veto for nonforce restart but bypasses it for force", async () => {
+		const root = await nativeTestRoot();
+		const { probe } = await startWorker();
+		const extensionPath = root.join("veto.ts");
+		const callsPath = root.join("veto-calls");
+		await Bun.write(extensionPath, `
+import { appendFileSync } from "node:fs";
+export default pi => pi.on("session_before_shutdown", () => {
+  appendFileSync(${JSON.stringify(callsPath)}, "veto\\n");
+  return { cancel: true };
+});
+`);
+		const key = await probe.openNative("VetoWorker", root.join("worker"), extensionPath);
+		const main = await nativeMainSession("Main", SessionManager.create(root.path(), root.join("main")));
+		await expect(Promise.resolve().then(() => main.acceptRestart())).rejects.toThrow(
+			"Session close cancelled by an extension",
+		);
+		expect(main.isDisposed).toBe(false);
+		expect(await probe.disposed(key)).toBe(false);
+		expect(await probe.executeNativeBash("VetoWorker", "printf admitted")).toBe("admitted");
+		await main.acceptRestart({ force: true });
+		expect(main.isDisposed).toBe(true);
+		expect(await probe.disposed(key)).toBe(true);
+		expect(await Bun.file(callsPath).text()).toBe("veto\n");
+	});
+
 	it.skipIf(!preparedShutdown)(
 		"freezes real worker journals through synchronous prepared acceptance and releases abandoned or graceful leases",
 		async () => {
 			const root = await nativeTestRoot();
 			const { probe } = await startWorker();
-			const key = await probe.openNative("PreparedWorker", root.join("worker"));
+			const extensionPath = root.join("veto-first-close.ts");
+			await Bun.write(extensionPath, `
+export default pi => {
+  let first = true;
+  pi.on("session_before_shutdown", () => {
+    const cancel = first;
+    first = false;
+    return { cancel };
+  });
+};
+`);
+			const key = await probe.openNative("PreparedWorker", root.join("worker"), extensionPath);
 			const remote = mirrorOf(liveRef("PreparedWorker").session);
 			await probe.appendJournal("PreparedWorker", "initial-worker-journal");
 			expect(await probe.flushJournal("PreparedWorker")).toBeString();
@@ -351,6 +388,14 @@ describe("agent bridging across subagent workers", () => {
 			expect(manager.getPersistenceStatus().journalStamp).toBeString();
 			const prepare = main.distress.prepareShutdown;
 			if (!prepare) throw new Error("preloaded native prepared shutdown unavailable");
+
+			await expect(Promise.resolve().then(() => prepare({ graceful: true }))).rejects.toThrow(
+				"Session close cancelled by an extension",
+			);
+			expect(main.isDisposed).toBe(false);
+			expect(await probe.disposed(key)).toBe(false);
+			await probe.appendJournal("PreparedWorker", "accepted-after-veto-rollback");
+			expect(await probe.flushJournal("PreparedWorker")).toBeString();
 
 			const abandoned = await prepare({ graceful: true });
 			try {

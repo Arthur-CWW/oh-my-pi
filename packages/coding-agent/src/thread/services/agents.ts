@@ -247,6 +247,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		assertLifecycleAdmission: (_bridge, session, options, reservation) =>
 			session.assertLifecycleAdmission(options, reservation),
 		reserveLifecycleAdmission: (_bridge, session, options) => session.reserveLifecycleAdmission(options),
+		confirmLifecycleClose: (_bridge, session, reservation) => session.confirmLifecycleClose(reservation),
 		finishLifecycleAdmission: (_bridge, session, reservation, commit) =>
 			session.finishLifecycleAdmission(reservation, commit),
 		beginDispose: (_bridge, session) => session.beginDispose(),

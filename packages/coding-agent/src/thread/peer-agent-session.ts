@@ -230,6 +230,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("reserveLifecycleAdmission", this, options);
 	}
 
+	confirmLifecycleClose(reservation: number): Promise<void> {
+		return mainBridge().remote.call("confirmLifecycleClose", this, reservation);
+	}
+
 	finishLifecycleAdmission(reservation: number, commit: boolean): Promise<void> {
 		return mainBridge().remote.call("finishLifecycleAdmission", this, reservation, commit);
 	}

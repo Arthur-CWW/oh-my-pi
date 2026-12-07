@@ -566,6 +566,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		publisher.session.assertLifecycleAdmission(options, reservation);
 	},
 	reserveLifecycleAdmission: (publisher, options) => publisher.session.reserveLifecycleAdmission(options),
+	confirmLifecycleClose: (publisher, reservation) => publisher.session.confirmLifecycleClose(reservation),
 	finishLifecycleAdmission: (publisher, reservation, commit) =>
 		publisher.session.finishLifecycleAdmission(reservation, commit),
 	beginDispose: publisher => publisher.session.beginDispose(),

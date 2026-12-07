@@ -179,6 +179,7 @@ import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { MCPLoadResult } from "../mcp";
+import { EXTENSION_HANDLER_TIMEOUT_MS } from "../extensibility/extensions/runner";
 import type {
 	ExtensionCommandContext,
 	ExtensionRunner,
@@ -7651,7 +7652,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #commitRemoteLifecycleAdmissions(
 		sessions: ReadonlySet<AgentSessionHandle>,
 		options: (session: AgentSessionHandle) => LifecycleAdmissionOptions,
-		beforeCommit?: () => void,
+		beforeCommit: () => void,
+		confirmClose: boolean,
 	): Promise<void> {
 		const reservations = new Map<AgentSessionHandle, { token: number; options: LifecycleAdmissionOptions }>();
 		try {
@@ -7659,6 +7661,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const admission = options(session);
 				const token = await session.reserveLifecycleAdmission(admission);
 				reservations.set(session, { token, options: admission });
+			}
+			if (confirmClose) {
+				for (const [session, admission] of reservations) {
+					await session.confirmLifecycleClose(admission.token);
+				}
 			}
 			for (const [session, admission] of reservations) {
 				await session.assertLifecycleAdmission(admission.options, admission.token);
@@ -7740,6 +7747,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				};
 				const token = await session.reserveLifecycleAdmission(admission);
 				reservations.set(session, { token, options: admission });
+			}
+			if (options?.graceful) {
+				await this.confirmLifecycleClose();
+				for (const [session, admission] of reservations) {
+					await session.confirmLifecycleClose(admission.token);
+				}
+				for (const [session, admission] of reservations) {
+					await session.assertLifecycleAdmission(admission.options, admission.token);
+				}
 			}
 			assertOwner();
 			this.assertLifecycleAdmission(localAdmission);
@@ -7823,7 +7839,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#prepareShutdown(options?: { graceful?: true }): PreparedShutdownAdmission | Promise<PreparedShutdownAdmission> {
-		if (!this.#localLifecycleControlSessions()) return this.#prepareRemoteShutdown(options);
+		const localSessions = this.#localLifecycleControlSessions();
+		if (
+			!localSessions ||
+			(options?.graceful && [...localSessions].some(session => session !== this && session.#hasCloseVeto()))
+		) {
+			return this.#prepareRemoteShutdown(options);
+		}
 		const handler = this.#preparedShutdownHandler;
 		const canShutdown = this.#canGracefullyShutdown;
 		if (!handler) throw new Error("Prepared shutdown host is unavailable");
@@ -7850,7 +7872,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (getLiveStructuredSubagents().some(child => child.admitted))
 				throw new SessionBusyError("close with live subagents");
 			const sessions = this.#localLifecycleControlSessions();
-			if (!sessions) throw new SessionBusyError("close (worker sessions changed; prepare again)");
+			if (
+				!sessions ||
+				(options?.graceful &&
+					(sessions.size !== localSessions.size || [...sessions].some(session => !localSessions.has(session))))
+			) {
+				throw new SessionBusyError("close (worker sessions changed; prepare again)");
+			}
 			for (const session of sessions) {
 				session.assertLifecycleAdmission({
 					requireIdle: true,
@@ -7893,7 +7921,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			active = false;
 		};
-		return Object.assign(commit, {
+		const admission = Object.assign(commit, {
 			prepareCommit: async () => {
 				if (this.sessionManager.getPersistenceStatus().mode === "durable") {
 					await this.sessionManager.awaitJournalPersistence();
@@ -7906,6 +7934,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rollback: () => {
 				active = false;
 			},
+		});
+		if (!options?.graceful || !this.#hasCloseVeto()) return admission;
+		return this.confirmLifecycleClose().then(() => {
+			assertIdle();
+			return admission;
 		});
 	}
 
@@ -7935,24 +7968,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Atomically refuse busy process work or close its existing admission guards. */
-	acceptRestart(options?: { force?: boolean }): void | Promise<void> {
+	/** Refuse busy or vetoed process work before committing the existing admission guards. */
+	acceptRestart(options?: { force?: boolean }, assertHostCurrent?: () => void): void | Promise<void> {
 		if (this.#agentKind !== "main") throw new Error("Restart is only available to the main agent");
 		if (this.#isDisposed) throw new Error("Session is already closing");
+		const force = options?.force === true;
+		const intent = this.#boundRestartIntent;
+		const generation = this.#sessionGeneration;
+		const assertCurrent = () => {
+			if (generation !== this.#sessionGeneration || intent !== this.#boundRestartIntent) {
+				throw new Error("Active session or intent changed before restart");
+			}
+			assertHostCurrent?.();
+		};
 		const sessions = this.#localLifecycleControlSessions();
-		if (!sessions) return this.#acceptRemoteRestart(options);
-		this.#commitLifecycleAdmissions(sessions, () => ({
-			requireIdle: !options?.force,
-		}));
-		this.#acceptedRestartIntent = this.#boundRestartIntent;
+		if (!sessions || (!force && [...sessions].some(session => session.#hasCloseVeto()))) {
+			return this.#acceptRemoteRestart(force, intent, assertCurrent);
+		}
+		this.#commitLifecycleAdmissions(sessions, () => ({ requireIdle: !force }), assertCurrent);
+		this.#acceptedRestartIntent = intent;
 		for (const session of sessions) session.beginDispose();
 	}
 
-	async #acceptRemoteRestart(options?: { force?: boolean }): Promise<void> {
+	async #acceptRemoteRestart(force: boolean, intent: string | undefined, assertCurrent: () => void): Promise<void> {
 		const sessions = this.#lifecycleControlSessions();
-		await this.#commitRemoteLifecycleAdmissions(sessions, () => ({ requireIdle: !options?.force }));
-		this.#acceptedRestartIntent = this.#boundRestartIntent;
+		await this.#commitRemoteLifecycleAdmissions(sessions, () => ({ requireIdle: !force }), assertCurrent, !force);
+		this.#acceptedRestartIntent = intent;
 		for (const session of sessions) await session.beginDispose();
+	}
+
+	#hasCloseVeto(): boolean {
+		return this.#extensionRunner?.hasHandlers("session_before_shutdown") === true;
+	}
+
+	/** Run the cancellable gate on the session's owning thread, before irrevocable admission. */
+	async confirmLifecycleClose(reservation?: number): Promise<void> {
+		const admission = this.#lifecycleAdmission;
+		if (reservation !== undefined && admission?.token !== reservation) {
+			throw new Error("Lifecycle admission reservation changed");
+		}
+		if (!this.#hasCloseVeto()) return;
+		if (!(await this.confirmClose(AbortSignal.timeout(EXTENSION_HANDLER_TIMEOUT_MS)))) {
+			throw Object.assign(new Error("Session close cancelled by an extension"), { code: "shutdown-vetoed" });
+		}
 	}
 
 	markMovedFromEmptySessionFile(sessionFile: string): void {

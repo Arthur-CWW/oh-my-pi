@@ -838,6 +838,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("reserveLifecycleAdmission", options);
 	}
 
+	confirmLifecycleClose(reservation: number): Promise<void> {
+		return this.#command("confirmLifecycleClose", reservation);
+	}
+
 	finishLifecycleAdmission(reservation: number, commit: boolean): Promise<void> {
 		return this.#command("finishLifecycleAdmission", reservation, commit);
 	}

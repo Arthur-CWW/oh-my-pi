@@ -887,8 +887,9 @@ export interface ExtensionDistressAPI {
 	readonly preparedShutdownDurability?: true;
 	/** Graceful recovered close uses the same final idle/admission fence without a no-cleanup exit. */
 	readonly preparedGracefulShutdownControl?: true;
-	/** Prepare idle admission before audit. Await prepareCommit() before the synchronous final callback.
-	 * Roll back every abandoned preparation. Graceful recovery leaves ordinary teardown to the host. */
+	/** Prepare idle admission before audit. Graceful close asks extensions for a veto before returning.
+	 * Await prepareCommit() before the synchronous final callback; roll back abandoned preparations.
+	 * Graceful close leaves ordinary teardown to the host. */
 	prepareShutdown?(options?: { graceful?: true }): PreparedShutdownAdmission | Promise<PreparedShutdownAdmission>;
 	/** Receipt comes from a genuinely replaced main process after ordinary restart recovery, never request acceptance. */
 	readonly restartRecoveryControl: true;
@@ -1015,7 +1016,7 @@ export interface ExtensionContext {
 	hasPendingMessages(): boolean;
 	/** Gracefully shutdown and exit. */
 	shutdown(): void;
-	/** Accept and schedule an interactive restart; refuses busy work unless forced. */
+	/** Accept and schedule an interactive restart; refuses busy work or an extension veto unless forced. */
 	restart(options?: { force?: boolean }): Promise<void>;
 	/**
 	 * Answer the open interactive plan review as if the operator picked `choice` in it.

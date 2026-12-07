@@ -657,7 +657,9 @@ Pre-events are gates: handlers may ask the operator before deciding, so time spe
 
 #### Closing the session
 
-`session_before_shutdown` asks extensions before the operator ends the session through a close that can still be refused: in the interactive TUI that is `/exit`, `/quit`, Ctrl+D on an empty editor, double Ctrl+C, and quitting from the session selector. It runs before anything is stopped, while extension UI is available, and fires again on each attempt. Forced closes never emit it: fatal workspace errors, `ctx.shutdown()`, OS signals, restart, and RPC/ACP/print/SDK/subagent disposal.
+`session_before_shutdown` asks extensions before the operator ends a session through a close that can still be refused. In the interactive TUI that includes `/exit`, `/quit`, Ctrl+D on an empty editor, double Ctrl+C, and quitting from the session selector. It also gates nonforced restart and durable quiescent close (`ctx.distress.prepareShutdown({ graceful: true })` on interactive and RPC hosts), including extensions on registered worker sessions. Those programmatic requests have a 30-second confirmation deadline per session; a veto refuses the request before admission commits. The event runs again on each attempt.
+
+Explicit force, fatal workspace errors, `ctx.shutdown()`, OS signals, direct disposal, and RAM-only native exit do not emit this event. `ctx.shutdown()` still performs ordinary teardown when used after accepting a quiescent close; the veto has already been checked.
 
 The first `{ cancel: true }` keeps the session open. Errors, timeouts, and aborts let the close proceed. The event's `signal` aborts when the close stops waiting: another close request (a further `/exit` or Ctrl+D, a fatal close), an OS signal, or the UI stopping. A cancel delivered after that is ignored. The operator's dialog keys are unchanged; dismissing a prompt resolves it as `undefined`, which closes normally.
 

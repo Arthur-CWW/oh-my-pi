@@ -67,6 +67,8 @@ const extensionPath = path.join(root, "close-observer.ts");
 fs.writeFileSync(extensionPath, [
   'import * as fs from "node:fs";',
   'export default function(pi) {',
+  '  globalThis.__rpcCloseVetoCalls = 0;',
+  '  pi.on("session_before_shutdown", () => ({ cancel: ++globalThis.__rpcCloseVetoCalls === 1 }));',
   '  pi.on("session_start", (_event, ctx) => { globalThis.__rpcCloseContext = ctx; globalThis.__rpcCloseDistress = ctx.distress; });',
   '  pi.on("session_shutdown", () => { fs.writeFileSync(' + JSON.stringify(path.join(root, "ordinary-session-shutdown")) + ', "ordinary session cleanup ran"); });',
   '}',
@@ -124,7 +126,13 @@ const input = new ReadableStream({
         if (closeKind === "ordinary-fenced") {
           await manager.prepareDurableOperation();
           assert.equal(retainedDistress.preparedGracefulShutdownControl, true);
+          await assert.rejects(
+            retainedDistress.prepareShutdown({ graceful: true }),
+            { code: "shutdown-vetoed" },
+          );
+          assert.equal(session.isDisposed, false);
           const accept = await retainedDistress.prepareShutdown({ graceful: true });
+          assert.equal(globalThis.__rpcCloseVetoCalls, 2);
           assert.equal(typeof accept.assertCurrent, "function");
           await accept.assertCurrent();
           await accept();
@@ -135,6 +143,7 @@ const input = new ReadableStream({
         setTimeout(() => globalThis.__rpcCloseContext.shutdown(), 0);
       }
       accepted = true;
+      assert.equal(globalThis.__rpcCloseVetoCalls, closeKind === "ordinary-fenced" ? 2 : 0);
       assert.equal(fs.readFileSync(sessionFile, "utf8"), durable);
       console.log(JSON.stringify({ testEvent: "accepted", mode, initializedUI }));
     }

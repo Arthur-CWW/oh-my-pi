@@ -168,6 +168,8 @@ export interface AgentSessionHandle {
 	assertLifecycleAdmission(options: LifecycleAdmissionOptions, reservation?: number): void | Promise<void>;
 	/** Hold all new native work until this exact reservation commits or rolls back. */
 	reserveLifecycleAdmission(options: LifecycleAdmissionOptions): number | Promise<number>;
+	/** Ask extensions on the owning thread while this exact close reservation is held. */
+	confirmLifecycleClose(reservation: number): Promise<void>;
 	finishLifecycleAdmission(reservation: number, commit: boolean): void | Promise<void>;
 	/** Run ordinary disposal ingress on the home thread. */
 	beginDispose(): void | Promise<void>;

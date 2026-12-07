@@ -8763,11 +8763,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!this.sessionManager.isSessionOnDisk()) {
 			throw new Error("Restart requires a durable session file");
 		}
-		if (this.#isShuttingDown) throw new Error("Session is already closing");
-		if (!options?.force && this.hasPendingSubmission()) {
-			throw new Error("Cannot restart while a submission is pending (use force to interrupt active work)");
-		}
-		await this.session.acceptRestart(options);
+		const assertHostCurrent = () => {
+			if (this.#isShuttingDown) throw new Error("Session is already closing");
+			if (!options?.force && this.hasPendingSubmission()) {
+				throw new Error("Cannot restart while a submission is pending (use force to interrupt active work)");
+			}
+		};
+		assertHostCurrent();
+		await this.session.acceptRestart(options, assertHostCurrent);
 		// Leave a response-flush window for extension control transports before disposal.
 		setTimeout(() => {
 			void this.restart().catch(error => this.#handleTeardownError("restart", error));
