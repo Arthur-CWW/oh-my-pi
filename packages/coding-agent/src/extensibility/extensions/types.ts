@@ -586,6 +586,13 @@ export interface CompactOptions {
 	 * skipped, so the switch does not land on a placeholder summary.
 	 */
 	readerModel?: Model;
+	/**
+	 * The operator invoked this compaction (`/compact`, `/handoff`, or a model
+	 * switch they chose to compact before). A provider that runs only explicit
+	 * operator prompts may then write its own handoff. Only OMP's command paths
+	 * set it; extension `compact` calls never carry it.
+	 */
+	operatorInvoked?: boolean;
 }
 
 /** Branch rewrite and storage durability are separate outcomes. */
@@ -1429,6 +1436,25 @@ export interface BeforeAgentStartEvent {
 	systemPrompt: string[];
 }
 
+/**
+ * Fired before a side request the operator explicitly invoked is sent on the
+ * active model: today the document request of a `/handoff` they ran. Never fired for
+ * automatic compaction or extension-initiated requests. A provider that runs only
+ * explicit operator prompts can admit this one request by returning a
+ * `systemPrompt` it recognizes, as it would for `before_agent_start`.
+ */
+export interface BeforeOperatorRequestEvent {
+	type: "before_operator_request";
+	purpose: "compaction:handoff";
+	/** The request's final user prompt, as the provider receives it. */
+	prompt: string;
+	systemPrompt: string[];
+}
+
+export interface BeforeOperatorRequestEventResult {
+	systemPrompt?: string[];
+}
+
 export type TurnWorkerStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
 export interface TurnWorkerAssignment {
@@ -1977,6 +2003,7 @@ export type ExtensionEvent =
 	| ProviderRequestFinishedEvent
 	| AfterProviderResponseEvent
 	| BeforeAgentStartEvent
+	| BeforeOperatorRequestEvent
 	| BeforeSubagentSpawnEvent
 	| SubagentSpawnFinishedEvent
 	| AgentStartEvent
@@ -2263,6 +2290,10 @@ export interface ExtensionAPI {
 	on(event: "provider_request_finished", handler: ExtensionHandler<ProviderRequestFinishedEvent>): void;
 	on(event: "after_provider_response", handler: ExtensionHandler<AfterProviderResponseEvent>): void;
 	on(event: "before_agent_start", handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>): void;
+	on(
+		event: "before_operator_request",
+		handler: ExtensionHandler<BeforeOperatorRequestEvent, BeforeOperatorRequestEventResult>,
+	): void;
 	on(
 		event: "before_subagent_spawn",
 		handler: ExtensionHandler<BeforeSubagentSpawnEvent, BeforeSubagentSpawnEventResult>,

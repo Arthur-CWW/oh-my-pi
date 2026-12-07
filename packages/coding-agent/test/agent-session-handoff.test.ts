@@ -1290,6 +1290,121 @@ describe("AgentSession handoff", () => {
 		expect(handoffCall[0].systemPrompt).toEqual(["Test"]);
 	});
 
+	describe("on a model that runs only explicit operator prompts", () => {
+		const explicitOnlyActiveModel = () =>
+			vi
+				.spyOn(modelRegistry, "requiresExplicitUserPrompt")
+				.mockImplementation(candidate => (candidate as Model | undefined)?.id === model.id);
+
+		it("lets before_operator_request admit an operator-invoked handoff on the active model", async () => {
+			await session.dispose();
+			sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+			const extensionsResult = await loadExtensions([], tempDir.path());
+			const extensionRunner = new ExtensionRunner(
+				extensionsResult.extensions,
+				extensionsResult.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const admit = vi
+				.spyOn(extensionRunner, "emitBeforeOperatorRequest")
+				.mockImplementation(async (_purpose, _prompt, systemPrompt) => [...systemPrompt, "[admitted]"]);
+			session = new AgentSession({
+				agent: new Agent({
+					initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+					convertToLlm: compactionModule.defaultConvertToLlm,
+				}),
+				sessionManager,
+				settings: Settings.isolated({ "compaction.enabled": false, "compaction.keepRecentTokens": 1 }),
+				modelRegistry,
+				extensionRunner,
+			});
+			sessionManager.appendMessage({ role: "user", content: [{ type: "text", text: "seed" }], timestamp: 1 });
+			sessionManager.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: "seed response" }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				stopReason: "stop",
+				usage: {
+					input: 16,
+					output: 8,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 24,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				timestamp: 2,
+			});
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			explicitOnlyActiveModel();
+			const generate = vi
+				.spyOn(compactionModule, "generateHandoffFromContext")
+				.mockResolvedValue("## Goal\nContinue from here");
+
+			await session.compact("focus", { mode: "handoff", operatorInvoked: true });
+
+			expect(admit).toHaveBeenCalledTimes(1);
+			const [purpose, prompt, systemPrompt] = admit.mock.calls[0]!;
+			expect(purpose).toBe("compaction:handoff");
+			expect(prompt).toContain("focus");
+			expect(systemPrompt).toEqual(["Test"]);
+			const [context, requestModel] = generate.mock.calls[0]!;
+			expect(requestModel.id).toBe(model.id);
+			expect(context.systemPrompt).toEqual(["Test", "[admitted]"]);
+		});
+
+		it("writes an extension- or auto-requested handoff with another model", async () => {
+			explicitOnlyActiveModel();
+			const generate = vi
+				.spyOn(compactionModule, "generateHandoffFromContext")
+				.mockResolvedValue("## Goal\nContinue from here");
+
+			await session.compact(undefined, { mode: "handoff" });
+
+			expect(generate).toHaveBeenCalledTimes(1);
+			const requestModel = generate.mock.calls[0]![1];
+			expect(requestModel.id).not.toBe(model.id);
+			expect(modelRegistry.requiresExplicitUserPrompt(requestModel)).toBe(false);
+		});
+
+		it("never offers it as a soft-compaction summarizer", async () => {
+			explicitOnlyActiveModel();
+			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+			}));
+
+			await session.compact(undefined, { operatorInvoked: true });
+
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			expect(compactSpy.mock.calls[0]![1].id).not.toBe(model.id);
+		});
+
+		it("refuses side turns (titles, recaps, extension turns) before any request", async () => {
+			explicitOnlyActiveModel();
+			const usageBefore = sessionManager.getEntries().filter(entry => entry.type === "model_usage").length;
+
+			await expect(session.runEphemeralTurn({ promptText: "Name this session." })).rejects.toThrow(
+				"side turns are unavailable",
+			);
+			expect(sessionManager.getEntries().filter(entry => entry.type === "model_usage")).toHaveLength(usageBefore);
+		});
+
+		it("fails clearly when no other summarizer is authenticated", async () => {
+			explicitOnlyActiveModel();
+			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
+			vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nunused");
+
+			await expect(session.compact(undefined, { mode: "handoff" })).rejects.toThrow(
+				"runs only explicit operator prompts",
+			);
+		});
+	});
+
 	it("forwards the agent's provider prompt-cache key to the handoff request", async () => {
 		// Cache parity: the live loop routes on the agent's promptCacheKey
 		// (providerPromptCacheKey), so handoff must reuse it rather than this.sessionId

@@ -3470,6 +3470,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: () => this.sessionId,
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
 			baseSystemPrompt: () => this.#tools.baseSystemPrompt,
+			prepareOperatorRequest: async (purpose, prompt, systemPrompt) =>
+				this.#extensionRunner?.emitBeforeOperatorRequest(purpose, prompt, systemPrompt),
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			deobfuscateFromProvider: text => this.#deobfuscateFromProvider(text),
 			convertMessagesToLlm: (messages, signal, model) => this.convertMessagesToLlm(messages, signal, model),
@@ -16104,6 +16106,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error("No active model on session");
 		}
 		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
+		// Such a provider admits only operator prompts; a side turn (titles, recaps,
+		// extension consultations) is never one, so fail before journaling a request.
+		if (this.#modelRegistry.requiresExplicitUserPrompt?.(model)) {
+			throw new Error(`${modelDescription} runs only explicit operator prompts; side turns are unavailable`);
+		}
 		const sessionGeneration = this.#sessionGeneration;
 		const assertEphemeralTurnReady = () => {
 			this.#assertTaskDetachAdmission();
@@ -17495,7 +17502,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let summaryText: string | undefined;
 		let summaryDetails: unknown;
 		if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
-			const model = this.model!;
+			const model = await this.#maintenance.resolveSummaryModel(false);
 			const apiKey = await this.#modelRegistry.getApiKey(model, this.sessionId);
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);

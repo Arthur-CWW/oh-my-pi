@@ -45,10 +45,11 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 		const before = runtime.session.getContextUsage?.()?.tokens;
 		try {
 			const { mode, instructions } = parsed;
-			await runtime.session.compact(
-				instructions,
-				runtime.signal ? { mode, signal: runtime.signal } : mode ? { mode } : undefined,
-			);
+			await runtime.session.compact(instructions, {
+				operatorInvoked: true,
+				...(mode ? { mode } : {}),
+				...(runtime.signal ? { signal: runtime.signal } : {}),
+			});
 		} catch (err) {
 			// Don't append an out-of-turn notice after the host already reported its interrupt.
 			if (err instanceof CompactionCancelledError && (isInterruptReason(err.cause) || runtime.signal?.aborted)) {

@@ -12,9 +12,11 @@
 - Local provider adapters that own their inference loop can dispatch offered OMP tools during a stream. Calls use normal tool validation, hooks and approval. Extended reads can require URL, document or archive routing without a plain-file fallback.
 - OMP sessions write local JSONL lifecycle, model-swap, turn-outcome and tool-completion events to `$XDG_STATE_HOME/omp/events` (default `~/.local/state/omp/events`). Events omit input and output content. Extensions can observe model transitions with `model_change`.
 - Extension compaction reports whether a rewrite was appended and synced. An optional foreground callback can guard a model swap against the refreshed target's prompt budget before queued input is released. Extensions can restrict summarization to the active provider and cap the retained tail per call.
+- Extensions can admit an operator-invoked `/handoff` request on a provider that runs only explicit operator prompts through `before_operator_request`.
 
 ### Fixed
 
+- Automatic compaction, extension-requested compaction, `/compact` and branch summaries no longer send summaries to a provider that runs only explicit operator prompts (Antigravity through omp-agy). They use the first authenticated summarizer candidate, or fail with a message that names the missing summarizer. Like the built-in Antigravity transport, such a provider no longer triggers threshold, idle or window-guard compaction for its own native conversation. Side turns on it (forked session titles, idle recaps, extension `runEphemeralTurn`) fail before any request instead of journaling a refused one; titles fall back to the title model.
 - Refreshing metadata for the same model no longer invalidates extension workers on a still-running turn.
 - A Task child on an explicit-prompt provider gets the task's shared context and solution space as a `subagent-assignment` journal entry before its startup hooks run. Its native agent never sees the OMP system prompt that carries them.
 - Spawning an agent type with an explicit tool list, or any child of a restricted session, on an explicit-prompt provider is refused before the child starts. The provider's native agent cannot enforce that roster call by call.

@@ -18,6 +18,7 @@ import type { AssistantMessage, Message, Model, ServiceTier, SimpleStreamOptions
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
+import type { BeforeOperatorRequestEvent } from "../extensibility/extensions/types";
 import { obfuscateProviderContext } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { journalCompletion } from "./model-usage-journal";
@@ -40,6 +41,12 @@ export interface HandoffGenerationOptions {
 	signal: AbortSignal;
 	messages?: readonly AgentMessage[];
 	autoTriggered?: boolean;
+	/**
+	 * The operator invoked this handoff. Extensions then see it through
+	 * `before_operator_request` and may admit it on a provider that runs only
+	 * explicit operator prompts.
+	 */
+	operatorInvoked?: boolean;
 	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 	onAttempt?: (message: AssistantMessage) => void;
 }
@@ -56,6 +63,12 @@ export interface SessionHandoffHost {
 	sessionId(): string;
 	getPromptCacheKeyForModel(model: Model): string | undefined;
 	baseSystemPrompt(): string[];
+	/** Runs `before_operator_request`; returns the system prompt its handlers chose, if any changed it. */
+	prepareOperatorRequest(
+		purpose: BeforeOperatorRequestEvent["purpose"],
+		prompt: string,
+		systemPrompt: string[],
+	): Promise<string[] | undefined>;
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	deobfuscateFromProvider(text: string): string;
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal | undefined, model: Model): Promise<Message[]>;
@@ -82,7 +95,7 @@ export class SessionHandoff {
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-		{ model, signal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
+		{ model, signal, messages, autoTriggered, operatorInvoked, onAttempt }: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		try {
 			throwIfHandoffAborted(signal);
@@ -121,11 +134,15 @@ export class SessionHandoff {
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
 			// Base system prompt, not a per-turn `before_agent_start` hook override —
 			// the document seeds the post-compaction context and must not carry
-			// prompt-specific hook state.
-			const handoffContext = await this.#host.agent.buildSideRequestContext(
-				handoffLlmMessages,
-				this.#host.baseSystemPrompt(),
-			);
+			// prompt-specific hook state. An operator-invoked handoff lets
+			// `before_operator_request` handlers admit this one request instead.
+			const baseSystemPrompt = this.#host.baseSystemPrompt();
+			const handoffSystemPrompt = operatorInvoked
+				? ((await this.#host.prepareOperatorRequest("compaction:handoff", handoffPromptText, baseSystemPrompt)) ??
+					baseSystemPrompt)
+				: baseSystemPrompt;
+			throwIfHandoffAborted(signal);
+			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, handoffSystemPrompt);
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),

@@ -188,18 +188,6 @@ export const INCOMPLETE_RECOVERY_MAX_RETRIES = 3;
 const WINDOW_GUARD_MAX_PASSES = 3;
 
 /**
- * Antigravity CLI holds its conversation natively: requests carry only new input
- * and replay at most 160 KB of omp history. Routine compaction is left to agy;
- * the omp branch is compacted on demand if a later model needs to send it.
- * The 160 KB cap and agy's one live host per session rule it out as the
- * summarizer of an oversized branch. Its reported usage measures the native
- * conversation, not the omp branch, so it cannot select a cut point.
- */
-function holdsConversationNatively(source: { api: Model["api"] }): boolean {
-	return source.api === "antigravity-acp";
-}
-
-/**
  * Methods that can shrink a branch already larger than the window. Server
  * compaction and handoff each send the whole branch in one request, so they can
  * only repeat the rejection. Folded `soft` summarization sizes every request to
@@ -237,6 +225,14 @@ function hasConfiguredCompactionMethod(settings: CompactionSettings): boolean {
 
 function sourceProviderSummarizerUnavailable(provider: Model["provider"]): Error {
 	return new Error(`No source-provider summarizer is available for ${provider}`);
+}
+
+function explicitPromptSummarizerUnavailable(model: Pick<Model, "provider" | "id">): Error {
+	return new Error(
+		`${model.provider}/${model.id} runs only explicit operator prompts, so it cannot write this summary, ` +
+			"and no other authenticated model is available. Assign a summarizer role such as modelRoles.smol; " +
+			"a /handoff you run yourself can still use the active model.",
+	);
 }
 
 function clampManualCompactionTail(settings: EngineCompactionSettings, requested?: number): EngineCompactionSettings {
@@ -1878,10 +1874,12 @@ export class SessionMaintenance {
 				) {
 					throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
 				}
+				const operatorInvoked = options?.operatorInvoked === true;
 				const document = await this.#host.generateHandoffDocument(options?.internalGuidance ?? customInstructions, {
-					model: activeModel,
+					model: await this.resolveSummaryModel(operatorInvoked),
 					messages: snapshot?.messages,
 					signal: compactionSignal,
+					operatorInvoked,
 				});
 				if (document === undefined) throw new Error("Handoff generation returned no document");
 				({ summary, details } = handoffSummaryFromDocument(document, preparation));
@@ -2599,7 +2597,7 @@ export class SessionMaintenance {
 	/** Trigger idle compaction through the auto-compaction flow (with UI events). */
 	async runIdleCompaction(): Promise<void> {
 		const model = this.#model;
-		if (model && holdsConversationNatively(model)) return;
+		if (model && this.#holdsConversationNatively(model)) return;
 		if (this.#host.isStreaming() || this.isCompacting || this.isBackgroundCompacting || this.#idleCompactionCleanup) {
 			return;
 		}
@@ -2916,7 +2914,7 @@ export class SessionMaintenance {
 			const liveMessages = this.#host.agent.state.messages;
 			const pendingMessage = run.bridge ? findPendingToolCall(liveMessages, message => message) : -1;
 			const document = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
-				model,
+				model: await this.resolveSummaryModel(false),
 				autoTriggered: true,
 				signal,
 				...(pendingMessage < 0 ? {} : { messages: liveMessages.slice(0, pendingMessage) }),
@@ -3325,7 +3323,7 @@ export class SessionMaintenance {
 		if (
 			!model ||
 			contextWindow <= 0 ||
-			holdsConversationNatively(model) ||
+			this.#holdsConversationNatively(model) ||
 			this.#usesExperimentalContextManagement()
 		) {
 			return false;
@@ -3382,7 +3380,7 @@ export class SessionMaintenance {
 
 	async runPrePromptCompactionIfNeeded(messages: AgentMessage[]): Promise<void> {
 		const model = this.#model;
-		if (!model || holdsConversationNatively(model)) return;
+		if (!model || this.#holdsConversationNatively(model)) return;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
 		if (await this.enforceContextWindow(messages, true, { phase: "pre_turn" })) return;
@@ -3492,7 +3490,7 @@ export class SessionMaintenance {
 		const contextWindow = model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
 		const compactionSettings = this.#compactionSettings;
-		const native = model !== undefined && holdsConversationNatively(model);
+		const native = model !== undefined && this.#holdsConversationNatively(model);
 		// A long tool loop must not outgrow the window between user prompts; this
 		// runs whatever the Auto-Compact toggle says (see enforceContextWindow).
 		const lastStep = native ? undefined : activeMessages.findLast(message => message.role === "assistant");
@@ -3566,7 +3564,7 @@ export class SessionMaintenance {
 		// persistence; rewrites and dead-end cut-point rechecks do. Awaiting it on every tool turn lets
 		// a slow message_end listener leave the TUI "generating" with no provider
 		// request or tool running.
-		const billedContextTokens = holdsConversationNatively(lastAssistant)
+		const billedContextTokens = this.#holdsConversationNatively(lastAssistant)
 			? 0
 			: calculateContextTokens(lastAssistant.usage);
 		const storedContextTokens = this.#estimateStoredContextTokens();
@@ -4189,7 +4187,7 @@ export class SessionMaintenance {
 		const pruneResult = this.#usesExperimentalContextManagement()
 			? undefined
 			: await this.#pruneToolOutputs(pruneNearCompaction);
-		if (holdsConversationNatively(this.#model ?? assistantMessage)) return COMPACTION_CHECK_NONE;
+		if (this.#holdsConversationNatively(this.#model ?? assistantMessage)) return COMPACTION_CHECK_NONE;
 		const maintenanceTokensFreed = (supersedeResult?.tokensSaved ?? 0) + (pruneResult?.tokensSaved ?? 0);
 		// `errorIsFromBeforeCompaction` (computed above) is the general
 		// "this assistant message predates the latest compaction" predicate here,
@@ -4203,7 +4201,7 @@ export class SessionMaintenance {
 		// stale provider number for those messages and let the live stored estimate
 		// (the floor applied below) drive the decision instead.
 		const assistantUsageContextTokens =
-			assistantPredatesCompaction || holdsConversationNatively(assistantMessage)
+			assistantPredatesCompaction || this.#holdsConversationNatively(assistantMessage)
 				? 0
 				: calculateContextTokens(assistantMessage.usage);
 		const storedContextTokens = this.#estimateStoredContextTokens();
@@ -4352,6 +4350,36 @@ export class SessionMaintenance {
 		return candidate;
 	}
 
+	/**
+	 * Antigravity holds its conversation natively: the built-in transport sends
+	 * only new input and replays at most 160 KB of omp history, and a provider
+	 * that requires explicit operator prompts (the omp-agy plugin) runs every
+	 * turn in its own native session. Routine compaction is left to the native
+	 * side; the omp branch is compacted on demand if a later model needs to
+	 * send it. Neither can summarize an oversized branch, and reported usage
+	 * measures the native conversation, not the omp branch, so it cannot
+	 * select a cut point.
+	 */
+	#holdsConversationNatively(source: Pick<Model, "api" | "provider">): boolean {
+		return source.api === "antigravity-acp" || this.#host.modelRegistry.requiresExplicitUserPrompt?.(source) === true;
+	}
+
+	/**
+	 * The model that writes a one-request summary (a handoff document or a
+	 * branch summary). The active model writes its own unless it only runs
+	 * explicit operator prompts and the operator did not invoke this handoff;
+	 * then the first authenticated summarizer candidate does.
+	 */
+	async resolveSummaryModel(operatorInvoked: boolean): Promise<Model> {
+		const active = this.#model;
+		if (!active) throw new Error("No model selected for summary");
+		if (operatorInvoked || !this.#host.modelRegistry.requiresExplicitUserPrompt?.(active)) return active;
+		for (const candidate of this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable())) {
+			if (await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId())) return candidate;
+		}
+		throw explicitPromptSummarizerUnavailable(active);
+	}
+
 	#getCompactionModelCandidates(availableModels: Model[], filter?: (model: Model) => boolean): Model[] {
 		return this.resolveCompactionModelCandidates(this.#model, availableModels, filter);
 	}
@@ -4383,6 +4411,10 @@ export class SessionMaintenance {
 			// scan below doesn't reintroduce them; the filter just suppresses
 			// inclusion in this caller's candidate chain.
 			if (filter && !filter(model)) return;
+			// A provider that only runs explicit operator prompts never takes an
+			// internal summarization request; the operator-invoked handoff path
+			// admits it separately (see `resolveSummaryModel`).
+			if (registry.requiresExplicitUserPrompt?.(model)) return;
 			candidates.push(model);
 		};
 
@@ -4416,6 +4448,9 @@ export class SessionMaintenance {
 			return new Error(
 				"Compaction requires a model with usable credentials, but no authenticated compaction model is available.",
 			);
+		}
+		if (this.#host.modelRegistry.requiresExplicitUserPrompt?.(currentModel)) {
+			return explicitPromptSummarizerUnavailable(currentModel);
 		}
 		return new Error(
 			`Compaction requires usable credentials for ${currentModel.provider}/${currentModel.id}. ` +
@@ -6801,10 +6836,8 @@ export class SessionMaintenance {
 			// configured preference.
 			let handoffDocument: string | undefined;
 			if (action === "handoff" && compactionPrep.kind !== "fromHook") {
-				const model = this.#model;
-				if (!model) throw new Error("No model selected for handoff");
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
-					model,
+					model: await this.resolveSummaryModel(false),
 					autoTriggered: true,
 					signal: autoCompactionSignal,
 				});
@@ -7085,12 +7118,12 @@ export class SessionMaintenance {
 				const candidates = this.#getCompactionModelCandidates(
 					// The largest-context fallback slot must not be spent on a model the filter rejects.
 					windowRecovery
-						? availableModels.filter(candidate => !holdsConversationNatively(candidate))
+						? availableModels.filter(candidate => !this.#holdsConversationNatively(candidate))
 						: availableModels,
 					method === "remote" && !effectiveSettings.remoteEndpoint && liveModel
 						? candidate => canUseLiveProviderNativeCompaction(candidate, liveModel, effectiveSettings)
 						: windowRecovery
-							? candidate => !holdsConversationNatively(candidate)
+							? candidate => !this.#holdsConversationNatively(candidate)
 							: undefined,
 				);
 				const retrySettings = cfgRetry.get(this.#host.settings);

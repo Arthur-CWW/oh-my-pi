@@ -34,14 +34,14 @@ describe("/compact dispatch (ACP)", () => {
 	it("compacts with the configured strategy and no mode for a bare invocation", async () => {
 		const h = acpRuntime();
 		await executeAcpBuiltinSlashCommand("/compact", h.runtime);
-		expect(h.compact).toHaveBeenCalledWith(undefined, undefined);
+		expect(h.compact).toHaveBeenCalledWith(undefined, { operatorInvoked: true });
 	});
 
 	it("threads each mode subcommand into compact()", async () => {
 		for (const mode of ["soft", "remote", "snapcompact"] as const satisfies readonly CompactMode[]) {
 			const h = acpRuntime();
 			await executeAcpBuiltinSlashCommand(`/compact ${mode}`, h.runtime);
-			expect(h.compact).toHaveBeenCalledWith(undefined, { mode });
+			expect(h.compact).toHaveBeenCalledWith(undefined, { operatorInvoked: true, mode });
 		}
 	});
 
@@ -50,21 +50,21 @@ describe("/compact dispatch (ACP)", () => {
 		await executeAcpBuiltinSlashCommand("/handoff soft failure", h.runtime);
 		await executeAcpBuiltinSlashCommand("/compact handoff soft failure", h.runtime);
 		expect(h.compact.mock.calls).toEqual([
-			["soft failure", { mode: "handoff" }],
-			["soft failure", { mode: "handoff" }],
+			["soft failure", { operatorInvoked: true, mode: "handoff" }],
+			["soft failure", { operatorInvoked: true, mode: "handoff" }],
 		]);
 	});
 
 	it("splits a mode from its focus instructions", async () => {
 		const h = acpRuntime();
 		await executeAcpBuiltinSlashCommand("/compact soft focus on the parser", h.runtime);
-		expect(h.compact).toHaveBeenCalledWith("focus on the parser", { mode: "soft" });
+		expect(h.compact).toHaveBeenCalledWith("focus on the parser", { operatorInvoked: true, mode: "soft" });
 	});
 
 	it("treats a non-mode argument as plain focus instructions (backward compatible)", async () => {
 		const h = acpRuntime();
 		await executeAcpBuiltinSlashCommand("/compact summarize the auth flow", h.runtime);
-		expect(h.compact).toHaveBeenCalledWith("summarize the auth flow", undefined);
+		expect(h.compact).toHaveBeenCalledWith("summarize the auth flow", { operatorInvoked: true });
 	});
 
 	it("rejects focus text on snapcompact without compacting", async () => {

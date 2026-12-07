@@ -2114,14 +2114,27 @@ export class CommandController {
 		// plan-approval turn it aborted.
 		if (options?.internalGuidance) {
 			return this.executeCompaction(
-				{ internalGuidance: options.internalGuidance, suppressContinuation: true, ...(mode ? { mode } : {}) },
+				{
+					internalGuidance: options.internalGuidance,
+					suppressContinuation: true,
+					operatorInvoked: true,
+					...(mode ? { mode } : {}),
+				},
 				false,
 				beforeFlush,
 				mode,
 				options.readerModel,
 			);
 		}
-		return this.executeCompaction(customInstructions, false, beforeFlush, mode, options?.readerModel);
+		// Every caller is an operator action: a typed `/compact` or `/handoff`, its
+		// queued form, or a model switch the operator chose to compact before.
+		return this.executeCompaction(
+			{ customInstructions, operatorInvoked: true },
+			false,
+			beforeFlush,
+			mode,
+			options?.readerModel,
+		);
 	}
 
 	/**

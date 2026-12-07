@@ -68,6 +68,8 @@ import type {
 	AssistantThinkingRenderer,
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
+	BeforeOperatorRequestEvent,
+	BeforeOperatorRequestEventResult,
 	BeforeProviderRequestEvent,
 	BeforeProviderRequestEventResult,
 	ProviderRequestSnapshotEvent,
@@ -139,6 +141,17 @@ import {
 } from "../settings";
 import { setImmediate as yieldContextWork } from "node:timers/promises";
 import { isProxy } from "node:util/types";
+
+/** An extension's compaction is never the operator's, whatever options it passes. */
+function withoutOperatorProvenance(
+	instructionsOrOptions: string | CompactOptions | undefined,
+): string | CompactOptions | undefined {
+	if (typeof instructionsOrOptions !== "object" || !("operatorInvoked" in instructionsOrOptions)) {
+		return instructionsOrOptions;
+	}
+	const { operatorInvoked: _operatorInvoked, ...options } = instructionsOrOptions;
+	return options;
+}
 
 /** Combined result from all before_agent_start handlers */
 interface BeforeAgentStartCombinedResult {
@@ -2165,9 +2178,9 @@ export class ExtensionRunner {
 			ui: this.#uiContext,
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
-			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
+			compact: instructionsOrOptions => this.#compactFn(withoutOperatorProvenance(instructionsOrOptions)),
 			compactWithResult: async instructionsOrOptions =>
-				this.#compactWithResultFn?.(instructionsOrOptions) ?? {
+				this.#compactWithResultFn?.(withoutOperatorProvenance(instructionsOrOptions)) ?? {
 					compacted: false,
 					durable: false,
 					error: "Compaction results are not available in this runtime",
@@ -2358,7 +2371,7 @@ export class ExtensionRunner {
 			navigateTree: (targetId, options) => this.#navigateTreeHandler(targetId, options),
 			switchSession: sessionPath => this.#switchSessionHandler(sessionPath),
 			reload: () => this.#reloadHandler(),
-			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
+			compact: instructionsOrOptions => this.#compactFn(withoutOperatorProvenance(instructionsOrOptions)),
 		};
 	}
 
@@ -3263,6 +3276,34 @@ export class ExtensionRunner {
 		}
 
 		return undefined;
+	}
+
+	/** Runs `before_operator_request` handlers in order; each sees the system prompt the previous one returned. */
+	async emitBeforeOperatorRequest(
+		purpose: BeforeOperatorRequestEvent["purpose"],
+		prompt: string,
+		systemPrompt: string[],
+	): Promise<string[] | undefined> {
+		if (!this.hasHandlers("before_operator_request")) return undefined;
+		const ctx = this.createContext();
+		let current: string[] | undefined;
+		for (const ext of this.extensions) {
+			const handlers = ext.handlers.get("before_operator_request");
+			if (!handlers || handlers.length === 0) continue;
+			for (const handler of handlers) {
+				const event: BeforeOperatorRequestEvent = {
+					type: "before_operator_request",
+					purpose,
+					prompt,
+					systemPrompt: current ?? systemPrompt,
+				};
+				const result = (await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs)) as
+					| BeforeOperatorRequestEventResult
+					| undefined;
+				if (result?.systemPrompt !== undefined) current = result.systemPrompt;
+			}
+		}
+		return current;
 	}
 
 	/**
