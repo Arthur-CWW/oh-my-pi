@@ -4,11 +4,9 @@
  * Uses PI_CONFIG_DIR (default ".omp") for the config root and
  * PI_CODING_AGENT_DIR to override the agent directory.
  *
- * On Linux, if XDG_DATA_HOME / XDG_STATE_HOME / XDG_CACHE_HOME environment
- * variables are set, paths are redirected to XDG-compliant locations under
- * $XDG_*_HOME/omp/. This requires running `omp config migrate` first to
- * move data to the new locations. No filesystem existence checks are performed
- * — if the env var is set, omp trusts that the migration has been done.
+ * On Linux and macOS, initialized XDG_DATA_HOME / XDG_STATE_HOME /
+ * XDG_CACHE_HOME locations may redirect data, state, and cache paths. Each
+ * profile pins its SQLite settings and auth database location on first use.
  */
 
 import * as fs from "node:fs";
@@ -16,7 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import { engines, version } from "../package.json" with { type: "json" };
-import { isEnoent, isEnotdir } from "./fs-error";
+import { isEexist, isEnoent, isEnotdir } from "./fs-error";
 import { isBunTestRuntime } from "./test-runtime";
 
 /** App name (e.g. "omp") */
@@ -117,8 +115,7 @@ export function getBaseConfigRoot(): string {
 	return path.join(os.homedir(), getConfigDirName());
 }
 
-function getProfileConfigRoot(profile: string | undefined): string {
-	const root = getBaseConfigRoot();
+function getProfileConfigRoot(profile: string | undefined, root = getBaseConfigRoot()): string {
 	return profile ? path.join(root, "profiles", profile) : root;
 }
 
@@ -339,6 +336,71 @@ export function getConfigDirName(): string {
 
 type XdgCategory = "data" | "state" | "cache";
 
+const AGENT_DB_FILENAME = "agent.db";
+const AGENT_DB_LOCATION_FILE = "agent-db-location.json";
+
+// A null data home pins the legacy location relative to the profile config root.
+// Store the XDG data home, not an arbitrary DB path, so the DB path is always
+// derived from the same profile layout even when the environment has changed.
+function readAgentDbLocation(anchor: string, profile: string): string | null | undefined {
+	const entry = fs.lstatSync(anchor, { throwIfNoEntry: false });
+	if (!entry) return undefined;
+	if (!entry.isFile()) throw new Error(`Invalid agent database location anchor at ${anchor}`);
+
+	let location: unknown;
+	try {
+		location = JSON.parse(fs.readFileSync(anchor, "utf8"));
+	} catch (cause) {
+		throw new Error(`Cannot read agent database location anchor at ${anchor}`, { cause });
+	}
+	if (typeof location === "object" && location !== null && "profile" in location && location.profile === profile) {
+		if ("xdgDataHome" in location) {
+			const home = location.xdgDataHome;
+			if (home === null || (typeof home === "string" && path.isAbsolute(home) && !home.includes("\0"))) {
+				return home;
+			}
+		}
+	}
+	throw new Error(`Invalid agent database location anchor at ${anchor}`);
+}
+
+function pinAgentDbLocation(anchor: string, profile: string, xdgDataHome: string | null): string | null {
+	const staging = `${anchor}.${crypto.randomUUID()}.tmp`;
+	try {
+		fs.mkdirSync(path.dirname(anchor), { recursive: true, mode: 0o700 });
+		const fd = fs.openSync(staging, "wx", 0o600);
+		try {
+			try {
+				fs.writeFileSync(fd, `${JSON.stringify({ profile, xdgDataHome })}\n`);
+				fs.fsyncSync(fd);
+			} finally {
+				fs.closeSync(fd);
+			}
+			// Link the complete file into place without replacing a racing winner.
+			try {
+				fs.linkSync(staging, anchor);
+				return xdgDataHome;
+			} catch (error) {
+				if (isEexist(error)) {
+					const winner = readAgentDbLocation(anchor, profile);
+					if (winner !== undefined) return winner;
+				}
+				throw error;
+			}
+		} finally {
+			try {
+				fs.unlinkSync(staging);
+			} catch {
+				// The staging file is private and never used to resolve a location.
+			}
+		}
+	} catch (cause) {
+		// A readable existing anchor works in a read-only config directory. If
+		// there is no binding we must not select a DB just for this process.
+		throw new Error(`Cannot persist agent database location at ${anchor}`, { cause });
+	}
+}
+
 /**
  * Resolves and caches all omp directory paths. On Linux, when XDG environment
  * variables are set, paths are redirected under $XDG_*_HOME/omp/. A new
@@ -348,6 +410,15 @@ type XdgCategory = "data" | "state" | "cache";
 class DirResolver {
 	readonly configRoot: string;
 	readonly agentDir: string;
+
+	readonly #profile: string;
+	readonly #baseConfigRoot: string;
+	readonly #isProfileAgentDir: boolean;
+	readonly #agentDbAnchor: string;
+	readonly #xdgProfileDir: string;
+	readonly #xdgDataHome: string | undefined;
+	#agentDbLocation: string | null | undefined;
+	#agentDbPath?: string;
 
 	// Per-category base dirs. Without XDG, all three equal configRoot / agentDir.
 	// With XDG on Linux, they point to $XDG_*_HOME/omp/.
@@ -360,41 +431,31 @@ class DirResolver {
 
 	constructor(options: { agentDirOverride?: string; profile?: string } = {}) {
 		const profile = normalizeProfileName(options.profile);
-		this.configRoot = getProfileConfigRoot(profile);
+		this.#profile = profile ?? "default";
+		this.#baseConfigRoot = getBaseConfigRoot();
+		this.configRoot = getProfileConfigRoot(profile, this.#baseConfigRoot);
+		this.#agentDbAnchor = path.join(this.configRoot, AGENT_DB_LOCATION_FILE);
+		this.#xdgProfileDir = profile ? path.join(APP_NAME, "profiles", profile) : APP_NAME;
 
 		const defaultAgent = path.join(this.configRoot, "agent");
 		const agentDirOverride = profile ? undefined : options.agentDirOverride;
 		this.agentDir = agentDirOverride ? path.resolve(agentDirOverride) : defaultAgent;
-		const isDefault = this.agentDir === defaultAgent;
+		this.#isProfileAgentDir = this.agentDir === defaultAgent;
 
-		// XDG is a Linux convention. On supported platforms, default profile state
-		// resolves under $XDG_*_HOME/omp once `omp config init-xdg` has migrated
-		// the user's data. Named profiles follow a stricter rule: the XDG choice
-		// is keyed on the profile-specific XDG path, never the base app root.
-		//
-		// Why: if we consulted the base app root for named profiles too, the same
-		// profile could resolve to `~/.omp/profiles/<name>` on first activation
-		// (when no $XDG_*_HOME/omp exists yet) and then silently move to
-		// `$XDG_*_HOME/omp/profiles/<name>` the moment the base appeared, orphaning
-		// the earlier state. Pinning on the profile path means a profile's location
-		// is decided at first activation and stays put until the user explicitly
-		// migrates it (e.g. by mkdir'ing the XDG profile dir).
+		// XDG is enabled when that profile's XDG directory already exists.
+		// The app root alone must not redirect a named profile's paths.
 		let xdgData: string | undefined;
 		let xdgState: string | undefined;
 		let xdgCache: string | undefined;
 		const xdgPlatform = process.platform === "linux" || process.platform === "darwin";
-		if (xdgPlatform && isDefault) {
+		if (xdgPlatform && this.#isProfileAgentDir) {
+			this.#xdgDataHome = process.env.XDG_DATA_HOME || undefined;
 			const resolveIf = (envVar: string) => {
 				const value = process.env[envVar];
 				if (!value) return undefined;
 				try {
-					const appRoot = path.join(value, APP_NAME);
-					if (profile) {
-						const profilePath = path.join(appRoot, "profiles", profile);
-						if (fs.existsSync(profilePath)) return profilePath;
-						return undefined;
-					}
-					return fs.existsSync(appRoot) ? appRoot : undefined;
+					const profilePath = path.join(value, this.#xdgProfileDir);
+					return fs.existsSync(profilePath) ? profilePath : undefined;
 				} catch {}
 				return undefined;
 			};
@@ -430,12 +491,86 @@ class DirResolver {
 			state: xdgState ?? this.agentDir,
 			cache: xdgCache ?? this.agentDir,
 		};
-		const baseRoot = getBaseConfigRoot();
+		const baseRoot = this.#baseConfigRoot;
 		this.#baseRootDirs = {
 			data: resolveBase("XDG_DATA_HOME") ?? baseRoot,
 			state: resolveBase("XDG_STATE_HOME") ?? baseRoot,
 			cache: resolveBase("XDG_CACHE_HOME") ?? baseRoot,
 		};
+	}
+
+	agentDbPath(userAgentDir?: string): string {
+		if (userAgentDir && userAgentDir !== this.agentDir) return path.join(userAgentDir, AGENT_DB_FILENAME);
+		return (this.#agentDbPath ??= this.#resolveAgentDbPath());
+	}
+
+	#resolveAgentDbPath(): string {
+		const localPath = path.join(this.agentDir, AGENT_DB_FILENAME);
+		if (!this.#isProfileAgentDir) return localPath;
+
+		let location = this.#readAgentDbLocation();
+		if (location === undefined) {
+			location = pinAgentDbLocation(this.#agentDbAnchor, this.#profile, this.#selectAgentDbLocation(localPath));
+			this.#agentDbLocation = location;
+		}
+		return location === null ? localPath : path.join(location, this.#xdgProfileDir, AGENT_DB_FILENAME);
+	}
+
+	#readAgentDbLocation(): string | null | undefined {
+		if (this.#agentDbLocation !== undefined) return this.#agentDbLocation;
+		return (this.#agentDbLocation = readAgentDbLocation(this.#agentDbAnchor, this.#profile));
+	}
+
+	#selectAgentDbLocation(localPath: string): string | null {
+		if (!this.#xdgDataHome) return null;
+		const dataHome = path.resolve(this.#xdgDataHome);
+		const xdgDir = path.join(dataHome, this.#xdgProfileDir);
+		try {
+			if (!fs.statSync(xdgDir, { throwIfNoEntry: false })?.isDirectory()) return null;
+		} catch (error) {
+			if (isEnotdir(error)) return null;
+			throw error;
+		}
+
+		// Honor an initialized XDG DB, or an initialized XDG directory if there
+		// is no old local DB to preserve. A directory alone must not orphan it.
+		const xdgDb = fs.statSync(path.join(xdgDir, AGENT_DB_FILENAME), { throwIfNoEntry: false });
+		if (xdgDb?.isFile()) return dataHome;
+		const localDb = fs.statSync(localPath, { throwIfNoEntry: false });
+		return localDb?.isFile() ? null : dataHome;
+	}
+
+	sameProfileLegacyAgentDb(targetPath: string): { path: string; profile: string } | undefined {
+		if (!this.#isProfileAgentDir) return undefined;
+		try {
+			// Verify the binding without creating one for an unrelated target.
+			const dataHome = this.#readAgentDbLocation();
+			if (!dataHome || targetPath !== path.join(dataHome, this.#xdgProfileDir, AGENT_DB_FILENAME)) return undefined;
+
+			const localPath = path.join(this.agentDir, AGENT_DB_FILENAME);
+			// Inode numbers may exceed JavaScript's safe integer range.
+			const localDb = fs.lstatSync(localPath, { bigint: true, throwIfNoEntry: false });
+			if (!localDb?.isFile()) return undefined;
+			const targetDb = fs.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
+			if (targetDb && (!targetDb.isFile() || (targetDb.dev === localDb.dev && targetDb.ino === localDb.ino))) {
+				return undefined;
+			}
+
+			// Allow aliases of the two roots, but not links underneath them that
+			// turn a profile's configured DB path into another profile's storage.
+			const localLayout = path.relative(this.#baseConfigRoot, this.agentDir);
+			if (fs.realpathSync(this.agentDir) !== path.join(fs.realpathSync(this.#baseConfigRoot), localLayout)) {
+				return undefined;
+			}
+			if (fs.realpathSync(path.dirname(targetPath)) !== path.join(fs.realpathSync(dataHome), this.#xdgProfileDir)) {
+				return undefined;
+			}
+			return { path: localPath, profile: this.#profile };
+		} catch {
+			// Donor discovery is optional. Inaccessible or unverified paths never
+			// qualify for adoption, even when opening the target itself is valid.
+			return undefined;
+		}
 	}
 
 	/** Profile-independent config-root subdirectory, with optional XDG override. Shared across profiles. */
@@ -996,9 +1131,14 @@ export function getSecurityProjectDir(projectKey: string): string {
 // Agent subdirectories (~/.omp/agent/*)
 // =============================================================================
 
-/** Get the path to agent.db (SQLite database for settings and auth storage). */
+/** Get the pinned profile agent.db, or the local DB for an alternate agent directory. */
 export function getAgentDbPath(agentDir?: string): string {
-	return dirs.agentSubdir(agentDir, "agent.db", "data");
+	return dirs.agentDbPath(agentDir);
+}
+
+/** Find the regular local DB eligible to donate to the active profile's pinned XDG DB. */
+export function sameProfileLegacyAgentDb(targetPath: string): { path: string; profile: string } | undefined {
+	return dirs.sameProfileLegacyAgentDb(targetPath);
 }
 
 /** Get the last-seen-changelog-version marker file (~/.omp/agent/last-changelog-version). */

@@ -27,6 +27,8 @@ The global paths above describe the default profile. `omp --profile work` select
 
 On Linux and macOS, configured `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` can redirect data/state/cache when the corresponding `omp` directories exist. Named profiles require the corresponding `omp/profiles/<name>` directory. This does not move `config.yml`: it stays under the active agent directory, while `agent.db` and other categorized data may live elsewhere. `omp config init-xdg` creates the base directories but does not migrate files or set environment variables.
 
+On first use, OMP records the selected `agent.db` location in the profile's configuration root. An existing XDG database takes precedence, but an XDG directory alone does not displace an existing legacy database. Starting the same profile with different XDG environment variables does not switch its settings and credential database. An explicit alternate `agentDir` uses its own database. When an established XDG database is selected, OMP can import missing, still-valid MCP OAuth credentials from the same profile's legacy database. It does not replace credentials or merge other database contents.
+
 Native project settings are intentionally scoped to the process working directory's `.omp/` folder — settings discovery does **not** walk ancestor directories looking for the nearest `.omp/`. Other discovery providers (Claude, Codex, Gemini, Cursor, OpenCode) can also contribute project-level settings from their own files; those are read-only from `omp` settings commands and can be turned off by provider id (see [Provider and source disabling](#provider-and-source-disabling)).
 
 ## Config file formats

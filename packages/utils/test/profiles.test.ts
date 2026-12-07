@@ -274,6 +274,139 @@ describe("profile env + name validation", () => {
 	});
 });
 
+describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("profile database bindings", () => {
+	let root = "";
+	let home = "";
+	let configRoot = "";
+	let dataHome = "";
+	let probe = "";
+
+	beforeEach(async () => {
+		root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-utils-profile-db-"));
+		home = path.join(root, "home");
+		configRoot = path.join(home, ".omp");
+		dataHome = path.join(root, "data");
+		probe = path.join(root, "probe.ts");
+		await fs.mkdir(home);
+		const dirsUrl = url.pathToFileURL(path.join(import.meta.dir, "..", "src", "dirs.ts")).href;
+		await Bun.write(
+			probe,
+			[
+				`import { getAgentDbPath, sameProfileLegacyAgentDb } from ${JSON.stringify(dirsUrl)};`,
+				"const dbPath = getAgentDbPath(process.argv[2] || undefined);",
+				"const donor = sameProfileLegacyAgentDb(process.argv[3] || dbPath);",
+				"process.stdout.write(JSON.stringify({ dbPath, donor: donor ?? null }));",
+			].join("\n"),
+		);
+	});
+
+	afterEach(async () => {
+		await fs.rm(root, { recursive: true, force: true });
+	});
+
+	async function resolveDb(overrides: Record<string, string | undefined> = {}, agentDir = "", target = "") {
+		const env: Record<string, string | undefined> = {
+			...process.env,
+			HOME: home,
+			PI_CONFIG_DIR: ".omp",
+			OMP_PROFILE: "default",
+			PI_PROFILE: undefined,
+			PI_CODING_AGENT_DIR: undefined,
+			XDG_DATA_HOME: dataHome,
+			XDG_STATE_HOME: undefined,
+			XDG_CACHE_HOME: undefined,
+			...overrides,
+		};
+		for (const [key, value] of Object.entries(env)) {
+			if (value === undefined) delete env[key];
+		}
+		const proc = Bun.spawn([process.execPath, probe, agentDir, target], {
+			cwd: root,
+			env,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			readStream(proc.stdout as ReadableStream<Uint8Array>),
+			readStream(proc.stderr as ReadableStream<Uint8Array>),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		return JSON.parse(stdout) as { dbPath: string; donor: { path: string; profile: string } | null };
+	}
+
+	it("does not switch to XDG when the app directory appears after first resolution", async () => {
+		const localDb = path.join(configRoot, "agent", "agent.db");
+		const xdgDir = path.join(dataHome, "omp");
+		const first = await resolveDb();
+		expect(first).toEqual({ dbPath: localDb, donor: null });
+		await Bun.write(first.dbPath, "legacy fixture");
+		await fs.mkdir(xdgDir, { recursive: true });
+		expect(await resolveDb()).toEqual(first);
+		await Bun.write(path.join(xdgDir, "agent.db"), "xdg fixture");
+		expect(await resolveDb()).toEqual(first);
+	});
+
+	it("keeps a pinned XDG database when XDG_DATA_HOME is unset or replaced", async () => {
+		const localDb = path.join(configRoot, "agent", "agent.db");
+		const xdgDb = path.join(dataHome, "omp", "agent.db");
+		const alternateDataHome = path.join(root, "alternate-data");
+		await Bun.write(localDb, "legacy fixture");
+		await Bun.write(xdgDb, "xdg fixture");
+		await fs.mkdir(path.join(alternateDataHome, "omp"), { recursive: true });
+		const expected = { dbPath: xdgDb, donor: { path: localDb, profile: "default" } };
+		expect(await resolveDb()).toEqual(expected);
+		expect(await resolveDb({ XDG_DATA_HOME: undefined })).toEqual(expected);
+		expect(await resolveDb({ XDG_DATA_HOME: alternateDataHome }, path.dirname(localDb))).toEqual(expected);
+	});
+
+	it("prefers an unbound legacy database over an empty XDG directory", async () => {
+		const localDb = path.join(configRoot, "agent", "agent.db");
+		await Bun.write(localDb, "legacy fixture");
+		await fs.mkdir(path.join(dataHome, "omp"), { recursive: true });
+		expect(await resolveDb()).toEqual({ dbPath: localDb, donor: null });
+	});
+
+	it("isolates named profiles and alternate agent directories", async () => {
+		const defaultLegacy = path.join(configRoot, "agent", "agent.db");
+		const xdgDb = path.join(dataHome, "omp", "agent.db");
+		const workAgent = path.join(configRoot, "profiles", "work", "agent");
+		const workLegacy = path.join(workAgent, "agent.db");
+		const workXdgDb = path.join(dataHome, "omp", "profiles", "work", "agent.db");
+		const otherLegacy = path.join(configRoot, "profiles", "other", "agent", "agent.db");
+		const alternate = path.join(root, "alternate-agent");
+		const alternateDb = path.join(alternate, "agent.db");
+		expect(await resolveDb({}, alternate)).toEqual({ dbPath: alternateDb, donor: null });
+		await Bun.write(defaultLegacy, "default legacy fixture");
+		await Bun.write(xdgDb, "default xdg fixture");
+		await Bun.write(workLegacy, "work legacy fixture");
+		await Bun.write(workXdgDb, "work xdg fixture");
+		expect(await resolveDb()).toEqual({ dbPath: xdgDb, donor: { path: defaultLegacy, profile: "default" } });
+		expect(await resolveDb({ OMP_PROFILE: "other" })).toEqual({ dbPath: otherLegacy, donor: null });
+		const work = { OMP_PROFILE: "work" };
+		expect(await resolveDb(work)).toEqual({ dbPath: workXdgDb, donor: { path: workLegacy, profile: "work" } });
+		expect(await resolveDb(work, "", xdgDb)).toEqual({ dbPath: workXdgDb, donor: null });
+		expect(await resolveDb(work, alternate)).toEqual({ dbPath: alternateDb, donor: null });
+		expect(await resolveDb({ PI_CODING_AGENT_DIR: alternate }, "", xdgDb)).toEqual({
+			dbPath: alternateDb,
+			donor: null,
+		});
+
+		await fs.unlink(workLegacy);
+		await fs.symlink(defaultLegacy, workLegacy);
+		expect(await resolveDb(work)).toEqual({ dbPath: workXdgDb, donor: null });
+	});
+
+	it("publishes one complete binding when first launches disagree on XDG", async () => {
+		const xdgDir = path.join(dataHome, "omp");
+		await fs.mkdir(xdgDir, { recursive: true });
+		const [xdg, local] = await Promise.all([resolveDb(), resolveDb({ XDG_DATA_HOME: undefined })]);
+		expect([path.join(xdgDir, "agent.db"), path.join(configRoot, "agent", "agent.db")]).toContain(xdg.dbPath);
+		expect(local).toEqual(xdg);
+		expect(await resolveDb()).toEqual(xdg);
+	});
+});
+
 describe("dirs module import behavior", () => {
 	it("does not scrub inherited macOS malloc logging env variables on import", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-utils-dirs-import-"));

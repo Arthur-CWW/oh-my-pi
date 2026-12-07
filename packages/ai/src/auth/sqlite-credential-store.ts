@@ -4,7 +4,7 @@
  * The AuthCredentialStore contract lives in ./store so local and remote stores
  * share the same interface.
  */
-import type { Database, Statement } from "bun:sqlite";
+import { Database, type Statement } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -13,20 +13,23 @@ import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare"
 import {
 	getAgentDbPath,
 	getDbBusyTimeoutMs,
+	isEnoent,
 	isSqliteBusyError,
 	isSqliteCorruptionError,
 	logger,
 	openQuarantinedStoreForSalvage,
 	openSqliteDatabase,
 	readSalvageableRows,
+	sameProfileLegacyAgentDb,
 } from "@oh-my-pi/pi-utils";
 import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
-import type {
-	AuthCredential,
-	DisabledCredentialSummary,
-	OAuthCredential,
-	StoredAuthCredential,
-	StoredCredentialBlock,
+import {
+	type AuthCredential,
+	type DisabledCredentialSummary,
+	type OAuthCredential,
+	REMOTE_REFRESH_SENTINEL,
+	type StoredAuthCredential,
+	type StoredCredentialBlock,
 } from "./types";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
@@ -180,6 +183,55 @@ function deserializeCredential(row: AuthRow): AuthCredential | null {
 		return { type: "oauth", ...(parsed as Record<string, unknown>) } as AuthCredential;
 	}
 	return null;
+}
+
+function isHttpUrl(value: unknown): value is string {
+	return typeof value === "string" && /^https?:\/\/[^/\\]/i.test(value) && !/\s/.test(value) && URL.canParse(value);
+}
+
+function parseLegacyMcpOAuth(data: unknown, now: number): string | undefined {
+	if (typeof data !== "string") return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(data);
+	} catch {
+		return undefined;
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+	const { type, access, refresh, expires, tokenUrl, authorizationUrl, clientId, clientSecret, resource, scope } =
+		parsed as Record<string, unknown>;
+	if (
+		(type !== undefined && type !== "oauth") ||
+		typeof access !== "string" ||
+		!access ||
+		/\s/.test(access) ||
+		typeof refresh !== "string" ||
+		refresh === REMOTE_REFRESH_SENTINEL ||
+		/\s/.test(refresh) ||
+		typeof expires !== "number" ||
+		!Number.isFinite(expires) ||
+		expires <= now
+	) {
+		return undefined;
+	}
+	for (const url of [tokenUrl, authorizationUrl]) {
+		if (url !== undefined && !isHttpUrl(url)) return undefined;
+	}
+	for (const value of [clientId, clientSecret, resource, scope]) {
+		if (value !== undefined && typeof value !== "string") return undefined;
+	}
+	// Preserve the MCP refresh material without carrying unrelated OAuth fields or blobs.
+	return JSON.stringify({
+		access,
+		refresh,
+		expires,
+		tokenUrl,
+		clientId,
+		clientSecret,
+		resource,
+		authorizationUrl,
+		scope,
+	});
 }
 
 function normalizeDisabledCause(disabledCause: string): string {
@@ -617,7 +669,60 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			},
 		);
 		if (preservedPath) store.salvageQuarantinedCredentials(preservedPath);
+		await store.#adoptLegacyMcpOAuth(dbPath);
 		return store;
+	}
+
+	async #adoptLegacyMcpOAuth(targetPath: string): Promise<void> {
+		try {
+			const donor = sameProfileLegacyAgentDb(targetPath);
+			if (!donor) return;
+			// This table's existence is the durable completion marker, even after logout deletes a row.
+			using completed = this.#db.prepare(
+				"SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'auth_mcp_oauth_adoption'",
+			);
+			if (completed.get()) return;
+
+			const stat = await fs.lstat(donor.path);
+			if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) return;
+
+			using source = new Database(donor.path, { readonly: true });
+			SqliteAuthCredentialStore.#installBusyTimeout(source);
+			source.run("PRAGMA trusted_schema = OFF");
+			const prefix = `mcp_oauth:profile:${donor.profile}:`;
+			const now = Date.now();
+			// Choose the latest slot before checking its state. A disabled, blocked, or
+			// malformed latest row must not fall back to an earlier bearer.
+			using read = source.prepare<{ provider: string; data: unknown }, [string, string, number]>(`
+				SELECT c.provider, c.data FROM auth_credentials AS c
+				WHERE c.provider >= ? AND c.provider < ?
+				  AND c.id = (
+					SELECT id FROM auth_credentials WHERE provider = c.provider ORDER BY updated_at DESC, id DESC LIMIT 1
+				  )
+				  AND c.disabled_cause IS NULL AND c.credential_type = 'oauth'
+				  AND NOT EXISTS (
+					SELECT 1 FROM auth_credential_blocks WHERE credential_id = c.id AND blocked_until_ms > ?
+				  )
+			`);
+			const rows = read.all(prefix, `mcp_oauth:profile:${donor.profile};`, now);
+			this.#db
+				.transaction(() => {
+					if (completed.get()) return;
+					using insert = this.#db.prepare(`
+					INSERT INTO auth_credentials (provider, credential_type, data)
+					SELECT ?, 'oauth', ? WHERE NOT EXISTS (SELECT 1 FROM auth_credentials WHERE provider = ?)
+				`);
+					for (const { provider, data } of rows) {
+						if (!provider.startsWith(prefix) || !isHttpUrl(provider.slice(prefix.length))) continue;
+						const credential = parseLegacyMcpOAuth(data, now);
+						if (credential !== undefined) insert.run(provider, credential, provider);
+					}
+					this.#db.run("CREATE TABLE auth_mcp_oauth_adoption (completed INTEGER)");
+				})
+				.immediate();
+		} catch (error) {
+			if (!isEnoent(error)) logger.warn("Could not adopt MCP OAuth credentials from the legacy profile database");
+		}
 	}
 
 	/**
