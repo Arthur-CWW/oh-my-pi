@@ -351,6 +351,69 @@ describe("history:// protocol", () => {
 		);
 	});
 
+	it("serves a tool call's full journaled output from the caller's branch, whatever the context setting", async () => {
+		const full = Array.from({ length: 4_000 }, (_, i) => `row ${i}`).join("\n");
+		const timestamp = new Date().toISOString();
+		const branch: SessionEntry[] = [
+			{
+				type: "message",
+				id: "agy-turn",
+				parentId: null,
+				timestamp,
+				message: {
+					role: "assistant",
+					api: "omp-agy-acp",
+					provider: "antigravity-cli",
+					model: "gemini-4-hydrogen",
+					stopReason: "stop",
+					timestamp: 1,
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					content: [
+						{
+							type: "displayTool",
+							id: "call/1",
+							name: "bash",
+							status: "completed",
+							replay: { source: "Antigravity", arguments: { command: "cat big" }, output: "row 0" },
+							result: { content: [{ type: "text", text: full }] },
+						},
+					],
+				},
+			},
+			{
+				type: "message",
+				id: "omp-result",
+				parentId: "agy-turn",
+				timestamp,
+				message: {
+					role: "toolResult",
+					toolCallId: "read-2",
+					toolName: "read",
+					isError: false,
+					timestamp: 2,
+					content: [{ type: "text", text: "own tool output" }],
+				},
+			},
+		];
+		const context = { experimentalContextManagement: false, getSessionBranch: () => branch };
+		const router = InternalUrlRouter.instance();
+		const agy = await router.resolve("history://current/tool/call%2F1", context);
+		expect(agy.content).toBe(full);
+		expect(agy.notes).toEqual(["Source: tool call call/1 on the caller's current branch (journal entry agy-turn)"]);
+		expect((await router.resolve("history://current/tool/read-2", context)).content).toBe("own tool output");
+		// A call on a branch the caller left is not on its branch.
+		await expect(router.resolve("history://current/tool/elsewhere", context)).rejects.toThrow(
+			"No tool call elsewhere on the current branch",
+		);
+	});
+
 	it("rejects current/full when disabled or without a caller-bound branch", async () => {
 		await expect(
 			InternalUrlRouter.instance().resolve("history://current/full", {

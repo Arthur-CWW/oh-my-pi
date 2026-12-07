@@ -3,8 +3,8 @@
  * their {@link ResolveContext}/{@link WriteContext} here instead of assembling
  * per-tool literals, so every handler sees the same caller identity.
  */
+import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { ToolSession } from "../tools";
-import { getExperimentalContextSession } from "../tools/context-notes";
 import type { LocalProtocolOptions } from "./local-protocol";
 import type { ResolveContext, WriteContext } from "./types";
 
@@ -48,7 +48,16 @@ export function sessionResolveContext(
 		signal: options.signal,
 		sessionFile: session.getSessionFile() ?? undefined,
 		experimentalContextManagement: cfgCompactionExperimentalContextManagement.get(session.settings) === true,
-		getSessionBranch: () => getExperimentalContextSession(session).getBranch(),
+		getSessionBranch: () => {
+			// Only the caller's own journal: advisor tools never read the parent's branch.
+			// `history://current/full` additionally requires experimental context management.
+			const manager = session.sessionManager;
+			const ownerId = session.getSessionId?.();
+			if (!manager || !ownerId || manager.getSessionId?.() !== ownerId || session.isDisposed?.()) {
+				throw new ToolError("This session has no journal branch of its own to read.");
+			}
+			return manager.getBranch();
+		},
 		sessionId: session.sessionManager?.getSessionId?.() ?? session.getSessionId?.() ?? undefined,
 		agentRegistry: session.agentRegistry,
 		localProtocolOptions: contextLocalProtocolOptions(session),

@@ -1,1 +1,1 @@
-history://<id>: read-only concise transcript (tool calls/results summarized); bare lists registered and retained on-disk agents, not persisted unregistered top-level sessions.
+history://<id>: read-only concise transcript (tool calls/results summarized); bare lists registered and retained on-disk agents, not persisted unregistered top-level sessions. history://current/tool/<callId>: one tool call's full output from your current branch (cited where history shows an output shortened).

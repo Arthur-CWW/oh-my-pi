@@ -21,7 +21,7 @@ import { materializeString, stringifyJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
-import { elidedDisplayToolReplays, elidedReplayNotice } from "./display-tool-replay";
+import { elidedDisplayToolReplays, replayOutputText } from "./display-tool-replay";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
 import type { AgentMessage } from "./types";
 
@@ -429,7 +429,9 @@ export class Tokenizer {
 				if (block.type !== "displayTool" || !block.replay || !elided.has(block.id)) continue;
 				let saved = this.#elisionSavings.get(block);
 				if (saved === undefined) {
-					saved = this.countTokens(block.replay.output) - this.countTokens(elidedReplayNotice(block.replay));
+					saved =
+						this.countTokens(replayOutputText(block, block.replay, false)) -
+						this.countTokens(replayOutputText(block, block.replay, true));
 					this.#elisionSavings.set(block, saved);
 				}
 				total -= saved;
@@ -639,7 +641,11 @@ export class Tokenizer {
 						// (`projectDisplayToolHistory`); the API that ran it is sent none.
 						// Counted in full here; `countMessages` credits the elided ones.
 						if (block.replay && message.api !== this.#model?.api) {
-							fragments.push(block.name, stringifyJson(block.replay.arguments) ?? "null", block.replay.output);
+							fragments.push(
+								block.name,
+								stringifyJson(block.replay.arguments) ?? "null",
+								replayOutputText(block, block.replay, false),
+							);
 						}
 					} else if (block.type === "redactedThinking") {
 						// Encrypted reasoning blob the provider still bills for wherever it

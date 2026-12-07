@@ -77,7 +77,8 @@ it("replays each activity result before later assistant text, with its original 
 		role: "toolResult",
 		toolCallId: first.id,
 		toolName: "bash",
-		content: [{ type: "text", text: first.replay!.output }],
+		// The renderer's result is longer than the bounded replay, so the full output's reference follows it.
+		content: [{ type: "text", text: `${first.replay!.output}\n[Full output: read history://current/tool/run-1]` }],
 		isError: true,
 		timestamp: message.timestamp,
 	});
@@ -125,7 +126,10 @@ it("uses labelled text, never tool history, without a wire tool catalog or on an
 		{
 			...source,
 			content: [
-				{ type: "text", text: "[Antigravity ran bash: printf example; exit 7 → exit 7]\nexample\n[truncated]" },
+				{
+					type: "text",
+					text: "[Antigravity ran bash: printf example; exit 7 → exit 7]\nexample\n[truncated]\n[Full output: read history://current/tool/run-1]",
+				},
 				{
 					type: "text",
 					text: "[Antigravity started bash: printf example; exit 7 → result unconfirmed]\nexample\n[truncated]",
@@ -260,4 +264,54 @@ it("prunes another model's view of provider-run output like OMP's own tool outpu
 		native.countMessages(projectDisplayToolHistory(context, modelFor("antigravity-acp")).messages),
 	);
 	expect(native.countMessages(context.messages)).toBeLessThan(1_000);
+});
+
+it("names the branch-bound reference to the full output whenever another model receives less of it", () => {
+	const full = "line\n".repeat(30_000);
+	const withResult = (index: number): DisplayToolContent => ({
+		...longRun(index),
+		result: { content: [{ type: "text", text: full }] },
+	});
+	const runs = Array.from({ length: 7 }, (_, index) => withResult(index + 1));
+	const complete: DisplayToolContent = {
+		...longRun(8),
+		replay: { source: "Antigravity", arguments: {}, output: "small" },
+		result: { content: [{ type: "text", text: "small" }] },
+	};
+	const context = { messages: [createUserMessage("Read"), history(...runs, complete)], tools };
+	const texts = resultTexts(projectDisplayToolHistory(context, target, { pruneOutput: true }).messages);
+	// Shortened by the provider's bound: the replay, then the reference.
+	expect(texts.get("long-7")).toBe(`${runs[6]!.replay!.output}\n[Full output: read history://current/tool/long-7]`);
+	// Pruned: the notice, then the reference.
+	expect(texts.get("long-1")).toBe(
+		"[Output truncated - 10000 tokens]\n[Full output: read history://current/tool/long-1]",
+	);
+	// Sent whole: nothing to fetch.
+	expect(texts.get("long-8")).toBe("small");
+	const tokenizer = new Tokenizer(target);
+	expect(tokenizer.countMessages(context.messages, { pruneDisplayToolOutput: true })).toBe(
+		tokenizer.countMessages(projectDisplayToolHistory(context, target, { pruneOutput: true }).messages),
+	);
+});
+
+it("replays the reader's own API's cards as text only when rebuilding its native conversation", () => {
+	const reply = { type: "text", text: "Done" } as const;
+	const native = history(runCard(), reply);
+	const agy = modelFor("antigravity-acp");
+	expect(projectDisplayToolHistory({ messages: [native], tools }, agy).messages).toEqual([
+		{ ...native, content: [reply] },
+	]);
+	const rebuilt = projectDisplayToolHistory({ messages: [native], tools }, agy, { replayOwnApi: true }).messages;
+	expect(rebuilt).toEqual([
+		{
+			...native,
+			content: [
+				{
+					type: "text",
+					text: "[Antigravity ran bash: printf example; exit 7 → exit 7]\nexample\n[truncated]\n[Full output: read history://current/tool/run-1]",
+				},
+				reply,
+			],
+		},
+	]);
 });

@@ -75,19 +75,31 @@ interface RefLookup {
 	preferredArtifactDir?: string;
 }
 
+/** Route of `toolOutputReference` (display-tool-replay), the reference request projections cite. */
+const CURRENT_TOOL_PREFIX = "/tool/";
+
 /**
  * `full` for `history://current/full`, `bare` for `history://current` (which
- * means the same unless an agent is named `current`), undefined for any other
- * id; throws for any other `current/<path>`.
+ * means the same unless an agent is named `current`), `tool` for
+ * `history://current/tool/<callId>`, undefined for any other id; throws for
+ * any other `current/<path>`.
  */
-function currentRoute(url: InternalUrl): "full" | "bare" | undefined {
+function currentRoute(url: InternalUrl): "full" | "bare" | "tool" | undefined {
 	const agentId = url.rawHost || url.hostname;
 	if (agentId.toLowerCase() !== "current") return undefined;
 	if (!url.pathname || url.pathname === "/") return "bare";
+	if (url.pathname.startsWith(CURRENT_TOOL_PREFIX) && url.pathname.length > CURRENT_TOOL_PREFIX.length) return "tool";
 	if (url.pathname !== "/full" || url.search || url.hash) {
-		throw new Error("Invalid history://current route; use exactly history://current/full (selectors may follow it)");
+		throw new Error(
+			"Invalid history://current route; use history://current/full or history://current/tool/<callId> (selectors may follow it)",
+		);
 	}
 	return "full";
+}
+
+/** Text of a journaled tool output: images are named, not inlined. */
+function toolOutputText(content: readonly { type: string; text?: string }[]): string {
+	return content.map(block => (block.type === "text" ? (block.text ?? "") : `[${block.type}]`)).join("\n");
 }
 
 /** Humanize a last-activity timestamp as `Ns/Nm/Nh/Nd ago`. */
@@ -332,7 +344,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 */
 	async locate(url: InternalUrl, context?: ResolveContext): Promise<string | null> {
 		const current = currentRoute(url);
-		if (current === "full") return null;
+		if (current === "full" || current === "tool") return null;
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) return null;
 		const { ref, preferredArtifactDir } = await this.#lookup(agentId, context);
@@ -402,9 +414,43 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			notes: ["Source: caller-bound live session branch (full, uncompacted)"],
 		};
 	}
+	/**
+	 * One tool call's full journaled output (`history://current/tool/<callId>`),
+	 * searched only on the caller's current branch, so a reference never reaches
+	 * output from a branch the caller left. Request projections cite it where they
+	 * send an output shortened or pruned.
+	 */
+	#resolveCurrentTool(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
+		const branch = context?.getSessionBranch?.();
+		if (!branch) throw new Error("history://current/tool requires a bound live session branch");
+		const id = decodeURIComponent(url.pathname.slice(CURRENT_TOOL_PREFIX.length));
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index];
+			if (entry.type !== "message") continue;
+			const message = entry.message;
+			let content: string | undefined;
+			if (message.role === "toolResult" && message.toolCallId === id) {
+				content = toolOutputText(message.content);
+			} else if (message.role === "assistant") {
+				const block = message.content.find(item => item.type === "displayTool" && item.id === id);
+				if (block?.type === "displayTool") content = toolOutputText(block.result?.content ?? []);
+			}
+			if (content === undefined) continue;
+			return {
+				url: url.href,
+				content,
+				contentType: "text/plain",
+				size: Buffer.byteLength(content, "utf-8"),
+				notes: [`Source: tool call ${id} on the caller's current branch (journal entry ${entry.id})`],
+			};
+		}
+		throw new Error(`No tool call ${id} on the current branch`);
+	}
+
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const current = currentRoute(url);
 		if (current === "full") return this.#resolveCurrentFull(url, context);
+		if (current === "tool") return this.#resolveCurrentTool(url, context);
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) {
 			const { visible, preferredArtifactDir } = await this.#roster(context);

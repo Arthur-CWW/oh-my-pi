@@ -4,6 +4,7 @@
 
 ### Added
 
+- `history://current/tool/<callId>` returns one tool call's full journaled output, searched only on the reader's current branch. When another model receives a provider-run tool card (Antigravity) shortened or pruned, the output names this reference so the model can read the rest.
 - The local Subagent Hub displays read-only external agent observations from extensions' `omp-observed-agent` journal entries. These transcripts never create messageable or revivable OMP agents. An invocation that reports no child outcome is shown as unconfirmed.
 - Turn-scoped extension workers can opt into inheriting the active parent model for a real Task run.
 - Interactive extensions can read the host's effective tool approval policy and distinguish explicit auto-approval from the built-in default.

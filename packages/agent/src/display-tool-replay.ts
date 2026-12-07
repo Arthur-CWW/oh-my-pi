@@ -55,8 +55,29 @@ function replayOutputTokens(replay: Replay): number {
 }
 
 /** The text a reader receives in place of an elided replay output. */
-export function elidedReplayNotice(replay: Replay): string {
+function elidedReplayNotice(replay: Replay): string {
 	return createPrunedNotice(replayOutputTokens(replay));
+}
+
+/**
+ * Durable, branch-bound reference to one tool call's full journaled output,
+ * served by the coding agent's `history://current/tool/<callId>` route.
+ */
+export function toolOutputReference(toolCallId: string): string {
+	return `history://current/tool/${encodeURIComponent(toolCallId)}`;
+}
+
+/**
+ * The output another model receives for a replayed tool card: the replay, or
+ * the pruned notice when `elided`. Whenever that is shorter than the journaled
+ * result, it names the reference the model can read for the rest.
+ */
+export function replayOutputText(block: DisplayToolContent, replay: Replay, elided: boolean): string {
+	const body = elided ? elidedReplayNotice(replay) : replay.output;
+	let full = 0;
+	for (const part of block.result?.content ?? []) full += part.type === "text" ? part.text.length : 1;
+	if (full === 0 || (!elided && full <= replay.output.length)) return body;
+	return `${body}\n[Full output: read ${toolOutputReference(block.id)}]`;
 }
 
 /**
@@ -101,6 +122,12 @@ export interface DisplayToolProjectionOptions {
 	allowPairs?: boolean;
 	/** The session prunes tool output: elide old provider-run output ({@link elidedDisplayToolReplays}). */
 	pruneOutput?: boolean;
+	/**
+	 * Replay the reader's own API's cards too. For rebuilding that provider's
+	 * native conversation from the journal, which holds none of them; a live
+	 * native conversation already has them.
+	 */
+	replayOwnApi?: boolean;
 }
 
 /**
@@ -110,7 +137,7 @@ export interface DisplayToolProjectionOptions {
 export function projectDisplayToolHistory(
 	context: Context,
 	model: Model,
-	{ allowPairs = true, pruneOutput = false }: DisplayToolProjectionOptions = {},
+	{ allowPairs = true, pruneOutput = false, replayOwnApi = false }: DisplayToolProjectionOptions = {},
 ): Context {
 	const usePairs =
 		allowPairs && !!context.tools?.length && model.supportsTools !== false && acceptsToolHistoryPairs(model.api);
@@ -123,7 +150,7 @@ export function projectDisplayToolHistory(
 			continue;
 		}
 		const projected = (messages ??= context.messages.slice(0, index));
-		const usesNativeHistory = message.api === model.api;
+		const usesNativeHistory = !replayOwnApi && message.api === model.api;
 		// If this assistant turn also issued real calls, retain its tool batch:
 		// their results already follow the turn as separate history messages.
 		const split = usePairs && !usesNativeHistory && !message.content.some(block => block.type === "toolCall");
@@ -153,8 +180,10 @@ export function projectDisplayToolHistory(
 			}
 			const { replay } = block;
 			if (usesNativeHistory || !replay) continue;
-			elided ??= pruneOutput ? elidedDisplayToolReplays(context.messages, model.api) : new Set();
-			const output = elided.has(block.id) ? elidedReplayNotice(replay) : replay.output;
+			elided ??= pruneOutput
+				? elidedDisplayToolReplays(context.messages, replayOwnApi ? undefined : model.api)
+				: new Set();
+			const output = replayOutputText(block, replay, elided.has(block.id));
 			if (!usePairs) {
 				content.push({ type: "text", text: describeReplay(block, replay, output) });
 				continue;
