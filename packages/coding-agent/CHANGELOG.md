@@ -4,6 +4,8 @@
 
 ### Added
 
+- Extensions can report native background work for the active journal. RPC `get_state` reports it as `nativeWork`, and the TUI status line shows busy providers, independently of foreground settlement and process-wide shutdown admission.
+
 - Extensions receive `session_deleted { sessionFile }` after this process deletes a session transcript (`/delete`, the session picker, `/session delete`), so they can remove the sidecars they keep beside it. Deletes in the `--resume` startup picker are reported once the chosen session has started; a picker cancelled after a delete exits with no session, so nothing is reported.
 - Extensions can use `session_prepare_fork` to snapshot provider state at an idle journal's fork point. The data is staged in the new journal and bound to its session ID, never appended to the source. Terminal forks take a writer lease on the prepared child just as in-place forks do.
 - Provider extensions register `sessionCapabilities` to declare who owns live conversation context and whether requests use extension preparation. Idle recaps and composer predictions use the same side-request path on every adapter.

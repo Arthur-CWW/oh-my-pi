@@ -17,7 +17,7 @@ import type {
 	ToolExample,
 } from "@oh-my-pi/pi-ai";
 import type { BashResult } from "../../exec/bash-executor";
-import type { ContextUsage } from "../../extensibility/extensions/types";
+import type { ContextUsage, JournalNativeWork } from "../../extensibility/extensions/types";
 import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
 import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionLeaseReport } from "../../session/session-storage";
@@ -217,6 +217,8 @@ export interface RpcSessionState {
 	queuedMessageCount: number;
 	/** Background jobs, their deliveries, child agents or queued peer messages can still wake the session. */
 	hasPendingAsyncWork: boolean;
+	/** Observed native background work on this journal only; not part of `isSettled` or the process shutdown decision. */
+	nativeWork?: JournalNativeWork;
 	/** Same predicate as `session_settled`: idle with nothing queued or pending. */
 	isSettled: boolean;
 	/** Displayable queue-chip text for pending user-authored messages, mirroring

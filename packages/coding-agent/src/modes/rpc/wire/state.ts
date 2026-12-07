@@ -110,6 +110,15 @@ export const stateDefs = {
 		"UsageLimitLowPriority | UsageLimitWrapUp",
 		"Provider-neutral state of an account past its usage limit, discriminated by `stage`.",
 	),
+	NativeWorkObservation: {
+		busy: "boolean",
+		observedAt: doc("number.integer", "Time of the last provider observation, in Unix milliseconds."),
+	},
+	JournalNativeWork: {
+		journal: "string",
+		busy: "boolean",
+		providers: "Record<string, NativeWorkObservation>",
+	},
 	SessionState: {
 		"model?": "ModelInfo",
 		"thinkingLevel?": "ThinkingLevel",
@@ -156,6 +165,7 @@ export const stateDefs = {
 			doc("boolean", "Idle with nothing queued or pending; same predicate as `session_settled`."),
 			false,
 		),
+		"nativeWork?": doc("JournalNativeWork", "Provider-native work on this journal, not restart or shutdown authority."),
 		queuedMessages: absentAs("QueuedMessagesState", { steering: [], followUp: [], liveSteered: 0 }),
 		todoPhases: absentAs("TodoPhase[]", []),
 		systemPrompt: absentAs(doc("string[]", "System prompt sections, for session dumps."), []),

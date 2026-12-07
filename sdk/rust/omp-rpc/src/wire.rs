@@ -3379,6 +3379,21 @@ impl<'de> Deserialize<'de> for UsageLimitState {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeWorkObservation {
+	pub busy: bool,
+	/// Time of the last provider observation, in Unix milliseconds.
+	#[serde(rename = "observedAt")]
+	pub observed_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JournalNativeWork {
+	pub journal: String,
+	pub busy: bool,
+	pub providers: BTreeMap<String, NativeWorkObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
 	#[serde(rename = "sessionId")]
 	pub session_id: String,
@@ -3436,6 +3451,9 @@ pub struct SessionState {
 	/// Idle with nothing queued or pending; same predicate as `session_settled`.
 	#[serde(rename = "isSettled", default = "default_session_state_is_settled")]
 	pub is_settled: bool,
+	/// Provider-native work on this journal, not restart or shutdown authority.
+	#[serde(rename = "nativeWork", default, skip_serializing_if = "Option::is_none")]
+	pub native_work: Option<JournalNativeWork>,
 	#[serde(rename = "queuedMessages", default = "default_session_state_queued_messages")]
 	pub queued_messages: QueuedMessagesState,
 	#[serde(rename = "todoPhases", default = "default_session_state_todo_phases")]

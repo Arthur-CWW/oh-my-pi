@@ -687,6 +687,20 @@ class UsageLimitWrapUp:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class NativeWorkObservation:
+    busy: bool
+    observed_at: int
+    """Time of the last provider observation, in Unix milliseconds."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class JournalNativeWork:
+    journal: str
+    busy: bool
+    providers: dict[str, NativeWorkObservation]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionState:
     session_id: str
     model: ModelInfo | None = None
@@ -720,6 +734,8 @@ class SessionState:
     """Background jobs, their deliveries, child agents or queued peer messages can still wake the session."""
     is_settled: bool = False
     """Idle with nothing queued or pending; same predicate as `session_settled`."""
+    native_work: JournalNativeWork | None = None
+    """Provider-native work on this journal, not restart or shutdown authority."""
     queued_messages: QueuedMessagesState = field(default_factory=lambda: parse_queued_messages_state({"steering": [], "followUp": [], "liveSteered": 0}, "queuedMessages"))
     todo_phases: tuple[TodoPhase, ...] = ()
     system_prompt: tuple[str, ...] = ()
@@ -2190,6 +2206,23 @@ def parse_usage_limit_wrap_up(value: object, path: str = "UsageLimitWrapUp") -> 
     )
 
 
+def parse_native_work_observation(value: object, path: str = "NativeWorkObservation") -> NativeWorkObservation:
+    payload = expect_object(value, path)
+    return NativeWorkObservation(
+        busy=required(payload, "busy", decode_bool, path),
+        observed_at=required(payload, "observedAt", decode_int, path),
+    )
+
+
+def parse_journal_native_work(value: object, path: str = "JournalNativeWork") -> JournalNativeWork:
+    payload = expect_object(value, path)
+    return JournalNativeWork(
+        journal=required(payload, "journal", decode_str, path),
+        busy=required(payload, "busy", decode_bool, path),
+        providers=required(payload, "providers", record(parse_native_work_observation), path),
+    )
+
+
 def parse_session_state(value: object, path: str = "SessionState") -> SessionState:
     payload = expect_object(value, path)
     return SessionState(
@@ -2217,6 +2250,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         queued_message_count=defaulted(payload, "queuedMessageCount", decode_int, path, 0),
         has_pending_async_work=defaulted(payload, "hasPendingAsyncWork", decode_bool, path, False),
         is_settled=defaulted(payload, "isSettled", decode_bool, path, False),
+        native_work=optional(payload, "nativeWork", parse_journal_native_work, path),
         queued_messages=defaulted(payload, "queuedMessages", parse_queued_messages_state, path, parse_queued_messages_state({"steering": [], "followUp": [], "liveSteered": 0}, path)),
         todo_phases=defaulted(payload, "todoPhases", array(parse_todo_phase), path, ()),
         system_prompt=defaulted(payload, "systemPrompt", scalar_or_array(decode_str), path, ()),
@@ -4367,6 +4401,7 @@ __all__ = [
     "InputUiRequest",
     "InterruptMode",
     "IrcMessageEvent",
+    "JournalNativeWork",
     "LineRange",
     "LiveConnectResult",
     "LiveEndEvent",
@@ -4393,6 +4428,7 @@ __all__ = [
     "ModelPickerResult",
     "ModelPickerRole",
     "ModelPickerRow",
+    "NativeWorkObservation",
     "NavigateTreeResult",
     "NegotiateProtocolResult",
     "NoticeEvent",
@@ -4567,6 +4603,7 @@ __all__ = [
     "parse_image_content",
     "parse_input_ui_request",
     "parse_irc_message_event",
+    "parse_journal_native_work",
     "parse_line_range",
     "parse_live_connect_result",
     "parse_live_end_event",
@@ -4589,6 +4626,7 @@ __all__ = [
     "parse_model_picker_result",
     "parse_model_picker_role",
     "parse_model_picker_row",
+    "parse_native_work_observation",
     "parse_navigate_tree_result",
     "parse_negotiate_protocol_result",
     "parse_notice_event",

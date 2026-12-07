@@ -529,6 +529,18 @@ export interface UsageLimitWrapUp {
 /** Provider-neutral state of an account past its usage limit, discriminated by `stage`. */
 export type UsageLimitState = UsageLimitLowPriority | UsageLimitWrapUp;
 
+export interface NativeWorkObservation {
+	busy: boolean;
+	/** Time of the last provider observation, in Unix milliseconds. */
+	observedAt: number;
+}
+
+export interface JournalNativeWork {
+	journal: string;
+	busy: boolean;
+	providers: Record<string, NativeWorkObservation>;
+}
+
 export interface SessionState {
 	sessionId: string;
 	model?: ModelInfo;
@@ -562,6 +574,8 @@ export interface SessionState {
 	hasPendingAsyncWork?: boolean;
 	/** Idle with nothing queued or pending; same predicate as `session_settled`. */
 	isSettled?: boolean;
+	/** Provider-native work on this journal, not restart or shutdown authority. */
+	nativeWork?: JournalNativeWork;
 	queuedMessages?: QueuedMessagesState;
 	todoPhases?: TodoPhase[];
 	/** System prompt sections, for session dumps. */

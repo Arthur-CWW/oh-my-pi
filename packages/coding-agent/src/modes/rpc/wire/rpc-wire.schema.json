@@ -2797,6 +2797,45 @@
 			],
 			"description": "Provider-neutral state of an account past its usage limit, discriminated by `stage`."
 		},
+		"NativeWorkObservation": {
+			"type": "object",
+			"properties": {
+				"busy": {
+					"type": "boolean"
+				},
+				"observedAt": {
+					"type": "integer",
+					"description": "Time of the last provider observation, in Unix milliseconds."
+				}
+			},
+			"required": [
+				"busy",
+				"observedAt"
+			]
+		},
+		"JournalNativeWork": {
+			"type": "object",
+			"properties": {
+				"journal": {
+					"type": "string"
+				},
+				"busy": {
+					"type": "boolean"
+				},
+				"providers": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {
+						"$ref": "#/$defs/NativeWorkObservation"
+					}
+				}
+			},
+			"required": [
+				"journal",
+				"busy",
+				"providers"
+			]
+		},
 		"SessionState": {
 			"type": "object",
 			"properties": {
@@ -2904,6 +2943,10 @@
 					"type": "boolean",
 					"description": "Idle with nothing queued or pending; same predicate as `session_settled`.",
 					"default": false
+				},
+				"nativeWork": {
+					"$ref": "#/$defs/JournalNativeWork",
+					"description": "Provider-native work on this journal, not restart or shutdown authority."
 				},
 				"queuedMessages": {
 					"$ref": "#/$defs/QueuedMessagesState",

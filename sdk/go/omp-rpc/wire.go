@@ -2735,6 +2735,51 @@ func (v *UsageLimitState) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type NativeWorkObservation struct {
+	Busy bool `json:"busy"`
+	// Time of the last provider observation, in Unix milliseconds.
+	ObservedAt int64 `json:"observedAt"`
+}
+
+func (v *NativeWorkObservation) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "NativeWorkObservation", v.decodeFrom)
+}
+
+func (v *NativeWorkObservation) decodeFrom(raw map[string]json.RawMessage) error {
+	var out NativeWorkObservation
+	d := fieldDecoder{raw: raw, owner: "NativeWorkObservation"}
+	d.required("busy", &out.Busy)
+	d.required("observedAt", &out.ObservedAt)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type JournalNativeWork struct {
+	Journal   string                           `json:"journal"`
+	Busy      bool                             `json:"busy"`
+	Providers map[string]NativeWorkObservation `json:"providers"`
+}
+
+func (v *JournalNativeWork) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "JournalNativeWork", v.decodeFrom)
+}
+
+func (v *JournalNativeWork) decodeFrom(raw map[string]json.RawMessage) error {
+	var out JournalNativeWork
+	d := fieldDecoder{raw: raw, owner: "JournalNativeWork"}
+	d.required("journal", &out.Journal)
+	d.required("busy", &out.Busy)
+	d.required("providers", &out.Providers)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type SessionState struct {
 	SessionID     string         `json:"sessionId"`
 	Model         *ModelInfo     `json:"model,omitempty"`
@@ -2767,7 +2812,9 @@ type SessionState struct {
 	// Background jobs, their deliveries, child agents or queued peer messages can still wake the session.
 	HasPendingAsyncWork bool `json:"hasPendingAsyncWork"`
 	// Idle with nothing queued or pending; same predicate as `session_settled`.
-	IsSettled      bool                `json:"isSettled"`
+	IsSettled bool `json:"isSettled"`
+	// Provider-native work on this journal, not restart or shutdown authority.
+	NativeWork     *JournalNativeWork  `json:"nativeWork,omitempty"`
 	QueuedMessages QueuedMessagesState `json:"queuedMessages"`
 	TodoPhases     []TodoPhase         `json:"todoPhases"`
 	// System prompt sections, for session dumps.
@@ -2809,6 +2856,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("queuedMessageCount", &out.QueuedMessageCount, `0`)
 	d.defaulted("hasPendingAsyncWork", &out.HasPendingAsyncWork, `false`)
 	d.defaulted("isSettled", &out.IsSettled, `false`)
+	d.optional("nativeWork", &out.NativeWork)
 	d.defaulted("queuedMessages", &out.QueuedMessages, `{"steering":[],"followUp":[],"liveSteered":0}`)
 	d.defaulted("todoPhases", &out.TodoPhases, `[]`)
 	d.scalarOrArray("systemPrompt")

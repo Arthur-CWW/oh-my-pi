@@ -107,6 +107,7 @@ import type {
 	LinkActivateEvent,
 	IdleCompactionDecisionEvent,
 	IdleCompactionDecisionEventResult,
+	JournalNativeWork,
 	McpNotificationEvent,
 	MessageRenderer,
 	RegisteredCommand,
@@ -753,6 +754,7 @@ export class ExtensionRunner {
 	#sessionModes?: ExtensionContextActions["sessionModes"];
 	#getToolApprovalState?: ExtensionContextActions["getToolApprovalState"];
 	#reportNativeProviderProgress?: ExtensionContextActions["reportNativeProviderProgress"];
+	#nativeWork: JournalNativeWork | undefined;
 	#keybindings?: ExtensionContextActions["keybindings"];
 	#getMemoryFn?: () => MemoryRuntimeContext | undefined;
 	#createAnnotations?: ExtensionAnnotationsFactory;
@@ -1203,6 +1205,7 @@ export class ExtensionRunner {
 				: (uiContext ?? noOpUIContext);
 		this.#mode = mode;
 		this.#initialized = true;
+		if (this.#nativeWork) this.#refreshNativeWorkStatus();
 
 		// Re-initialize (e.g. a mode switch rewiring UI/runtime actions) must not
 		// accumulate duplicate global registrations — drop the prior generation before
@@ -1378,6 +1381,42 @@ export class ExtensionRunner {
 	grantSessionApproval(key: string): void {
 		this.#sessionApprovals.add(`${this.sessionId}\0${key}`);
 	}
+
+	getNativeWork(): JournalNativeWork | undefined {
+		return this.#nativeWork?.journal === this.sessionId ? this.#nativeWork : undefined;
+	}
+
+	#refreshNativeWorkStatus(): void {
+		if (this.#mode !== "tui") return;
+		const busy = Object.entries(this.getNativeWork()?.providers ?? {}).filter(([, observation]) => observation.busy);
+		this.#uiContext.setStatus(
+			"omp:native-work",
+			busy.length
+				? busy
+						.map(([provider]) => `${provider === "antigravity-cli" ? "agy" : provider} background work`)
+						.join(" · ")
+				: undefined,
+		);
+	}
+
+	#getContextNativeWork = () => this.getNativeWork();
+
+	#reportNativeWork: NonNullable<ExtensionContext["reportNativeWork"]> = ({ journal, provider, busy }) => {
+		if (journal !== this.sessionId || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(provider) || typeof busy !== "boolean")
+			return;
+		const previous = this.getNativeWork();
+		if (previous?.providers[provider]?.busy === busy) return;
+		const providers = Object.freeze({
+			...previous?.providers,
+			[provider]: Object.freeze({ busy, observedAt: Date.now() }),
+		});
+		this.#nativeWork = Object.freeze({
+			journal,
+			providers,
+			busy: Object.values(providers).some(observation => observation.busy),
+		});
+		this.#refreshNativeWorkStatus();
+	};
 
 	getUIContext(): ExtensionUIContext {
 		return this.#uiContext;
@@ -2211,6 +2250,8 @@ export class ExtensionRunner {
 			},
 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
 			getToolApprovalState: () => this.#getToolApprovalState?.(),
+			reportNativeWork: this.#reportNativeWork,
+			getNativeWork: this.#getContextNativeWork,
 			reportNativeProviderProgress: this.#reportNativeProviderProgress,
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
@@ -2498,6 +2539,14 @@ export class ExtensionRunner {
 	#pendingEmits = 0;
 
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
+		if (
+			(event.type === "session_switch" || event.type === "session_start" || event.type === "session_clear") &&
+			this.#nativeWork &&
+			this.#nativeWork.journal !== this.sessionId
+		) {
+			this.#nativeWork = undefined;
+			this.#refreshNativeWorkStatus();
+		}
 		const diagnosticData = diagnosticEnabled ? { event: event.type, queueDepth: ++this.#pendingEmits } : undefined;
 		const started = diagnosticEnter("omp.pump.extension", diagnosticData);
 		try {

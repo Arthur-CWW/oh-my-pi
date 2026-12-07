@@ -948,7 +948,18 @@ export interface NativeProviderProgress {
 	finishedTool?: { name: string; failed: boolean };
 }
 
+export interface JournalNativeWork {
+	readonly journal: string;
+	/** Whether any reporting provider has native work on this journal. Never a process shutdown fence. */
+	readonly busy: boolean;
+	readonly providers: Readonly<Record<string, { readonly busy: boolean; readonly observedAt: number }>>;
+}
+
 export interface ExtensionContext {
+	/** Publish observed provider-native work for this exact journal. A stale journal is ignored. */
+	reportNativeWork?: (observation: { journal: string; provider: string; busy: boolean }) => void;
+	/** Advisory journal observation, not authority to restart the process. Undefined means no evidence. */
+	getNativeWork?: () => JournalNativeWork | undefined;
 	/** Report provider-side work from the current foreground worker turn. */
 	reportNativeProviderProgress?: (progress: NativeProviderProgress) => void;
 	/** Trusted provenance for this exact mounted-command execution, absent for direct calls. */
