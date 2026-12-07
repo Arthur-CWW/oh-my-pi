@@ -53,6 +53,7 @@ async function makeSession(onShutdown?: () => Promise<void>): Promise<SessionFix
 					{
 						path: import.meta.path,
 						resolvedPath: import.meta.path,
+						sourcePath: import.meta.path,
 						error: null,
 						factory: pi => {
 							pi.on("session_shutdown", async () => {

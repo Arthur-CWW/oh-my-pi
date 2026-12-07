@@ -174,7 +174,13 @@ async function spawnAndPark(preparedNative = false) {
 		modelRoles: { default: "mock/mock-model" },
 	});
 	const preparedExtensions = [
-		{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: registersAtFirstTurn, error: null },
+		{
+			path: "<inline-0>",
+			resolvedPath: "<inline-0>",
+			sourcePath: "<inline-0>",
+			factory: registersAtFirstTurn,
+			error: null,
+		},
 	];
 	try {
 		const result = await runSubprocess({

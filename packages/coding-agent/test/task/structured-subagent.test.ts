@@ -1158,6 +1158,7 @@ describe("structured subagent primitive", () => {
 			{
 				path: extensionPaths[0]!,
 				resolvedPath: extensionPaths[0]!,
+				sourcePath: extensionPaths[0]!,
 				factory: () => {},
 				error: null,
 			},

@@ -137,6 +137,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 			{
 				path: preloadedExtensionPaths[0]!,
 				resolvedPath: preloadedExtensionPaths[0]!,
+				sourcePath: preloadedExtensionPaths[0]!,
 				factory: () => {},
 				error: null,
 			},
@@ -299,6 +300,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 			{
 				path: preloadedExtensionPaths[0]!,
 				resolvedPath: preloadedExtensionPaths[0]!,
+				sourcePath: preloadedExtensionPaths[0]!,
 				factory: () => {},
 				error: null,
 			},

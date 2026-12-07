@@ -3483,6 +3483,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					extensionsResult.preparedExtensions.push({
 						path: sourceId,
 						resolvedPath: sourceId,
+						sourcePath: sourceId,
 						factory,
 						error: null,
 					});

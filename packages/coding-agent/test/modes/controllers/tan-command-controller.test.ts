@@ -498,7 +498,13 @@ describe("TanCommandController", () => {
 		// and the parent loses the registration too. The child MUST rebind the
 		// parent's prepared extensions before that prune runs.
 		const preparedExtensions: PreparedExtension[] = [
-			{ path: "/ext/provider.ts", resolvedPath: "/ext/provider.ts", factory: null, error: null },
+			{
+				path: "/ext/provider.ts",
+				resolvedPath: "/ext/provider.ts",
+				sourcePath: "/ext/provider.ts",
+				factory: null,
+				error: null,
+			},
 		];
 		const effectiveExtensionRoots: EffectiveExtensionRoots = {
 			explicit: ["/ext/provider.ts"],

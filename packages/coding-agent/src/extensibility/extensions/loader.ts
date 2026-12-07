@@ -534,11 +534,49 @@ async function runExtensionFactory(
 	}
 }
 
+/** First resolution of each symlink an extension path crosses; later loads in this process reuse it. */
+const pinnedSourceLinks = new Map<string, Promise<string>>();
+
+/**
+ * Resolves every symlink on `resolvedPath` the way this process first saw it. A published source
+ * tree (`…/agents` → one prepared release) can be switched while a session runs; importing through the
+ * pinned target keeps every extension module, and every module those import, in one release.
+ */
+async function pinExtensionSourcePath(resolvedPath: string): Promise<string> {
+	const { root, dir, base } = path.parse(resolvedPath);
+	const parts = [...path.relative(root, dir).split(path.sep).filter(Boolean), base];
+	let current = root;
+	for (const [index, part] of parts.entries()) {
+		const candidate = path.join(current, part);
+		let target = pinnedSourceLinks.get(candidate);
+		if (!target) {
+			let stats: fs1.Stats;
+			try {
+				stats = await fs.lstat(candidate);
+			} catch (err) {
+				// A missing path keeps its spelling so the import reports the path it was given.
+				if (isEnoent(err)) return path.join(candidate, ...parts.slice(index + 1));
+				throw err;
+			}
+			if (!stats.isSymbolicLink()) {
+				current = candidate;
+				continue;
+			}
+			target = fs.realpath(candidate);
+			pinnedSourceLinks.set(candidate, target);
+		}
+		current = await target;
+	}
+	return current;
+}
+
 /** Import one extension module and resolve its factory without binding it to a session. */
 export async function importExtensionModule(extensionPath: string, cwd: string): Promise<PreparedExtension> {
 	const resolvedPath = resolvePath(extensionPath, cwd);
+	let sourcePath = resolvedPath;
 	try {
-		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath))) as LoadedExtensionModule;
+		sourcePath = await pinExtensionSourcePath(resolvedPath);
+		const module = (await withHostGuard(() => loadLegacyPiModule(sourcePath))) as LoadedExtensionModule;
 		const factory = getExtensionFactory(module);
 
 		if (typeof factory !== "function") {
@@ -546,14 +584,21 @@ export async function importExtensionModule(extensionPath: string, cwd: string):
 				path: extensionPath,
 				factory: null,
 				resolvedPath,
+				sourcePath,
 				error: `Extension does not export a valid factory function: ${extensionPath}`,
 			};
 		}
 
-		return { path: extensionPath, factory, resolvedPath, error: null };
+		return { path: extensionPath, factory, resolvedPath, sourcePath, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		return { path: extensionPath, factory: null, resolvedPath, error: `Failed to load extension: ${message}` };
+		return {
+			path: extensionPath,
+			factory: null,
+			resolvedPath,
+			sourcePath,
+			error: `Failed to load extension: ${message}`,
+		};
 	}
 }
 

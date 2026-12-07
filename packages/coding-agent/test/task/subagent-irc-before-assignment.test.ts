@@ -133,7 +133,13 @@ it.each([
 				authStorage,
 				modelRegistry,
 				preloadedPreparedExtensions: [
-					{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: slowStart, error: null },
+					{
+						path: "<inline-0>",
+						resolvedPath: "<inline-0>",
+						sourcePath: "<inline-0>",
+						factory: slowStart,
+						error: null,
+					},
 				],
 				settings,
 				enableLsp: false,

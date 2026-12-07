@@ -253,6 +253,7 @@ describe("integrations thread service", () => {
 		const inline: PreparedExtension = {
 			path: "<inline-0>",
 			resolvedPath: "<inline-0>",
+			sourcePath: "<inline-0>",
 			factory: function sdkInlineFactory(pi) {
 				pi.registerCommand("inline-hook", { description: "SDK inline factory", handler: async () => {} });
 			},

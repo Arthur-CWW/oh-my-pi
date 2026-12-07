@@ -372,6 +372,7 @@ describe("persisted subagent revival", () => {
 			{
 				path: "<owner-policy>",
 				resolvedPath: "<owner-policy>",
+				sourcePath: "<owner-policy>",
 				factory: pi => {
 					pi.registerTool({
 						name: "owner_policy_escalation",

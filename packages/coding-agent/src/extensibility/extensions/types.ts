@@ -3102,6 +3102,11 @@ export interface Extension {
 export interface PreparedExtension {
 	path: string;
 	resolvedPath: string;
+	/**
+	 * The concrete file imported: `resolvedPath` with each symlink pinned to its first resolution in
+	 * this process (for example the published release behind `runtime-sync/source/agents`).
+	 */
+	sourcePath: string;
 	factory: ExtensionFactory | null;
 	error: string | null;
 }

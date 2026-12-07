@@ -216,6 +216,7 @@ const localProtocolOptionsCodec: RpcCodec<LocalProtocolOptions> = {
 interface WirePreparedExtension {
 	readonly path: string;
 	readonly resolvedPath: string;
+	readonly sourcePath: string;
 	readonly error: string | null;
 	readonly loadable: boolean;
 }
@@ -230,23 +231,27 @@ function isPreparedExtension(value: unknown): value is PreparedExtension {
 	return (
 		typeof Reflect.get(value, "path") === "string" &&
 		typeof Reflect.get(value, "resolvedPath") === "string" &&
+		typeof Reflect.get(value, "sourcePath") === "string" &&
 		(factory === null || typeof factory === "function") &&
 		(error === null || typeof error === "string")
 	);
 }
 
-/** New child bindings refresh changed modules; already-bound sessions retain their factory. */
-function threadLocalFactory(resolvedPath: string): ExtensionFactory {
+/**
+ * New child bindings refresh changed modules; already-bound sessions retain their factory. Imports the
+ * sender's pinned `sourcePath`, so worker-thread subagents load the same release as their parent.
+ */
+function threadLocalFactory(sourcePath: string): ExtensionFactory {
 	return async api => {
-		const info = await stat(resolvedPath, { bigint: true });
+		const info = await stat(sourcePath, { bigint: true });
 		const revision = `${info.mtimeNs}:${info.size}`;
-		let cached = extensionImports.get(resolvedPath);
+		let cached = extensionImports.get(sourcePath);
 		if (cached?.revision !== revision) {
-			cached = { revision, pending: importExtensionModule(resolvedPath, resolvedPath) };
-			extensionImports.set(resolvedPath, cached);
+			cached = { revision, pending: importExtensionModule(sourcePath, sourcePath) };
+			extensionImports.set(sourcePath, cached);
 		}
 		const prepared = await cached.pending;
-		if (!prepared.factory) throw new Error(prepared.error ?? `Extension ${resolvedPath} exports no factory`);
+		if (!prepared.factory) throw new Error(prepared.error ?? `Extension ${sourcePath} exports no factory`);
 		await prepared.factory(api);
 	};
 }
@@ -257,6 +262,7 @@ function isWirePreparedExtension(value: unknown): value is WirePreparedExtension
 		value !== null &&
 		typeof Reflect.get(value, "path") === "string" &&
 		typeof Reflect.get(value, "resolvedPath") === "string" &&
+		typeof Reflect.get(value, "sourcePath") === "string" &&
 		typeof Reflect.get(value, "loadable") === "boolean"
 	);
 }
@@ -285,15 +291,22 @@ const preparedExtensionCodec: RpcCodec<PreparedExtension> = {
 		// Only a module path can be re-imported by the receiver; an `<inline-N>` source id never can.
 		const loadable = prepared.factory !== null && isFilesystemSourcePath(prepared.resolvedPath);
 		if (prepared.factory !== null && !loadable) reportInlineTransfer(prepared);
-		return { path: prepared.path, resolvedPath: prepared.resolvedPath, error: prepared.error, loadable };
+		return {
+			path: prepared.path,
+			resolvedPath: prepared.resolvedPath,
+			sourcePath: prepared.sourcePath,
+			error: prepared.error,
+			loadable,
+		};
 	},
 	decode: data => {
 		if (!isWirePreparedExtension(data)) throw new Error("prepared-extension: malformed wire value");
 		return {
 			path: data.path,
 			resolvedPath: data.resolvedPath,
+			sourcePath: data.sourcePath,
 			error: data.error,
-			factory: data.loadable ? threadLocalFactory(data.resolvedPath) : null,
+			factory: data.loadable ? threadLocalFactory(data.sourcePath) : null,
 		};
 	},
 };
