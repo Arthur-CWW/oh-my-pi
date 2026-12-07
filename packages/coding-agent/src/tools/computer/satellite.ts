@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as path from "node:path";
@@ -7,8 +9,8 @@ import { computerWireMessages } from "./remote-wire";
 
 const SHUTDOWN_TIMEOUT_MS = 2500;
 
-/** Prepare only the immediate parent; never chmod or replace a pre-existing path. */
-async function privateSocketPath(socketPath: string): Promise<string> {
+/** Prepare the immediate parent and reclaim only an abandoned, owned socket. */
+export async function privateSocketPath(socketPath: string): Promise<string> {
 	if (!path.isAbsolute(socketPath) || socketPath.includes("\0")) {
 		throw new Error("Computer satellite socket path must be absolute");
 	}
@@ -44,13 +46,38 @@ async function privateSocketPath(socketPath: string): Promise<string> {
 		if (ancestor === path.dirname(ancestor)) break;
 	}
 	const target = path.join(canonicalParent, path.basename(socketPath));
+	const refuse = (): never => {
+		throw new Error(`Computer satellite refuses an existing socket path: ${target}`);
+	};
+	let existing: Stats;
 	try {
-		await fs.lstat(target);
+		existing = await fs.lstat(target);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return target;
 		throw error;
 	}
-	throw new Error(`Computer satellite refuses an existing socket path: ${target}`);
+	if (!existing.isSocket() || existing.uid !== uid) refuse();
+
+	const probe = net.createConnection(target);
+	try {
+		await once(probe, "connect");
+	} catch (error) {
+		const { code } = error as NodeJS.ErrnoException;
+		if (code !== "ECONNREFUSED" && code !== "ENOENT") throw error;
+		// Recheck the identity after connecting so an observed replacement is left alone.
+		try {
+			const current = await fs.lstat(target);
+			if (!current.isSocket() || current.uid !== uid || current.dev !== existing.dev || current.ino !== existing.ino)
+				refuse();
+			await fs.unlink(target);
+		} catch (cleanupError) {
+			if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") throw cleanupError;
+		}
+		return target;
+	} finally {
+		probe.destroy();
+	}
+	return refuse();
 }
 
 /** Run in a Mac GUI login lineage; every socket gets a fresh consent-scoped helper. */
