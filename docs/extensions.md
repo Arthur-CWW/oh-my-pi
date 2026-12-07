@@ -28,9 +28,15 @@ an agent type, not a model.
 Use `delegate(agent, { name?, context?, task, solutionSpace? }, onUpdate?)`
 after the prepared prompt starts. `name` is a CamelCase child ID of at most 32
 characters. The optional observer receives native Task progress and results
-for display. Use the returned handle for `status`, `result`, `message`, and
-`cancel`. A handle cannot be used on a different turn. The capability aborts with the turn, including workers
-that have not finished. It is not available for revived child contexts or plan mode.
+for display. `delegate` resolves to the child agent ID; pass it to `status`,
+`result`, `message`, and `cancel`. Each turn gets its own capability, which
+stops working when that turn ends, but any later turn's capability accepts the
+IDs of workers an earlier turn of the session delegated. A worker whose agent
+type is not `blocking` runs as a background job, like a `task` call: it
+outlives the turn that delegated it, and its result wakes the parent. With
+`async.enabled` off, or for a blocking type, a worker is attached to its turn
+and is cancelled when that turn ends. The capability is not available for
+revived child contexts or plan mode.
 Check `pi.supportsTurnWorkers` when loading the same extension on older hosts.
 
 ## What an extension is

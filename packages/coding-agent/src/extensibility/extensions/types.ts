@@ -1505,7 +1505,12 @@ export interface TurnWorkerUpdate {
 	result?: AgentToolResult<TaskToolDetails>;
 }
 
-/** A turn-scoped capability, not a general tool registry. IDs work only on the issuer. */
+/**
+ * A turn-scoped capability, not a general tool registry. Its methods work only while the turn that
+ * issued this object is active, but a worker's id is its child agent id: any later turn of the same
+ * session can control a worker an earlier turn delegated. A non-blocking worker runs as a background
+ * job, as a `task` call would, and outlives the turn that delegated it.
+ */
 export interface TurnWorkers {
 	readonly agents: readonly Readonly<{ name: string; description: string }>[];
 	/** This host can pin a new worker to the parent's exact active model. */
@@ -1514,6 +1519,7 @@ export interface TurnWorkers {
 	readonly supportsUnrestrictedModelInheritance?: true;
 	/** Aborted when the turn ends or is invalidated. */
 	readonly signal: AbortSignal;
+	/** Resolves to the child agent id, which is also its `agent://` and `history://` id. */
 	delegate(
 		agent: string,
 		assignment: TurnWorkerAssignment,

@@ -61,11 +61,11 @@ test("turn workers survive a metadata refresh, not a route change or turn end", 
 		if (!active || !capability) throw new Error("Expected an active model and issued worker capability");
 		const id = Bun.randomUUIDv7();
 		const status = () => capability.status(id);
-		// An unissued handle reaches the handle lookup only while the turn is authorized.
-		expect(status).toThrow("Unknown task worker handle for this turn.");
+		// An unknown id reaches the worker lookup only while the turn is authorized.
+		expect(status).toThrow(`No worker named "${id}" was delegated in this session.`);
 		session.agent.setModel({ ...active, name: `${active.name} (refreshed)` });
 		expect(session.model).not.toBe(active);
-		expect(status).toThrow("Unknown task worker handle for this turn.");
+		expect(status).toThrow(`No worker named "${id}" was delegated in this session.`);
 		session.agent.setModel({ ...active, id: "different-route" });
 		expect(status).toThrow("Task worker turn is no longer active.");
 		session.agent.setModel(active);

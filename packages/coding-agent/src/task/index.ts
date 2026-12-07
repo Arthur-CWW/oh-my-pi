@@ -615,6 +615,21 @@ class TaskJobError extends AsyncJobError {}
  */
 const discoveryMemo = new Map<string, Promise<DiscoveryResult>>();
 const discoverySnapshots = new Map<string, AgentDefinition[]>();
+
+type TurnWorkerState = { status: TurnWorkerStatus; text: string };
+interface TurnWorker {
+	run: SpawnRun;
+	child: string;
+	state: TurnWorkerState;
+	result: Promise<TurnWorkerState>;
+	cancelJob?: () => void;
+	/** The background job a non-blocking worker runs as. */
+	job?: { manager: AsyncJobManagerApi; id: string };
+}
+/** Settled workers a session keeps for later `status`/`result` calls; running ones are never dropped. */
+const MAX_SESSION_TURN_WORKERS = 256;
+/** Extension workers by child agent id, per session id allocator. */
+const sessionTurnWorkers = new WeakMap<AgentOutputManager, Map<string, TurnWorker>>();
 let discoveryMemoFn: typeof discoverAgents | undefined;
 
 /** Stable cache identity for the filesystem root and the full effective extension-root struct. */
@@ -965,26 +980,26 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (agents.length === 0) return undefined;
 		const owner = this.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		const registry = this.session.agentRegistry ?? AgentRegistry.global();
-		type State = { status: TurnWorkerStatus; text: string };
-		type Worker = {
-			run: SpawnRun;
-			child: string;
-			state: State;
-			result: Promise<State>;
-			generation?: number;
-			cancelJob?: () => void;
-		};
-		const issued = new Map<string, Worker>();
+		// Keyed by child agent id in the session's id allocator, so any later turn of this
+		// session controls a worker an earlier turn delegated.
+		const outputs = this.#outputManager();
+		let issued = sessionTurnWorkers.get(outputs);
+		if (!issued) {
+			issued = new Map();
+			sessionTurnWorkers.set(outputs, issued);
+		}
+		const workers = issued;
+		let started = 0;
 		let pending = 0;
 		const check = () => {
 			signal.throwIfAborted();
 			if (!isCurrent() || this.session.getPlanModeState?.()?.enabled)
 				throw new Error("Task worker turn is no longer active.");
 		};
-		const get = (id: string): Worker => {
+		const get = (id: string): TurnWorker => {
 			check();
-			const worker = issued.get(id);
-			if (!worker) throw new Error("Unknown task worker handle for this turn.");
+			const worker = workers.get(id);
+			if (!worker) throw new Error(`No worker named "${id}" was delegated in this session.`);
 			return worker;
 		};
 		const boundedText = (text: string) => {
@@ -1016,7 +1031,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					context: context === undefined ? undefined : boundedText(context),
 					solutionSpace: solutionSpace === undefined ? undefined : boundedText(solutionSpace),
 				};
-				if (pending + issued.size >= 16) throw new Error("This turn has reached its task worker limit.");
+				if (pending + started >= 16) throw new Error("This turn has reached its task worker limit.");
 				pending++;
 				try {
 					const model = inherit && this.session.getActiveModel?.();
@@ -1030,14 +1045,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							`This session's restricted workspace policy cannot pass to the inherited native model. Omit model: "inherit" to use the normal OMP route.`,
 						);
 					}
+					// Like a `task` call: a non-blocking worker is a background job that outlives the turn.
 					const manager =
-						inherit && !policy.effectiveAgent.blocking && cfgAsyncEnabled.get(settings)
+						!policy.effectiveAgent.blocking && cfgAsyncEnabled.get(settings)
 							? this.session.asyncJobManager
 							: undefined;
 					const child = await this.#outputManager().allocate(name ?? generateTaskName());
 					check();
 					const id = Bun.randomUUIDv7();
-					const state: State = { status: "queued", text: "" };
+					const state: TurnWorkerState = { status: "queued", text: "" };
 					const notify =
 						onUpdate &&
 						((result?: AgentToolResult<TaskToolDetails>) => {
@@ -1056,6 +1072,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						extensionWorker: route,
 					});
 					let cancelJob: (() => void) | undefined;
+					let job: TurnWorker["job"];
 					let reportFinished: ((payload: AgentToolResult<TaskToolDetails>) => void) | undefined;
 					if (manager) {
 						const startedAt = Date.now();
@@ -1124,6 +1141,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 									},
 								});
 							};
+							job = { manager, id: jobId };
 							cancelJob = () => {
 								manager.cancel(jobId);
 							};
@@ -1173,31 +1191,45 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							return state;
 						},
 					);
-					issued.set(id, { run, child, state, result, cancelJob });
-					return id;
+					workers.set(child, { run, child, state, result, cancelJob, job });
+					started++;
+					for (const [key, worker] of workers) {
+						if (workers.size <= MAX_SESSION_TURN_WORKERS) break;
+						if (worker.state.status !== "queued" && worker.state.status !== "running") workers.delete(key);
+					}
+					return child;
 				} finally {
 					pending--;
 				}
 			},
 			status: id => get(id).state.status,
 			result: async id => {
-				const state = await get(id).result;
-				check();
-				return { ...state };
+				const { result, job } = get(id);
+				// Like `wait`: hold the job's push delivery while this call awaits it, and consume
+				// the result this call returns so it does not wake the parent a second time.
+				job?.manager.watchJobs([job.id]);
+				const { promise: aborted, reject } = Promise.withResolvers<never>();
+				const onAbort = () => reject(signal.reason);
+				signal.addEventListener("abort", onAbort, { once: true });
+				try {
+					const state = await Promise.race([result, aborted]);
+					// The run settles just before its job records the result.
+					const settled = job?.manager.getJob(job.id)?.promise.catch(() => {});
+					if (settled) await Promise.race([settled, aborted]);
+					check();
+					job?.manager.consumeJobResults([job.id]);
+					return { ...state };
+				} finally {
+					signal.removeEventListener("abort", onAbort);
+					job?.manager.unwatchJobs([job.id]);
+				}
 			},
 			message: async (id, text) => {
 				const worker = get(id);
 				const ref = registry.get(worker.child);
-				if (
-					worker.state.status !== "running" ||
-					ref?.kind !== "sub" ||
-					ref.parentId !== owner ||
-					ref.status !== "running" ||
-					(worker.generation !== undefined && ref.generation !== worker.generation)
-				) {
-					throw new Error("Task worker is not running in this turn.");
+				if (ref?.kind !== "sub" || ref.parentId !== owner) {
+					throw new Error(`Worker "${id}" has not started yet.`);
 				}
-				worker.generation = ref.generation;
 				const sent = await executeSend(
 					{ registry, senderId: owner },
 					{ to: worker.child, message: boundedText(text) },
@@ -1209,7 +1241,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (state.status !== "queued" && state.status !== "running") return;
 				state.status = "cancelled";
 				cancelJob?.();
-				run.discard("Cancelled through its owning task turn");
+				run.discard("Cancelled by its owner");
 			},
 		};
 	}

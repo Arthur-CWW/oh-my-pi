@@ -14,6 +14,7 @@ import {
 	isProviderEnabled,
 	setDisabledProviders,
 } from "@oh-my-pi/pi-coding-agent/capability";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -211,7 +212,12 @@ describe("structured subagent primitive", () => {
 				},
 				update => updates.push(update),
 			);
+			expect(id).toBe(name);
 			expect(await workers.result(id)).toEqual({ status: "completed", text: result().output });
+			// Progress frames carry one card id per delegation, distinct from the agent id.
+			const card = updates[0]?.id;
+			expect(card).toEqual(expect.any(String));
+			expect(card).not.toBe(id);
 			expect(run.mock.lastCall?.[0]).toMatchObject({
 				id: name,
 				agent: { name: agent },
@@ -219,9 +225,9 @@ describe("structured subagent primitive", () => {
 				context: "# Goal\nInspect the target.",
 			});
 			expect(updates).toEqual([
-				expect.objectContaining({ id, status: "queued" }),
+				expect.objectContaining({ id: card, status: "queued" }),
 				expect.objectContaining({
-					id,
+					id: card,
 					result: expect.objectContaining({
 						details: expect.objectContaining({
 							progress: [expect.objectContaining({ agent, resolvedModel: model })],
@@ -229,7 +235,7 @@ describe("structured subagent primitive", () => {
 					}),
 				}),
 				expect.objectContaining({
-					id,
+					id: card,
 					status: "completed",
 					result: expect.objectContaining({
 						details: expect.objectContaining({
@@ -265,6 +271,41 @@ describe("structured subagent primitive", () => {
 			modelOverride: ["mock/inherited-parent"],
 			inheritedWorkerRoute: { model: parentModel, journalEntry },
 		});
+	});
+
+	it("runs a worker as a background job that a later turn controls by its agent id", async () => {
+		const owner = session({
+			settings: Settings.isolated({ "task.extensionWorkerRoles": ["worker"], "async.enabled": true }),
+		});
+		const manager = new AsyncJobManager({});
+		owner.asyncJobManager = manager;
+		const tool = TaskTool.withAgents(owner, [AGENT]);
+		const finish = Promise.withResolvers<void>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			await finish.promise;
+			return { ...result(), id: options.id, agent: options.agent.name };
+		});
+		const firstTurn = new AbortController();
+		const first = tool.openTurnWorkers(firstTurn.signal, () => !firstTurn.signal.aborted)!;
+		const id = await first.delegate("worker", { name: "SlowWorker", task: "Work slowly." });
+		const cancelled = await first.delegate("worker", { name: "CancelledWorker", task: "Work slowly." });
+		expect(id).toBe("SlowWorker");
+		expect(manager.getJob(id)?.status).toBe("running");
+		// The delegating turn ends; its workers keep running as jobs, as a `task` call's would.
+		firstTurn.abort();
+		expect(() => first.status(id)).toThrow();
+		const later = tool.openTurnWorkers(new AbortController().signal, () => true)!;
+		expect(["queued", "running"]).toContain(later.status(id));
+		expect(() => later.status("NeverDelegated")).toThrow('No worker named "NeverDelegated"');
+		later.cancel(cancelled);
+		expect(later.status(cancelled)).toBe("cancelled");
+		finish.resolve();
+		expect(await later.result(id)).toEqual({ status: "completed", text: result().output });
+		expect(later.status(id)).toBe("completed");
+		// The result a `result` call returned does not wake the parent again.
+		expect(manager.isJobResultConsumed(id)).toBe(true);
+		expect(manager.hasPendingDeliveries()).toBe(false);
+		expect(await later.result(cancelled)).toMatchObject({ status: "cancelled" });
 	});
 
 	it("does not let project or session settings widen the operator's worker allowlist", async () => {
