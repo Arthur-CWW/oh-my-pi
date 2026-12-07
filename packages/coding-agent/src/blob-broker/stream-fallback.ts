@@ -41,6 +41,7 @@ export function wrapStreamFnWithBlobUrlFallback(
 			for (;;) {
 				const source = imageSource(attemptContext);
 				const inner = await base(model, attemptContext, options);
+				outer.forwardCancellationSettlementFrom(inner);
 				let sawAttemptContent = false;
 				let retry = false;
 				let succeeded = false;
@@ -52,13 +53,18 @@ export function wrapStreamFnWithBlobUrlFallback(
 						}
 						continue;
 					}
-					if (event.type === "error" && !sawAttemptContent && event.error.stopReason === "error") {
+					if (
+						event.type === "error" &&
+						!sawAttemptContent &&
+						event.error.stopReason === "error" &&
+						!options?.signal?.aborted
+					) {
 						const fallback = clampProviderContextImageBytes(
 							await broker.fallbackContext(attemptContext, model),
 							model,
 						);
 						const fallbackSource = imageSource(fallback);
-						if (source !== "inline" && fallbackSource !== source) {
+						if (source !== "inline" && fallbackSource !== source && !options?.signal?.aborted) {
 							logger.warn("blob-broker: provider rejected image source; retrying with fallback", {
 								provider: model.provider,
 								model: model.id,

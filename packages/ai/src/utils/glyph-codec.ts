@@ -485,6 +485,7 @@ class GlyphStreamProjector {
 
 function wrapGlyphStream(inner: AssistantMessageEventStream): AssistantMessageEventStream {
 	const out = new AssistantMessageEventStream();
+	out.forwardCancellationSettlementFrom(inner);
 	const projector = new GlyphStreamProjector(out);
 	void (async () => {
 		try {

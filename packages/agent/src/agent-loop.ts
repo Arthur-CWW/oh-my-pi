@@ -1656,7 +1656,10 @@ async function runLoopBody(
 				// retry `continue`s before this line and keeps the cached value.
 				directiveResolvedForTurn = false;
 
-				if (message.stopReason === "error" || message.stopReason === "aborted") {
+				// A provider may finish successfully while its cancellation is in flight.
+				// Keep that outcome, but do not dispatch tools or start another turn.
+				if (message.stopReason === "error" || message.stopReason === "aborted" || signal?.aborted) {
+					const toolStopReason = message.stopReason === "error" ? "error" : "aborted";
 					// Create placeholder tool results for any tool calls in the aborted message
 					// This maintains the tool_use/tool_result pairing that the API requires
 					type ToolCallContent = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
@@ -1677,7 +1680,7 @@ async function runLoopBody(
 					const toolResults: ToolResultMessage[] = [];
 					for (const toolCall of toolCalls) {
 						const errorMessage = toolCallAbortMessages?.[toolCall.id] ?? message.errorMessage;
-						const result = createAbortedToolResult(toolCall, stream, message.stopReason, errorMessage);
+						const result = createAbortedToolResult(toolCall, stream, toolStopReason, errorMessage);
 						currentContext.messages.push(result);
 						newMessages.push(result);
 						toolResults.push(result);
@@ -1689,7 +1692,7 @@ async function runLoopBody(
 						recordSkippedTool(telemetry, {
 							toolCallId: toolCall.id,
 							toolName: toolCall.name,
-							status: message.stopReason === "aborted" ? "aborted" : "error",
+							status: toolStopReason,
 						});
 					}
 					await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, { willContinue: false });
@@ -2383,6 +2386,7 @@ async function streamAssistantResponse(
 			let providerStreamSettled = false;
 			let speculationSettled = false;
 			const responseIterator = response[Symbol.asyncIterator]();
+			const isSettlingCancellation = () => requestSignal?.aborted === true && response.waitForCancellationSettlement;
 			const finishAbortedStream = async (): Promise<AssistantMessage> => {
 				try {
 					const cleanup = responseIterator.return?.();
@@ -2410,7 +2414,7 @@ async function streamAssistantResponse(
 			// allocating Promise.withResolvers and add/removeEventListener per event.
 			let abortRacePromise: Promise<typeof ABORTED> | undefined;
 			let detachAbortListener: (() => void) | undefined;
-			if (requestSignal) {
+			if (requestSignal && !response.waitForCancellationSettlement) {
 				if (requestSignal.aborted) {
 					return await finishAbortedStream();
 				}
@@ -2425,11 +2429,17 @@ async function streamAssistantResponse(
 				while (true) {
 					let next: IteratorResult<AssistantMessageEvent>;
 					if (abortRacePromise) {
-						const result = await Promise.race([responseIterator.next(), abortRacePromise]);
+						const pending = responseIterator.next();
+						const result = await Promise.race([pending, abortRacePromise]);
 						if (result === ABORTED) {
-							return await finishAbortedStream();
+							// A wrapper may only discover its provider's opt-in after dispatch.
+							if (!isSettlingCancellation()) return await finishAbortedStream();
+							abortRacePromise = undefined;
+							cancelArgStreams();
+							next = await pending;
+						} else {
+							next = result;
 						}
-						next = result;
 					} else {
 						next = await responseIterator.next();
 					}
@@ -2440,11 +2450,12 @@ async function streamAssistantResponse(
 
 					const event = next.value;
 					if (event.type === "done" || event.type === "error") {
-						let finalMessage = recoverTransientErrorToolTurn(
-							retainCompletedToolCalls(await response.result(), completedToolCallIds),
-							context.tools ?? [],
-						);
-						if (harmonyMitigationEnabled) {
+						let finalMessage = retainCompletedToolCalls(await response.result(), completedToolCallIds);
+						const settledCancellation = isSettlingCancellation();
+						if (!settledCancellation) {
+							finalMessage = recoverTransientErrorToolTurn(finalMessage, context.tools ?? []);
+						}
+						if (!settledCancellation && harmonyMitigationEnabled) {
 							const detection = detectHarmonyLeakInAssistantMessage(finalMessage);
 							if (detection) {
 								const recovered = recoverHarmonyToolCall(finalMessage, detection);
@@ -2465,7 +2476,7 @@ async function streamAssistantResponse(
 						// Unhealed DSML markup must not reach history, including reasoning
 						// and turns with a valid structured call. Only a failed text-only
 						// call needs the recovery nudge.
-						if (dsmlLeakRecoveryEnabled) {
+						if (!settledCancellation && dsmlLeakRecoveryEnabled) {
 							const hasToolCall = finalMessage.content.some(block => block.type === "toolCall");
 							const removed = removeDsmlToolMarkupLeak(finalMessage);
 							if (removed && finalMessage.stopReason === "stop" && !hasToolCall) {
@@ -2475,7 +2486,7 @@ async function streamAssistantResponse(
 						// Expand inline macros (and any other registered rewrite) on the
 						// finalized message before it reaches the context, the UI, or tool
 						// dispatch — so a single mutation is the source of truth for all three.
-						if (config.transformAssistantMessage) {
+						if (!settledCancellation && config.transformAssistantMessage) {
 							await config.transformAssistantMessage(finalMessage, requestSignal);
 						}
 						// A pre-dispatch hook may request approval or change external state, so
@@ -2528,11 +2539,13 @@ async function streamAssistantResponse(
 						providerStreamSettled = true;
 						return finalMessage;
 					}
-					if (requestSignal?.aborted) {
-						return await finishAbortedStream();
+					const canProcessTools = !requestSignal?.aborted;
+					if (!canProcessTools) {
+						if (!isSettlingCancellation()) return await finishAbortedStream();
+						if (argStreams.size > 0) cancelArgStreams();
 					}
 
-					if (event.type === "toolcall_start") {
+					if (canProcessTools && event.type === "toolcall_start") {
 						const block = event.partial.content[event.contentIndex];
 						if (block?.type === "toolCall") {
 							const tool = resolveToolForCall(context.tools, block, config.resolveFallbackTool);
@@ -2556,7 +2569,7 @@ async function streamAssistantResponse(
 								}
 							}
 						}
-					} else if (event.type === "toolcall_delta") {
+					} else if (canProcessTools && event.type === "toolcall_delta") {
 						const entry = argStreams.get(event.contentIndex);
 						if (entry) {
 							try {
@@ -2565,7 +2578,7 @@ async function streamAssistantResponse(
 								logger.debug("Tool argument stream push failed", { toolCallId: entry.id, error });
 							}
 						}
-					} else if (event.type === "toolcall_end") {
+					} else if (canProcessTools && event.type === "toolcall_end") {
 						const entry = argStreams.get(event.contentIndex);
 						if (entry) {
 							try {
@@ -2616,7 +2629,12 @@ async function streamAssistantResponse(
 						case "toolcall_delta":
 						case "toolcall_end":
 							if (partialMessage) {
-								if (event.type === "toolcall_start" && speculationCoordinator && speculationPlansFromStream) {
+								if (
+									canProcessTools &&
+									event.type === "toolcall_start" &&
+									speculationCoordinator &&
+									speculationPlansFromStream
+								) {
 									// Stream sessions plan from pre-transform arguments, exactly like
 									// direct candidates (see admitFinalized below): with a transformer
 									// that may rewrite calls, the authoritative call may differ, so any
@@ -2643,7 +2661,7 @@ async function streamAssistantResponse(
 										}
 									}
 								}
-								if (event.type === "toolcall_delta") {
+								if (canProcessTools && event.type === "toolcall_delta") {
 									const toolCall = event.partial.content[event.contentIndex];
 									if (toolCall?.type === "toolCall") {
 										try {
@@ -2660,20 +2678,24 @@ async function streamAssistantResponse(
 								}
 								if (event.type === "toolcall_end") {
 									completedToolCallIds.add(event.toolCall.id);
-									const session = speculationCoordinator?.streamSession(event.toolCall.id);
-									try {
-										await session?.finalize({
-											toolCall: event.toolCall,
-											args:
-												event.toolCall.arguments && typeof event.toolCall.arguments === "object"
-													? (event.toolCall.arguments as Record<string, unknown>)
-													: {},
-										});
-									} catch {
-										await speculationCoordinator?.discardStreamSession(
-											event.toolCall.id,
-											"stream speculation finalize failed",
-										);
+									const session = canProcessTools
+										? speculationCoordinator?.streamSession(event.toolCall.id)
+										: undefined;
+									if (session) {
+										try {
+											await session.finalize({
+												toolCall: event.toolCall,
+												args:
+													event.toolCall.arguments && typeof event.toolCall.arguments === "object"
+														? (event.toolCall.arguments as Record<string, unknown>)
+														: {},
+											});
+										} catch {
+											await speculationCoordinator?.discardStreamSession(
+												event.toolCall.id,
+												"stream speculation finalize failed",
+											);
+										}
 									}
 								}
 								partialMessage = event.partial;
@@ -2714,6 +2736,7 @@ async function streamAssistantResponse(
 								});
 							}
 							if (
+								!requestSignal?.aborted &&
 								event.type === "toolcall_end" &&
 								speculationCoordinator &&
 								speculationConfig &&
@@ -2734,11 +2757,12 @@ async function streamAssistantResponse(
 			}
 
 			try {
-				let trailing = recoverTransientErrorToolTurn(
-					retainCompletedToolCalls(await response.result(), completedToolCallIds),
-					context.tools ?? [],
-				);
-				if (harmonyMitigationEnabled) {
+				let trailing = retainCompletedToolCalls(await response.result(), completedToolCallIds);
+				const settledCancellation = isSettlingCancellation();
+				if (!settledCancellation) {
+					trailing = recoverTransientErrorToolTurn(trailing, context.tools ?? []);
+				}
+				if (!settledCancellation && harmonyMitigationEnabled) {
 					const detection = detectHarmonyLeakInAssistantMessage(trailing);
 					if (detection) {
 						const recovered = recoverHarmonyToolCall(trailing, detection);
@@ -2755,7 +2779,7 @@ async function streamAssistantResponse(
 						throw new HarmonyLeakInterruption(detection, removed, recovered);
 					}
 				}
-				if (config.transformAssistantMessage) {
+				if (!settledCancellation && config.transformAssistantMessage) {
 					await config.transformAssistantMessage(trailing, requestSignal);
 				}
 				trailing = snapshotAssistantMessage(trailing);

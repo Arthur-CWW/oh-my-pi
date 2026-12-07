@@ -97,6 +97,7 @@ export function wrapInbandToolStream(
 	abortOnFabrication = true,
 ): AssistantMessageEventStreamType {
 	const out = new AssistantMessageEventStream();
+	out.forwardCancellationSettlementFrom(inner);
 	void (async () => {
 		try {
 			let projector: InbandStreamProjector | undefined;

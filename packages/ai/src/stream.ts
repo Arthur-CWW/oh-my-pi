@@ -718,6 +718,7 @@ function withProviderInFlightLimit<
 			}
 			options?.beforeDispatch?.();
 			const inner = healLeakedThinking(model, dispatch(true));
+			outer.forwardCancellationSettlementFrom(inner);
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
 				if (event.type === "done" || event.type === "error") {
@@ -844,6 +845,7 @@ function withResolvedModelHeaders<TApi extends Api>(
 	void (async () => {
 		try {
 			const inner = run(await withResolvedHeaders(model, signal));
+			outer.forwardCancellationSettlementFrom(inner);
 			for await (const event of inner) {
 				outer.push(event);
 				if (outer.done) return;
@@ -885,6 +887,7 @@ function withRequestFinished<
 		let failure: unknown;
 		try {
 			const inner = run(tracked);
+			outer.forwardCancellationSettlementFrom(inner);
 			for await (const event of inner) {
 				if (event.type === "done") message = event.message;
 				else if (event.type === "error") message = event.error;
@@ -1375,6 +1378,7 @@ function streamSimpleRequest<TApi extends Api>(
 			try {
 				const attemptOptions = { ...requestOptions, apiKey, credentialId, oauthIdentity };
 				const inner = streamSimpleRequest(model, context, attemptOptions);
+				outer.forwardCancellationSettlementFrom(inner);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
 						if ("partial" in event) event.partial.credentialId = credentialId;
@@ -1387,6 +1391,7 @@ function streamSimpleRequest<TApi extends Api>(
 					}
 					if (
 						!emittedReplayUnsafeEvent &&
+						!(signal?.aborted && inner.waitForCancellationSettlement) &&
 						event.type === "error" &&
 						isRetryableUpstreamError(
 							model,
@@ -1415,6 +1420,7 @@ function streamSimpleRequest<TApi extends Api>(
 			} catch (error) {
 				if (
 					!emittedReplayUnsafeEvent &&
+					!(signal?.aborted && outer.waitForCancellationSettlement) &&
 					isRetryableUpstreamError(
 						model,
 						error,

@@ -339,6 +339,7 @@ export function withProbedThinking<TApi extends Api>(
 				...options,
 				reasoning: clampThinkingLevelForModel(learned, options.reasoning),
 			});
+			outer.forwardCancellationSettlementFrom(inner);
 			for await (const event of inner) {
 				outer.push(event);
 				if (outer.done) return;

@@ -93,6 +93,7 @@ function adoptThinkingState(target: ThinkingContent, source: ThinkingContent | u
  */
 export function wrapLeakedThinkingStream(inner: AssistantMessageEventStream): AssistantMessageEventStream {
 	const out = new AssistantMessageEventStream();
+	out.forwardCancellationSettlementFrom(inner);
 	void (async () => {
 		try {
 			let projector: LeakedThinkingProjector | undefined;

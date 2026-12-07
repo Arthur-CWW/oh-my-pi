@@ -216,6 +216,25 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 }
 
 export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
+	#waitForCancellationSettlement = false;
+	#cancellationSettlementSource: AssistantMessageEventStream | undefined;
+
+	/** Drain after the request signal aborts. Opt in only if the provider bounds cancellation and settles the stream. */
+	get waitForCancellationSettlement(): boolean {
+		return (
+			this.#waitForCancellationSettlement || (this.#cancellationSettlementSource?.waitForCancellationSettlement ?? false)
+		);
+	}
+
+	set waitForCancellationSettlement(wait: boolean) {
+		this.#waitForCancellationSettlement = wait;
+	}
+
+	/** Follow the current inner stream's opt-in, including when it dispatches asynchronously. */
+	forwardCancellationSettlementFrom(source: AssistantMessageEventStream | undefined): void {
+		this.#cancellationSettlementSource = source;
+	}
+
 	constructor() {
 		super(
 			event => event.type === "done" || event.type === "error",

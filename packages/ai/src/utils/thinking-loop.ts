@@ -454,6 +454,7 @@ export function guardThinkingLoopStream(
 	options?: StreamOptions,
 ): AssistantMessageEventStream {
 	const outer = new AssistantMessageEventStream();
+	outer.forwardCancellationSettlementFrom(inner);
 	const semanticHeuristics = loopGuardLevel(model, options) === "semantic";
 	const thinkingDetector = new ThinkingLoopDetector(semanticHeuristics);
 	const textDetector = new ThinkingLoopDetector(semanticHeuristics);
@@ -473,6 +474,11 @@ export function guardThinkingLoopStream(
 		let firstDeltaAt: number | undefined;
 		try {
 			for await (const event of inner) {
+				if (options?.signal?.aborted && inner.waitForCancellationSettlement) {
+					outer.push(event);
+					if (outer.done) return;
+					continue;
+				}
 				const next = "partial" in event ? event.partial : event.type === "done" ? event.message : undefined;
 				if (next) {
 					if (next.timestamp !== attemptStart) {
