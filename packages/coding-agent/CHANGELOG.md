@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- A `/tree` move without a summary survives a restart, and a terminal `/fork` made after it starts at the selected entry instead of the abandoned head. The move records a payload-free `custom` entry (`customType: "session-navigation"`) under the selected entry that replays to it; it never joins a branch or model context.
 - The context meter measures the next request of the model you switched to. It no longer reuses the previous model's reported usage until the new model answers. That showed Antigravity's ~89K native occupancy for an Opus request of 2.4M. On a provider that keeps its own conversation (Antigravity), the meter also shows what a switch would send another model ("89K/1M · 2.4M on switch").
 - An accepted quiescent remote close now completes normal interactive teardown and releases the journal writer lease. Extensions can include the reason for a veto in the control reply.
 - The Antigravity quota footer follows the selected named account and model family; `/usage` still shows every reported bucket.

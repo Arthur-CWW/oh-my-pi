@@ -158,6 +158,8 @@ import type { AgentStorageApi, ModelUsageRecord as StoredModelUsageRecord } from
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
 const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
+/** `customType` of the marker that makes a session-tree navigation durable; see `branchDurably`. */
+const NAVIGATION_MARKER_TYPE = "session-navigation";
 /** `model_usage` purpose carrying the billed usage of an assistant turn removed by `discardEntryDurably`. */
 const DISCARDED_TURN_USAGE_PURPOSE = "discarded-turn";
 /**
@@ -4640,7 +4642,7 @@ export class SessionManager {
 	#isBranchDeliveryTip(parent: SessionEntry, entry: SessionEntry | undefined): boolean {
 		// A title, usage record, or other journal metadata can extend the same turn.
 		// Never cross a message or a transcript-changing boundary to reach it.
-		for (let remaining = this.#entries.length; entry && remaining-- > 0; ) {
+		for (let remaining = this.#entries.length; entry && remaining-- > 0;) {
 			if (entry === parent) return true;
 			switch (entry.type) {
 				case "message":
@@ -4696,7 +4698,9 @@ export class SessionManager {
 					for (const message of messages) {
 						if (!canAppend()) break;
 						extendActive &&= this.#isBranchDeliveryTip(parent, this.#index.leafEntry());
-						const id = extendActive ? this.appendMessage(message) : this.appendMessageToBranch(message, parent.id);
+						const id = extendActive
+							? this.appendMessage(message)
+							: this.appendMessageToBranch(message, parent.id);
 						const delivered = this.#index.get(id);
 						if (!delivered) break;
 						parent = delivered;
@@ -5259,6 +5263,31 @@ export class SessionManager {
 			discardedEntryId: entryId,
 		});
 		await this.rewriteEntries();
+	}
+
+	/**
+	 * Like branch(), but durable. The loader rebuilds the active leaf from the last physical journal
+	 * entry, so a bare leaf move is lost on reload and invisible to another process reading the journal
+	 * (a restart, `--fork <journal>`), which then starts from the abandoned head. Records a payload-free
+	 * `custom` marker under the new leaf that replays to it (`activeLeafId`), like an off-branch entry:
+	 * the in-memory leaf stays `branchFromId` and the marker never joins a branch or model context.
+	 * A move to the current leaf records nothing.
+	 */
+	branchDurably(branchFromId: string | null): void {
+		if (branchFromId !== null && !this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
+		if (branchFromId === this.#index.leafId()) return;
+		this.#setLeaf(branchFromId);
+		const entry: CustomEntry = {
+			type: "custom",
+			id: generateId(this.#index),
+			parentId: branchFromId,
+			timestamp: nowIso(),
+			runtime: currentRuntimeIdentity(),
+			customType: NAVIGATION_MARKER_TYPE,
+			activeLeafId: branchFromId,
+		};
+		this.#index.detachBranchView();
+		this.#recordEntry(entry);
 	}
 
 	/** Like branch(), but also records a branch_summary of the abandoned path. */

@@ -17892,10 +17892,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					fromExtension,
 				);
 				summaryEntry = this.sessionManager.getEntry(summaryId) as BranchSummaryEntry;
-			} else if (newLeafId === null) {
-				this.sessionManager.resetLeaf();
 			} else {
-				this.sessionManager.branch(newLeafId);
+				// Durable, so a restart or a fork that reads the journal (`--fork`) starts from here, not the head.
+				this.sessionManager.branchDurably(newLeafId);
 			}
 			this.#bash.markSessionTransition(bashTransition);
 			branchTransitioned = true;
