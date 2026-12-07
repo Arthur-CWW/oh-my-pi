@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- Side requests (`/btw`, extension `runEphemeralTurn` calls such as the pre-compaction notes capture) fit the model's window like any request to it. When the conversation is larger, they leave out the oldest whole exchanges (a leading summary stays). A request that does not fit even without earlier conversation fails before anything is sent. Before, a capture on a branch over the window was sent whole and failed with "prompt is too long".
 - Automatic compaction, extension-requested compaction, `/compact` and branch summaries prefer another authenticated summarizer over a provider that runs its own native agent (Antigravity through omp-agy), whose native context is small, and use that provider only when no other model can. Like the built-in Antigravity transport, such a provider no longer triggers threshold, idle or window-guard compaction for its own native conversation. Side turns on it (forked session titles, idle recaps, task completion probes, extension `runEphemeralTurn`) run like on any provider.
 - Refreshing metadata for the same model no longer invalidates extension workers on a still-running turn.
 - Extension workers behave like `task` children across turns. A non-blocking worker runs as a background job that outlives the turn that delegated it, and its result wakes the parent. `delegate` returns the child agent id, and any later turn's workers can report, await, message or cancel a worker by that id. Before, a handle worked only in its own turn, and a worker without an inherited model was cancelled when that turn ended.

@@ -1313,7 +1313,8 @@ describe("AgentSession message pipeline", () => {
 			reasoning: false,
 			input: [...input],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 4096,
+			// Side requests are held to the window, and this stub image is estimated at 12K tokens.
+			contextWindow: 128_000,
 			maxTokens: 1024,
 		} as ModelSpec<Api>) as Model<Api>;
 		const contexts: Context[] = [];

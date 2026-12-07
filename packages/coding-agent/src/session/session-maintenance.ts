@@ -815,6 +815,46 @@ export class SessionMaintenance {
 		return settings.enabled && hasConfiguredCompactionMethod(settings) && !this.#usesExperimentalContextManagement();
 	}
 
+	/**
+	 * The conversation a side request (`/btw`, notes capture, extension side
+	 * turns) sends the active model ahead of its own `pending` messages, held to
+	 * the prompt budget the window guard holds the branch to. The window guard
+	 * compacts the branch; a side request cannot, so it leaves out the oldest
+	 * whole conversation units instead (a leading summary stays). Throws, before
+	 * anything is sent, when the request does not fit even with no history.
+	 */
+	fitSideHistory(history: AgentMessage[], pending: AgentMessage[]): AgentMessage[] {
+		const model = this.#model;
+		const contextWindow = model?.contextWindow ?? 0;
+		if (!model || contextWindow <= 0) return history;
+		const budget = promptBudgetTokens(contextWindow, this.#compactionSettings);
+		const fits = (messages: AgentMessage[]) =>
+			this.#estimateStoredContextTokens(pending, this.#tokenizer, messages) <= budget;
+		if (fits(history)) return history;
+		const head = history[0]?.role === "compactionSummary" || history[0]?.role === "branchSummary" ? 1 : 0;
+		let start = head;
+		let kept: AgentMessage[] = history.slice(0, head);
+		// Each cut lands on a user message, so no tool result loses its call.
+		while (start < history.length) {
+			start++;
+			while (start < history.length && history[start].role !== "user") start++;
+			kept = [...history.slice(0, head), ...history.slice(start)];
+			if (fits(kept)) break;
+		}
+		if (!fits(kept)) {
+			throw new Error(
+				`This side request does not fit ${model.provider}/${model.id}'s ${contextWindow.toLocaleString("en-US")}-token ` +
+					"window even without earlier conversation, so it was not sent.",
+			);
+		}
+		logger.debug("Side request left out the oldest conversation to fit the model's window", {
+			model: `${model.provider}/${model.id}`,
+			budget,
+			omittedMessages: start - head,
+		});
+		return kept;
+	}
+
 	/** Experimental rollover is safe only when the current effective tool surface can recover its state. */
 	#usesExperimentalContextManagement(): boolean {
 		return (

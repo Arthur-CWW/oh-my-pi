@@ -16377,6 +16377,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 		}
+		const conversationLength = messages.length;
 		const reminder: AgentMessage = {
 			role: "developer",
 			content: [{ type: "text", text: sideChannelNoToolsReminder }],
@@ -16412,7 +16413,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (!conversationKey || volatileSuffix) markPerCallContextMessage(sidePrompt);
 		messages.push(sidePrompt);
-		return messages;
+		// Held to the model's window like any request to it; the side request's own messages always go.
+		const conversation = messages.slice(0, conversationLength);
+		const own = messages.slice(conversationLength);
+		const fitted = this.#maintenance.fitSideHistory(conversation, own);
+		return fitted === conversation ? messages : [...fitted, ...own];
 	}
 
 	// =========================================================================
