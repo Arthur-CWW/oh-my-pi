@@ -569,6 +569,7 @@ import { classifyTitleDrift } from "./title-drift-classifier";
 import {
 	cleanupEmptyMoveSession,
 	copySessionArtifacts,
+	type BranchDelivery,
 	type PersistedSessionInit,
 	type SessionManager,
 } from "./session-manager";
@@ -1533,6 +1534,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#userWaitEndedTurn = false;
 	#inFlightEpoch = 0;
 	#abortInProgress = false;
+	#notifyingOperatorStop = false;
 	/** Forced sends still unwinding, including while their pending agent_end is flushed. */
 	#forcedQueuedMessageDeliveryCount = 0;
 	/** In-flight {@link abort} calls (and {@link resume} interrupt handoffs); each settles after scheduling the turn that follows, which {@link waitForIdle} must observe. */
@@ -4814,6 +4816,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (key !== undefined) this.#pendingMessageEndPersistence.set(key, pending);
 		this.#messageEndPersistenceTail = pending.catch(() => {});
 		return pending;
+	}
+
+	/** Bind late delivery to this exact loaded session, not its successor or a re-opened archive. */
+	captureBranchDelivery(entryId: string): BranchDelivery | undefined {
+		const manager = this.sessionManager;
+		const generation = this.#sessionGeneration;
+		return manager.captureBranchDelivery(
+			entryId,
+			() =>
+				!this.#isDisposed &&
+				!this.isSessionTransitioning &&
+				this.sessionManager === manager &&
+				this.#sessionGeneration === generation,
+		);
 	}
 
 	/** Acyclic read-only seam: message commits are queued before extension notification fan-out. */
@@ -14506,6 +14522,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** Notify out-of-band Stop handlers, including while no host foreground turn is active. */
+	notifyOperatorStop(): void {
+		const runner = this.#extensionRunner;
+		if (this.#isDisposed || this.#notifyingOperatorStop || !runner?.hasHandlers("session_interrupt")) return;
+		this.#notifyingOperatorStop = true;
+		try {
+			void runner.emit({ type: "session_interrupt", sessionId: this.sessionId }).catch(error => {
+				logger.warn("Operator Stop notification failed", { error: String(error) });
+			});
+		} finally {
+			this.#notifyingOperatorStop = false;
+		}
+	}
+
 	/**
 	 * Abort current operation and wait for agent to become idle.
 	 *
@@ -14517,6 +14547,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
+		/** Set only by a Stop command, not by an abort that hands off to another turn. */
+		operatorStop?: boolean;
 		/** Force queued user follow-ups into the continuation after a user interrupt. */
 		deliverQueuedMessages?: boolean;
 		/** Internal `/compact` startup keeps the manual-compaction marker alive while aborting the active turn. */
@@ -14550,6 +14582,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const unwind = Promise.withResolvers<void>();
 		this.#abortUnwinds.add(unwind.promise);
 		try {
+			if (options?.operatorStop) this.notifyOperatorStop();
 			this.#titleGenerationAbortController.abort();
 			if (!this.#isDisposed) this.#titleGenerationAbortController = new AbortController();
 			this.#abortAutolearnCapture();

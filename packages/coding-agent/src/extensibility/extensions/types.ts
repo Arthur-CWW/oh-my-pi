@@ -105,7 +105,12 @@ import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/age
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessagePayload } from "../../session/messages";
-import type { JournalPersistenceReceipt, ReadonlySessionManager, SessionManager } from "../../session/session-manager";
+import type {
+	BranchDelivery,
+	JournalPersistenceReceipt,
+	ReadonlySessionManager,
+	SessionManager,
+} from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { GlobToolDetails } from "@oh-my-pi/pi-tui/tools/glob";
 import type { GrepToolDetails } from "@oh-my-pi/pi-tui/tools/grep";
@@ -964,6 +969,8 @@ export interface ExtensionContext {
 	sessionManager: ReadonlySessionManager;
 	/** Await already-queued native persistence only. Never flushes, rewrites, or rereads the journal. */
 	readonly awaitJournalPersistence: () => Promise<JournalPersistenceReceipt | undefined>;
+	/** Capture the exact turn's loaded journal entry before retaining work. Never targets an archived session. */
+	readonly captureBranchDelivery?: (entryId: string) => BranchDelivery | undefined;
 	/**
 	 * Stop this exact native child and publish its final journal before task detachment.
 	 * The caller must fence its controller, owner, and child in assertCurrent.
@@ -1002,7 +1009,7 @@ export interface ExtensionContext {
 		| undefined;
 	/** Whether the agent is idle (not streaming) */
 	isIdle(): boolean;
-	/** Abort the current agent operation */
+	/** Request explicit Stop of the current agent operation, notifying `session_interrupt` handlers. */
 	abort(): void;
 	/** Whether there are queued messages waiting */
 	hasPendingMessages(): boolean;
@@ -1586,6 +1593,12 @@ export type {
 	TurnStartEvent,
 } from "../shared-events";
 
+/** Notification of an explicit operator Stop, distinct from `session_stop` maintenance. */
+export interface SessionInterruptEvent {
+	type: "session_interrupt";
+	sessionId: string;
+}
+
 /** Fired when a message starts (user, assistant, or toolResult) */
 export interface MessageStartEvent {
 	type: "message_start";
@@ -2062,6 +2075,7 @@ export type ExtensionEvent =
 	| AgentStartEvent
 	| AgentEndEvent
 	| SessionStopEvent
+	| SessionInterruptEvent
 	| TurnStartEvent
 	| TurnEndEvent
 	| MessageStartEvent
@@ -2355,6 +2369,7 @@ export interface ExtensionAPI {
 	on(event: "agent_start", handler: ExtensionHandler<AgentStartEvent>): void;
 	on(event: "agent_end", handler: ExtensionHandler<AgentEndEvent>): void;
 	on(event: "session_stop", handler: ExtensionHandler<SessionStopEvent, SessionStopEventResult>): void;
+	on(event: "session_interrupt", handler: ExtensionHandler<SessionInterruptEvent>): void;
 	on(event: "turn_start", handler: ExtensionHandler<TurnStartEvent>): void;
 	on(event: "turn_end", handler: ExtensionHandler<TurnEndEvent>): void;
 	on(event: "message_start", handler: ExtensionHandler<MessageStartEvent>): void;
@@ -2955,6 +2970,7 @@ export interface ExtensionContextActions {
 	getSystemPrompt: () => string[];
 	/** Optional host authority; the exposed context method throws when this is unavailable. */
 	awaitJournalPersistence?: () => Promise<JournalPersistenceReceipt | undefined>;
+	captureBranchDelivery?: ExtensionContext["captureBranchDelivery"];
 	prepareTaskDetach?: (assertCurrent: () => void) => Promise<void>;
 	getTaskDetachSource?: () => TaskDetachSource;
 	acquireControlResponseHold?: () => () => void;

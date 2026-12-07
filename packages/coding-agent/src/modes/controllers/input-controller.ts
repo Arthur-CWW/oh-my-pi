@@ -376,7 +376,7 @@ export class InputController {
 	};
 
 	#abortStreamingTurn(): void {
-		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
+		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, operatorStop: true });
 	}
 
 	setupKeyHandlers(): void {
@@ -609,6 +609,8 @@ export class InputController {
 				// resumes with a new body.
 				if (this.ctx.session.isStreaming) {
 					this.#abortStreamingTurn();
+				} else {
+					this.ctx.session.notifyOperatorStop();
 				}
 				this.ctx.pauseLoop();
 				this.ctx.cancelPendingSubmission();
@@ -638,6 +640,7 @@ export class InputController {
 				return;
 			}
 			if (this.ctx.loadingAnimation && this.ctx.cancelPendingSubmission()) {
+				this.ctx.session.notifyOperatorStop();
 				this.#restoreYieldCompactionOnStop();
 				return;
 			}
@@ -691,10 +694,12 @@ export class InputController {
 						// reads as dead. O(viewport) is enough to settle the editor-slot swap.
 						this.ctx.ui.requestRender(true);
 						this.ctx.lastEscapeTime = 0;
-					} else {
-						this.ctx.lastEscapeTime = now;
+						return;
 					}
+					this.ctx.lastEscapeTime = now;
 				}
+				// The provider may still own work after the host foreground settles.
+				this.ctx.session.notifyOperatorStop();
 			}
 		};
 
@@ -2438,7 +2443,7 @@ export class InputController {
 			expandedDraft: followUp.some(entry => "imageLinks" in entry),
 		});
 		if (options?.abort) {
-			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
+			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, operatorStop: true });
 		}
 		return restored;
 	}

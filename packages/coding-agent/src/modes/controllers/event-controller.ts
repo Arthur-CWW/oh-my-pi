@@ -2656,7 +2656,7 @@ export class EventController {
 		if (!this.isAwaitingAsyncWork()) return;
 		this.#stoppedWaiting = true;
 		try {
-			await this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
+			await this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, operatorStop: true });
 		} catch (error) {
 			this.#stoppedWaiting = false;
 			logger.warn("Ending the background-work wait failed", { error: String(error) });

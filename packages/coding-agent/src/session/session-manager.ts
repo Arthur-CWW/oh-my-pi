@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { PromptSnapshot } from "./preserve-prompt";
 import type {
+	AssistantMessage,
 	ImageContent,
 	Message,
 	MessageAttribution,
@@ -881,6 +882,12 @@ interface CommittedJournalState {
 	prefix: string;
 }
 
+/** A journal-only cursor for late messages belonging to a captured branch. */
+export interface BranchDelivery {
+	/** Queue journal appends without selecting the branch. Returns the last accepted entry ID, not a durability receipt. */
+	append(messages: readonly (AssistantMessage | CustomMessage)[]): string | undefined;
+}
+
 export type ReadonlySessionManager = Pick<
 	SessionManager,
 	| "getCwd"
@@ -1115,6 +1122,7 @@ export class SessionManager {
 	#hasTitleSlot = true;
 	#entries: SessionEntry[] = [];
 	#index = new SessionEntryIndex();
+	#branchDeliveryReset = 0;
 
 	/** File reflects all current entries; appends can go incrementally. */
 	#fileIsCurrent = false;
@@ -4629,6 +4637,50 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/** Capture an exact loaded journal entry; never reopen or write to an archived session. */
+	captureBranchDelivery(entryId: string, isCurrent: () => boolean): BranchDelivery | undefined {
+		const anchor = this.#index.get(entryId);
+		const header = this.#header;
+		const sessionFile = this.#sessionFile;
+		const reset = this.#branchDeliveryReset;
+		const revision = this.#bodyRevision;
+		if (!anchor || !this.#persist || !sessionFile) return undefined;
+		let parent = anchor;
+		const canAppend = () =>
+			isCurrent() &&
+			!this.#released &&
+			!this.#lifecycleMutationHold &&
+			!this.#atomicEntryBatch &&
+			!this.#sessionFileRelocating &&
+			this.#header === header &&
+			this.#sessionFile === sessionFile &&
+			this.#branchDeliveryReset === reset &&
+			this.#bodyRevision === revision &&
+			this.#index.get(parent.id) === parent;
+		if (!canAppend()) return undefined;
+		let appending = false;
+		return {
+			append: messages => {
+				if (appending) return undefined;
+				appending = true;
+				let lastId: string | undefined;
+				try {
+					for (const message of messages) {
+						if (!canAppend()) break;
+						const id = this.appendMessageToBranch(message, parent.id);
+						const delivered = this.#index.get(id);
+						if (!delivered) break;
+						parent = delivered;
+						lastId = id;
+					}
+					return lastId;
+				} finally {
+					appending = false;
+				}
+			},
+		};
+	}
+
 	/** Record usage on its initiating branch without moving a successor branch or session. */
 	appendModelUsage(
 		usage: ModelUsageRecord,
@@ -4766,6 +4818,7 @@ export class SessionManager {
 	 */
 	appendResetBoundary(): string {
 		const entry: ResetBoundaryEntry = { type: "reset_boundary", ...this.#freshEntryFields() };
+		this.#branchDeliveryReset++;
 		this.#recordEntry(entry);
 		return entry.id;
 	}

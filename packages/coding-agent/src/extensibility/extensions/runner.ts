@@ -729,6 +729,7 @@ export class ExtensionRunner {
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#scheduleTreeNavigationFn?: ExtensionContextActions["scheduleTreeNavigation"];
 	#awaitJournalPersistenceFn?: ExtensionContextActions["awaitJournalPersistence"];
+	#captureBranchDeliveryFn?: ExtensionContextActions["captureBranchDelivery"];
 	#prepareTaskDetachFn?: ExtensionContextActions["prepareTaskDetach"];
 	#getTaskDetachSourceFn?: ExtensionContextActions["getTaskDetachSource"];
 	#acquireControlResponseHoldFn?: ExtensionContextActions["acquireControlResponseHold"];
@@ -1173,6 +1174,7 @@ export class ExtensionRunner {
 		this.#startLiveFn = contextActions.startLive;
 		this.#scheduleTreeNavigationFn = contextActions.scheduleTreeNavigation;
 		this.#awaitJournalPersistenceFn = contextActions.awaitJournalPersistence;
+		this.#captureBranchDeliveryFn = contextActions.captureBranchDelivery;
 		this.#prepareTaskDetachFn = contextActions.prepareTaskDetach;
 		this.#getTaskDetachSourceFn = contextActions.getTaskDetachSource;
 		this.#acquireControlResponseHoldFn = contextActions.acquireControlResponseHold;
@@ -2220,6 +2222,7 @@ export class ExtensionRunner {
 				return getSessionModes();
 			},
 			getSystemPrompt: () => this.#getSystemPromptFn(),
+			captureBranchDelivery: this.#captureBranchDeliveryFn,
 			awaitJournalPersistence: () => {
 				if (!this.#awaitJournalPersistenceFn)
 					throw new Error("Journal persistence is not available in this runtime");
@@ -2381,9 +2384,6 @@ export class ExtensionRunner {
 	#isSessionBeforeEvent(event: RunnerEmitEvent): event is SessionBeforeEvent {
 		return SESSION_BEFORE_EVENTS[event.type] === true;
 	}
-	#isSessionShutdownEvent(event: RunnerEmitEvent): event is Extract<RunnerEmitEvent, { type: "session_shutdown" }> {
-		return event.type === "session_shutdown";
-	}
 	async #runHandlerWithTimeout<TEvent extends { type: string }, R>(
 		handler: (event: TEvent, ctx: ExtensionContext) => Promise<R | undefined> | R | undefined,
 		event: TEvent,
@@ -2518,7 +2518,8 @@ export class ExtensionRunner {
 		let ctx: ExtensionContext | undefined;
 		let result: SessionBeforeEventResult | SessionCompactingResult | SessionStopEventResult | undefined;
 
-		if (this.#isSessionShutdownEvent(event)) {
+		// Stop must reach a retained owner even if its earlier handler is still waiting on that run.
+		if (event.type === "session_shutdown" || event.type === "session_interrupt") {
 			const timeoutMs = handlerTimeoutForEvent(event.type);
 			const promises: Promise<unknown>[] = [];
 			for (const ext of extensions) {
