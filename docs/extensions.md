@@ -17,13 +17,10 @@ For packaged user-facing extension CLIs/features, see [`user-facing-packages.md`
 ## Turn-scoped Task workers
 
 `before_agent_start` may expose `event.workers` on a main turn when the native
-`task` tool is active. `workers.agents` lists the available standard types and
-Task descriptions. The default `task.extensionWorkerRoles` allowlist is
-`task`, `worker`, `scout`, `reviewer`, `research-critic`, `ui`, and
-`computer-use`. Operator and project settings can narrow it, not add types.
-A project agent cannot replace one of the authorized worker definitions.
-The usual Task routing, spawn hooks, and semaphore apply; the extension selects
-an agent type, not a model.
+`task` tool is active. `workers.agents` lists the agent types and descriptions
+a `task` call would offer in that session, with the same disabled agents and
+spawn policy. The usual Task routing, spawn hooks, plan mode, and semaphore
+apply; the extension selects an agent type, not a model.
 
 Use `delegate(agent, { name?, context?, task, solutionSpace? }, onUpdate?)`
 after the prepared prompt starts. `name` is a CamelCase child ID of at most 32

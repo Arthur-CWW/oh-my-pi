@@ -55,11 +55,7 @@ import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, TempDir } f
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
-import {
-	cfgTaskAgentModelOverrides,
-	cfgTaskEnableEffort,
-	cfgTaskExtensionWorkerRoles,
-} from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgTaskAgentModelOverrides, cfgTaskEnableEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
 
 const AGENT: AgentDefinition = {
 	name: "worker",
@@ -191,9 +187,10 @@ describe("structured subagent primitive", () => {
 		expect(workers.agents).toEqual([
 			{ name: "task", description: "Core implementation" },
 			{ name: "scout", description: "Read-only discovery" },
+			{ name: "daybreak", description: "Test worker" },
 		]);
-		await expect(workers.delegate("daybreak", { task: "Do not spawn" })).rejects.toThrow(
-			'Worker agent type "daybreak" is not authorized',
+		await expect(workers.delegate("missing", { task: "Do not spawn" })).rejects.toThrow(
+			'Unknown agent type "missing". Available: task, scout, daybreak.',
 		);
 		expect(run).not.toHaveBeenCalled();
 		for (const [agent, model] of [
@@ -275,7 +272,7 @@ describe("structured subagent primitive", () => {
 
 	it("runs a worker as a background job that a later turn controls by its agent id", async () => {
 		const owner = session({
-			settings: Settings.isolated({ "task.extensionWorkerRoles": ["worker"], "async.enabled": true }),
+			settings: Settings.isolated({ "async.enabled": true }),
 		});
 		const manager = new AsyncJobManager({});
 		owner.asyncJobManager = manager;
@@ -310,7 +307,7 @@ describe("structured subagent primitive", () => {
 
 	it("waits for the first worker atomically and reports a revived run", async () => {
 		const owner = session({
-			settings: Settings.isolated({ "task.extensionWorkerRoles": ["worker"], "async.enabled": true }),
+			settings: Settings.isolated({ "async.enabled": true }),
 		});
 		const manager = new AsyncJobManager({});
 		owner.asyncJobManager = manager;
@@ -344,8 +341,12 @@ describe("structured subagent primitive", () => {
 		await manager.drainDeliveries({ timeoutMs: 1000 });
 		expect(delivered).toEqual([later]);
 
-		// A message revives a finished worker as a new owner-routed job of the same agent.
-		const revived = Promise.withResolvers<string>();
+		// A message revives a finished worker as a new owner-routed job of the same agent. Its job
+		// carries the parent-facing summary; `result` answers with the published `<id>.md` instead,
+		// in the same plain form as the first run's answer.
+		using artifacts = TempDir.createSync("revived-worker-");
+		owner.getArtifactsDir = () => artifacts.path();
+		const revived = Promise.withResolvers<{ text: string; agentOutputPublished: boolean }>();
 		manager.register("task", `Revived ${first}`, () => revived.promise, {
 			id: `${first}-2`,
 			agentId: first,
@@ -353,7 +354,11 @@ describe("structured subagent primitive", () => {
 		});
 		expect(workers.status(first)).toBe("running");
 		const answer = workers.result(first);
-		revived.resolve("REVIVED-ANSWER");
+		await Bun.write(path.join(artifacts.path(), `${first}.md`), "REVIVED-ANSWER");
+		revived.resolve({
+			text: `<task-result id="${first}" status="completed">\n<output>\nREVIVED-ANSWER\n</output>\n</task-result>`,
+			agentOutputPublished: true,
+		});
 		expect(await answer).toEqual({ status: "completed", text: "REVIVED-ANSWER" });
 		expect(workers.status(first)).toBe("completed");
 		const stopped = Promise.withResolvers<string>();
@@ -372,30 +377,27 @@ describe("structured subagent primitive", () => {
 		expect(workers.status(later)).toBe("cancelled");
 	});
 
-	it("does not let project or session settings widen the operator's worker allowlist", async () => {
-		const operator = Settings.isolated({ "task.extensionWorkerRoles": ["worker", "daybreak", "lead", "m1"] });
-		const settings = operator.overlay(
-			{ "task.extensionWorkerRoles": ["worker", "scout", "daybreak", "lead", "m1"] },
-			{ derived: true },
-		);
-		const owner = session({ settings });
-		const agents = [AGENT, ...["scout", "daybreak", "lead", "m1"].map(name => ({ ...AGENT, name }))];
+	it("offers the agent types a task call would, with the same disabled agents and spawn policy", async () => {
+		const owner = session({
+			settings: Settings.isolated({ "task.disabledAgents": ["daybreak"] }),
+			sessionAgents: [{ ...AGENT, name: "m1", model: ["a/x"] }],
+		});
+		const agents = [AGENT, { ...AGENT, name: "local", source: "project" as const }, { ...AGENT, name: "daybreak" }];
 		const workers = TaskTool.withAgents(owner, agents).openTurnWorkers(new AbortController().signal, () => true)!;
-		expect(workers.agents.map(agent => agent.name)).toEqual(["worker"]);
+		expect(workers.agents.map(agent => agent.name)).toEqual(["worker", "local", "m1"]);
 		const run = vi.spyOn(executorModule, "runSubprocess");
-		for (const agent of ["scout", "daybreak", "lead", "m1"]) {
-			await expect(workers.delegate(agent, { task: "Do not spawn" })).rejects.toThrow("not authorized");
-		}
-		cfgTaskExtensionWorkerRoles.override(operator, []);
-		await expect(workers.delegate("worker", { task: "Do not spawn" })).rejects.toThrow("not authorized");
+		await expect(workers.delegate("daybreak", { task: "Do not spawn" })).rejects.toThrow(
+			'Unknown agent type "daybreak"',
+		);
 		expect(run).not.toHaveBeenCalled();
+		owner.getSessionSpawns = () => "worker";
+		const narrowed = TaskTool.withAgents(owner, agents).openTurnWorkers(new AbortController().signal, () => true)!;
+		expect(narrowed.agents.map(agent => agent.name)).toEqual(["worker"]);
 	});
 
-	it("rejects project agent definitions and a model supplied by the extension worker call", async () => {
+	it("accepts project agent definitions but not a model supplied by the extension worker call", async () => {
 		mockDiscovery({ ...AGENT, source: "project" });
-		await expect(resolveEffectiveSubagentPolicy(request({ extensionWorker: true }))).rejects.toThrow(
-			"requires a user or bundled definition",
-		);
+		await expect(resolveEffectiveSubagentPolicy(request({ extensionWorker: true }))).resolves.toBeDefined();
 		await expect(
 			resolveEffectiveSubagentPolicy(request({ extensionWorker: true, model: "mock/other" })),
 		).rejects.toThrow("configured model");

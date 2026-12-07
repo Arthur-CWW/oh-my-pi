@@ -372,23 +372,6 @@ export const cfgTaskEnableEffort = register({
 	},
 });
 
-const extensionWorkerAgentTypes = ["task", "worker", "scout", "reviewer", "research-critic", "ui", "computer-use"];
-
-export const cfgTaskExtensionWorkerRoles = register({
-	id: "task.extensionWorkerRoles",
-	type: "array",
-	default: [...extensionWorkerAgentTypes],
-});
-
-/** Operator and live settings can narrow the standard agent types; neither can add new types. */
-export function isExtensionWorkerAgentAllowed(settings: Settings, agent: string): boolean {
-	return (
-		extensionWorkerAgentTypes.includes(agent) &&
-		cfgTaskExtensionWorkerRoles.get(settings.grantAuthority()).includes(agent) &&
-		cfgTaskExtensionWorkerRoles.get(settings).includes(agent)
-	);
-}
-
 export const cfgTaskPerCallModel = register({
 	id: "task.perCallModel",
 	type: "enum",

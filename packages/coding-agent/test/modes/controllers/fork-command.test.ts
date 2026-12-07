@@ -457,7 +457,7 @@ describe("/fork inside Tern", () => {
 	const environment = () => ({ TERN_PANE_SOCKET: "/tern/current.sock", TERN_PANE: "5", TERN_EXE: "/opt/tern" });
 	const extensionFlags = new Map([
 		["agy-account", { type: "string" }],
-		["agy-workers", { type: "boolean" }],
+		["example-switch", { type: "boolean" }],
 	] as const);
 
 	beforeAll(async () => {
@@ -492,7 +492,7 @@ describe("/fork inside Tern", () => {
 				"-p",
 				"--agy-account",
 				"usyd",
-				"--agy-workers",
+				"--example-switch",
 				"startup prompt",
 			],
 		});
@@ -514,7 +514,7 @@ describe("/fork inside Tern", () => {
 		expect(child.thinking).toBe(Effort.High);
 		expect(child.autoApprove).toBe(true);
 		expect(child.unknownFlags.get("agy-account")).toBe("usyd");
-		expect(child.unknownFlags.get("agy-workers")).toBe(true);
+		expect(child.unknownFlags.get("example-switch")).toBe(true);
 		expect(session.flushToDisk).toHaveBeenCalledTimes(1);
 		expect(session.abort).not.toHaveBeenCalled();
 		expect(session.fork).not.toHaveBeenCalled();

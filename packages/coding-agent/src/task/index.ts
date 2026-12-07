@@ -91,7 +91,6 @@ import {
 	cfgTaskSpeculativeLaunch,
 	cfgTaskSteps,
 	cfgTaskStructured,
-	isExtensionWorkerAgentAllowed,
 	perCallModelEnabled,
 } from "./settings";
 
@@ -955,25 +954,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	/** Issue scoped handles, but launch through the same Task permit and run path. */
 	openTurnWorkers(signal: AbortSignal, isCurrent: () => boolean): TurnWorkers | undefined {
 		const settings = this.session.settings;
-		if (
-			this.session.getPlanModeState?.()?.enabled ||
-			!canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(settings), this.session.taskDepth ?? 0)
-		)
-			return undefined;
+		if (!canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(settings), this.session.taskDepth ?? 0)) return undefined;
 		const spawnPolicy = resolveSpawnPolicy(this.session.getSessionSpawns());
 		if (!spawnPolicy.enabled) return undefined;
 		const disabled = cfgTaskDisabledAgents.get(settings);
 		const discovered =
 			discoverySnapshots.get(discoveryCacheKey(this.session.cwd, this.session.effectiveExtensionRoots?.())) ??
 			this.#discoveredAgents;
+		// The agent types a `task` call offers: discovered and session agents, less disabled ones and the spawn policy.
 		const agents: TurnWorkers["agents"][number][] = [];
-		for (const { name, description, source } of discovered) {
+		for (const { name, description } of [...discovered, ...(this.session.getSessionAgents?.() ?? [])]) {
 			if (
-				source !== "project" &&
 				name !== this.#blockedAgent &&
 				!disabled.includes(name) &&
-				(spawnPolicy.allowedAgents === null || spawnPolicy.allowedAgents.includes(name)) &&
-				isExtensionWorkerAgentAllowed(settings, name)
+				(spawnPolicy.allowedAgents === null || spawnPolicy.allowedAgents.includes(name))
 			) {
 				agents.push(Object.freeze({ name, description }));
 			}
@@ -992,8 +986,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const workers = issued;
 		const check = () => {
 			signal.throwIfAborted();
-			if (!isCurrent() || this.session.getPlanModeState?.()?.enabled)
-				throw new Error("Task worker turn is no longer active.");
+			if (!isCurrent()) throw new Error("Task worker turn is no longer active.");
 		};
 		const get = (id: string): TurnWorker => {
 			check();
@@ -1024,10 +1017,23 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const worker = get(id);
 			const revived = revivedRun(worker);
 			if (revived && worker.job) {
+				const artifacts = this.session.getArtifactsDir?.();
 				return {
 					id,
 					job: { manager: worker.job.manager, id: revived.id },
-					settled: revived.promise.catch(() => {}).then(() => jobState(revived)),
+					settled: revived.promise
+						.catch(() => {})
+						.then(async () => {
+							const state = jobState(revived);
+							// The job's result text is the parent-facing `<task-result>` summary; a first run
+							// reports the agent's own answer, which a revived turn publishes as `<id>.md`.
+							const answer =
+								revived.status === "completed" && revived.agentOutputPublished && artifacts
+									? Bun.file(path.join(artifacts, `${worker.child}.md`))
+									: undefined;
+							if (answer && (await answer.exists())) state.text = await answer.text();
+							return state;
+						}),
 				};
 			}
 			const first = worker.job;
@@ -1079,11 +1085,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			signal,
 			delegate: async (agent, { name, context, task, solutionSpace }, onUpdate, inherit) => {
 				check();
-				if (
-					!agents.some(candidate => candidate.name === agent) ||
-					!isExtensionWorkerAgentAllowed(settings, agent)
-				) {
-					throw new Error(`Worker agent type "${agent}" is not authorized.`);
+				if (!agents.some(candidate => candidate.name === agent)) {
+					throw new Error(
+						`Unknown agent type "${agent}". Available: ${agents.map(candidate => candidate.name).join(", ")}.`,
+					);
 				}
 				if (name !== undefined && !/^[A-Z][A-Za-z0-9]{0,31}$/.test(name)) {
 					throw new Error("Worker name must be CamelCase, at most 32 characters.");

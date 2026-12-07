@@ -86,7 +86,6 @@ import {
 	cfgTaskIsolationMerge,
 	cfgTaskMaxRecursionDepth,
 	cfgTaskPerCallModel,
-	isExtensionWorkerAgentAllowed,
 	perCallModelEnabled,
 } from "./settings";
 import {
@@ -548,9 +547,6 @@ export async function resolveEffectiveSubagentPolicy(
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
 	const planMode = request.session.getPlanModeState?.()?.enabled === true;
 	if (request.extensionWorker) {
-		if (planMode || !isExtensionWorkerAgentAllowed(request.session.settings, agentName)) {
-			throw new StructuredSubagentError("preflight", `Worker agent type "${agentName}" is not authorized.`);
-		}
 		if (request.model !== undefined || request.perCallModel !== undefined) {
 			throw new StructuredSubagentError("preflight", "Extension workers use the agent type's configured model.");
 		}
@@ -585,12 +581,6 @@ export async function resolveEffectiveSubagentPolicy(
 		throw new StructuredSubagentError(
 			"preflight",
 			`Agent "${agentName}" is disabled in settings. Enable it via /agents, or use a different agent type.${enabled.length > 0 ? ` Available: ${enabled.join(", ")}` : ""}`,
-		);
-	}
-	if (request.extensionWorker && (agent.source === "project" || sessionAgents.includes(agent))) {
-		throw new StructuredSubagentError(
-			"preflight",
-			`Worker agent type "${agentName}" requires a user or bundled definition.`,
 		);
 	}
 	const effectiveAgent = planMode ? createPlanModeAgent(agent) : agent;
