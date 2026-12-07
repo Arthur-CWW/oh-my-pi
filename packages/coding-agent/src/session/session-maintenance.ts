@@ -805,6 +805,16 @@ export class SessionMaintenance {
 		this.#host = host;
 	}
 
+	/**
+	 * Whether this session prunes old tool output (`#pruneToolOutputs`, gated
+	 * like it in `checkCompaction`). Output another provider ran (Antigravity
+	 * tool cards) is then elided from requests to other models the same way.
+	 */
+	prunesToolOutput(): boolean {
+		const settings = this.#compactionSettings;
+		return settings.enabled && hasConfiguredCompactionMethod(settings) && !this.#usesExperimentalContextManagement();
+	}
+
 	/** Experimental rollover is safe only when the current effective tool surface can recover its state. */
 	#usesExperimentalContextManagement(): boolean {
 		return (
@@ -3214,7 +3224,8 @@ export class SessionMaintenance {
 		// other arm of compactionContextTokens) already accounts for it.
 		// Native Responses reasoning that replays still counts, at its reported
 		// reasoning tokens (see MessageCountOptions.excludeEncryptedReasoning).
-		const opts = { excludeEncryptedReasoning: true } as const;
+		// Provider-run tool output counts as the request sends it.
+		const opts = { excludeEncryptedReasoning: true, pruneDisplayToolOutput: this.prunesToolOutput() } as const;
 		return (
 			computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
 			tokenizer.countMessages(messages, opts) +

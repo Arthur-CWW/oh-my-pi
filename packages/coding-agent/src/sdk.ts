@@ -5618,6 +5618,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			deadline: options.deadline,
 			transformContext,
 			transformProviderContext,
+			pruneDisplayToolOutput: () => session.prunesToolOutput(),
 			prepareRequestContext: (context, requestModel, executionContext, request) => {
 				const replayed = sourceSnapshot ?? resumedPrefixFor(requestModel);
 				if (replayed && replayed.dialect !== request.dialect) {

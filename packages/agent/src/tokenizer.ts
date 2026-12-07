@@ -1,4 +1,4 @@
-import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, DisplayToolContent, Model } from "@oh-my-pi/pi-ai";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
 import { isFactoryDroidGeminiWire, keepsFactoryGeminiReasoning } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { ollamaChatDropsOwnThinking } from "@oh-my-pi/pi-ai/providers/ollama";
@@ -21,6 +21,7 @@ import { materializeString, stringifyJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
+import { elidedDisplayToolReplays, elidedReplayNotice } from "./display-tool-replay";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
 import type { AgentMessage } from "./types";
 
@@ -160,6 +161,12 @@ export interface MessageCountOptions {
 	 * both arms.
 	 */
 	excludeEncryptedReasoning?: boolean;
+	/**
+	 * The session prunes tool output, so {@link countMessages} charges the
+	 * provider-run output the reader receives elided at its notice
+	 * (`projectDisplayToolHistory` with `pruneOutput`).
+	 */
+	pruneDisplayToolOutput?: boolean;
 }
 
 function byteEstimate(text: string): number {
@@ -305,6 +312,9 @@ export class Tokenizer {
 	 */
 	#estimates = new WeakMap<AgentMessage, MessageEstimate>();
 
+	/** Tokens an elided replay output saves over its notice; journaled blocks never change. */
+	#elisionSavings = new WeakMap<DisplayToolContent, number>();
+
 	/**
 	 * Counts what `streamSimple` sends `model`. Its catalog compat decides
 	 * whether Responses reasoning history is filtered: `streamOpenAIResponses`'
@@ -402,10 +412,29 @@ export class Tokenizer {
 		return this.#measureMessage(message, options?.excludeEncryptedReasoning === true, true);
 	}
 
-	/** Sum of {@link countMessage} over `messages`. */
+	/**
+	 * Sum of {@link countMessage} over `messages`, as one request sends them:
+	 * with `pruneDisplayToolOutput`, provider-executed tool output the reader
+	 * receives elided ({@link elidedDisplayToolReplays}) is charged at its notice.
+	 */
 	countMessages(messages: readonly AgentMessage[], options?: MessageCountOptions): number {
 		let total = 0;
 		for (const message of messages) total += this.countMessage(message, options);
+		if (!options?.pruneDisplayToolOutput) return total;
+		const elided = elidedDisplayToolReplays(messages, this.#model?.api);
+		if (elided.size === 0) return total;
+		for (const message of messages) {
+			if (message.role !== "assistant") continue;
+			for (const block of message.content) {
+				if (block.type !== "displayTool" || !block.replay || !elided.has(block.id)) continue;
+				let saved = this.#elisionSavings.get(block);
+				if (saved === undefined) {
+					saved = this.countTokens(block.replay.output) - this.countTokens(elidedReplayNotice(block.replay));
+					this.#elisionSavings.set(block, saved);
+				}
+				total -= saved;
+			}
+		}
 		return total;
 	}
 
@@ -605,6 +634,13 @@ export class Tokenizer {
 					} else if (block.type === "toolCall") {
 						fragments.push(block.name);
 						fragments.push(stringifyJson(block.arguments) ?? "null");
+					} else if (block.type === "displayTool") {
+						// Another API receives the replay as a tool call and result
+						// (`projectDisplayToolHistory`); the API that ran it is sent none.
+						// Counted in full here; `countMessages` credits the elided ones.
+						if (block.replay && message.api !== this.#model?.api) {
+							fragments.push(block.name, stringifyJson(block.replay.arguments) ?? "null", block.replay.output);
+						}
 					} else if (block.type === "redactedThinking") {
 						// Encrypted reasoning blob the provider still bills for wherever it
 						// survives replay, as above; excluded from the compaction floor for

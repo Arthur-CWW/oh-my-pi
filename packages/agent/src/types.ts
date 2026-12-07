@@ -280,6 +280,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	transformProviderContext?: (context: Context, model: Model) => Context | Promise<Context>;
 
+	/**
+	 * Whether the session prunes tool output for this request. Provider-run tool
+	 * output another model replays is then elided like OMP's own pruned results
+	 * (`projectDisplayToolHistory` `pruneOutput`).
+	 */
+	pruneDisplayToolOutput?: () => boolean;
+
 	/** Final request boundary, after all prompt/tool transforms. Runs once per prepared request. */
 	prepareRequestContext?: (
 		context: Context,

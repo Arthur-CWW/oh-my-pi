@@ -3,6 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import { AppendOnlyContextManager } from "@oh-my-pi/pi-agent-core/append-only-context";
 import { projectDisplayToolHistory } from "@oh-my-pi/pi-agent-core/display-tool-replay";
+import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 import type { AgentContext, AgentLoopConfig } from "@oh-my-pi/pi-agent-core/types";
 import type { Api, AssistantMessage, Context, DisplayToolContent, Message, Model, Tool } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -194,4 +195,69 @@ it("reprojects for the selected request API without persisting pairs in live or 
 	});
 	expect(appendOnlyContext.log.entries()).toEqual([message, user]);
 	expect(live.messages).toEqual([JSON.parse(journal)]);
+});
+
+function longRun(index: number): DisplayToolContent {
+	return {
+		type: "displayTool",
+		id: `long-${index}`,
+		name: "bash",
+		status: "completed",
+		replay: {
+			source: "Antigravity",
+			arguments: { command: `cat file-${index}` },
+			output: `${index}`.padEnd(40_000, "x"),
+		},
+	};
+}
+
+function resultTexts(messages: readonly Message[]): Map<string, string> {
+	const texts = new Map<string, string>();
+	for (const message of messages) {
+		if (message.role !== "toolResult") continue;
+		const [block] = message.content;
+		texts.set(message.toolCallId, block?.type === "text" ? block.text : "");
+	}
+	return texts;
+}
+
+it("prunes another model's view of provider-run output like OMP's own tool output, and counts what it sends", () => {
+	const runs = Array.from({ length: 7 }, (_, index) => longRun(index + 1));
+	const nativeTurn = history(...runs, { type: "text", text: "Summary of every file" });
+	const journal = JSON.stringify(nativeTurn);
+	const context = { messages: [createUserMessage("Read the files"), nativeTurn], tools };
+	const pruning = { pruneOutput: true };
+	const projected = projectDisplayToolHistory(context, target, pruning).messages;
+	const texts = resultTexts(projected);
+	// OMP's tool-output pruning keeps the newest 40k tokens of output; each run is 10k.
+	for (const run of runs.slice(0, 3)) expect(texts.get(run.id)).toBe("[Output truncated - 10000 tokens]");
+	for (const run of runs.slice(3)) expect(texts.get(run.id)).toBe(run.replay!.output);
+	expect(JSON.stringify(nativeTurn)).toBe(journal);
+
+	// The reader's own later turns leave the elided set, and so its cached prefix, unchanged.
+	const readerTurn = { ...createAssistantMessage([{ type: "text", text: "Continuing" }]), api: target.api };
+	const later = projectDisplayToolHistory(
+		{ messages: [...context.messages, readerTurn, createUserMessage("Next")], tools },
+		target,
+		pruning,
+	).messages;
+	expect(resultTexts(later)).toEqual(texts);
+
+	// A session that does not prune tool output sends every output, as for any provider.
+	const unpruned = projectDisplayToolHistory(context, target).messages;
+	for (const run of runs) expect(resultTexts(unpruned).get(run.id)).toBe(run.replay!.output);
+
+	// The window guard's measure is the request the reader receives, not the journal.
+	const tokenizer = new Tokenizer(target);
+	expect(tokenizer.countMessages(context.messages, { pruneDisplayToolOutput: true })).toBe(
+		tokenizer.countMessages(projected),
+	);
+	expect(tokenizer.countMessages(context.messages)).toBe(tokenizer.countMessages(unpruned));
+	expect(tokenizer.countMessages(context.messages)).toBeGreaterThan(70_000);
+	// The provider that ran the tools holds them natively and is sent none of their output.
+	const native = new Tokenizer(modelFor("antigravity-acp"));
+	expect(native.countMessages(context.messages)).toBe(
+		native.countMessages(projectDisplayToolHistory(context, modelFor("antigravity-acp")).messages),
+	);
+	expect(native.countMessages(context.messages)).toBeLessThan(1_000);
 });

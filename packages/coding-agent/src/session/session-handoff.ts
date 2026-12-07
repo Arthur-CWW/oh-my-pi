@@ -66,6 +66,8 @@ export interface SessionHandoffHost {
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal | undefined, model: Model): Promise<Message[]>;
 	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
 	effectiveServiceTier(model: Model | undefined): ServiceTier | undefined;
+	/** Whether the session prunes tool output (provider-run output included). */
+	prunesToolOutput(): boolean;
 }
 
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
@@ -155,7 +157,10 @@ export class SessionHandoff {
 			);
 			throwIfHandoffAborted(signal);
 			const rawHandoffText = await generateHandoffFromContext(
-				obfuscateProviderContext(this.#host.obfuscator(), projectDisplayToolHistory(handoffContext, model)),
+				obfuscateProviderContext(
+					this.#host.obfuscator(),
+					projectDisplayToolHistory(handoffContext, model, { pruneOutput: this.#host.prunesToolOutput() }),
+				),
 				model,
 				{
 					streamOptions: handoffStreamOptions,

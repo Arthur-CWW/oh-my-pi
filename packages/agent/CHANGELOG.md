@@ -5,6 +5,8 @@
 ### Fixed
 
 - Pruning and shake keep reads of Antigravity CLI native reference skills (the relocated operating rules and tool references) intact, like `skill://` reads.
+- Tool output that a provider ran itself (Antigravity) is now pruned like OMP's own tool output when another model reads it. While the session prunes tool output (compaction on, the default), that model receives the newest 40K tokens of it in full and older output as `[Output truncated - N tokens]`. The session journal keeps every output.
+- Context estimates now count provider-run tool activity that another model receives. They counted none of it, so the window guard and compaction under-measured a branch after Antigravity work by the size of its tool output.
 
 ## [19.1.1] - 2026-11-23
 

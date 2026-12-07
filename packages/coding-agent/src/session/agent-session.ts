@@ -3408,6 +3408,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			convertMessagesToLlm: (messages, signal, model) => this.convertMessagesToLlm(messages, signal, model),
 			prepareSimpleStreamOptions: (options, provider) => this.prepareSimpleStreamOptions(options, provider),
 			effectiveServiceTier: model => this.#models.effectiveServiceTier(model),
+			prunesToolOutput: () => this.prunesToolOutput(),
 		};
 		this.#handoff = new SessionHandoff(handoffHost);
 
@@ -9188,6 +9189,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Replaces host-owned RPC tools before the next model call. */
 	refreshRpcHostTools(rpcTools: AgentTool[]): Promise<void> {
 		return this.#tools.refreshRpcHostTools(rpcTools);
+	}
+
+	/** Whether the session prunes old tool output; requests elide provider-run output to match. */
+	prunesToolOutput(): boolean {
+		return this.#maintenance.prunesToolOutput();
 	}
 
 	/** Whether compaction blocks prompt admission and holds new input in the UI. */
@@ -16175,7 +16181,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// text for provider-executed actions, not synthetic tool history.
 		const context = obfuscateProviderContext(
 			this.#obfuscator,
-			projectDisplayToolHistory(args.tools === false ? { ...sideContext, tools: [] } : sideContext, model),
+			projectDisplayToolHistory(args.tools === false ? { ...sideContext, tools: [] } : sideContext, model, {
+				pruneOutput: this.prunesToolOutput(),
+			}),
 		);
 		if (
 			args.maxContextBytes !== undefined &&

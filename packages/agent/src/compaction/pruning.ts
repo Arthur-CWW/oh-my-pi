@@ -277,7 +277,7 @@ function cacheLookbackFloor(
 	return start;
 }
 
-function createPrunedNotice(tokens: number): string {
+export function createPrunedNotice(tokens: number): string {
 	return `[Output truncated - ${tokens} tokens]`;
 }
 

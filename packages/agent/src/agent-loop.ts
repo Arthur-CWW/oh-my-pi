@@ -2111,7 +2111,8 @@ async function prepareProviderCallUntraced(
 
 	// In-band dialects send no native tools. Project as text before their
 	// history encoder combines the text and tool calls of each turn.
-	if (ownedDialect) llmContext = projectDisplayToolHistory(llmContext, model, false);
+	const pruneOutput = config.pruneDisplayToolOutput?.() ?? false;
+	if (ownedDialect) llmContext = projectDisplayToolHistory(llmContext, model, { allowPairs: false, pruneOutput });
 	const nativeMessages = llmContext.messages;
 	let promptToolWireTools: Context["tools"];
 	if (ownedDialect && llmContext.tools && llmContext.tools.length > 0) {
@@ -2137,7 +2138,7 @@ async function prepareProviderCallUntraced(
 	}
 	// Keep synthetic history outside the append-only log and request preparation's
 	// native source messages, and use the tool catalog that will actually go out.
-	if (!ownedDialect) llmContext = projectDisplayToolHistory(llmContext, model);
+	if (!ownedDialect) llmContext = projectDisplayToolHistory(llmContext, model, { pruneOutput });
 	return { model, context: llmContext, promptToolWireTools, ownedDialect };
 }
 

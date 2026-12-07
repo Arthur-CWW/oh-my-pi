@@ -1,5 +1,7 @@
 import type { Api, AssistantMessage, Context, DisplayToolContent, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { cloneJsonTree, isRecord } from "@oh-my-pi/pi-utils";
+import { createPrunedNotice, DEFAULT_PRUNE_CONFIG } from "./compaction/pruning";
+import type { AgentMessage } from "./types";
 
 type Replay = NonNullable<DisplayToolContent["replay"]>;
 
@@ -30,7 +32,7 @@ function acceptsToolHistoryPairs(api: Api): boolean {
 	}
 }
 
-function describeReplay(block: DisplayToolContent, replay: Replay): string {
+function describeReplay(block: DisplayToolContent, replay: Replay, output: string): string {
 	const { command } = replay.arguments;
 	const details = block.result?.details;
 	const exitCode = isRecord(details) && typeof details.exitCode === "number" ? details.exitCode : undefined;
@@ -44,17 +46,76 @@ function describeReplay(block: DisplayToolContent, replay: Replay): string {
 				: block.result?.isError
 					? " → error"
 					: "";
-	return `[${replay.source} ${action} ${subject}${outcome}]${replay.output ? `\n${replay.output}` : ""}`;
+	return `[${replay.source} ${action} ${subject}${outcome}]${output ? `\n${output}` : ""}`;
+}
+
+/** Size estimate that picks elided replays; every counter must pick the same set, so it is not encoding-specific. */
+function replayOutputTokens(replay: Replay): number {
+	return Math.ceil(replay.output.length / 4);
+}
+
+/** The text a reader receives in place of an elided replay output. */
+export function elidedReplayNotice(replay: Replay): string {
+	return createPrunedNotice(replayOutputTokens(replay));
+}
+
+/**
+ * Ids of provider-executed tool outputs that `reader` receives as an elision
+ * notice rather than in full while the session prunes tool output. OMP never
+ * ran these tools, so its own tool-output pruning (which rewrites journaled
+ * tool results) never saw them; this applies the same policy
+ * ({@link DEFAULT_PRUNE_CONFIG}: keep the newest `protectTokens` of output,
+ * elide older output only when that saves `minimumSavings`) to the outbound
+ * view instead. The journal keeps every output.
+ *
+ * Only another API's replays count: the provider that ran them holds them
+ * natively and is sent none. The set depends only on that provider's turns, so
+ * it stays fixed while the reader adds turns of its own (prompt-cache stable).
+ */
+export function elidedDisplayToolReplays(messages: readonly AgentMessage[], reader: Api | undefined): Set<string> {
+	const elided = new Set<string>();
+	let protectedTokens = 0;
+	let savings = 0;
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (message.role !== "assistant" || message.api === reader) continue;
+		for (let blockIndex = message.content.length - 1; blockIndex >= 0; blockIndex--) {
+			const block = message.content[blockIndex];
+			if (block.type !== "displayTool" || !block.replay) continue;
+			const tokens = replayOutputTokens(block.replay);
+			if (protectedTokens < DEFAULT_PRUNE_CONFIG.protectTokens) {
+				protectedTokens += tokens;
+				continue;
+			}
+			const saved = tokens - Math.ceil(elidedReplayNotice(block.replay).length / 4);
+			if (saved <= 0) continue;
+			elided.add(block.id);
+			savings += saved;
+		}
+	}
+	return savings >= DEFAULT_PRUNE_CONFIG.minimumSavings ? elided : new Set();
+}
+
+export interface DisplayToolProjectionOptions {
+	/** Replay as tool-call/result pairs where the transport accepts them (default true); otherwise labelled text. */
+	allowPairs?: boolean;
+	/** The session prunes tool output: elide old provider-run output ({@link elidedDisplayToolReplays}). */
+	pruneOutput?: boolean;
 }
 
 /**
  * Adapt display-only history to one outbound request. Call after any live replay
  * caches have captured context; the returned pairs are never transcript entries.
  */
-export function projectDisplayToolHistory(context: Context, model: Model, allowPairs = true): Context {
+export function projectDisplayToolHistory(
+	context: Context,
+	model: Model,
+	{ allowPairs = true, pruneOutput = false }: DisplayToolProjectionOptions = {},
+): Context {
 	const usePairs =
 		allowPairs && !!context.tools?.length && model.supportsTools !== false && acceptsToolHistoryPairs(model.api);
 	let messages: Context["messages"] | undefined;
+	let elided: Set<string> | undefined;
 	for (let index = 0; index < context.messages.length; index++) {
 		const message = context.messages[index];
 		if (message.role !== "assistant" || !message.content.some(block => block.type === "displayTool")) {
@@ -92,16 +153,18 @@ export function projectDisplayToolHistory(context: Context, model: Model, allowP
 			}
 			const { replay } = block;
 			if (usesNativeHistory || !replay) continue;
+			elided ??= pruneOutput ? elidedDisplayToolReplays(context.messages, model.api) : new Set();
+			const output = elided.has(block.id) ? elidedReplayNotice(replay) : replay.output;
 			if (!usePairs) {
-				content.push({ type: "text", text: describeReplay(block, replay) });
+				content.push({ type: "text", text: describeReplay(block, replay, output) });
 				continue;
 			}
 			content.push({ type: "toolCall", id: block.id, name: block.name, arguments: cloneJsonTree(replay.arguments) });
 			const text =
 				block.status === "completed"
-					? replay.output
-					: replay.output
-						? `[Tool result unconfirmed]\n${replay.output}`
+					? output
+					: output
+						? `[Tool result unconfirmed]\n${output}`
 						: "[Tool result unconfirmed]";
 			(results ??= []).push({
 				role: "toolResult",
