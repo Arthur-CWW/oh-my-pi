@@ -613,6 +613,7 @@ Canonical event unions and payload types are in `types.ts`.
 - `session_before_switch` / `session_switch`
 - `session_prepare_fork`
 - `session_clear`
+- `session_deleted`
 - `session_before_branch` / `session_branch`
 - `session_before_compact` / `session.compacting` / `session_compact`
 - `session_before_tree` / `session_tree`
@@ -634,6 +635,13 @@ empty clear. Handlers are awaited before the reset returns and can invalidate
 caches of instructions already injected into model context. The session id,
 file, and persisted history are unchanged; this is not `session_switch` and
 cannot cancel the reset. A busy/rejected reset emits no event.
+
+`session_deleted` receives `{ type: "session_deleted", sessionFile }` after this
+process deleted a session transcript: `/delete` (after the following
+`session_switch`), the session picker's delete, or `/session delete`. OMP removes
+the transcript and its artifacts directory; an extension removes what it keeps
+beside the transcript, such as `<sessionFile>.<suffix>` sidecars, once nothing
+live still owns them.
 
 `session.compacting` receives `{ sessionId, messages }` and can return
 `{ context?: string[]; prompt?: string; preserveData?: Record<string, unknown> }`

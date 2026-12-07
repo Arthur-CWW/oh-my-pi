@@ -37,6 +37,7 @@ import type {
 	SessionBeforeTreeResult,
 	SessionBranchEvent,
 	SessionClearEvent,
+	SessionDeletedEvent,
 	SessionCompactEvent,
 	SessionCompactingEvent,
 	SessionCompactingResult,
@@ -270,6 +271,7 @@ export type {
 	SessionBranchEvent,
 	SessionBranchReason,
 	SessionClearEvent,
+	SessionDeletedEvent,
 	SessionCompactEvent,
 	SessionCompactingEvent,
 	SessionEvent,
@@ -476,6 +478,7 @@ export interface HookAPI {
 	on(event: "session_before_switch", handler: HookHandler<SessionBeforeSwitchEvent, SessionBeforeSwitchResult>): void;
 	on(event: "session_switch", handler: HookHandler<SessionSwitchEvent>): void;
 	on(event: "session_clear", handler: HookHandler<SessionClearEvent>): void;
+	on(event: "session_deleted", handler: HookHandler<SessionDeletedEvent>): void;
 	on(event: "session_before_branch", handler: HookHandler<SessionBeforeBranchEvent, SessionBeforeBranchResult>): void;
 	on(event: "session_branch", handler: HookHandler<SessionBranchEvent>): void;
 	on(

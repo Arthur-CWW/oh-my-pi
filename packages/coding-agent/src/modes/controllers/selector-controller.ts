@@ -1974,6 +1974,7 @@ export class SelectorController {
 					const storage = new FileSessionStorage();
 					try {
 						await storage.deleteSessionWithArtifacts(session.path);
+						await this.ctx.session.notifySessionDeleted(session.path);
 						return true;
 					} catch (error) {
 						throw new Error(
@@ -2240,6 +2241,7 @@ export class SelectorController {
 
 		// Delete the session file and artifacts directory
 		await storage.deleteSessionWithArtifacts(sessionFile);
+		await this.ctx.session.notifySessionDeleted(sessionFile);
 
 		// Show session selector
 		this.ctx.showStatus("Session deleted");

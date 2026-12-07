@@ -8018,7 +8018,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const veto = await this.#closeVeto(AbortSignal.timeout(EXTENSION_HANDLER_TIMEOUT_MS));
 		if (veto) {
-			throw Object.assign(new Error(veto.reason || "Session close cancelled by an extension"), { code: "shutdown-vetoed" });
+			throw Object.assign(new Error(veto.reason || "Session close cancelled by an extension"), {
+				code: "shutdown-vetoed",
+			});
 		}
 	}
 
@@ -14855,6 +14857,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#flushExcludedRows();
 		const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
 		let sessionTransitioned = false;
+		let deletedSessionFile: string | undefined;
 		try {
 			try {
 				advisorRecordersDetached = true;
@@ -14863,6 +14866,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (options?.drop && previousSessionFile) {
 					try {
 						await this.sessionManager.dropSession(previousSessionFile);
+						deletedSessionFile = previousSessionFile;
 					} catch (err) {
 						logger.error("Failed to delete session during /delete", { err });
 					}
@@ -14951,6 +14955,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					previousSessionFile,
 				});
 			}
+			if (deletedSessionFile) await this.notifySessionDeleted(deletedSessionFile);
 
 			return true;
 		} finally {
@@ -16317,6 +16322,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * streaming assistant text so the model sees the half-finished response
 	 * rather than missing context.
 	 */
+	/** Tells extensions this process deleted a session transcript, so they remove what they keep beside it. */
+	async notifySessionDeleted(sessionFile: string): Promise<void> {
+		await this.#extensionRunner?.emit({ type: "session_deleted", sessionFile });
+	}
+
 	async runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
 		this.#assertTaskDetachAdmission();
 		const model = this.model;

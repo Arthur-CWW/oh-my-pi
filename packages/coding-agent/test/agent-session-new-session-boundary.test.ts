@@ -132,6 +132,33 @@ describe("AgentSession.newSession boundary", () => {
 		expect(fs.existsSync(successorSessionFile!)).toBe(false);
 	});
 
+	it("tells extensions which transcript /delete removed, after the switch", async () => {
+		const events: string[] = [];
+		const { session, sessionManager } = await createHarness({
+			extension: {
+				name: "sidecar-owner",
+				register: api => {
+					api.on("session_switch", event => {
+						events.push(`switch:${event.reason}`);
+					});
+					api.on("session_deleted", event => {
+						events.push(`deleted:${event.sessionFile}`);
+					});
+				},
+			},
+		});
+		await sessionManager.ensureOnDisk();
+		const droppedSessionFile = sessionManager.getSessionFile()!;
+
+		expect(await session.newSession({ drop: true })).toBe(true);
+		expect(events).toEqual(["switch:new", `deleted:${droppedSessionFile}`]);
+
+		// A plain /new deletes nothing.
+		events.length = 0;
+		expect(await session.newSession()).toBe(true);
+		expect(events).toEqual(["switch:new"]);
+	});
+
 	it("keeps old-session messages out of the new session when notifications finish late", async () => {
 		const reached = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();

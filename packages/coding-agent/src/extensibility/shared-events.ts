@@ -61,6 +61,16 @@ export interface SessionSwitchEvent {
 	previousSessionFile: string | undefined;
 }
 
+/**
+ * Fired after this process deleted a session transcript (`/delete`, the session picker's delete,
+ * `/session delete`). Extensions remove what they keep beside it, such as `<file>.<suffix>` sidecars.
+ */
+export interface SessionDeletedEvent {
+	type: "session_deleted";
+	/** The deleted transcript. */
+	sessionFile: string;
+}
+
 /** Fired after successfully clearing the live/model context without changing session identity. */
 export interface SessionClearEvent {
 	type: "session_clear";
@@ -202,6 +212,7 @@ export type SessionEvent =
 	| SessionBeforeSwitchEvent
 	| SessionSwitchEvent
 	| SessionClearEvent
+	| SessionDeletedEvent
 	| SessionBeforeBranchEvent
 	| SessionBranchEvent
 	| SessionBeforeCompactEvent

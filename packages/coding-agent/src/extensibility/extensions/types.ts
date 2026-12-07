@@ -149,6 +149,7 @@ import type {
 	SessionBeforeRecoveryResult,
 	SessionBranchEvent,
 	SessionClearEvent,
+	SessionDeletedEvent,
 	SessionCompactEvent,
 	SessionCompactingEvent,
 	SessionCompactingResult,
@@ -1371,6 +1372,7 @@ export type {
 	SessionBranchEvent,
 	SessionBranchReason,
 	SessionClearEvent,
+	SessionDeletedEvent,
 	SessionCompactEvent,
 	SessionCompactingEvent,
 	SessionEvent,
@@ -2341,6 +2343,7 @@ export interface ExtensionAPI {
 	on(event: "session_switch", handler: ExtensionHandler<SessionSwitchEvent>): void;
 	on(event: "model_change", handler: ExtensionHandler<ModelChangeEvent>): void;
 	on(event: "session_clear", handler: ExtensionHandler<SessionClearEvent>): void;
+	on(event: "session_deleted", handler: ExtensionHandler<SessionDeletedEvent>): void;
 	on(
 		event: "session_before_branch",
 		handler: ExtensionHandler<SessionBeforeBranchEvent, SessionBeforeBranchResult>,
