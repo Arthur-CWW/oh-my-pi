@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { AuthStorage, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -47,11 +47,30 @@ describe("inline tool descriptors across model switches", () => {
 
 	for (const includeModelInPrompt of [true, false]) {
 		it(`re-decides pruning and the prompt catalog per active model (includeModelInPrompt=${includeModelInPrompt})`, async () => {
+			const manager = SessionManager.inMemory();
+			manager.appendMessage({ role: "user", content: "Review the copied session history. ".repeat(1_000), timestamp: 1 });
+			manager.appendMessage({
+				role: "assistant",
+				api: gemini.api,
+				provider: gemini.provider,
+				model: gemini.id,
+				content: [{ type: "text", text: "Reviewed." }],
+				usage: {
+					input: 2_000,
+					output: 10,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 2_010,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 2,
+			});
 			const { session } = await createAgentSession({
 				cwd: dir,
 				agentDir: dir,
 				modelRegistry,
-				sessionManager: SessionManager.inMemory(),
+				sessionManager: manager,
 				settings: Settings.isolated({ inlineToolDescriptors: "auto", includeModelInPrompt }),
 				model: gemini,
 				disableExtensionDiscovery: true,
@@ -71,9 +90,21 @@ describe("inline tool descriptors across model switches", () => {
 			expect(onGemini.prompt).toContain("type read = (");
 
 			await session.setModel(glm);
+			const projected = session.getContextUsage()?.tokens ?? 0;
 			const onGlm = await providerView(session);
 			expect(onGlm.readDescription).not.toBe("");
 			expect(onGlm.prompt).not.toContain("type read = (");
+
+			// Count the target's normalized provider prefix rather than the source model's usage.
+			const target = await session.agent.buildSideRequestContext([]);
+			const tokenizer = session.agent.tokenizer;
+			const expected =
+				tokenizer.countMessages(manager.buildSessionContext().messages) +
+				tokenizer.countTokens(target.systemPrompt ?? []) +
+				tokenizer.countTokens(
+					(target.tools ?? []).flatMap(tool => [tool.name, tool.description, JSON.stringify(toolWireSchema(tool))]),
+				);
+			expect(Math.abs(projected - expected)).toBeLessThan(64);
 
 			await session.setModel(gemini);
 			const back = await providerView(session);
