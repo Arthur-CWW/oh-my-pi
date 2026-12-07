@@ -1078,6 +1078,13 @@ export interface ExtensionContext {
 	 */
 	runEphemeralTurn?(options: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/**
+	 * Record a compaction a provider made inside its own conversation (an Antigravity checkpoint): its
+	 * summary, keeping the branch entries from `firstKeptEntryId`. It is committed like any compaction,
+	 * so every model reads the summary; the provider itself keeps continuing natively. Rejects when that
+	 * entry is not on the current branch or another compaction is running.
+	 */
+	recordProviderCompaction?(compaction: ProviderCompaction): Promise<void>;
+	/**
 	 * Start a Codex live voice session bound to this session, like `/live`, but with audio on the
 	 * extension's own WebRTC peer (for example a browser on another device). Delegated work runs as
 	 * normal turns of this session. Rejects while another live session is active.
@@ -3001,7 +3008,16 @@ export interface ExtensionContextActions {
 	getTaskDetachSource?: () => TaskDetachSource;
 	acquireControlResponseHold?: () => () => void;
 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
+	recordProviderCompaction?: (compaction: ProviderCompaction) => Promise<void>;
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
+}
+
+/** A compaction a provider made inside its own conversation; see `ExtensionContext.recordProviderCompaction`. */
+export interface ProviderCompaction {
+	summary: string;
+	firstKeptEntryId: string;
+	/** Stored as the compaction entry's `details`, e.g. `{ kind: "native-checkpoint", nativeId, step }`. */
+	details?: Record<string, unknown>;
 }
 
 /** Actions for ExtensionCommandContext (ctx.* in command handlers). */

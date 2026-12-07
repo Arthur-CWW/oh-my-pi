@@ -1531,6 +1531,36 @@ export function remotePreserveReusable(
  * compaction boundary to skip "already summarized away" entries must not skip
  * entries that no summary covers.
  */
+/**
+ * Custom entry carrying a portable summary of a provider-native compaction
+ * (`data: { compactionId, summary }`): the text another provider reads where it
+ * cannot replay the native payload. The native provider keeps replaying its own.
+ */
+export const PORTABLE_COMPACTION_SUMMARY_TYPE = "compaction-portable-summary";
+
+/** The portable summary written for compaction `compactionId` on this path, if any. */
+export function findPortableCompactionSummary(
+	path: readonly SessionEntry[],
+	compactionId: string,
+): string | undefined {
+	for (let i = path.length - 1; i >= 0; i--) {
+		const entry = path[i];
+		if (entry.type !== "custom" || entry.customType !== PORTABLE_COMPACTION_SUMMARY_TYPE) continue;
+		const data = entry.data;
+		if (
+			data !== null &&
+			typeof data === "object" &&
+			"compactionId" in data &&
+			data.compactionId === compactionId &&
+			"summary" in data &&
+			typeof data.summary === "string"
+		) {
+			return data.summary;
+		}
+	}
+	return undefined;
+}
+
 export function findReadableCompactionIndex(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
@@ -1539,7 +1569,13 @@ export function findReadableCompactionIndex(
 	for (let i = pathEntries.length - 1; i >= 0; i--) {
 		if (pathEntries[i].type !== "compaction") continue;
 		const entry = pathEntries[i] as CompactionEntry;
-		if (activeModel && !remotePreserveReusable(entry.preserveData, activeModel, settings)) continue;
+		if (
+			activeModel &&
+			!remotePreserveReusable(entry.preserveData, activeModel, settings) &&
+			findPortableCompactionSummary(pathEntries, entry.id) === undefined
+		) {
+			continue;
+		}
 		return i;
 	}
 	return -1;
@@ -1575,7 +1611,9 @@ function prepareCompactionUnlabeled(
 	if (
 		lastEntry?.type === "compaction" &&
 		!lastEntry.providerReplayThroughEntryId &&
-		(!activeModel || remotePreserveReusable(lastEntry.preserveData, activeModel, settings))
+		(!activeModel ||
+			remotePreserveReusable(lastEntry.preserveData, activeModel, settings) ||
+			findPortableCompactionSummary(pathEntries, lastEntry.id) !== undefined)
 	) {
 		return undefined;
 	}
@@ -1596,9 +1634,15 @@ function prepareCompactionUnlabeled(
 	}
 	const previousCompaction =
 		prevCompactionIndex >= 0 ? (pathEntries[prevCompactionIndex] as CompactionEntry) : undefined;
+	// A native compaction this model cannot replay is read through its portable summary, like a local one.
+	const portablePrevious =
+		previousCompaction && activeModel && !remotePreserveReusable(previousCompaction.preserveData, activeModel, settings)
+			? findPortableCompactionSummary(pathEntries, previousCompaction.id)
+			: undefined;
 	let boundaryStart = Math.max(prevCompactionIndex, resetBoundaryIndex) + 1;
 	if (
 		previousCompaction &&
+		portablePrevious === undefined &&
 		(getCompactionV2PreserveData(previousCompaction.preserveData) ||
 			getPreservedOpenAiRemoteCompactionData(previousCompaction.preserveData))
 	) {
@@ -1719,10 +1763,11 @@ function prepareCompactionUnlabeled(
 		lastSummarizedEntryId: compactionEntries[cutPoint.firstKeptEntryIndex - 1]?.id,
 		isSplitTurn: cutPoint.isSplitTurn,
 		tokensBefore,
-		previousSummary: previousCompaction?.summary,
+		previousSummary: portablePrevious ?? previousCompaction?.summary,
 		previousCompactionId: previousCompaction?.id,
 		previousSummaryTimestamp: previousCompaction?.timestamp,
-		previousPreserveData: previousCompaction?.preserveData,
+		// The portable text replaces the native payload this model cannot replay.
+		previousPreserveData: portablePrevious === undefined ? previousCompaction?.preserveData : undefined,
 		fileOps,
 		settings,
 	};

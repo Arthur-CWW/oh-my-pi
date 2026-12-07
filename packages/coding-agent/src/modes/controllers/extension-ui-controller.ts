@@ -320,6 +320,7 @@ export class ExtensionUiController {
 			distress: this.ctx.session.distress,
 			scheduleTreeNavigation: (targetId, options) => this.ctx.session.scheduleTreeNavigation(targetId, options),
 			runEphemeralTurn: args => this.ctx.session.runEphemeralTurn(args),
+			recordProviderCompaction: compaction => this.ctx.session.recordProviderCompaction(compaction),
 			startLive: options => this.ctx.startRemoteLive(options),
 		};
 		const commandActions: ExtensionCommandContextActions = {
@@ -549,6 +550,7 @@ export class ExtensionUiController {
 			distress: this.ctx.session.distress,
 			scheduleTreeNavigation: (targetId, options) => this.ctx.session.scheduleTreeNavigation(targetId, options),
 			runEphemeralTurn: args => this.ctx.session.runEphemeralTurn(args),
+			recordProviderCompaction: compaction => this.ctx.session.recordProviderCompaction(compaction),
 			startLive: options => this.ctx.startRemoteLive(options),
 		};
 		const commandActions: ExtensionCommandContextActions = {

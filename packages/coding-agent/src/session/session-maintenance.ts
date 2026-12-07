@@ -23,6 +23,7 @@ import {
 	type CompactionSourceRange,
 	type CompactionSummaryMessage,
 	calculateContextTokens,
+	canReplayRemoteCompaction,
 	canReplayRemoteCompactionFrom,
 	collectShakeRegions,
 	COMPACTION_RECOVERY_BAND,
@@ -30,12 +31,16 @@ import {
 	compactionContextTokens,
 	countResponsesHistoryTokens,
 	createCompactionSummaryMessage,
+	DEFAULT_RESERVE_TOKENS,
 	DEFAULT_SHAKE_CONFIG,
 	type CompactionSettings as EngineCompactionSettings,
 	effectiveReserveTokens,
+	findPortableCompactionSummary,
+	generateSummary,
 	invalidateMessageCache,
 	isTranscriptUsageAnchor,
 	NativeCompactionError,
+	PORTABLE_COMPACTION_SUMMARY_TYPE,
 	prepareCompaction,
 	promptBudgetTokens,
 	RESCUE_SHAKE_CONFIG,
@@ -814,6 +819,124 @@ export class SessionMaintenance {
 	prunesToolOutput(): boolean {
 		const settings = this.#compactionSettings;
 		return settings.enabled && hasConfiguredCompactionMethod(settings) && !this.#usesExperimentalContextManagement();
+	}
+
+	/**
+	 * Commit a compaction a provider made inside its own conversation (an Antigravity checkpoint):
+	 * its summary, keeping the entries from `firstKeptEntryId`. Every model reads it like a local
+	 * summary; the provider itself keeps continuing its native conversation.
+	 */
+	async recordProviderCompaction(args: {
+		summary: string;
+		firstKeptEntryId: string;
+		details?: Record<string, unknown>;
+	}): Promise<CompactionEntry | undefined> {
+		if (this.isCompacting || this.isBackgroundCompacting) throw new Error("Another compaction is running");
+		const branch = this.#host.sessionManager.getBranch();
+		if (!branch.some(entry => entry.id === args.firstKeptEntryId)) {
+			throw new Error(`Entry ${args.firstKeptEntryId} is not on the current branch`);
+		}
+		return this.#commitCompactionEntry({
+			summary: args.summary,
+			shortSummary: undefined,
+			firstKeptEntryId: args.firstKeptEntryId,
+			tokensBefore: this.#estimateStoredContextTokens(),
+			details: args.details,
+			fromExtension: true,
+			preserveData: undefined,
+			method: undefined,
+			codexCompaction: undefined,
+			advisorResetReason: "provider-compaction",
+		});
+	}
+
+	/** In-flight portable summaries, by the compaction they describe. */
+	#portableSummaries = new Map<string, Promise<boolean>>();
+
+	/**
+	 * Write the portable summary of the branch's newest compaction when `reader` cannot replay its
+	 * provider-native payload (a Codex remote compaction read by Opus), so the reader gets what the
+	 * source model had instead of the raw history behind it. The `smol` role writes it. Resolves
+	 * whether one was written; a summary already written, or in progress, is reused.
+	 */
+	ensurePortableCompactionSummary(reader: Model, signal?: AbortSignal): Promise<boolean> {
+		const branch = this.#host.sessionManager.getBranch();
+		const compaction = getLatestCompactionEntry(branch);
+		if (!compaction || canReplayRemoteCompaction(compaction.preserveData, reader)) return Promise.resolve(false);
+		if (findPortableCompactionSummary(branch, compaction.id) !== undefined) return Promise.resolve(false);
+		let pending = this.#portableSummaries.get(compaction.id);
+		if (!pending) {
+			pending = this.#writePortableCompactionSummary(branch, compaction, signal).finally(() =>
+				this.#portableSummaries.delete(compaction.id),
+			);
+			this.#portableSummaries.set(compaction.id, pending);
+		}
+		return pending;
+	}
+
+	async #writePortableCompactionSummary(
+		branch: SessionEntry[],
+		compaction: CompactionEntry,
+		signal: AbortSignal | undefined,
+	): Promise<boolean> {
+		const available = this.#host.modelRegistry.getAvailable();
+		const summarizer =
+			resolveRoleModelFull(this.#host.settings, "smol", available, this.#model).model ??
+			this.#getCompactionModelCandidates(available).find(model => !this.#holdsConversationNatively(model));
+		if (!summarizer) throw new Error("No model is available to write a portable compaction summary");
+		// The history that compaction covers, as a reader that replays no provider payload sees it.
+		const index = branch.indexOf(compaction);
+		const firstKept = branch.findIndex((entry, i) => i < index && entry.id === compaction.firstKeptEntryId);
+		const replayThrough = compaction.providerReplayThroughEntryId
+			? branch.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId)
+			: -1;
+		const retainedStart = firstKept >= 0 ? firstKept : replayThrough >= 0 ? replayThrough + 1 : index;
+		const last = branch[retainedStart - 1];
+		if (!last) return false;
+		const textReader: Model = { ...summarizer, provider: "portable-summary-reader" };
+		const span = buildSessionContext(this.#host.sessionManager.getEntries(), last.id, undefined, {
+			model: textReader,
+		}).messages;
+		const tokens = this.#tokenizer.countMessages(span);
+		const source = getOpenAiRemoteCompactionPayload(compaction)?.provider ?? "the provider";
+		this.#host.emitNotice(
+			"info",
+			`Summarizing ~${tokens.toLocaleString("en-US")} tokens that ${source} compacted natively, with ` +
+				`${summarizer.provider}/${summarizer.id}, so other models read its summary instead of the raw history.`,
+			"compaction",
+		);
+		const journal = journalCompletion(this.#host.sessionManager, { purpose: "compaction:portable", usageOnly: true });
+		let cost = 0;
+		const summary = await generateSummary(
+			span,
+			summarizer,
+			this.#compactionSettings.reserveTokens ?? DEFAULT_RESERVE_TOKENS,
+			this.#host.modelRegistry.resolver(summarizer, this.#host.sessionId()),
+			signal,
+			undefined,
+			undefined,
+			{
+				convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
+				completeImpl: async (requestModel, requestContext, requestOptions) => {
+					const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+					const message = await stream.result();
+					journal?.(message);
+					cost += message.usage.cost.total;
+					return message;
+				},
+			},
+		);
+		// The branch may have moved on while the summary was written; it describes this compaction only.
+		if (signal?.aborted || !this.#host.sessionManager.getBranch().includes(compaction) || !summary.trim()) {
+			return false;
+		}
+		this.#host.sessionManager.appendCustomEntry(PORTABLE_COMPACTION_SUMMARY_TYPE, {
+			compactionId: compaction.id,
+			summary,
+			model: `${summarizer.provider}/${summarizer.id}`,
+		});
+		this.#host.emitNotice("info", `Portable summary written ($${cost.toFixed(2)}).`, "compaction");
+		return true;
 	}
 
 	/**
@@ -3215,6 +3338,14 @@ export class SessionMaintenance {
 		args.onAppended?.();
 		const saved = manager.getEntry(entryId);
 		const savedCompactionEntry = saved?.type === "compaction" ? saved : undefined;
+		// A payload only its provider can replay gets a portable summary in the background, so a later
+		// switch to another provider reads what this one had instead of re-expanding the raw history.
+		const model = this.#model;
+		if (savedCompactionEntry && model && getOpenAiRemoteCompactionPayload(savedCompactionEntry)) {
+			this.ensurePortableCompactionSummary({ ...model, provider: "portable-summary-reader" }).catch(error =>
+				logger.warn("Portable compaction summary failed", { error: String(error) }),
+			);
+		}
 		if (savedCompactionEntry) args.onCommit?.(savedCompactionEntry, false);
 		this.#host.persistEvalStateContext();
 		// A committed compaction starts a new cycle; remote compaction gets a fresh try.
@@ -3437,11 +3568,41 @@ export class SessionMaintenance {
 		return true;
 	}
 
+	/**
+	 * Before `model`'s first request across a compaction it cannot replay, wait for (or write) that
+	 * compaction's portable summary and adopt it, so the request carries what the source model had.
+	 * Esc cancels it like any compaction; the prompt is then refused rather than sent with the raw history.
+	 */
+	async #readPortableCompactionSummary(model: Model): Promise<void> {
+		const latest = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		if (!latest || canReplayRemoteCompaction(latest.preserveData, model)) return;
+		if (findPortableCompactionSummary(this.#host.sessionManager.getBranch(), latest.id) !== undefined) return;
+		const controller = new AbortController();
+		const previous = this.#autoCompactionAbortController;
+		this.#autoCompactionAbortController = controller;
+		// A background summary already in progress has no signal of ours; Esc still ends the wait.
+		const cancelled = Promise.withResolvers<never>();
+		cancelled.promise.catch(() => undefined); // Observed by the race below; a late Esc is not an error.
+		controller.signal.addEventListener("abort", () => cancelled.reject(controller.signal.reason), { once: true });
+		try {
+			if (await Promise.race([this.ensurePortableCompactionSummary(model, controller.signal), cancelled.promise])) {
+				this.#host.replaceMessagesFromSessionContext(this.#host.buildDisplaySessionContext().messages);
+			}
+		} catch (error) {
+			if (!controller.signal.aborted) throw error;
+			const tokens = this.#estimateStoredContextTokens();
+			throw new ContextWindowAdmissionError(tokens, model.contextWindow ?? 0, model);
+		} finally {
+			if (this.#autoCompactionAbortController === controller) this.#autoCompactionAbortController = previous;
+		}
+	}
+
 	async runPrePromptCompactionIfNeeded(messages: AgentMessage[]): Promise<void> {
 		const model = this.#model;
 		if (!model || this.#holdsConversationNatively(model)) return;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
+		await this.#readPortableCompactionSummary(model);
 		if (await this.enforceContextWindow(messages, true, { phase: "pre_turn" })) return;
 		const compactionSettings = this.#compactionSettings;
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
@@ -4625,6 +4786,8 @@ export class SessionMaintenance {
 		hookCompaction: CompactionResult | undefined,
 		/** Aborts backend recall when compaction is cancelled or superseded. */
 		signal: AbortSignal,
+		/** The pass makes the branch fit a model's window (window guard or overflow recovery). */
+		windowRecovery = false,
 	): Promise<
 		| {
 				kind: "fromHook";
@@ -4654,6 +4817,8 @@ export class SessionMaintenance {
 				type: "session.compacting",
 				sessionId: this.#host.sessionId(),
 				messages: compactMessages,
+				signal,
+				windowRecovery,
 			})) as { context?: string[]; prompt?: string; preserveData?: Record<string, unknown> } | undefined;
 
 			hookContext = result?.context;
@@ -6874,6 +7039,7 @@ export class SessionMaintenance {
 				preparation,
 				hookCompaction,
 				autoCompactionSignal,
+				windowRecovery,
 			);
 
 			// Handoff runs as a summary source: generate the document off the live

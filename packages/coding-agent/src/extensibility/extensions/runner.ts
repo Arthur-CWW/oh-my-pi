@@ -727,6 +727,7 @@ export class ExtensionRunner {
 	#measureModelAdmissionFn?: ExtensionContext["measureModelAdmission"];
 	#getSystemPromptFn: () => string[] = () => [];
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
+	#recordProviderCompactionFn?: ExtensionContextActions["recordProviderCompaction"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#scheduleTreeNavigationFn?: ExtensionContextActions["scheduleTreeNavigation"];
 	#awaitJournalPersistenceFn?: ExtensionContextActions["awaitJournalPersistence"];
@@ -1172,6 +1173,7 @@ export class ExtensionRunner {
 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
 		this.#distress = contextActions.distress;
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
+		this.#recordProviderCompactionFn = contextActions.recordProviderCompaction;
 		this.#startLiveFn = contextActions.startLive;
 		this.#scheduleTreeNavigationFn = contextActions.scheduleTreeNavigation;
 		this.#awaitJournalPersistenceFn = contextActions.awaitJournalPersistence;
@@ -2284,6 +2286,7 @@ export class ExtensionRunner {
 					}
 				: {}),
 			onJournalCommitted: listener => this.sessionManager.onJournalCommitted(listener),
+			...(this.#recordProviderCompactionFn ? { recordProviderCompaction: this.#recordProviderCompactionFn } : {}),
 			runEphemeralTurn: runEphemeralTurn
 				? async options => {
 						if (this.#ephemeralTurnBlocker.getStore()) {

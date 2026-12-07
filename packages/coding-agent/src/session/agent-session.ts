@@ -204,6 +204,7 @@ import type {
 	HeldComposerOutcome,
 	ModelAdmission,
 	PreparedShutdownAdmission,
+	ProviderCompaction,
 	SetModelOptions,
 	SideRequestMarker,
 	TaskDetachSource,
@@ -9320,6 +9321,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.refreshRpcHostTools(rpcTools);
 	}
 
+	/** Commit a compaction a provider made in its own conversation; see `ExtensionContext.recordProviderCompaction`. */
+	async recordProviderCompaction(compaction: ProviderCompaction): Promise<void> {
+		await this.#maintenance.recordProviderCompaction(compaction);
+	}
+
 	/** Whether the session prunes old tool output; requests elide provider-run output to match. */
 	prunesToolOutput(): boolean {
 		return this.#maintenance.prunesToolOutput();
@@ -11681,6 +11687,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onJournalCommitted: listener => this.sessionManager.onJournalCommitted(listener),
 			scheduleTreeNavigation: (targetId, options) => this.scheduleTreeNavigation(targetId, options),
 			runEphemeralTurn: args => this.runEphemeralTurn(args),
+			recordProviderCompaction: compaction => this.recordProviderCompaction(compaction),
 			// The SDK always builds a runner (which receives the annotations factory); this runner-less
 			// context only exists for directly constructed sessions, which have no `/annotate` wiring.
 			annotations: UNAVAILABLE_ANNOTATIONS,

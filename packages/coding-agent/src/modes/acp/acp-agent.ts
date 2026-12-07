@@ -3362,6 +3362,7 @@ export class AcpAgent implements Agent {
 				distress: record.session.distress,
 				scheduleTreeNavigation: (targetId, options) => record.session.scheduleTreeNavigation(targetId, options),
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
+				recordProviderCompaction: compaction => record.session.recordProviderCompaction(compaction),
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
 				compactWithResult: instructionsOrOptions =>
 					runExtensionCompactWithResult(record.session, instructionsOrOptions),

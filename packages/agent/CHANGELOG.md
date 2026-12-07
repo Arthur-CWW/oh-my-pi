@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A remote compaction that the reading model cannot replay counts as a compaction boundary when the branch holds a portable summary for it (`compaction-portable-summary`). The next compaction folds in that summary instead of re-reading the history behind it.
 - Compaction and branch summaries now see provider-run tool cards (Antigravity) as tool calls and results. Before, a summary of Antigravity work saw only its prose.
 - A local compaction summary records the journal entries it covers (`sourceRange`: first and last entry, and the earlier compaction it folds in), so a summary can be traced and reused.
 - Pruning and shake keep reads of Antigravity CLI native reference skills (the relocated operating rules and tool references) intact, like `skill://` reads.

@@ -118,6 +118,13 @@ export interface SessionCompactingEvent {
 	type: "session.compacting";
 	sessionId: string;
 	messages: AgentMessage[];
+	/** Aborts when the compaction is cancelled (Esc) or superseded; pass it to any request the handler starts. */
+	signal: AbortSignal;
+	/**
+	 * The compaction makes a branch fit a model's window (a switch to a smaller window, or an overflow),
+	 * rather than following the user's compaction policy.
+	 */
+	windowRecovery: boolean;
 }
 
 /** Fired after context compaction */

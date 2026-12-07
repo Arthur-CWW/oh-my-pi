@@ -147,15 +147,23 @@ describe("switch after an OpenAI remote compaction", () => {
 		return { session, mock };
 	}
 
-	it("sends the history behind the compaction to Claude, and the native payload after a switch back", async () => {
+	it("sends Claude a portable summary of what GPT compacted, and GPT its native payload after a switch back", async () => {
 		const sessionManager = SessionManager.inMemory();
 		seedRemoteCompaction(sessionManager, 6);
 		const { session, mock } = startSession(sessionManager, gpt, Settings.isolated({ "compaction.enabled": false }));
+		const summarySpy = vi
+			.spyOn(compactionModule, "generateSummary")
+			.mockImplementation(async messages => `PORTABLE-SUMMARY of ${countFacts(JSON.stringify(messages))} facts`);
 
 		await session.setModel(claude);
 		await session.prompt("What came before the compaction?");
+		// Written once, from the history GPT's payload covers, before Claude's first request.
+		expect(summarySpy).toHaveBeenCalledTimes(1);
 		const toClaude = requestText(mock.calls[0]?.context);
-		expect(countFacts(toClaude)).toBe(6);
+		expect(toClaude).toContain("PORTABLE-SUMMARY of 6 facts");
+		// Only the kept reply stays raw, like any compaction's tail; no compacted request is re-sent.
+		expect(countFacts(toClaude)).toBe(0);
+		expect(toClaude).toContain("reply 5:");
 		expect(toClaude).not.toContain(PLACEHOLDER);
 		expect(toClaude).not.toContain(NATIVE_STATE);
 		expect(toClaude).toContain("Post-compaction reply.");
@@ -163,11 +171,17 @@ describe("switch after an OpenAI remote compaction", () => {
 		await session.setModel(gpt);
 		await session.prompt("Continue.");
 		const toGpt = requestText(mock.calls[1]?.context);
-		expect(countFacts(toGpt)).toBe(0);
 		expect(toGpt).toContain(PLACEHOLDER);
+		expect(toGpt).not.toContain("PORTABLE-SUMMARY");
+
+		// Back on Claude, the stored summary is reused, not written again.
+		await session.setModel(claude);
+		await session.prompt("And now?");
+		expect(summarySpy).toHaveBeenCalledTimes(1);
+		expect(requestText(mock.calls[2]?.context)).toContain("PORTABLE-SUMMARY of 6 facts");
 	});
 
-	it("compacts the history before the first request to a target whose window cannot hold it", async () => {
+	it("summarizes a compacted history too large for the target without compacting the target's branch", async () => {
 		const sessionManager = SessionManager.inMemory();
 		seedRemoteCompaction(sessionManager, 160);
 		const smallClaude: Model = { ...claude, contextWindow: 64_000, maxTokens: 8_000 };
@@ -176,25 +190,39 @@ describe("switch after an OpenAI remote compaction", () => {
 			gpt,
 			Settings.isolated({ "compaction.methodOrder": ["soft"] }),
 		);
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => ({
-			summary: `TARGET-SUMMARY by ${model.provider}`,
-			firstKeptEntryId: preparation.firstKeptEntryId,
-			tokensBefore: preparation.tokensBefore,
-		}));
+		const compactSpy = vi.spyOn(compactionModule, "compact");
+		const summarySpy = vi
+			.spyOn(compactionModule, "generateSummary")
+			.mockImplementation(async messages => `PORTABLE-SUMMARY of ${countFacts(JSON.stringify(messages))} facts`);
 
 		await session.setModel(smallClaude);
 		await session.prompt("What came before the compaction?");
 
-		expect(compactSpy).toHaveBeenCalledTimes(1);
-		const [preparation, compactionModel] = compactSpy.mock.calls[0]!;
-		expect(compactionModel.provider).toBe("anthropic");
-		expect(countFacts(JSON.stringify(preparation.messagesToSummarize))).toBeGreaterThan(80);
-		expect(preparation.previousSummary).toBeUndefined();
-
+		expect(summarySpy).toHaveBeenCalledTimes(1);
+		expect(compactSpy).not.toHaveBeenCalled();
 		const sent = requestText(mock.calls[0]?.context);
-		expect(sent).toContain("TARGET-SUMMARY by anthropic");
+		expect(sent).toContain("PORTABLE-SUMMARY of 160 facts");
 		expect(sent).not.toContain(PLACEHOLDER);
-		expect(countFacts(sent)).toBeLessThan(80);
+		expect(countFacts(sent)).toBe(0);
+	});
+
+	it("drops the portable summary for a branch that rewinds before it, and writes it again", async () => {
+		const sessionManager = SessionManager.inMemory();
+		seedRemoteCompaction(sessionManager, 6);
+		const { session, mock } = startSession(sessionManager, gpt, Settings.isolated({ "compaction.enabled": false }));
+		const summarySpy = vi.spyOn(compactionModule, "generateSummary").mockResolvedValue("PORTABLE-SUMMARY");
+		const beforeSwitch = sessionManager.getLeafId();
+		await session.setModel(claude);
+		await session.prompt("First Claude question.");
+		expect(summarySpy).toHaveBeenCalledTimes(1);
+
+		// A branch from before the summary was written has none of it on its path.
+		sessionManager.branch(beforeSwitch!);
+		const path = sessionManager.getBranch();
+		expect(path.some(entry => entry.type === "custom" && entry.customType === "compaction-portable-summary")).toBe(
+			false,
+		);
+		expect(mock.calls).toHaveLength(1);
 	});
 
 	// Native lanes run before a configured endpoint, so an endpoint does not make the remote method portable.

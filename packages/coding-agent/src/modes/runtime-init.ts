@@ -161,6 +161,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			distress: session.distress,
 			scheduleTreeNavigation: (targetId, options) => session.scheduleTreeNavigation(targetId, options),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
+			recordProviderCompaction: compaction => session.recordProviderCompaction(compaction),
 			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
 			compactWithResult: instructionsOrOptions => runExtensionCompactWithResult(session, instructionsOrOptions),
 			measureModelAdmission: model => session.measureModelAdmission(model),

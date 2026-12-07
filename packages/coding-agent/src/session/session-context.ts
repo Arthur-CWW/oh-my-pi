@@ -2,6 +2,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { customMessageEntryMessage, isUserRequestEntry } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import {
 	canReplayRemoteCompaction,
+	findPortableCompactionSummary,
 	getAnthropicCompactionPayload,
 	isTurnStartEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
@@ -269,7 +270,13 @@ export function getReadableCompactionEntry(
 	for (let i = path.length - 1; i >= 0; i--) {
 		const entry = path[i];
 		if (entry.type !== "compaction") continue;
-		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return entry;
+		if (
+			!model ||
+			canReplayRemoteCompaction(entry.preserveData, model) ||
+			findPortableCompactionSummary(path, entry.id) !== undefined
+		) {
+			return entry;
+		}
 	}
 	return null;
 }
@@ -564,7 +571,12 @@ export function buildSessionContext(
 			appendMessage(path[i]);
 		}
 	} else if (compaction) {
-		const remotePayload = getOpenAiRemoteCompactionPayload(compaction);
+		// A reader that cannot replay the native payload reads its portable summary instead.
+		const portableSummary =
+			options?.model && !options.transcript && !canReplayRemoteCompaction(compaction.preserveData, options.model)
+				? findPortableCompactionSummary(path, compaction.id)
+				: undefined;
+		const remotePayload = portableSummary === undefined ? getOpenAiRemoteCompactionPayload(compaction) : undefined;
 		const remoteReplacementHistory = remotePayload?.items;
 		// Anthropic server compaction persists a plain-text summary plus its
 		// native replay; the kept tail still comes from entries below.
@@ -608,7 +620,7 @@ export function buildSessionContext(
 		// reading the archived history after every context rebuild.
 		const snapcompactArchive = snapcompact.getPreservedArchive(compaction.preserveData);
 		const compactionSummaryMsg = createCompactionSummaryMessage(
-			compaction.summary,
+			portableSummary ?? compaction.summary,
 			compaction.tokensBefore,
 			compaction.timestamp,
 			{
@@ -662,7 +674,9 @@ export function buildSessionContext(
 				(entry, index) => index < compactionIdx && entry.id === compaction.firstKeptEntryId,
 			);
 			const snapshotIdx =
-				anthropicPayload && compaction.firstKeptEntryId === "" && compaction.providerReplayThroughEntryId
+				(anthropicPayload || portableSummary !== undefined) &&
+				compaction.firstKeptEntryId === "" &&
+				compaction.providerReplayThroughEntryId
 					? path.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId)
 					: -1;
 			const retainedStart = firstKeptIdx >= 0 ? firstKeptIdx : snapshotIdx >= 0 ? snapshotIdx + 1 : -1;

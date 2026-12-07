@@ -44,7 +44,7 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import type { ExtensionRunner } from "../extensibility/extensions";
-import type { ContextUsage } from "../extensibility/extensions/types";
+import type { ContextUsage, ProviderCompaction } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -772,6 +772,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
 		return this.#command("runEphemeralTurn", args);
+	}
+
+	recordProviderCompaction(compaction: ProviderCompaction): Promise<void> {
+		return this.#command("recordProviderCompaction", compaction);
 	}
 
 	ephemeralMaxTokensPreservesRequest(): boolean {

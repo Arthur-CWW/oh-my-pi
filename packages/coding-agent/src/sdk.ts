@@ -21,6 +21,7 @@ import {
 	type StreamFn,
 	type ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
+import { canReplayRemoteCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	Context,
 	CredentialDisabledEvent,
@@ -5889,9 +5890,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// differently or cannot replay that compaction.
 			const frameBudget = frameDataBytesBudget(model);
 			const branch = sessionManager.getBranch();
+			const boundary = getReadableCompactionEntry(branch, model);
 			const restored =
 				frameBudget === DEFAULT_FRAME_DATA_BYTES_BUDGET &&
-				getReadableCompactionEntry(branch, model) === getReadableCompactionEntry(branch, undefined)
+				boundary === getReadableCompactionEntry(branch, undefined) &&
+				(!boundary || !model || canReplayRemoteCompaction(boundary.preserveData, model))
 					? existingSession
 					: deobfuscateSessionContext(
 							sessionManager.buildSessionContext({ maxFrameDataBytes: frameBudget, model }),

@@ -1,7 +1,7 @@
 /** Provider-facing message, image, secret, and stream normalization for a session. */
 
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
+import { type CompactionPreparation, canReplayRemoteCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Message, Model, SimpleStreamOptions, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -137,7 +137,16 @@ export class SessionProviderBoundary {
 	 */
 	readsOtherCompaction(a: Model | undefined, b: Model | undefined): boolean {
 		const branch = this.#host.sessionManager.getBranch();
-		return getReadableCompactionEntry(branch, a) !== getReadableCompactionEntry(branch, b);
+		const boundary = getReadableCompactionEntry(branch, a);
+		if (boundary !== getReadableCompactionEntry(branch, b)) return true;
+		// The same boundary still reads differently when one model replays its native payload and the
+		// other its portable summary.
+		return (
+			boundary !== null &&
+			a !== undefined &&
+			b !== undefined &&
+			canReplayRemoteCompaction(boundary.preserveData, a) !== canReplayRemoteCompaction(boundary.preserveData, b)
+		);
 	}
 
 	/**
