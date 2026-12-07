@@ -48,7 +48,8 @@ import { formatTaskResultSummary } from "./result-summary";
 import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
 import { type AgentDefinition, canSpawnAtDepth, getTaskSchema, type TaskToolSchemaInstance } from "./types";
 import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
-import { AsyncJobError, type AsyncJobManagerApi } from "../async";
+import { type AsyncJob, AsyncJobError, type AsyncJobManagerApi } from "../async";
+import { agentRunOf } from "../async/job-control";
 import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { type DiscoveryResult, discoverAgents } from "./discovery";
@@ -989,8 +990,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			sessionTurnWorkers.set(outputs, issued);
 		}
 		const workers = issued;
-		let started = 0;
-		let pending = 0;
 		const check = () => {
 			signal.throwIfAborted();
 			if (!isCurrent() || this.session.getPlanModeState?.()?.enabled)
@@ -1002,10 +1001,75 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			if (!worker) throw new Error(`No worker named "${id}" was delegated in this session.`);
 			return worker;
 		};
-		const boundedText = (text: string) => {
-			if (typeof text !== "string" || !text.trim() || text.length > 8192) {
-				throw new Error("Worker input must be 1–8192 characters.");
+		/**
+		 * The newest run a message revived: an owner-routed job of the worker's agent other than
+		 * the one `delegate` started. Undefined before any revival, or once that job is evicted.
+		 */
+		const revivedRun = (worker: TurnWorker): AsyncJob | undefined => {
+			const first = worker.job;
+			if (!first) return undefined;
+			let latest: AsyncJob | undefined;
+			for (const job of first.manager.getAllJobs({ ownerId: owner })) {
+				if (job.id === first.id || agentRunOf(job) !== worker.child) continue;
+				if (!latest || job.startTime >= latest.startTime) latest = job;
 			}
+			return latest;
+		};
+		const jobState = (job: AsyncJob): TurnWorkerState => ({
+			status: job.status,
+			text: (job.status === "completed" ? job.resultText : job.errorText) ?? "",
+		});
+		/** The run a `result` or `wait` call claims for `id`, and when its job has recorded the outcome. */
+		const claimOf = (id: string) => {
+			const worker = get(id);
+			const revived = revivedRun(worker);
+			if (revived && worker.job) {
+				return {
+					id,
+					job: { manager: worker.job.manager, id: revived.id },
+					settled: revived.promise.catch(() => {}).then(() => jobState(revived)),
+				};
+			}
+			const first = worker.job;
+			// The run settles just before its job records the result.
+			const settled = worker.result.then(async state => {
+				await first?.manager.getJob(first.id)?.promise.catch(() => {});
+				return { ...state };
+			});
+			return { id, job: first, settled };
+		};
+		/**
+		 * Like `wait`: the first of `ids` to finish, consuming only its result. Every job is watched
+		 * before any outcome is read, so a run that settles meanwhile holds its push delivery instead
+		 * of waking the parent; unwatching re-enqueues the deliveries this call did not return.
+		 */
+		const claimFirst = async (ids: readonly string[], timeoutMs?: number) => {
+			const claims = ids.map(claimOf);
+			const jobs = claims.flatMap(claim => (claim.job ? [claim.job] : []));
+			for (const job of jobs) job.manager.watchJobs([job.id]);
+			const { promise: aborted, reject } = Promise.withResolvers<never>();
+			const onAbort = () => reject(signal.reason);
+			signal.addEventListener("abort", onAbort, { once: true });
+			const expired = Promise.withResolvers<undefined>();
+			const timer = timeoutMs === undefined ? undefined : setTimeout(() => expired.resolve(undefined), timeoutMs);
+			try {
+				const won = await Promise.race([
+					...claims.map(claim => claim.settled.then(state => ({ claim, state }))),
+					aborted,
+					expired.promise,
+				]);
+				check();
+				if (!won) return undefined;
+				if (won.claim.job) won.claim.job.manager.consumeJobResults([won.claim.job.id]);
+				return { id: won.claim.id, ...won.state };
+			} finally {
+				clearTimeout(timer);
+				signal.removeEventListener("abort", onAbort);
+				for (const job of jobs) job.manager.unwatchJobs([job.id]);
+			}
+		};
+		const nonEmpty = (text: string) => {
+			if (typeof text !== "string" || !text.trim()) throw new Error("Worker input must not be empty.");
 			return text.trim();
 		};
 		return {
@@ -1027,203 +1091,185 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const params: TaskParams = {
 					agent,
 					name,
-					task: boundedText(task),
-					context: context === undefined ? undefined : boundedText(context),
-					solutionSpace: solutionSpace === undefined ? undefined : boundedText(solutionSpace),
+					task: nonEmpty(task),
+					context: context === undefined ? undefined : nonEmpty(context),
+					solutionSpace: solutionSpace === undefined ? undefined : nonEmpty(solutionSpace),
 				};
-				if (pending + started >= 16) throw new Error("This turn has reached its task worker limit.");
-				pending++;
-				try {
-					const model = inherit && this.session.getActiveModel?.();
-					if (inherit && !model) throw new Error("The parent has no active model to inherit.");
-					const route = model ? { model, journalEntry: inherit?.journalEntry } : true;
-					const policy = await this.#resolveSpawnPreflight(params, route);
-					// An agent type's own tool roster reaches a native child as its `subagent-assignment`
-					// entry; a session without extensions or in plan mode has no native route.
-					if (inherit?.requiresUnrestrictedTools && (this.session.restrictToolNames || policy.planMode)) {
-						throw new Error(
-							`This session's restricted workspace policy cannot pass to the inherited native model. Omit model: "inherit" to use the normal OMP route.`,
-						);
-					}
-					// Like a `task` call: a non-blocking worker is a background job that outlives the turn.
-					const manager =
-						!policy.effectiveAgent.blocking && cfgAsyncEnabled.get(settings)
-							? this.session.asyncJobManager
-							: undefined;
-					const child = await this.#outputManager().allocate(name ?? generateTaskName());
-					check();
-					const id = Bun.randomUUIDv7();
-					const state: TurnWorkerState = { status: "queued", text: "" };
-					const notify =
-						onUpdate &&
-						((result?: AgentToolResult<TaskToolDetails>) => {
-							try {
-								onUpdate({ id, status: state.status, result });
-							} catch (error) {
-								logger.warn("Extension worker progress observer failed", { id, error });
-							}
-						});
-					const run = this.#launch({
-						toolCallId: id,
-						params,
-						agentId: child,
-						index: 0,
-						detached: manager !== undefined,
-						extensionWorker: route,
+				const model = inherit && this.session.getActiveModel?.();
+				if (inherit && !model) throw new Error("The parent has no active model to inherit.");
+				const route = model ? { model, journalEntry: inherit?.journalEntry } : true;
+				const policy = await this.#resolveSpawnPreflight(params, route);
+				// An agent type's own tool roster reaches a native child as its `subagent-assignment`
+				// entry; a session without extensions or in plan mode has no native route.
+				if (inherit?.requiresUnrestrictedTools && (this.session.restrictToolNames || policy.planMode)) {
+					throw new Error(
+						`This session's restricted workspace policy cannot pass to the inherited native model. Omit model: "inherit" to use the normal OMP route.`,
+					);
+				}
+				// Like a `task` call: a non-blocking worker is a background job that outlives the turn.
+				const manager =
+					!policy.effectiveAgent.blocking && cfgAsyncEnabled.get(settings)
+						? this.session.asyncJobManager
+						: undefined;
+				const child = await this.#outputManager().allocate(name ?? generateTaskName());
+				check();
+				const id = Bun.randomUUIDv7();
+				const state: TurnWorkerState = { status: "queued", text: "" };
+				const notify =
+					onUpdate &&
+					((result?: AgentToolResult<TaskToolDetails>) => {
+						try {
+							onUpdate({ id, status: state.status, result });
+						} catch (error) {
+							logger.warn("Extension worker progress observer failed", { id, error });
+						}
 					});
-					let cancelJob: (() => void) | undefined;
-					let job: TurnWorker["job"];
-					let reportFinished: ((payload: AgentToolResult<TaskToolDetails>) => void) | undefined;
-					if (manager) {
-						const startedAt = Date.now();
-						const progress: AgentProgress = {
-							index: 0,
-							id: child,
-							agent,
-							agentSource: policy.agent.source,
-							status: "pending",
-							task: renderSubagentUserPrompt(params.task!),
-							assignment: params.task,
-							recentTools: [],
-							recentOutput: [],
-							toolCount: 0,
-							requests: 0,
-							tokens: 0,
-							cost: 0,
-							durationMs: 0,
-						};
-						let jobId = child;
-						const buildDetails = (): TaskToolDetails => ({
-							projectAgentsDir: null,
-							results: [],
-							progress: [{ ...progress }],
-							totalDurationMs: Date.now() - startedAt,
-							async: {
-								state:
-									progress.status === "completed"
-										? "completed"
-										: progress.status === "failed" || progress.status === "aborted"
-											? "failed"
-											: "running",
-								jobId,
-								type: "task",
+				const run = this.#launch({
+					toolCallId: id,
+					params,
+					agentId: child,
+					index: 0,
+					detached: manager !== undefined,
+					extensionWorker: route,
+				});
+				let cancelJob: (() => void) | undefined;
+				let job: TurnWorker["job"];
+				let reportFinished: ((payload: AgentToolResult<TaskToolDetails>) => void) | undefined;
+				if (manager) {
+					const startedAt = Date.now();
+					const progress: AgentProgress = {
+						index: 0,
+						id: child,
+						agent,
+						agentSource: policy.agent.source,
+						status: "pending",
+						task: renderSubagentUserPrompt(params.task!),
+						assignment: params.task,
+						recentTools: [],
+						recentOutput: [],
+						toolCount: 0,
+						requests: 0,
+						tokens: 0,
+						cost: 0,
+						durationMs: 0,
+					};
+					let jobId = child;
+					const buildDetails = (): TaskToolDetails => ({
+						projectAgentsDir: null,
+						results: [],
+						progress: [{ ...progress }],
+						totalDurationMs: Date.now() - startedAt,
+						async: {
+							state:
+								progress.status === "completed"
+									? "completed"
+									: progress.status === "failed" || progress.status === "aborted"
+										? "failed"
+										: "running",
+							jobId,
+							type: "task",
+						},
+					});
+					try {
+						jobId = this.#registerSpawnJob({
+							manager,
+							toolCallId: id,
+							spawnParams: params,
+							agentId: child,
+							run,
+							progress,
+							ircEnabled: policy.enableIrc,
+							buildDetails,
+							onUpdate: update => {
+								if (update.details?.async?.state !== "running") return;
+								this.session.reportExtensionTaskUpdate?.(id, update);
+								if (state.status === "queued" || state.status === "running") notify?.(update);
 							},
 						});
-						try {
-							jobId = this.#registerSpawnJob({
-								manager,
-								toolCallId: id,
-								spawnParams: params,
-								agentId: child,
-								run,
-								progress,
-								ircEnabled: policy.enableIrc,
-								buildDetails,
-								onUpdate: update => {
-									if (update.details?.async?.state !== "running") return;
-									this.session.reportExtensionTaskUpdate?.(id, update);
-									if (state.status === "queued" || state.status === "running") notify?.(update);
+						reportFinished = payload => {
+							const finalState =
+								state.status === "completed"
+									? "completed"
+									: state.status === "cancelled"
+										? "cancelled"
+										: "failed";
+							this.session.reportExtensionTaskUpdate?.(id, {
+								...payload,
+								details: {
+									...buildDetails(),
+									...payload.details,
+									async: { state: finalState, jobId, type: "task" },
 								},
 							});
-							reportFinished = payload => {
-								const finalState =
-									state.status === "completed"
-										? "completed"
-										: state.status === "cancelled"
-											? "cancelled"
-											: "failed";
-								this.session.reportExtensionTaskUpdate?.(id, {
-									...payload,
-									details: {
-										...buildDetails(),
-										...payload.details,
-										async: { state: finalState, jobId, type: "task" },
-									},
-								});
-							};
-							job = { manager, id: jobId };
-							cancelJob = () => {
-								manager.cancel(jobId);
-							};
-							notify?.({
-								content: [{ type: "text", text: `Background task ${child} queued.` }],
-								details: buildDetails(),
-							});
-						} catch (error) {
-							run.discard("Task job registration failed");
-							throw error;
-						}
-					} else {
-						notify?.();
-						run.attach({
-							signal,
-							onUpdate:
-								notify &&
-								(payload => {
-									if (state.status !== "cancelled") notify(payload);
-								}),
+						};
+						job = { manager, id: jobId };
+						cancelJob = () => {
+							manager.cancel(jobId);
+						};
+						notify?.({
+							content: [{ type: "text", text: `Background task ${child} queued.` }],
+							details: buildDetails(),
 						});
+					} catch (error) {
+						run.discard("Task job registration failed");
+						throw error;
 					}
-					void run.started.then(
-						() => {
-							if (state.status === "queued") state.status = "running";
-						},
-						() => {},
-					);
-					const result = run.result.then(
-						payload => {
-							const row = payload.details?.results[0];
-							state.status =
-								state.status === "cancelled" || row?.aborted
-									? "cancelled"
-									: !row || payload.isError || row.exitCode !== 0 || row.error
-										? "failed"
-										: "completed";
-							state.text = row?.output || payload.content.find(part => part.type === "text")?.text || "";
-							if (reportFinished) reportFinished(payload);
-							else notify?.(payload);
-							return state;
-						},
-						() => {
-							state.status = "cancelled";
-							if (reportFinished) reportFinished(createTaskModeError("Task was cancelled."));
-							else notify?.();
-							return state;
-						},
-					);
-					workers.set(child, { run, child, state, result, cancelJob, job });
-					started++;
-					for (const [key, worker] of workers) {
-						if (workers.size <= MAX_SESSION_TURN_WORKERS) break;
-						if (worker.state.status !== "queued" && worker.state.status !== "running") workers.delete(key);
-					}
-					return child;
-				} finally {
-					pending--;
+				} else {
+					notify?.();
+					run.attach({
+						signal,
+						onUpdate:
+							notify &&
+							(payload => {
+								if (state.status !== "cancelled") notify(payload);
+							}),
+					});
 				}
+				void run.started.then(
+					() => {
+						if (state.status === "queued") state.status = "running";
+					},
+					() => {},
+				);
+				const result = run.result.then(
+					payload => {
+						const row = payload.details?.results[0];
+						state.status =
+							state.status === "cancelled" || row?.aborted
+								? "cancelled"
+								: !row || payload.isError || row.exitCode !== 0 || row.error
+									? "failed"
+									: "completed";
+						state.text = row?.output || payload.content.find(part => part.type === "text")?.text || "";
+						if (reportFinished) reportFinished(payload);
+						else notify?.(payload);
+						return state;
+					},
+					() => {
+						state.status = "cancelled";
+						if (reportFinished) reportFinished(createTaskModeError("Task was cancelled."));
+						else notify?.();
+						return state;
+					},
+				);
+				workers.set(child, { run, child, state, result, cancelJob, job });
+				for (const [key, worker] of workers) {
+					if (workers.size <= MAX_SESSION_TURN_WORKERS) break;
+					if (worker.state.status !== "queued" && worker.state.status !== "running") workers.delete(key);
+				}
+				return child;
 			},
-			status: id => get(id).state.status,
+			status: id => {
+				const worker = get(id);
+				const revived = revivedRun(worker);
+				return revived ? jobState(revived).status : worker.state.status;
+			},
 			result: async id => {
-				const { result, job } = get(id);
-				// Like `wait`: hold the job's push delivery while this call awaits it, and consume
-				// the result this call returns so it does not wake the parent a second time.
-				job?.manager.watchJobs([job.id]);
-				const { promise: aborted, reject } = Promise.withResolvers<never>();
-				const onAbort = () => reject(signal.reason);
-				signal.addEventListener("abort", onAbort, { once: true });
-				try {
-					const state = await Promise.race([result, aborted]);
-					// The run settles just before its job records the result.
-					const settled = job?.manager.getJob(job.id)?.promise.catch(() => {});
-					if (settled) await Promise.race([settled, aborted]);
-					check();
-					job?.manager.consumeJobResults([job.id]);
-					return { ...state };
-				} finally {
-					signal.removeEventListener("abort", onAbort);
-					job?.manager.unwatchJobs([job.id]);
-				}
+				const won = await claimFirst([id]);
+				if (!won) throw new Error(`Worker "${id}" ended without a result.`);
+				return { status: won.status, text: won.text };
 			},
+			wait: (ids, timeoutMs) => claimFirst(ids, timeoutMs),
 			message: async (id, text) => {
 				const worker = get(id);
 				const ref = registry.get(worker.child);
@@ -1232,12 +1278,18 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				}
 				const sent = await executeSend(
 					{ registry, senderId: owner },
-					{ to: worker.child, message: boundedText(text) },
+					{ to: worker.child, message: nonEmpty(text) },
 				);
 				if (sent.isError) throw new Error("The task worker did not receive the message.");
 			},
 			cancel: id => {
-				const { run, state, cancelJob } = get(id);
+				const worker = get(id);
+				const revived = revivedRun(worker);
+				if (revived) {
+					if (revived.status === "running") worker.job?.manager.cancel(revived.id);
+					return;
+				}
+				const { run, state, cancelJob } = worker;
 				if (state.status !== "queued" && state.status !== "running") return;
 				state.status = "cancelled";
 				cancelJob?.();

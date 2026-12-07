@@ -29,7 +29,10 @@ Use `delegate(agent, { name?, context?, task, solutionSpace? }, onUpdate?)`
 after the prepared prompt starts. `name` is a CamelCase child ID of at most 32
 characters. The optional observer receives native Task progress and results
 for display. `delegate` resolves to the child agent ID; pass it to `status`,
-`result`, `message`, and `cancel`. Each turn gets its own capability, which
+`result`, `wait`, `message`, and `cancel`. `wait(ids, timeoutMs)` resolves with
+the first worker to finish, or undefined on timeout, and consumes only that
+result. After a message revives a finished worker, these methods follow the
+revived run. Each turn gets its own capability, which
 stops working when that turn ends, but any later turn's capability accepts the
 IDs of workers an earlier turn of the session delegated. A worker whose agent
 type is not `blocking` runs as a background job, like a `task` call: it

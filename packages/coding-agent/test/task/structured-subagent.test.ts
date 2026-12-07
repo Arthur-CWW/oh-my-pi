@@ -308,6 +308,70 @@ describe("structured subagent primitive", () => {
 		expect(await later.result(cancelled)).toMatchObject({ status: "cancelled" });
 	});
 
+	it("waits for the first worker atomically and reports a revived run", async () => {
+		const owner = session({
+			settings: Settings.isolated({ "task.extensionWorkerRoles": ["worker"], "async.enabled": true }),
+		});
+		const manager = new AsyncJobManager({});
+		owner.asyncJobManager = manager;
+		owner.getAgentId = () => "Main";
+		const tool = TaskTool.withAgents(owner, [AGENT]);
+		const gates = new Map(["FirstDone", "LaterDone"].map(name => [name, Promise.withResolvers<void>()]));
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			await gates.get(options.id)?.promise;
+			return { ...result(), id: options.id, agent: options.agent.name, output: `${options.id} done` };
+		});
+		const workers = tool.openTurnWorkers(new AbortController().signal, () => true)!;
+		const first = await workers.delegate("worker", { name: "FirstDone", task: "Finish first." });
+		const later = await workers.delegate("worker", { name: "LaterDone", task: "Finish later." });
+		const ownerId = "Main";
+		expect(manager.getJob(first)?.ownerId).toBe(ownerId);
+		const delivered: string[] = [];
+		manager.registerDeliverySink(ownerId, jobId => {
+			delivered.push(jobId);
+		});
+		// The first worker finishes while the wait is already in flight: its result is claimed
+		// by the wait and never pushed to the parent as a delivery.
+		const claim = workers.wait([first, later], 60_000);
+		gates.get(first)?.resolve();
+		expect(await claim).toEqual({ id: first, status: "completed", text: "FirstDone done" });
+		await manager.drainDeliveries({ timeoutMs: 1000 });
+		expect(delivered).toEqual([]);
+		expect(await workers.wait([later], 5)).toBeUndefined();
+		// The sibling's result still reaches the parent.
+		gates.get(later)?.resolve();
+		await manager.getJob(later)?.promise;
+		await manager.drainDeliveries({ timeoutMs: 1000 });
+		expect(delivered).toEqual([later]);
+
+		// A message revives a finished worker as a new owner-routed job of the same agent.
+		const revived = Promise.withResolvers<string>();
+		manager.register("task", `Revived ${first}`, () => revived.promise, {
+			id: `${first}-2`,
+			agentId: first,
+			ownerId,
+		});
+		expect(workers.status(first)).toBe("running");
+		const answer = workers.result(first);
+		revived.resolve("REVIVED-ANSWER");
+		expect(await answer).toEqual({ status: "completed", text: "REVIVED-ANSWER" });
+		expect(workers.status(first)).toBe("completed");
+		const stopped = Promise.withResolvers<string>();
+		const stop = ({ signal }: { signal: AbortSignal }) => {
+			signal.addEventListener("abort", () => stopped.reject(signal.reason), { once: true });
+			return stopped.promise;
+		};
+		manager.register("task", `Revived ${later}`, stop, {
+			id: `${later}-2`,
+			agentId: later,
+			ownerId,
+		});
+		expect(workers.status(later)).toBe("running");
+		workers.cancel(later);
+		await manager.getJob(`${later}-2`)?.promise.catch(() => {});
+		expect(workers.status(later)).toBe("cancelled");
+	});
+
 	it("does not let project or session settings widen the operator's worker allowlist", async () => {
 		const operator = Settings.isolated({ "task.extensionWorkerRoles": ["worker", "daybreak", "lead", "m1"] });
 		const settings = operator.overlay(

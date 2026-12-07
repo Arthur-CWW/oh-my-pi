@@ -1534,8 +1534,18 @@ export interface TurnWorkers {
 			journalEntry?: { customType: string; data: unknown };
 		},
 	): Promise<string>;
+	/** The latest run's status: `running` again while a message has revived a finished worker. */
 	status(id: string): TurnWorkerStatus;
+	/** Waits for the latest run and consumes its result, so it does not also wake the parent. */
 	result(id: string): Promise<{ status: TurnWorkerStatus; text: string }>;
+	/**
+	 * Like the `wait` tool: resolves with the first of `ids` to finish, or undefined after
+	 * `timeoutMs`. Only the returned result is consumed; the others still reach the parent.
+	 */
+	wait(
+		ids: readonly string[],
+		timeoutMs: number,
+	): Promise<{ id: string; status: TurnWorkerStatus; text: string } | undefined>;
 	message(id: string, text: string): Promise<void>;
 	cancel(id: string): void;
 }
