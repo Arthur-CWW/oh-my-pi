@@ -24,7 +24,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { AgentRef } from "../registry/agent-registry";
 import { AgentRegistry } from "../registry/agent-registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
-import { formatSessionHistoryMarkdown } from "../session/session-history-format";
+import { formatSessionHistoryMarkdown, liveAgyHistory } from "../session/session-history-format";
 import {
 	bashExecutionToText,
 	pythonExecutionToText,
@@ -479,8 +479,10 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 
 		const notes: string[] = [];
 		let messages: unknown[];
+		let liveNative: string | undefined;
 		if (ref.session) {
 			messages = ref.session.messages;
+			liveNative = liveAgyHistory(ref.session.agent.state.streamMessage);
 			notes.push("Source: live session");
 		} else if (ref.sessionFile) {
 			messages = await loadSessionMessagesReadOnly(ref.sessionFile);
@@ -511,10 +513,14 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Agent ${ref.id} has no transcript: session is gone and no session file was retained`);
 		}
 
-		const content = formatSessionHistoryMarkdown(messages, {
+		let content = formatSessionHistoryMarkdown(messages, {
 			title: `${ref.id} (${ref.status})`,
 			includeAgyActivity: true,
 		});
+		if (liveNative) content += `\n### In-flight Antigravity turn\n\n${liveNative}\n`;
+		else if (ref.status === "running" && ref.activity) {
+			content += `\nLatest activity (${formatAgo(ref.lastActivity)}): ${ref.activity}\n`;
+		}
 		return {
 			url: url.href,
 			content,

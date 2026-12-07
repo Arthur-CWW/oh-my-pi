@@ -21,6 +21,14 @@ import type {
 } from "./messages";
 import { truncateMiddle } from "@oh-my-pi/pi-tui/tools/streaming-output";
 
+/** Project the read-only stream snapshot, never append an unfinished message to the transcript. */
+export function liveAgyHistory(stream: AgentMessage | null, maxBlocks?: number): string | undefined {
+	if (stream?.role !== "assistant" || stream.provider !== "antigravity-cli" || stream.api !== "omp-agy-acp") return;
+	const blocks = maxBlocks === undefined ? stream.content : stream.content.slice(-maxBlocks);
+	const content = blocks.map(block => (block.type === "thinking" ? { ...block, thinking: "(in progress)" } : block));
+	return formatSessionHistoryMarkdown([{ ...stream, content }], { includeAgyActivity: true }).trim() || undefined;
+}
+
 export interface HistoryFormatOptions {
 	/** Optional H1 prepended to the transcript. */
 	title?: string;

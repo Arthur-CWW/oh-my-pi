@@ -1844,6 +1844,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		return extractToolArgsPreview(args, toolName, editMode);
 	};
 
+	let publishedNativeActivityAt: number | undefined;
 	const emitProgressNow = () => {
 		refreshRecentOutput();
 		refreshStreamingCall();
@@ -1851,7 +1852,14 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		onProgress?.({ ...progress });
 		const activityGist =
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
-		if (activityGist && activeSession) AgentRegistry.global().setActivity(id, activityGist, activeSession);
+		if (activeSession && nativeRequests !== undefined && progress.nativeActivityAt !== publishedNativeActivityAt) {
+			publishedNativeActivityAt = progress.nativeActivityAt;
+			const tool = progress.currentTool ?? progress.nativeTool;
+			const phase = tool ? `running ${tool}` : progress.streaming?.kind === "text" ? "writing" : "thinking";
+			AgentRegistry.global().setActivity(id, phase, activeSession);
+		} else if (activityGist && activeSession && nativeRequests === undefined) {
+			AgentRegistry.global().setActivity(id, activityGist, activeSession);
+		}
 		const progressPayload = {
 			index,
 			agent: agent.name,
@@ -2023,6 +2031,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// Parallel calls of one step count separately: Cursor's stream does not mark
 	// step boundaries, so such a turn reaches its budget early.
 	let assistantStreaming = false;
+	// A native-owned model loop can settle several provider requests inside one assistant message.
+	let nativeRequests: number | undefined;
 
 	/**
 	 * Soft request budget: steer at the budget, stop the free-running turn at
@@ -2071,7 +2081,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			case "message_start":
 				if (event.message?.role === "assistant") {
 					assistantStreaming = true;
-					setStreaming(undefined);
+					if (nativeRequests === undefined) setStreaming(undefined);
 					resetRecentOutput();
 				}
 				// An async-result follow-up injected after a recorded yield
@@ -2279,7 +2289,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					}
 				}
 				flushProgress = true;
-				if (assistantStreaming && !endsRun) {
+				if (assistantStreaming && !endsRun && nativeRequests === undefined) {
 					progress.requests += 1;
 					// A sibling yield still validating may be the run's terminal
 					// report; checking now could abort the response before it lands.
@@ -2318,6 +2328,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					}
 					break;
 				}
+				if (nativeRequests !== undefined && (update.type === "text_delta" || update.type === "thinking_delta")) {
+					progress.nativeActivityAt = now;
+				}
 				switch (update.type) {
 					case "text_delta":
 						appendRecentOutputTail(update.delta);
@@ -2355,7 +2368,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					// Reasoning and prose end with the response; a call it wrote stays until it runs.
 					if (!streamingCall) setStreaming(undefined);
 					sawAssistantMessage = true;
-					progress.requests += 1;
+					if (nativeRequests === undefined) progress.requests += 1;
+					nativeRequests = undefined;
+					progress.nativeTool = undefined;
 					const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
 					const messageContent = getMessageContent(event.message) || eventContent;
 					if (messageContent && Array.isArray(messageContent)) {
@@ -2514,7 +2529,33 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.contextWindow = contextWindow;
 			scheduleProgress(true);
 		};
-		return session.subscribe(event => {
+		const native = session.subscribeNativeProviderProgress(activity => {
+			if (resolved || abortSignal.aborted) return;
+			const old = nativeRequests;
+			nativeRequests = Math.max(old ?? 1, activity.completedRequests);
+			progress.requests += nativeRequests - (old ?? 0);
+			progress.nativeActivityAt = Date.now();
+			progress.nativeTool = activity.tool;
+			if (activity.contextTokens !== undefined) progress.contextTokens = activity.contextTokens;
+			if (activity.contextWindow !== undefined) progress.contextWindow = activity.contextWindow;
+			if (activity.finishedTool) {
+				progress.toolCount++;
+				progress.recentTools.unshift({
+					tool: activity.finishedTool.name,
+					args: "",
+					isError: activity.finishedTool.failed,
+					endMs: progress.nativeActivityAt,
+				});
+				if (progress.recentTools.length > 5) progress.recentTools.pop();
+			}
+			setStreaming(activity.tool || activeTools.size ? undefined : STREAMING_THINKING);
+			if (old !== undefined && nativeRequests > old) {
+				if (yieldCallPending) budgetCheckDeferred = true;
+				else evaluateSoftRequestBudget();
+			}
+			scheduleProgress();
+		});
+		const unsubscribe = session.subscribe(event => {
 			emitSubagentEvent(event);
 			publishAdvisorState(session);
 			publishServingModel();
@@ -2558,6 +2599,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				}
 			}
 		});
+		return () => {
+			native();
+			unsubscribe();
+		};
 	};
 
 	const captureSalvage = (session: AgentSession): void => {
@@ -2650,6 +2695,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				completionProbeStarted = true;
 				startCompletionProbe({
 					session: () => activeSession,
+					progress: () => progress,
 					signal: AbortSignal.any([listenerSignal, abortSignal]),
 					onEstimate: (estimate, cost) => {
 						if (resolved) return;

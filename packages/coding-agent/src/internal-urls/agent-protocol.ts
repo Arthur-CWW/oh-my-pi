@@ -34,6 +34,7 @@ import { cfgTaskCrossInstance } from "../task/settings";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
+import { liveAgyHistory } from "../session/session-history-format";
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import { artifactsDirsFromRegistry } from "./registry-helpers";
 import type {
@@ -85,6 +86,8 @@ function decodeSegment(segment: string): string {
 interface ProgressSource {
 	id: string;
 	status: string;
+	activity?: string;
+	lastActivity?: number;
 	session: AgentSessionHandle | null;
 	sessionFile: string | null;
 }
@@ -522,14 +525,21 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		}
 		const sections = yieldSections(messages);
 		const lastText = lastAssistantText(messages);
-		const content = `${prompt.render(agentProgressTemplate, {
+		const liveNative = ref.session && liveAgyHistory(ref.session.agent.state.streamMessage, 6);
+		const activity =
+			ref.status === "running" && ref.activity && ref.lastActivity !== undefined
+				? `Latest activity (${formatDuration(Math.max(0, Date.now() - ref.lastActivity))} ago): ${ref.activity}`
+				: undefined;
+		let content = `${prompt.render(agentProgressTemplate, {
 			id: ref.id,
 			status: ref.status,
 			sections,
 			lastText,
-			empty: sections.length === 0 && !lastText,
+			empty: sections.length === 0 && !lastText && !liveNative && !activity,
 			publishedEmpty,
 		})}\n`;
+		if (activity) content += `\n${activity}\n`;
+		if (liveNative) content += `\n### In-flight Antigravity turn\n\n${liveNative}\n`;
 		return {
 			url: url.href,
 			content,

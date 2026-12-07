@@ -203,6 +203,7 @@ import type {
 	ExtensionCompactResult,
 	HeldComposerOutcome,
 	ModelAdmission,
+	NativeProviderProgress,
 	PreparedShutdownAdmission,
 	ProviderCompaction,
 	SetModelOptions,
@@ -1224,6 +1225,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Last (enable, providerId) tuple resolved by `#syncAppendOnlyContext` — used to skip no-op invalidations. */
 	#lastAppendOnlyResolution?: { enable: boolean; providerId: string | undefined };
 	#eventListeners: AgentSessionEventListener[] = [];
+	#nativeProviderProgressListener?: (progress: NativeProviderProgress) => void;
 	#activeToolExecutionUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
 	#runStateListeners = new Set<(state: "running" | "idle") => void>();
 	/** Epoch ms the current run went `running`; undefined while idle. */
@@ -6906,6 +6908,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
+	/** A worker run has one monitor. Its native telemetry never becomes transcript data. */
+	subscribeNativeProviderProgress(listener: (progress: NativeProviderProgress) => void): () => void {
+		this.#nativeProviderProgressListener = listener;
+		return () => {
+			if (this.#nativeProviderProgressListener === listener) this.#nativeProviderProgressListener = undefined;
+		};
+	}
+
+	reportNativeProviderProgress(progress: NativeProviderProgress): void {
+		if (!this.isStreaming) return;
+		try {
+			this.#nativeProviderProgressListener?.(progress);
+		} catch (error) {
+			logger.warn("Native provider progress listener failed", { error: String(error) });
+		}
+	}
+
 	/**
 	 * Snapshot the latest unpersisted display result for each active tool or
 	 * returned background call. Focus rebuilds replay these after reconstructing
@@ -8402,6 +8421,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// beginDispose() drained the rest; this catches registrations made during teardown.
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		this.#eventListeners = [];
+		this.#nativeProviderProgressListener = undefined;
 		this.#runStateListeners.clear();
 		this.#wakeStateListeners.clear();
 		this.#sessionChangeCallbacks.clear();
@@ -16334,12 +16354,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#extensionRunner?.emit({ type: "session_deleted", sessionFile });
 	}
 
-	async runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+	/** An internal auxiliary model receives only the explicit prompt, never session context or tools. */
+	async runEphemeralTurn(args: EphemeralTurnOptions, isolatedModel?: Model): Promise<EphemeralTurnResult> {
 		this.#assertTaskDetachAdmission();
-		const model = this.model;
+		const activeModel = this.model;
+		const model = isolatedModel ?? activeModel;
 		if (!model) {
 			throw new Error("No active model on session");
 		}
+		const toolFree = isolatedModel !== undefined || args.tools === false;
 		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
 		const sessionGeneration = this.#sessionGeneration;
 		const assertEphemeralTurnReady = () => {
@@ -16349,7 +16372,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// `modelsAreEqual` intentionally compares only provider/id, while a
 			// replacement with that same identity can still change routing and wire
 			// behavior (baseUrl, requestModelId, compatibility settings, etc.).
-			if (this.model !== model) throw new Error("Active model changed during ephemeral turn; retry.");
+			if (this.model !== activeModel) throw new Error("Active model changed during ephemeral turn; retry.");
 			if (this.#sessionGeneration !== sessionGeneration) {
 				throw new Error("Active session changed during ephemeral turn; retry.");
 			}
@@ -16369,46 +16392,57 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				`Model ${modelDescription} ${maxTokensRejection}. Omit the cap or use a model that supports output limits.`,
 			);
 		}
-		if (args.tools === false && requiresNativeTools(model)) {
+		if (toolFree && requiresNativeTools(model)) {
 			throw new Error(
 				`Model ${modelDescription} does not support tools: false for ephemeral turns because its transport requires native tools.`,
 			);
 		}
 		// Images, those of earlier side turns too, get a prompt's handling: normalized
 		// for the model, and described by a vision model for a text-only one.
-		const promptImages = await this.#normalizeImagesForModel(args.promptImages);
+		const promptImages = isolatedModel ? undefined : await this.#normalizeImagesForModel(args.promptImages);
 		const imageDescriptionNotice = promptImages?.length
 			? await this.#buildImageDescriptionNotice(promptImages, args.signal)
 			: undefined;
-		const history = args.history && (await this.#prepareSideHistory(args.history, args.signal));
+		const history =
+			!isolatedModel && args.history ? await this.#prepareSideHistory(args.history, args.signal) : undefined;
 		assertEphemeralTurnReady();
 		const cacheSessionId = this.sessionId;
 		// Created with the snapshot so the entry sits on the leaf the turn read.
 		const usageReporter =
 			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
-		const snapshot = this.#buildEphemeralSnapshot(
-			args.promptText,
-			history,
-			promptImages,
-			imageDescriptionNotice,
-			args.conversationKey,
-		);
-		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal);
-		assertEphemeralTurnReady();
-		const operatorInvoked = args.operatorInvoked === true;
-		const systemPrompt = await this.#extensionRunner?.emitBeforeSideRequest(
-			{
-				purpose: operatorInvoked ? "btw" : (args.purpose ?? "side"),
-				operatorInvoked,
-				model,
-				prompt: args.promptText,
-				images: promptImages,
-				history: args.history,
-			},
-			this.agent.state.systemPrompt,
-		);
-		assertEphemeralTurnReady();
-		const sideContext = await this.agent.buildSideRequestContext(llmMessages, systemPrompt);
+		let sideContext: Context;
+		if (isolatedModel) {
+			await this.#extensionRunner?.emitBeforeSideRequest(
+				{ purpose: args.purpose ?? "side", operatorInvoked: false, model, prompt: args.promptText },
+				[],
+			);
+			// Hooks see the auxiliary request but cannot attach the session instructions.
+			sideContext = { messages: [{ role: "user", content: args.promptText, timestamp: Date.now() }] };
+		} else {
+			const snapshot = this.#buildEphemeralSnapshot(
+				args.promptText,
+				history,
+				promptImages,
+				imageDescriptionNotice,
+				args.conversationKey,
+			);
+			const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal);
+			assertEphemeralTurnReady();
+			const operatorInvoked = args.operatorInvoked === true;
+			const systemPrompt = await this.#extensionRunner?.emitBeforeSideRequest(
+				{
+					purpose: operatorInvoked ? "btw" : (args.purpose ?? "side"),
+					operatorInvoked,
+					model,
+					prompt: args.promptText,
+					images: promptImages,
+					history: args.history,
+				},
+				this.agent.state.systemPrompt,
+			);
+			assertEphemeralTurnReady();
+			sideContext = await this.agent.buildSideRequestContext(llmMessages, systemPrompt);
+		}
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||
@@ -16416,7 +16450,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					Array.isArray(message.content) &&
 					message.content.some(block => block.type === "toolCall")),
 		);
-		if (args.tools === false && requiresToolFreeHistoryForToolOptOut(model) && toolHistory) {
+		if (toolFree && requiresToolFreeHistoryForToolOptOut(model) && toolHistory) {
 			throw new Error(
 				`Model ${modelDescription} cannot support tools: false with historical tool calls. Omit tools: false or start from tool-free history.`,
 			);
@@ -16425,7 +16459,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// text for provider-executed actions, not synthetic tool history.
 		const context = obfuscateProviderContext(
 			this.#obfuscator,
-			projectDisplayToolHistory(args.tools === false ? { ...sideContext, tools: [] } : sideContext, model, {
+			projectDisplayToolHistory(toolFree ? { ...sideContext, tools: [] } : sideContext, model, {
 				pruneOutput: this.prunesToolOutput(),
 			}),
 		);
@@ -16460,11 +16494,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				promptCacheKey: this.getPromptCacheKeyForModel(model) ?? this.agent.sessionId,
 				preferWebsockets: resolveWebsocketPreference(this.settings, model),
 				providerSessionState: this.#providerSessionState,
-				reasoning: toReasoningEffort(this.thinkingLevel),
+				reasoning: isolatedModel ? undefined : toReasoningEffort(this.thinkingLevel),
 				minimizeEffort: args.minimizeEffort,
 				// Budget-thinking transports can raise explicit caps to make room for their
 				// default thinking budget. A side turn's cap is a hard resource boundary.
-				disableReasoning: shouldDisableReasoning(this.thinkingLevel) || cappedBudgetThinking,
+				disableReasoning:
+					isolatedModel !== undefined || shouldDisableReasoning(this.thinkingLevel) || cappedBudgetThinking,
 				hideThinkingSummary: this.agent.hideThinkingSummary,
 				serviceTier: this.#models.effectiveServiceTier(model),
 				maxTokens: args.maxTokens,
@@ -16473,7 +16508,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model.provider,
 		);
 
-		if (args.tools === false) options.toolChoice = "none";
+		if (toolFree) options.toolChoice = "none";
 
 		let providerReplyText = "";
 		let emittedReplyText = "";

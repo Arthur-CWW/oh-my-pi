@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- Antigravity Task workers show live requests, occupied context, and their last observed activity while the native peer works. `history://<worker>` and `agent://<worker>` show unfinished native tool calls and results without persisting a partial assistant message. Progress estimates use an authorized `smol` model, without worker history or tools.
 - A `/tree` move without a summary survives a restart, and a terminal `/fork` made after it starts at the selected entry instead of the abandoned head. The move records a payload-free `custom` entry (`customType: "session-navigation"`) under the selected entry that replays to it; it never joins a branch or model context.
 - A switch after a provider-native compaction no longer re-sends the history behind it. When a model cannot replay another provider's compacted state (Codex remote compaction read by Opus), it reads a portable summary of the same span. The `smol` role writes that summary in the background when the compaction happens, or before the first such request (Esc cancels it). Codex keeps replaying its own payload, so switching back stays exact. The summary is stored as a `compaction-portable-summary` entry on the branch, so a rewind above it drops it.
 - Extensions can record a compaction a provider made inside its own conversation with `ctx.recordProviderCompaction({ summary, firstKeptEntryId, details })`. omp-agy uses it for Antigravity checkpoints. It is committed like any compaction, so every model reads that summary.

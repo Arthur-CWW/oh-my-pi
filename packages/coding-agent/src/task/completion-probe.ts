@@ -1,21 +1,20 @@
 /**
  * Periodic completion self-estimates for running subagents.
  *
- * On the {@link PROBE_DELAYS_MS} backoff schedule the subagent is asked, through
- * the same ephemeral side turn `/btw` uses ({@link AgentSession.runEphemeralTurn}),
- * to estimate how complete its task is. The side turn reuses the live session's
- * system prompt, tools and history, so it reads the main conversation's prompt
- * cache and never touches the transcript. The reply is one JSON line
+ * On the {@link PROBE_DELAYS_MS} backoff schedule, the smol role estimates
+ * progress from a bounded snapshot of the parent-visible task monitor. It reads
+ * neither the worker transcript nor tool inputs, and cannot execute tools.
+ * The reply is one JSON line
  * `{"pct": 40, "stage": "…", "watch": "…"}` (see {@link parseCompletionEstimate}):
  * the percentage feeds `AgentProgress.completionPercent`, the stage
  * `AgentProgress.stage` (the running row's label) and the watch hint
  * `AgentProgress.watch` (what the job widget author should chart).
  *
- * Each probe also receives the run's previous estimate and the tool calls the
- * agent is still streaming: a long `write` is invisible in history until it
- * finishes, so without it the estimate stalls near 0% for minutes.
+ * A previous estimate is included for continuity, not as a lower bound.
  */
-import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
+import { requiresNativeTools } from "@oh-my-pi/pi-catalog/compat/tools";
+import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import {
 	formatDuration,
 	isInteractiveHost,
@@ -25,10 +24,12 @@ import {
 	prompt,
 	sanitizeText,
 } from "@oh-my-pi/pi-utils";
+import { cfgOffline } from "../config/auxiliary-model-policy";
+import { resolveRoleChain } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import completionProbePrompt from "../prompts/system/subagent-completion-probe.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
-import { completionRecord } from "../session/model-usage-journal";
+import { journalCompletion } from "../session/model-usage-journal";
 import { cfgTaskCompletionProbe } from "./settings";
 
 /**
@@ -51,6 +52,8 @@ export function isCompletionProbeEnabled(settings: Settings, parentDepth: number
 export interface CompletionProbeOptions {
 	/** The run's current session; probing skips ticks while it is absent or idle. */
 	session: () => AgentSession | null;
+	/** Parent-visible liveness only; never read the worker's conversation or tool arguments. */
+	progress: () => ProbeProgress;
 	/** Stops the timer and cancels an in-flight probe. */
 	signal: AbortSignal;
 	/** Receives each parsed estimate with the side request's cost in USD. */
@@ -155,28 +158,60 @@ export function parseCompletionEstimate(reply: string): CompletionEstimate | und
 	return { percent, ...(stage !== undefined ? { stage } : {}), ...(watch !== undefined ? { watch } : {}) };
 }
 
-/** A tool call the agent is still generating when the probe fires. */
-interface InflightToolCall {
-	name: string;
-	path?: string;
-	chars: number;
+type ProbeProgress = Pick<
+	AgentProgress,
+	| "agent"
+	| "description"
+	| "lastIntent"
+	| "nativeTool"
+	| "currentTool"
+	| "streaming"
+	| "requests"
+	| "toolCount"
+	| "tokens"
+	| "contextTokens"
+	| "recentTools"
+>;
+
+type PriorEstimate = { percent: number; stage?: string; at: number };
+
+// A UTF-8 byte ceiling also conservatively bounds tokens for unusual text.
+export const COMPLETION_PROBE_MAX_CONTEXT_BYTES = 4_096;
+
+export function renderCompletionProbe(progress: ProbeProgress, previous?: PriorEstimate): string {
+	return prompt.render(completionProbePrompt, {
+		status: JSON.stringify({
+			assignmentSummary: replyLine(progress.description, 240),
+			worker: replyLine(progress.agent, 40),
+			intent: replyLine(progress.lastIntent, 80),
+			activity: replyLine(progress.currentTool ?? progress.nativeTool ?? progress.streaming?.kind, 40),
+			requests: progress.requests,
+			tools: progress.toolCount,
+			tokens: progress.tokens,
+			contextTokens: progress.contextTokens,
+			recentTools: progress.recentTools.slice(0, 4).map(item => replyLine(item.tool, 32)),
+		}),
+		previous: previous && {
+			percent: previous.percent,
+			stage: previous.stage,
+			ago: formatDuration(Date.now() - previous.at),
+		},
+	});
 }
 
-/** Tool calls in the session's in-flight assistant message, which the ephemeral snapshot drops. */
-function inflightToolCalls(session: AgentSession): InflightToolCall[] {
-	const message = session.agent.state.streamMessage;
-	if (message?.role !== "assistant") return [];
-	const calls: InflightToolCall[] = [];
-	for (const block of message.content) {
-		if (block.type !== "toolCall") continue;
-		const path = block.arguments?.path;
-		calls.push({
-			name: block.name,
-			path: typeof path === "string" ? path : undefined,
-			chars: (getStreamingPartialJson(block) ?? JSON.stringify(block.arguments ?? {})).length,
-		});
-	}
-	return calls;
+function probeModel(session: AgentSession) {
+	const { modelRegistry, model: active, settings } = session;
+	const available = cfgOffline.get(settings)
+		? active
+			? modelRegistry.getAvailableForProviders(new Set([active.provider]))
+			: []
+		: modelRegistry.getAvailable();
+	return resolveRoleChain("smol", settings, available).find(({ model }) => {
+		const capabilities = modelRegistry.getSessionCapabilities(model);
+		return (
+			capabilities.contextOwner !== "native" && capabilities.invocation !== "prepared" && !requiresNativeTools(model)
+		);
+	})?.model;
 }
 
 /**
@@ -190,45 +225,26 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 	if (signal.aborted) return;
 	let step = 0;
 	let timer: NodeJS.Timeout | undefined;
-	let previous: { percent: number; stage?: string; at: number } | undefined;
+	let previous: PriorEstimate | undefined;
 	const probe = async (): Promise<void> => {
 		const session = options.session();
 		if (!session?.isStreaming || signal.aborted) return;
 		try {
-			const usageOwner = {
-				sessionId: session.sessionManager.getSessionId(),
-				parentId: session.sessionManager.getLeafId(),
-			};
-			const { replyText, assistantMessage } = await session.runEphemeralTurn({
-				promptText: prompt.render(completionProbePrompt, {
-					inflight: inflightToolCalls(session),
-					previous: previous && {
-						percent: previous.percent,
-						stage: previous.stage,
-						ago: formatDuration(Date.now() - previous.at),
-					},
-				}),
-				signal,
-				onUsage: message => {
-					if (!message.usage) return;
-					session.sessionManager.appendModelUsage(
-						{
-							purpose: "task-completion-probe",
-							api: message.api,
-							provider: message.provider,
-							model: message.model,
-							usage: message.usage,
-							stopReason: message.stopReason,
-							errorMessage: message.errorMessage,
-							duration: message.duration,
-							ttft: message.ttft,
-							// The prompt is a rendered template, so only the reply is kept.
-							completion: completionRecord(undefined, message),
-						},
-						usageOwner,
-					);
+			const model = probeModel(session);
+			if (!model) return;
+			const onUsage = journalCompletion(session.sessionManager, { purpose: "task-completion-probe", role: "smol" });
+			const { replyText, assistantMessage } = await session.runEphemeralTurn(
+				{
+					promptText: renderCompletionProbe(options.progress(), previous),
+					maxContextBytes: COMPLETION_PROBE_MAX_CONTEXT_BYTES,
+					maxTokens: supportsOutputTokenLimit(model) ? 256 : undefined,
+					replyMaxBytes: 1_024,
+					purpose: "task-completion-probe",
+					signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+					onUsage,
 				},
-			});
+				model,
+			);
 			const estimate = parseCompletionEstimate(replyText);
 			if (signal.aborted) return;
 			if (estimate === undefined) {

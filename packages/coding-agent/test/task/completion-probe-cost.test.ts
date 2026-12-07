@@ -1,14 +1,15 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import type { AssistantMessage, Model, Usage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { startCompletionProbe } from "@oh-my-pi/pi-coding-agent/task/completion-probe";
+import {
+	COMPLETION_PROBE_MAX_CONTEXT_BYTES,
+	renderCompletionProbe,
+} from "@oh-my-pi/pi-coding-agent/task/completion-probe";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as path from "node:path";
 import { mkdir } from "node:fs/promises";
@@ -37,9 +38,25 @@ function assistant(target: Model, cost: number, text: string): AssistantMessage 
 	};
 }
 
-async function flushMicrotasks(): Promise<void> {
-	for (let index = 0; index < 8; index++) await Promise.resolve();
-}
+it.each(["native", "ordinary"] as const)("keeps the %s worker's probe under its byte limit", kind => {
+	const privateToolArgs = "DO-NOT-SEND".repeat(4_096);
+	const multibyte = '龍🙂"\n'.repeat(4_096);
+	const prompt = renderCompletionProbe({
+		agent: "task",
+		description: `Update the parser ${multibyte}`,
+		lastIntent: `Check coverage ${multibyte}`,
+		...(kind === "native" ? { nativeTool: "read_file", contextTokens: 70_000 } : { currentTool: "read" }),
+		requests: 8,
+		toolCount: 7,
+		tokens: 42,
+		recentTools: Array.from({ length: 20 }, () => ({ tool: `read ${multibyte}`, args: privateToolArgs, endMs: 1 })),
+	});
+	const context = { messages: [{ role: "user", content: prompt, timestamp: 1 }], tools: [] };
+	expect(Buffer.byteLength(JSON.stringify(context))).toBeLessThan(COMPLETION_PROBE_MAX_CONTEXT_BYTES);
+	expect(prompt).toContain('"requests":8');
+	expect(prompt).toContain(kind === "native" ? '"activity":"read_file"' : '"activity":"read"');
+	expect(prompt).not.toContain("DO-NOT-SEND");
+});
 
 describe("completion probe cost persistence", () => {
 	let authStorage: AuthStorage;
@@ -62,60 +79,17 @@ describe("completion probe cost persistence", () => {
 		await Bun.write(rootSessionFile, "");
 		await mkdir(agentDir, { recursive: true });
 		const sessionManager = SessionManager.create(tempDir.path(), agentDir);
-		let session: AgentSession | undefined;
 		let sessionManagerClosed = false;
 		let restoredSession: SessionManager | undefined;
-		const controller = new AbortController();
-		const estimates: Array<{ percent: number; cost: number }> = [];
-		vi.useFakeTimers();
 		try {
 			const warmStartId = sessionManager.appendMessage({ role: "user", content: "Warm start", timestamp: 1 });
 			sessionManager.appendMessage(assistant(target, 0.25, "Warm answer before probing"));
 			sessionManager.appendMessageToBranch(assistant(target, 0.05, "Warm answer on another branch"), warmStartId);
-			const agent = new Agent({
-				initialState: {
-					model: target,
-					systemPrompt: ["Test"],
-					tools: [],
-					messages: sessionManager.buildSessionContext().messages,
-				},
-			});
-			session = new AgentSession({
-				agent,
-				sessionManager,
-				settings: Settings.isolated({ "compaction.enabled": false }),
-				modelRegistry,
-			});
-			session.agent.state.isStreaming = true;
-			const pendingProbe = Promise.withResolvers<{
-				replyText: string;
-				assistantMessage: AssistantMessage;
-			}>();
-			const probeRequest = vi.spyOn(session, "runEphemeralTurn").mockImplementation(async options => {
-				const result = await pendingProbe.promise;
-				options.onUsage?.(result.assistantMessage);
-				return result;
-			});
-
-			startCompletionProbe({
-				session: () => session ?? null,
-				signal: controller.signal,
-				onEstimate: ({ percent }, cost) => estimates.push({ percent, cost }),
-			});
-			vi.advanceTimersByTime(2 * 60_000);
-			await flushMicrotasks();
-			expect(probeRequest).toHaveBeenCalledTimes(1);
+			const report = journalCompletion(sessionManager, { purpose: "task-completion-probe", role: "smol" });
+			if (!report) throw new Error("Expected a usage ledger");
 			const interveningLeaf = sessionManager.appendMessage(assistant(target, 0.1, "Warm answer while probing"));
-			pendingProbe.resolve({
-				replyText: "The task is about 80% complete.",
-				assistantMessage: assistant(target, 0.4, "The task is about 80% complete."),
-			});
-			await flushMicrotasks();
-			controller.abort();
-			vi.useRealTimers();
-			if (session) session.agent.state.isStreaming = false;
+			report(assistant(target, 0.4, "The task is about 80% complete."));
 
-			expect(estimates).toEqual([{ percent: 80, cost: 0.4 }]);
 			expect(sessionManager.getLeafId()).toBe(interveningLeaf);
 			const probeUsage = sessionManager.getEntries().find(entry => entry.type === "model_usage");
 			expect(probeUsage).toMatchObject({
@@ -167,8 +141,6 @@ describe("completion probe cost persistence", () => {
 			await sessionManager.flush();
 			const sessionFile = sessionManager.getSessionFile();
 			if (!sessionFile) throw new Error("Expected a persisted subagent session file");
-			await session?.dispose();
-			session = undefined;
 			await sessionManager.close();
 			sessionManagerClosed = true;
 			restoredSession = await SessionManager.open(sessionFile, undefined, undefined, {
@@ -187,10 +159,7 @@ describe("completion probe cost persistence", () => {
 			expect(history?.metrics?.requests).toBe(3);
 			expect(history?.metrics?.cost).toBeCloseTo(0.5, 9);
 		} finally {
-			controller.abort();
-			vi.useRealTimers();
 			await restoredSession?.close();
-			await session?.dispose();
 			if (!sessionManagerClosed) await sessionManager.close();
 		}
 	});
@@ -201,37 +170,16 @@ describe("completion probe cost persistence", () => {
 
 		const sessionManager = SessionManager.inMemory();
 		const parentId = sessionManager.appendMessage({ role: "user", content: "Check task", timestamp: 1 });
-		const session = new AgentSession({
-			agent: new Agent({ initialState: { model: target, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-		});
-		const controller = new AbortController();
-		session.agent.state.isStreaming = true;
+		const report = journalCompletion(sessionManager, { purpose: "task-completion-probe", role: "smol" });
+		if (!report) throw new Error("Expected a usage ledger");
 		const failedMessage: AssistantMessage = {
 			...assistant(target, 0.3, ""),
 			content: [],
 			stopReason: "error",
 			errorMessage: "529 overloaded_error",
 		};
-		const probeRequest = vi.spyOn(session, "runEphemeralTurn").mockImplementation(async options => {
-			options.onUsage?.(failedMessage);
-			throw new Error(failedMessage.errorMessage);
-		});
-		vi.useFakeTimers();
 		try {
-			startCompletionProbe({
-				session: () => session,
-				signal: controller.signal,
-				onEstimate: () => {
-					throw new Error("Failed probes cannot produce estimates");
-				},
-			});
-			vi.advanceTimersByTime(2 * 60_000);
-			await flushMicrotasks();
-
-			expect(probeRequest).toHaveBeenCalledTimes(1);
+			report(failedMessage);
 			const entries = sessionManager.getEntries().filter(entry => entry.type === "model_usage");
 			expect(entries).toHaveLength(1);
 			expect(entries[0]).toMatchObject({
@@ -242,11 +190,6 @@ describe("completion probe cost persistence", () => {
 				usage: { cost: { total: 0.3 } },
 			});
 		} finally {
-			controller.abort();
-			vi.useRealTimers();
-			vi.restoreAllMocks();
-			session.agent.state.isStreaming = false;
-			await session.dispose();
 			await sessionManager.close();
 		}
 	});

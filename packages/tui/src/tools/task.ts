@@ -792,6 +792,8 @@ function renderAgentProgress(
 
 	// Current tool (if running) or most recent completed tool
 	if (progress.status === "running") {
+		const nativeActivity = nativeActivityLabel(progress, nowMs);
+		if (nativeActivity) lines.push(`${continuePrefix}${theme.fg("dim", nativeActivity)}`);
 		if (progress.stage) {
 			lines.push(
 				truncateTaskRow(
@@ -1823,6 +1825,15 @@ function describeAssignment(raw: string | undefined): NativeNode | undefined {
 	return source ? md(source, { role: "omp.task.assignment" }) : undefined;
 }
 
+function nativeActivityLabel(progress: AgentProgress, nowMs: number): string | undefined {
+	if (progress.nativeActivityAt === undefined) return;
+	const phase =
+		progress.currentTool ||
+		progress.nativeTool ||
+		(progress.streaming?.kind === "thinking" ? "Thinking" : "Native turn");
+	return `${sanitizeText(phase)} · last activity ${formatDuration(Math.max(0, nowMs - progress.nativeActivityAt))} ago`;
+}
+
 /** Context-window stats: the fill fraction and its `19K / 200K` label. */
 function contextStats(
 	tokens: number | undefined,
@@ -1926,13 +1937,14 @@ function describeProgressAgent(progress: AgentProgress, state: AgentDescribeStat
 			: null;
 	const summary = taskSummary(progress.description || progress.assignment || progress.task);
 	// The agent's own stage line (from its completion probe) rides beside the task while it runs.
+	const activity = running ? nativeActivityLabel(progress, nowMs) : undefined;
 	const stage = progress.observed
 		? [progress.observed.activity, running && progress.observed.output ? taskSummary(progress.observed.output) : ""]
 				.filter(Boolean)
 				.map(plainText)
 				.join(" · ")
-		: running && progress.stage
-			? plainText(progress.stage)
+		: running
+			? [activity ?? "", progress.stage ?? ""].filter(Boolean).map(plainText).join(" · ")
 			: "";
 	const assignment = describeAssignment(progress.assignment ?? progress.task);
 	const retry =
@@ -2458,6 +2470,9 @@ export interface AgentProgress {
 	contextTokens?: number;
 	/** Model's context window in tokens, when known. Lets the UI render `<curr>/<window>` gauges. */
 	contextWindow?: number;
+	/** Last actual foreground activity in a native-owned provider loop. */
+	nativeActivityAt?: number;
+	nativeTool?: string;
 	/** Cumulative billing cost in USD, accumulated incrementally from message_end events. */
 	cost: number;
 	durationMs: number;

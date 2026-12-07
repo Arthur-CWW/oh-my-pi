@@ -937,7 +937,20 @@ export interface TaskDetachSource {
 	readonly sessionFile: string | undefined;
 }
 
+/** Live evidence for a model loop owned by an extension provider, not billing usage. */
+export interface NativeProviderProgress {
+	/** Number of completed model requests in this host response (not tool calls). */
+	completedRequests: number;
+	contextTokens?: number;
+	contextWindow?: number;
+	/** A native tool currently running; otherwise the provider is waiting for model output. */
+	tool?: string;
+	finishedTool?: { name: string; failed: boolean };
+}
+
 export interface ExtensionContext {
+	/** Report provider-side work from the current foreground worker turn. */
+	reportNativeProviderProgress?: (progress: NativeProviderProgress) => void;
 	/** Trusted provenance for this exact mounted-command execution, absent for direct calls. */
 	readonly mountedCommand?: Readonly<{
 		toolCallId: string;
@@ -2977,6 +2990,7 @@ export interface ExtensionActions {
 
 /** Actions for ExtensionContext (ctx.* in event handlers). */
 export interface ExtensionContextActions {
+	reportNativeProviderProgress?: ExtensionContext["reportNativeProviderProgress"];
 	getToolApprovalState?: ExtensionContext["getToolApprovalState"];
 	distress?: ExtensionDistressAPI;
 	scheduleTreeNavigation?: (targetId: string, options: ScheduleTreeNavigationOptions) => void;

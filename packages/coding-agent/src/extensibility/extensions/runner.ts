@@ -752,6 +752,7 @@ export class ExtensionRunner {
 	#openPlanReviewFn: NonNullable<ExtensionContextActions["openPlanReview"]> = async () => false;
 	#sessionModes?: ExtensionContextActions["sessionModes"];
 	#getToolApprovalState?: ExtensionContextActions["getToolApprovalState"];
+	#reportNativeProviderProgress?: ExtensionContextActions["reportNativeProviderProgress"];
 	#keybindings?: ExtensionContextActions["keybindings"];
 	#getMemoryFn?: () => MemoryRuntimeContext | undefined;
 	#createAnnotations?: ExtensionAnnotationsFactory;
@@ -1165,6 +1166,7 @@ export class ExtensionRunner {
 		// Assigned unconditionally: a headless rebind must not inherit a previous host's controls.
 		this.#sessionModes = contextActions.sessionModes;
 		this.#getToolApprovalState = contextActions.getToolApprovalState;
+		this.#reportNativeProviderProgress = contextActions.reportNativeProviderProgress;
 		this.#keybindings = contextActions.keybindings;
 		this.#getContextUsageFn = contextActions.getContextUsage;
 		this.#compactFn = contextActions.compact;
@@ -2209,6 +2211,7 @@ export class ExtensionRunner {
 			},
 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
 			getToolApprovalState: () => this.#getToolApprovalState?.(),
+			reportNativeProviderProgress: this.#reportNativeProviderProgress,
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),

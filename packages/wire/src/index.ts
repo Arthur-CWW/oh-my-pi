@@ -275,6 +275,8 @@ export interface AgentProgress {
 	tokens: number;
 	contextTokens?: number;
 	contextWindow?: number;
+	nativeActivityAt?: number;
+	nativeTool?: string;
 	cost: number;
 	durationMs: number;
 	resolvedModel?: string;

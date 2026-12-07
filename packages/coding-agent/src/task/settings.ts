@@ -570,7 +570,7 @@ export const cfgTaskCompletionProbe = register({
 		group: "Subagents",
 		label: "Subagent Completion Probe",
 		description:
-			"Ask a working subagent, through a cached side request like /btw, to estimate how complete its task is: after 2, 5, 10 and 30 more minutes, then hourly. The estimate shows next to the subagent in wait and task views. Only subagents spawned by the main agent of an interactive session are asked; print, RPC, ACP and SDK runs never probe.",
+			"Estimate a working subagent's progress with a tool-free smol request containing only a bounded activity summary: after 2, 5, 10 and 30 more minutes, then hourly. No probe runs without an eligible smol model. Estimates appear in wait and task views for top-level interactive delegations; print, RPC, ACP and SDK runs never probe.",
 	},
 });
 

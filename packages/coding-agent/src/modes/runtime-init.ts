@@ -147,6 +147,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		{
 			getModel: () => session.model,
 			getToolApprovalState: () => session.getToolApprovalState(),
+			reportNativeProviderProgress: progress => session.reportNativeProviderProgress(progress),
 			isIdle: () => !session.isStreaming,
 			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL, operatorStop: true }),
 			captureBranchDelivery: entryId => session.captureBranchDelivery(entryId),
