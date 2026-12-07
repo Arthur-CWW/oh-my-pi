@@ -250,6 +250,7 @@ export function sessionJudge(
 		sessionModel: session.getActiveModel?.(),
 		sessionId: session.getSessionId?.() ?? undefined,
 		purpose,
+		markRequest: session.sideRequestMarker?.(purpose),
 		telemetry: session.getTelemetry?.(),
 		cache: sharedJudgmentCache(),
 		costGate: session.costGate,

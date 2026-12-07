@@ -198,6 +198,27 @@ describe("eval judge() bridge", () => {
 		expect(options.temperature).toBe(0);
 	});
 
+	it("prepares an isolated chat judgment with the owning session's side-request marker", async () => {
+		const session = makeSession();
+		const purposes: string[] = [];
+		const mark = vi.fn(async (_model: Model, systemPrompt: string[], _prompt: string) => [
+			...systemPrompt,
+			"side-request-receipt",
+		]);
+		session.sideRequestMarker = purpose => {
+			purposes.push(purpose);
+			return mark;
+		};
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("tests: yes"));
+		const result = await runEvalJudgment({ state: "Tests all passed", questions: { tests: QUESTIONS.tests } }, { session });
+		expect(result.answers.tests).toEqual({ type: "bool", bool: 1 });
+		expect(purposes).toEqual(["judge"]);
+		expect(mark).toHaveBeenCalledTimes(1);
+		expect(mark.mock.calls[0]?.[2]).toContain("Tests all passed");
+		expect(complete.mock.calls[0]?.[1].systemPrompt).toContain("side-request-receipt");
+		expect(complete.mock.calls[0]?.[1].tools).toBeUndefined();
+	});
+
 	it("routes to the selected TypeSafe judge and forwards questions verbatim", async () => {
 		const chat = vi.spyOn(ai, "completeSimple");
 		let body: { model: string; state: unknown; questions: unknown } | undefined;

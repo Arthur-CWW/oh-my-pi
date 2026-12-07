@@ -56,10 +56,10 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 					`Chat judgment backend ${model.provider}/${model.id} does not support image inputs`,
 				);
 			}
-			const systemPrompt = (await options.markRequest?.([prompt.system], prompt.user)) ?? [prompt.system];
 			const response = await retryTransientCompletion(
-				() =>
-					completeSimple(
+				async () => {
+					const systemPrompt = (await options.markRequest?.([prompt.system], prompt.user)) ?? [prompt.system];
+					return completeSimple(
 						model,
 						{
 							systemPrompt,
@@ -85,7 +85,8 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 							signal: judge.signal,
 							onAttempt: options.onAttempt,
 						},
-					),
+					);
+				},
 				{ signal: judge.signal, provider: model.provider, baseUrl: model.baseUrl },
 			);
 			if (response.stopReason === "aborted" || judge.signal?.aborted) {

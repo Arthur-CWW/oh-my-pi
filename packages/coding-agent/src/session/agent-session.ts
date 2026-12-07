@@ -2413,6 +2413,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#bash = new BashRunner(bashHost);
 		// Power assertions are taken per turn (see #beginInFlight); nothing acquired here.
+		if (config.evalToolSession) {
+			config.evalToolSession.sideRequestMarker = purpose => this.#sideRequestMarker(purpose);
+		}
 		const evalHost: EvalRunnerHost = {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
