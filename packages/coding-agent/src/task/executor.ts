@@ -229,6 +229,16 @@ export const SOFT_REQUEST_BUDGET: Record<string, number> = {
 };
 
 /**
+ * Custom entry persisted in a child on an explicit-prompt provider before its startup hooks run.
+ * Its native agent never receives the OMP system prompt that carries the task's shared context.
+ */
+export const SUBAGENT_ASSIGNMENT_ENTRY = "subagent-assignment";
+export interface SubagentAssignmentEntry {
+	context?: string;
+	solutionSpace?: string;
+}
+
+/**
  * Resolves the effective soft request budget for an agent. Its exact-name
  * `task.agentSoftRequestBudget` entry wins as given (0 disables its guard).
  * Otherwise the configured `task.softRequestBudget` and the agent's bundled
@@ -5174,6 +5184,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					`${source} cannot resolve ${JSON.stringify(modelPatterns)} to an available model. Check the selector, disabled providers and provider credentials; refusing to substitute the parent/default model.`,
 				);
 			}
+			// An explicit-prompt provider runs its own native agent: it never sees this session's
+			// system prompt, and it can run calls it pre-approves without asking OMP, so it cannot
+			// enforce an agent type's explicit tool roster.
+			const nativeAgent = model !== undefined && modelRegistry.requiresExplicitUserPrompt(model);
+			if (nativeAgent && (agent.tools !== undefined || restrictToolNames)) {
+				throw new Error(
+					`Agent type "${agent.name}" has a restricted tool policy that the native model ${model.provider}/${model.id} cannot enforce. Spawn it on a model OMP runs itself.`,
+				);
+			}
 			if (modelResolutionWarning) {
 				logger.warn("Subagent model resolution warning", {
 					warning: modelResolutionWarning,
@@ -5501,6 +5520,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
 			const inheritedEntry = options.inheritedWorkerRoute?.journalEntry;
 			if (inheritedEntry) sessionManager.appendCustomEntry(inheritedEntry.customType, inheritedEntry.data);
+			const context = options.context?.trim();
+			const solutionSpace = options.solutionSpace?.trim();
+			if (nativeAgent && (context || solutionSpace)) {
+				const assignment: SubagentAssignmentEntry = {
+					...(context ? { context } : {}),
+					...(solutionSpace ? { solutionSpace } : {}),
+				};
+				sessionManager.appendCustomEntry(SUBAGENT_ASSIGNMENT_ENTRY, assignment);
+			}
 			if (options.parentArtifactManager) {
 				sessionManager.adoptArtifactManager(options.parentArtifactManager);
 			}
