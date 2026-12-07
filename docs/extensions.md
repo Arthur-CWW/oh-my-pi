@@ -641,7 +641,9 @@ process deleted a session transcript: `/delete` (after the following
 `session_switch`), the session picker's delete, or `/session delete`. OMP removes
 the transcript and its artifacts directory; an extension removes what it keeps
 beside the transcript, such as `<sessionFile>.<suffix>` sidecars, once nothing
-live still owns them.
+live still owns them. Deletes made in the `--resume` startup picker, before
+extensions load, are reported once the chosen session exists; a picker cancelled
+after deleting exits without a session and reports nothing.
 
 `session.compacting` receives `{ sessionId, messages }` and can return
 `{ context?: string[]; prompt?: string; preserveData?: Record<string, unknown> }`

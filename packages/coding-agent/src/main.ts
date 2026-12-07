@@ -224,8 +224,12 @@ type SessionPicker = (
 	options?: SessionPickerOptions<SessionInfo>,
 ) => Promise<SessionInfo | null>;
 
-/** Resume/import-only graph boundary; ordinary launches never construct a picker. */
-async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionPicker> {
+/**
+ * Resume/import-only graph boundary; ordinary launches never construct a picker.
+ * `deleted` collects transcripts the picker deletes: extensions are not loaded yet, so the caller
+ * reports them as `session_deleted` once the session exists.
+ */
+async function loadSessionPicker(init?: { foreign?: boolean; deleted?: string[] }): Promise<SessionPicker> {
 	const [{ selectSession }, { HistoryStorage }, { loadPinnedSessionIds, setSessionPinned }, { FileSessionStorage }] =
 		await Promise.all([
 			import("@oh-my-pi/pi-tui/apps/session-picker"),
@@ -245,6 +249,7 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 			},
 			deleteSession: async session => {
 				await storage.deleteSessionWithArtifacts(session.path);
+				init?.deleted?.push(session.path);
 				return true;
 			},
 			// Foreign import pickers list source-owned sessions, so rename and
@@ -2255,6 +2260,7 @@ export async function runRootCommand(
 		let foreignSource: ForeignSessionSource | undefined;
 		// A resumed session whose conversation went on in another file resumes that file; say so.
 		const resumedContinuations: SessionContinuation[] = [];
+		const pickerDeletedSessions: string[] = [];
 		try {
 			foreignSource = resolveForeignSessionSource(parsedArgs);
 			if (foreignSource) {
@@ -2402,7 +2408,7 @@ export async function runRootCommand(
 				}
 			}
 			pauseStartupWatchdog();
-			const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker());
+			const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker({ deleted: pickerDeletedSessions }));
 			const picked = await logger.time("selectSession", selectSessionImpl, folder.sessions, {
 				completeSessions: folder.complete,
 				allSessions: preloadedAllSessions,
@@ -2785,6 +2791,8 @@ export async function runRootCommand(
 				mcpManager,
 				startBackgroundModelDiscovery,
 			} = createdSession;
+			// Sidecar cleanup for transcripts the startup picker deleted before extensions loaded.
+			for (const file of pickerDeletedSessions) await session.notifySessionDeleted(file);
 			if (isInteractive) session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance));
 			if (!isInteractive) session.validateRetryFallbackChains();
 
