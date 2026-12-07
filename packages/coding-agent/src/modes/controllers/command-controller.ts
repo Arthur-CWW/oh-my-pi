@@ -92,8 +92,7 @@ import {
 } from "../../slash-commands/helpers/active-oauth-account";
 import { formatProviderName } from "@oh-my-pi/pi-tui/chrome/format";
 import { formatCompactQuota } from "@oh-my-pi/pi-tui/overlays/advisor-config";
-import { resolveTernPane } from "../../tools/browser/tern/kind";
-import { TernError, type TernErrorKind, TernSocketClient } from "../../tools/browser/tern/wire";
+import { resolveTernPane, type TernPane } from "../../tools/browser/tern/kind";
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs, shortenEmbeddedPaths, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
@@ -129,13 +128,8 @@ import {
 	type TerminalLaunchRequest,
 	type TerminalLaunchResult,
 } from "../../subprocess/terminal-launch";
+import { launchTernFork, runTernCli } from "../../subprocess/terminal-launch/tern";
 import { resolveCliEntryCmd } from "../../subprocess/worker-client";
-
-/** How long `/fork` waits for Tern to open the fork's pane. */
-const TERN_FORK_TIMEOUT_MS = 10_000;
-
-/** Fork failures after which Tern may still open the pane, so `/fork` must not also fork in place. */
-const TERN_FORK_UNCONFIRMED: Partial<Record<TernErrorKind, true>> = { closed: true, timeout: true, protocol: true };
 
 /** Rows `/session` spends on the builds that wrote the session, including the elision row. */
 const MAX_LISTED_BUILDS = 5;
@@ -148,6 +142,7 @@ interface ForkTerminalDependencies {
 	classifyTerminalMultiplexer: typeof classifyTerminalMultiplexer;
 	environment: () => NodeJS.ProcessEnv;
 	launchTerminal: (request: TerminalLaunchRequest) => Promise<TerminalLaunchResult>;
+	runTernCli: typeof runTernCli;
 	resolveCliEntryCmd: typeof resolveCliEntryCmd;
 	getActiveProfile: typeof getActiveProfile;
 	argv: () => string[];
@@ -158,11 +153,15 @@ interface ForkTerminalDependencies {
  * (`--profile`, `--model`, `--thinking`, `--prompt-cache-key`) or that would
  * re-point it at a stale scope (`--config`/`--cwd`/`--provider`; the child
  * gets the effective overlays via `PI_CONFIG_FILES` and the session cwd).
+ * A fork opens an interactive session, not another print run.
  */
 const FORK_LAUNCH_OVERRIDES: Readonly<Record<string, true>> = {
 	"--config": true,
 	"--cwd": true,
 	"--model": true,
+	"--print": true,
+	"--print-thoughts": true,
+	"-p": true,
 	"--profile": true,
 	"--prompt-cache-key": true,
 	"--provider": true,
@@ -210,6 +209,7 @@ export class CommandController {
 			classifyTerminalMultiplexer,
 			environment: () => process.env,
 			launchTerminal,
+			runTernCli,
 			resolveCliEntryCmd,
 			getActiveProfile,
 			argv: () => process.argv.slice(2),
@@ -1440,13 +1440,12 @@ export class CommandController {
 	}
 
 	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {
-		if (placement !== undefined) {
-			await this.#handleForkTerminalCommand(placement);
+		const environment = this.#forkTerminalDependencies.environment();
+		const tern = resolveTernPane(environment);
+		if (placement !== undefined || (tern && this.ctx.sessionManager.isSessionOnDisk())) {
+			await this.#handleForkTerminalCommand(placement ?? "pane", environment, tern, placement !== undefined);
 			return;
 		}
-
-		// A Tern pane fork leaves this session untouched, so it may run mid-turn.
-		if (await this.#forkIntoTernPane()) return;
 
 		// An in-place fork moves this process onto the new file; a running turn
 		// would finish there and leave the original transcript cut mid-turn.
@@ -1487,17 +1486,23 @@ export class CommandController {
 		]);
 	}
 
-	async #handleForkTerminalCommand(placement: "pane" | "window"): Promise<void> {
+	async #handleForkTerminalCommand(
+		placement: "pane" | "window",
+		environment: NodeJS.ProcessEnv,
+		tern: TernPane | null,
+		confirmWhileStreaming: boolean,
+	): Promise<void> {
 		const dependencies = this.#forkTerminalDependencies;
-		const environment = dependencies.environment();
-		const multiplexer = dependencies.classifyTerminalMultiplexer(environment);
-		const placementInfo = getTerminalLaunchPlacement(multiplexer, placement);
+		const multiplexer = tern ? null : dependencies.classifyTerminalMultiplexer(environment);
+		const placementInfo = tern
+			? { displayName: "Tern", placementLabel: placement === "pane" ? "pane" : "tab", shellGrammar: undefined }
+			: getTerminalLaunchPlacement(multiplexer, placement);
 		if ("error" in placementInfo) {
 			this.ctx.showError(placementInfo.error);
 			return;
 		}
 
-		if (this.ctx.session.isStreaming) {
+		if (confirmWhileStreaming && this.ctx.session.isStreaming) {
 			const confirmed = await this.ctx.showHookConfirm(
 				"Fork while a response is running?",
 				"The child may not include the partial response. Continue opening a fork? The current session will keep running here.",
@@ -1511,7 +1516,12 @@ export class CommandController {
 			return;
 		}
 
-		const childArgs = restartArgv(dependencies.argv(), undefined, FORK_LAUNCH_OVERRIDES);
+		const childArgs = restartArgv(
+			dependencies.argv(),
+			undefined,
+			FORK_LAUNCH_OVERRIDES,
+			this.ctx.session.extensionRunner?.getFlags(),
+		);
 		if (hasForkApiKeyOverride(childArgs)) {
 			this.ctx.showError(
 				"Cannot open a fork in another terminal when --api-key was supplied at startup; the key cannot be forwarded without exposing it in the multiplexer command. Configure provider credentials in the auth store and retry.",
@@ -1531,7 +1541,8 @@ export class CommandController {
 		}
 
 		try {
-			await this.ctx.sessionManager.flush();
+			if (tern) await this.ctx.session.flushToDisk();
+			else await this.ctx.sessionManager.flush();
 		} catch (error) {
 			logger.error("Failed to flush the session before opening a terminal fork", { error });
 			this.ctx.showError("Cannot open a fork in another terminal: failed to save the current session.");
@@ -1584,13 +1595,24 @@ export class CommandController {
 				...dependencies.resolveCliEntryCmd(),
 				...childArgs,
 			];
-			const launchPlan = createDefaultTerminalLaunchRequest(
-				multiplexer,
-				placement,
-				command,
-				this.ctx.sessionManager.getCwd(),
-				shellGrammar,
-			);
+			const cwd = this.ctx.sessionManager.getCwd();
+			if (tern) {
+				await launchTernFork(tern, placement, command, cwd, environment, dependencies.runTernCli);
+				const note = this.ctx.session.isStreaming ? " · the running response continues here, not in the fork" : "";
+				this.ctx.present([
+					new Spacer(1),
+					new Text(
+						theme.fg(
+							"accent",
+							`${theme.status.success} Session forked into a new ${placementInfo.placementLabel}${note}`,
+						),
+						1,
+						1,
+					),
+				]);
+				return;
+			}
+			const launchPlan = createDefaultTerminalLaunchRequest(multiplexer, placement, command, cwd, shellGrammar);
 			if ("error" in launchPlan) {
 				this.ctx.showError(launchPlan.error);
 				return;
@@ -1607,60 +1629,13 @@ export class CommandController {
 				`Opened a fork in ${placementInfo.displayName} (${placementInfo.placementLabel}); this session continues here.`,
 			);
 		} catch (error) {
-			logger.error("Failed to open a terminal fork", { multiplexer, error });
+			logger.error("Failed to open a terminal fork", { multiplexer: tern ? "tern" : multiplexer, error });
 			this.ctx.showError(
 				error instanceof TerminalLaunchError
 					? `Could not open a fork in ${placementInfo.displayName}: ${error.message}`
 					: `Could not open a fork in ${placementInfo.displayName}. See logs for details.`,
 			);
 		}
-	}
-
-	/**
-	 * `/fork` inside a Tern pane: ask Tern to run `omp --fork` of this session in a new pane beside
-	 * this one, which keeps the original session. False means fork in place instead: outside Tern,
-	 * an unsaved session, a Tern without `fork`, or Tern refusing it. Once the request is out, an
-	 * unconfirmed one is reported rather than retried in place, since Tern may still open the pane.
-	 */
-	async #forkIntoTernPane(): Promise<boolean> {
-		const tern = resolveTernPane();
-		if (!tern || !this.ctx.sessionManager.isSessionOnDisk()) return false;
-		const client = new TernSocketClient({ socketPath: tern.socketPath });
-		try {
-			try {
-				await client.connect();
-			} catch (error) {
-				logger.debug("Tern unreachable for /fork; forking in place", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-				return false;
-			}
-			if (!client.supports("fork")) return false;
-			// The new pane's omp reads the session file as it starts.
-			await this.ctx.session.flushToDisk();
-			try {
-				await client.fork({ block: tern.pane }, { timeoutMs: TERN_FORK_TIMEOUT_MS });
-			} catch (error) {
-				if (error instanceof TernError && !TERN_FORK_UNCONFIRMED[error.kind]) {
-					const details = { kind: error.kind, error: error.message };
-					if (error.kind === "failed") logger.warn("Tern could not open the fork pane; forking in place", details);
-					else logger.debug("Tern refused the fork; forking in place", details);
-					return false;
-				}
-				this.ctx.showError(
-					`Tern did not confirm the fork: ${error instanceof Error ? error.message : String(error)}`,
-				);
-				return true;
-			}
-		} finally {
-			client.close();
-		}
-		const note = this.ctx.session.isStreaming ? " · the running response continues here, not in the fork" : "";
-		this.ctx.present([
-			new Spacer(1),
-			new Text(theme.fg("accent", `${theme.status.success} Session forked into a new pane${note}`), 1, 1),
-		]);
-		return true;
 	}
 
 	/**

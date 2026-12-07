@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Effort } from "@oh-my-pi/pi-ai";
 import { classifyTerminalMultiplexer, type TerminalMultiplexer } from "@oh-my-pi/pi-tui/terminal-multiplexer";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
@@ -13,12 +14,12 @@ import { Settings } from "../../../src/config/settings";
 import {
 	createTerminalLauncher,
 	terminalLaunchCapabilities,
+	type TerminalLaunchCliRunner,
 	type TerminalLaunchMultiplexer,
 	type TerminalLaunchPlacement,
 	type TerminalLaunchRequest,
 	type TerminalLaunchResult,
 } from "../../../src/subprocess/terminal-launch";
-import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "../../tools/tern-fake-daemon";
 
 let tempDirectory: string;
 let sourceSessionFile: string;
@@ -51,6 +52,8 @@ function createContext(
 		argv?: string[];
 		promptCacheKey?: string;
 		launchWarning?: string;
+		runTernCli?: TerminalLaunchCliRunner;
+		extensionFlags?: ReadonlyMap<string, { type: "boolean" | "string" }>;
 	} = {},
 ) {
 	const sessionFile = options.persisted === false ? undefined : (options.sessionFile ?? sourceSessionFile);
@@ -64,6 +67,7 @@ function createContext(
 		agent: { promptCacheKey: options.promptCacheKey },
 		model: options.activeModel ?? { provider: "provider", id: "model" },
 		configuredThinkingLevel: () => options.thinkingLevel,
+		extensionRunner: options.extensionFlags && { getFlags: () => options.extensionFlags },
 	};
 	const flush = vi.fn(async () => undefined);
 	const sessionManager = {
@@ -102,6 +106,7 @@ function createContext(
 		classifyTerminalMultiplexer: options.classifyTerminalMultiplexer ?? classifyTerminalMultiplexer,
 		environment: options.environment ?? (() => ({ TMUX: "server,1,0", TMUX_PANE: "%1" })),
 		launchTerminal,
+		runTernCli: options.runTernCli,
 		resolveCliEntryCmd: () => ["omp-entry"],
 		getActiveProfile: () =>
 			options.activeProfile === null ? undefined : (options.activeProfile ?? "active-profile"),
@@ -449,53 +454,82 @@ describe("/fork terminal placement", () => {
 });
 
 describe("/fork inside Tern", () => {
-	const TERN_ENV_KEYS = ["TERN_PANE_SOCKET", "TERN_PANE"] as const;
-	let savedEnv: Map<string, string | undefined>;
-	let daemon: FakeDaemon | undefined;
+	const environment = () => ({ TERN_PANE_SOCKET: "/tern/current.sock", TERN_PANE: "5", TERN_EXE: "/opt/tern" });
+	const extensionFlags = new Map([
+		["agy-account", { type: "string" }],
+		["agy-workers", { type: "boolean" }],
+	] as const);
 
 	beforeAll(async () => {
 		await initTheme(false);
 	});
 
-	beforeEach(() => {
-		savedEnv = new Map(TERN_ENV_KEYS.map(key => [key, process.env[key]]));
-	});
+	it.each([undefined, "pane", "window"] as const)("opens an independent agy fork (%s)", async placement => {
+		const runTernCli = vi.fn<TerminalLaunchCliRunner>(async argv => ({
+			exitCode: 0,
+			stdout:
+				argv[1] === "ls"
+					? JSON.stringify({
+							sessions: [
+								{ id: 8, shown: true, tabs: [{ blocks: [{ id: 6 }] }] },
+								{ id: 9, shown: false, tabs: [{ blocks: [{ id: 5 }] }] },
+							],
+						})
+					: "",
+		}));
+		const { controller, ctx, session, launchTerminal } = createContext({
+			environment,
+			runTernCli,
+			extensionFlags,
+			activeModel: { provider: "antigravity-cli", id: "gemini-4-hydrogen" },
+			thinkingLevel: Effort.High,
+			streaming: placement === undefined,
+			argv: [
+				"--resume",
+				sourceSessionFile,
+				"--require-lease",
+				"--auto-approve",
+				"-p",
+				"--agy-account",
+				"usyd",
+				"--agy-workers",
+				"startup prompt",
+			],
+		});
+		await controller.handleForkCommand(placement);
 
-	afterEach(async () => {
-		await daemon?.close();
-		daemon = undefined;
-		for (const [key, value] of savedEnv) {
-			if (value === undefined) delete process.env[key];
-			else process.env[key] = value;
-		}
-	});
-
-	async function startTern(fork: () => FakeAnswer): Promise<FakeDaemon> {
-		daemon = await startFakeDaemon(() => ({ ok: {} }), { welcome: { ops: ["browser", "fork"] }, fork });
-		process.env.TERN_PANE_SOCKET = daemon.socketPath;
-		process.env.TERN_PANE = "5";
-		return daemon;
-	}
-
-	it("forks into a new pane while a turn is running, leaving the running session in place", async () => {
-		const tern = await startTern(() => ({ ok: { block: 9 } }));
-		const { controller, ctx, session } = createContext({ streaming: true });
-		await controller.handleForkCommand();
-		expect(tern.forks).toEqual([{ id: 1, op: { block: 5 } }]);
+		const invocation = runTernCli.mock.lastCall;
+		const command = invocation?.[0] ?? [];
+		expect(invocation?.[2]?.TERN_DAEMON_SOCKET).toBe("/tern/current.sock");
+		expect(command.slice(0, 4)).toEqual(
+			placement === "window" ? ["/opt/tern", "new", "tab", "9"] : ["/opt/tern", "split", "5", "right"],
+		);
+		const child = parseArgs(command.slice(command.indexOf("omp-entry") + 1), extensionFlags);
+		expect(child.fork).toBe(sourceSessionFile);
+		expect(child.resume).toBeUndefined();
+		expect(child.requireLease).toBeUndefined();
+		expect(child.print).toBeUndefined();
+		expect(child.messages).toEqual([]);
+		expect(child.model).toBe("antigravity-cli/gemini-4-hydrogen");
+		expect(child.thinking).toBe(Effort.High);
+		expect(child.autoApprove).toBe(true);
+		expect(child.unknownFlags.get("agy-account")).toBe("usyd");
+		expect(child.unknownFlags.get("agy-workers")).toBe(true);
 		expect(session.flushToDisk).toHaveBeenCalledTimes(1);
+		expect(session.abort).not.toHaveBeenCalled();
 		expect(session.fork).not.toHaveBeenCalled();
-		expect(ctx.showWarning).not.toHaveBeenCalled();
+		expect(launchTerminal).not.toHaveBeenCalled();
 		expect(ctx.present).toHaveBeenCalledTimes(1);
 	});
 
-	it("aborts the running turn and forks in place when Tern declines the fork", async () => {
-		const tern = await startTern(() => ({ error: { kind: "not_agent", message: "no session file" } }));
-		const { controller, ctx, session } = createContext({ streaming: true });
+	it("reports an unconfirmed launch without aborting or forking the parent in place", async () => {
+		const runTernCli = vi.fn<TerminalLaunchCliRunner>(async () => ({ exitCode: null, stdout: "" }));
+		const { controller, ctx, session, showError } = createContext({ environment, runTernCli, streaming: true });
 		await controller.handleForkCommand();
-		expect(tern.forks).toHaveLength(1);
-		expect(session.abort).toHaveBeenCalledTimes(1);
-		expect(session.fork).toHaveBeenCalledTimes(1);
-		expect(session.abort.mock.invocationCallOrder[0]).toBeLessThan(session.fork.mock.invocationCallOrder[0]);
-		expect(ctx.showWarning).not.toHaveBeenCalled();
+		expect(runTernCli).toHaveBeenCalledTimes(1);
+		expect(session.abort).not.toHaveBeenCalled();
+		expect(session.fork).not.toHaveBeenCalled();
+		expect(ctx.present).not.toHaveBeenCalled();
+		expect(showError).toHaveBeenCalledWith(expect.stringContaining("Tern"));
 	});
 });

@@ -465,8 +465,8 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
  *   effect is already in the resumed transcript, so replaying them would
  *   duplicate the initial prompt.
  *
- * Value consumption mirrors {@link flagConsumesValue}, so a dropped flag takes
- * its value token with it and an unknown extension flag keeps its value.
+ * Value consumption uses registered extension flag types when available, and
+ * otherwise mirrors {@link flagConsumesValue}. Dropped flags take their values with them.
  * `restoreSessionSource` is a session ID or file path, omitted for a session that
  * never materialized on disk; the relaunch then starts fresh with the same configuration.
  * The session is reopened with `--restore`, preserving strict writer lease
@@ -476,14 +476,19 @@ export function restartArgv(
 	argv: string[],
 	restoreSessionSource: string | undefined,
 	drop?: Readonly<Record<string, true>>,
+	extensionFlags?: ReadonlyMap<string, { type: "boolean" | "string" }>,
 ): string[] {
 	const kept: string[] = [];
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
 		if (arg === "--") break; // end-of-options: the rest is literal prompt text
-		if (!arg.startsWith("-")) continue; // positional: prompt message, @file, or subcommand
-		const consumesNext = flagConsumesValue(arg, argv[i + 1]);
+		if (arg === "-" || !arg.startsWith("-")) continue; // positional: prompt message, @file, or stdin
 		const flag = arg.startsWith("--") ? arg.split("=", 1)[0] : arg;
+		const extension = flag.startsWith("--") ? extensionFlags?.get(flag.slice(2)) : undefined;
+		const next = argv[i + 1];
+		const consumesNext = extension
+			? extension.type === "string" && arg === flag && next !== undefined && !next.startsWith("-")
+			: flagConsumesValue(arg, next);
 		if (
 			Object.hasOwn(ONE_SHOT_LAUNCH_FLAGS, flag) ||
 			(flag === "--require-lease" && restoreSessionSource === undefined) ||

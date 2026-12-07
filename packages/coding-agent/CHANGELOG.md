@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- In Tern, `/fork` and `/fork pane` open a split, and `/fork window` opens a tab. Forks preserve the live model and extension flags without replaying the startup prompt or trying to take the original journal's strict writer lease.
 - The Mac computer satellite starts again after an unclean exit leaves a stale socket, while still refusing live listeners and non-socket paths.
 - A direct IRC message from a Task child’s owner starts a prepared turn on explicit-prompt providers such as Antigravity. Messages from other agents, broadcasts, and progress notes remain queued. Top-level explicit-prompt sessions still wait for human input.
 - Failed Task children park as soon as their run settles instead of keeping their journal open until the idle timeout. Their transcript and failure result remain available.
