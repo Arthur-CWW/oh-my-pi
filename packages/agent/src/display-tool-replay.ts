@@ -1,4 +1,12 @@
-import type { Api, AssistantMessage, Context, DisplayToolContent, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	DisplayToolContent,
+	Message,
+	Model,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai";
 import { cloneJsonTree, isRecord } from "@oh-my-pi/pi-utils";
 import { createPrunedNotice, DEFAULT_PRUNE_CONFIG } from "./compaction/pruning";
 import type { AgentMessage } from "./types";
@@ -141,16 +149,39 @@ export function projectDisplayToolHistory(
 ): Context {
 	const usePairs =
 		allowPairs && !!context.tools?.length && model.supportsTools !== false && acceptsToolHistoryPairs(model.api);
-	let messages: Context["messages"] | undefined;
+	const nativeApi = replayOwnApi ? undefined : model.api;
 	let elided: Set<string> | undefined;
-	for (let index = 0; index < context.messages.length; index++) {
-		const message = context.messages[index];
+	const messages = projectMessages(context.messages, usePairs, nativeApi, id => {
+		elided ??= pruneOutput ? elidedDisplayToolReplays(context.messages, nativeApi) : new Set();
+		return elided.has(id);
+	});
+	return messages === context.messages ? context : { ...context, messages };
+}
+
+/**
+ * Every tool card as a tool call and its result, whatever API ran it, for a
+ * text transcript (a compaction or branch summary's input), which carries no
+ * provider's native history.
+ */
+export function expandDisplayToolHistory(messages: Message[]): Message[] {
+	return projectMessages(messages, true, undefined, () => false);
+}
+
+function projectMessages(
+	source: Message[],
+	usePairs: boolean,
+	nativeApi: Api | undefined,
+	isElided: (id: string) => boolean,
+): Message[] {
+	let messages: Message[] | undefined;
+	for (let index = 0; index < source.length; index++) {
+		const message = source[index];
 		if (message.role !== "assistant" || !message.content.some(block => block.type === "displayTool")) {
 			messages?.push(message);
 			continue;
 		}
-		const projected = (messages ??= context.messages.slice(0, index));
-		const usesNativeHistory = !replayOwnApi && message.api === model.api;
+		const projected = (messages ??= source.slice(0, index));
+		const usesNativeHistory = message.api === nativeApi;
 		// If this assistant turn also issued real calls, retain its tool batch:
 		// their results already follow the turn as separate history messages.
 		const split = usePairs && !usesNativeHistory && !message.content.some(block => block.type === "toolCall");
@@ -180,10 +211,7 @@ export function projectDisplayToolHistory(
 			}
 			const { replay } = block;
 			if (usesNativeHistory || !replay) continue;
-			elided ??= pruneOutput
-				? elidedDisplayToolReplays(context.messages, replayOwnApi ? undefined : model.api)
-				: new Set();
-			const output = replayOutputText(block, replay, elided.has(block.id));
+			const output = replayOutputText(block, replay, isElided(block.id));
 			if (!usePairs) {
 				content.push({ type: "text", text: describeReplay(block, replay, output) });
 				continue;
@@ -206,5 +234,5 @@ export function projectDisplayToolHistory(
 		}
 		flush();
 	}
-	return messages ? { ...context, messages } : context;
+	return messages ?? source;
 }

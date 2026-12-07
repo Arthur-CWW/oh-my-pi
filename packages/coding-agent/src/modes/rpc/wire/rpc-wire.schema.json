@@ -3122,12 +3122,34 @@
 				},
 				"providerReplayThroughEntryId": {
 					"type": "string"
+				},
+				"sourceRange": {
+					"$ref": "#/$defs/CompactionSourceRange",
+					"description": "The journal entries a portable summary covers, besides the previous summary it folds in."
 				}
 			},
 			"required": [
 				"summary",
 				"firstKeptEntryId",
 				"tokensBefore"
+			]
+		},
+		"CompactionSourceRange": {
+			"type": "object",
+			"properties": {
+				"firstEntryId": {
+					"type": "string"
+				},
+				"lastEntryId": {
+					"type": "string"
+				},
+				"previousCompactionId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"firstEntryId",
+				"lastEntryId"
 			]
 		},
 		"ModelPickerRole": {

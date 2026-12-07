@@ -4,6 +4,7 @@ import {
 	compact,
 	DEFAULT_COMPACTION_SETTINGS,
 	generateSummary,
+	prepareCompaction,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -171,5 +172,75 @@ describe("compaction summary boundaries", () => {
 		expect(headers?.get("x-session-id")).toBeNull();
 		expect(headers?.get("authorization")).toBeNull();
 		expect(sentBody).toMatchObject({ prompt: "extension-transformed summary" });
+	});
+});
+
+describe("compaction source range", () => {
+	test("a local summary records the journal entries it covers and the summary it folds in", async () => {
+		const timestamp = new Date().toISOString();
+		const message = (id: string, parentId: string | null, role: "user" | "assistant", text: string) =>
+			role === "user"
+				? { type: "message" as const, id, parentId, timestamp, message: { role, content: text, timestamp: 1 } }
+				: {
+						type: "message" as const,
+						id,
+						parentId,
+						timestamp,
+						message: {
+							role,
+							content: [{ type: "text" as const, text }],
+							api: "anthropic-messages" as const,
+							provider: "anthropic",
+							model: "claude-sonnet-4-5",
+							stopReason: "stop" as const,
+							timestamp: 1,
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+						},
+					};
+		const long = "x".repeat(40_000);
+		const branch = [
+			message("u1", null, "user", `old ${long}`),
+			message("a1", "u1", "assistant", `old answer ${long}`),
+			{
+				type: "compaction" as const,
+				id: "c1",
+				parentId: "a1",
+				timestamp,
+				summary: "earlier summary",
+				firstKeptEntryId: "a1",
+				tokensBefore: 1,
+			},
+			message("u2", "c1", "user", `middle ${long}`),
+			message("a2", "u2", "assistant", `middle answer ${long}`),
+			message("u3", "a2", "user", `recent ${long}`),
+			message("a3", "u3", "assistant", "recent answer"),
+		];
+		const settings = {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 12_000,
+			reserveTokens: 10_000,
+			remoteEnabled: true,
+			remoteEndpoint: "https://compaction.example.test/summarize",
+		};
+		const preparation = prepareCompaction(branch, settings, getModel());
+		if (!preparation) throw new Error("Expected a preparation");
+		const result = await compact(preparation, getModel(), "test-key", undefined, undefined, {
+			fetch: async () => new Response(JSON.stringify({ summary: "summary" })),
+		});
+		expect(result.sourceRange).toEqual({
+			firstEntryId: "a1",
+			lastEntryId: preparation.lastSummarizedEntryId!,
+			previousCompactionId: "c1",
+		});
+		// The covered range ends right before the kept tail.
+		const ids = branch.map(entry => entry.id);
+		expect(ids.indexOf(result.sourceRange!.lastEntryId) + 1).toBe(ids.indexOf(result.firstKeptEntryId));
 	});
 });

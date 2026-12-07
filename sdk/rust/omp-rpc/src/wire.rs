@@ -522,6 +522,49 @@ impl<'de> Deserialize<'de> for DisplayToolReplay {
 	}
 }
 
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DisplayToolLocation {
+	pub path: Option<String>,
+	pub line: Option<f64>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for DisplayToolLocation {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.path {
+			map.serialize_entry("path", value)?;
+		}
+		if let Some(value) = &self.line {
+			map.serialize_entry("line", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"path" if self.path.is_some() => continue,
+				"line" if self.line.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for DisplayToolLocation {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			path: take(&mut extra, "path"),
+			line: take(&mut extra, "line"),
+			extra,
+		})
+	}
+}
+
 /// Display-only provider tool activity; never an executable tool call.
 ///
 /// Open record: declared fields are decoded leniently (a value that does not fit stays
@@ -534,6 +577,7 @@ pub struct DisplayToolContent {
 	pub arguments: Option<Value>,
 	pub use_built_in_renderer: Option<bool>,
 	pub cwd: Option<String>,
+	pub locations: Option<Vec<DisplayToolLocation>>,
 	pub result: Option<DisplayToolResult>,
 	pub replay: Option<DisplayToolReplay>,
 	/// Every key not decoded into a declared field.
@@ -561,6 +605,9 @@ impl Serialize for DisplayToolContent {
 		if let Some(value) = &self.cwd {
 			map.serialize_entry("cwd", value)?;
 		}
+		if let Some(value) = &self.locations {
+			map.serialize_entry("locations", value)?;
+		}
 		if let Some(value) = &self.result {
 			map.serialize_entry("result", value)?;
 		}
@@ -575,6 +622,7 @@ impl Serialize for DisplayToolContent {
 				"arguments" if self.arguments.is_some() => continue,
 				"useBuiltInRenderer" if self.use_built_in_renderer.is_some() => continue,
 				"cwd" if self.cwd.is_some() => continue,
+				"locations" if self.locations.is_some() => continue,
 				"result" if self.result.is_some() => continue,
 				"replay" if self.replay.is_some() => continue,
 				_ => {}
@@ -595,6 +643,7 @@ impl<'de> Deserialize<'de> for DisplayToolContent {
 			arguments: take(&mut extra, "arguments"),
 			use_built_in_renderer: take(&mut extra, "useBuiltInRenderer"),
 			cwd: take(&mut extra, "cwd"),
+			locations: take(&mut extra, "locations"),
 			result: take(&mut extra, "result"),
 			replay: take(&mut extra, "replay"),
 			extra,
@@ -3490,6 +3539,19 @@ pub struct CompactionResult {
 	pub preserve_data: Option<Map<String, Value>>,
 	#[serde(rename = "providerReplayThroughEntryId", default, skip_serializing_if = "Option::is_none")]
 	pub provider_replay_through_entry_id: Option<String>,
+	/// The journal entries a portable summary covers, besides the previous summary it folds in.
+	#[serde(rename = "sourceRange", default, skip_serializing_if = "Option::is_none")]
+	pub source_range: Option<CompactionSourceRange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionSourceRange {
+	#[serde(rename = "firstEntryId")]
+	pub first_entry_id: String,
+	#[serde(rename = "lastEntryId")]
+	pub last_entry_id: String,
+	#[serde(rename = "previousCompactionId", default, skip_serializing_if = "Option::is_none")]
+	pub previous_compaction_id: Option<String>,
 }
 
 /// A role a model holds, as picker rows chip it.

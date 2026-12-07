@@ -7,6 +7,7 @@ import { type Dialect, getDialectDefinition } from "@oh-my-pi/pi-ai/dialect";
 import { escapeHarmonyControlTokens } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { prompt, stringifyJson } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { expandDisplayToolHistory } from "../display-tool-replay";
 import type { AgentMessage } from "../types";
 import summarizationSystemPrompt from "./prompts/summarization-system.md" with { type: "text" };
 
@@ -168,7 +169,9 @@ export function serializeConversationForSummary(messages: Message[], dialect?: D
  * classifier refuses inputs that reproduce the model's own reasoning as text,
  * "reasoning_extraction"). Reasoning is ephemeral and low-signal for a summary.
  */
-export function serializeConversation(messages: Message[], dialect?: Dialect, dropThinking = false): string {
+export function serializeConversation(source: Message[], dialect?: Dialect, dropThinking = false): string {
+	// A provider-run tool card (Antigravity) is a call and a result like any other.
+	const messages = expandDisplayToolHistory(source);
 	// Tool results flagged contextually useless (and their paired calls) are
 	// dropped from the serialized text: the source region is discarded after
 	// summarization anyway, so excluding them costs nothing and keeps garbage

@@ -1,4 +1,5 @@
 import type { Settings } from "../config/settings";
+import type { CompactionSourceRange } from "@oh-my-pi/pi-agent-core/compaction/compaction";
 import { diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import * as fs from "node:fs";
@@ -4734,6 +4735,7 @@ export class SessionManager {
 			preserveData?: Record<string, unknown>;
 			method?: CompactionMethod;
 			providerReplayThroughEntryId?: string;
+			sourceRange?: CompactionSourceRange;
 			tokensAfter?: number;
 		} = {},
 	): string {
@@ -4747,6 +4749,7 @@ export class SessionManager {
 			tokensAfter: options.tokensAfter,
 			method: options.method,
 			providerReplayThroughEntryId: options.providerReplayThroughEntryId,
+			sourceRange: options.sourceRange,
 			details: options.details,
 			fromExtension: options.fromExtension,
 			preserveData: options.preserveData,

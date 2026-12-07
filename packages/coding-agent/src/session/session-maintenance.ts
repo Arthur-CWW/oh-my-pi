@@ -20,6 +20,7 @@ import {
 	type CompactionDetails,
 	type CompactionPreparation,
 	type CompactionResult,
+	type CompactionSourceRange,
 	type CompactionSummaryMessage,
 	calculateContextTokens,
 	canReplayRemoteCompactionFrom,
@@ -1756,6 +1757,7 @@ export class SessionMaintenance {
 			let fromExtension = false;
 			let preserveData: Record<string, unknown> | undefined;
 			let providerReplayThroughEntryId: string | undefined;
+			let sourceRange: CompactionSourceRange | undefined;
 
 			if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) {
 				const result = (await this.#host.extensionRunner.emit({
@@ -1973,6 +1975,7 @@ export class SessionMaintenance {
 					details = result.details;
 					preserveData = mergeLlmCompactionPreserveData(compactionPrep.preserveData, result.preserveData);
 					providerReplayThroughEntryId = result.providerReplayThroughEntryId;
+					sourceRange = result.sourceRange;
 				} catch (err) {
 					if (err instanceof CompactionCancelledError) {
 						if (!compactionSignal.aborted || err.cause !== undefined) throw err;
@@ -2017,6 +2020,7 @@ export class SessionMaintenance {
 					method: fromExtension ? undefined : selectedMethod,
 					codexCompaction,
 					providerReplayThroughEntryId,
+					sourceRange,
 					advisorResetReason: "compact",
 					detachExtensionEmit: activeMessages !== undefined,
 					durable: options?.durable,
@@ -2537,6 +2541,16 @@ export class SessionMaintenance {
 	 * cleanup barrier. The barrier resolves only after its agent subscription reconnects.
 	 */
 	abortCompaction(reason?: unknown): Promise<void> | undefined {
+		// Its requests journal only "Request was aborted"; record who cancelled it.
+		const running = [this.#compactionAbortController, this.#autoCompactionAbortController].some(
+			controller => controller !== undefined && !controller.signal.aborted,
+		);
+		if (running) {
+			logger.info("Compaction cancelled", {
+				reason: reason instanceof Error ? reason.message : String(reason ?? "unspecified"),
+				caller: new Error().stack?.split("\n").slice(2, 6).join(" | ").trim(),
+			});
+		}
 		this.#compactionAbortController?.abort(reason);
 		this.#autoCompactionAbortController?.abort(reason);
 		this.cancelSpeculation();
@@ -3171,6 +3185,7 @@ export class SessionMaintenance {
 		method: CompactionMethod | undefined;
 		codexCompaction: CodexCompactionContext | undefined;
 		providerReplayThroughEntryId?: string;
+		sourceRange?: CompactionSourceRange;
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
 		durable?: boolean;
@@ -3190,6 +3205,7 @@ export class SessionMaintenance {
 				preserveData: args.preserveData,
 				method: args.method,
 				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
+				sourceRange: args.sourceRange,
 				tokensAfter:
 					isRecord(args.details) && args.details.kind === "experimental-context-rollover"
 						? this.#projectExperimentalContextRolloverTokens(args)
@@ -6643,6 +6659,7 @@ export class SessionMaintenance {
 					fromExtension: false,
 					codexCompaction: armedSpec.codexCompaction,
 					method: armedSpec.method,
+					sourceRange: armedSpec.result.sourceRange,
 					providerReplayThroughEntryId:
 						armedSpec.result.providerReplayThroughEntryId ??
 						(armedSpec.result.preserveData?.openaiRemoteCompaction ||
@@ -6843,6 +6860,7 @@ export class SessionMaintenance {
 			let preserveData: Record<string, unknown> | undefined;
 			let codexCompaction: CodexCompactionContext | undefined;
 			let providerReplayThroughEntryId: string | undefined;
+			let sourceRange: CompactionSourceRange | undefined;
 
 			if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) {
 				const hookResult = (await this.#host.extensionRunner.emit({
@@ -7385,6 +7403,7 @@ export class SessionMaintenance {
 				details = compactResult.details;
 				preserveData = mergeLlmCompactionPreserveData(compactionPrep.preserveData, compactResult.preserveData);
 				providerReplayThroughEntryId = compactResult.providerReplayThroughEntryId;
+				sourceRange = compactResult.sourceRange;
 			}
 
 			const liveTriggerTokensBefore =
@@ -7475,6 +7494,7 @@ export class SessionMaintenance {
 				codexCompaction,
 				method: fromExtension ? undefined : method,
 				providerReplayThroughEntryId,
+				sourceRange,
 				action,
 				reason,
 				willRetry,
@@ -7568,6 +7588,7 @@ export class SessionMaintenance {
 		codexCompaction: CodexCompactionContext | undefined;
 		method: CompactionMethod | undefined;
 		providerReplayThroughEntryId?: string;
+		sourceRange?: CompactionSourceRange;
 		action: "context-full" | "handoff" | "snapcompact" | "remote";
 		reason: "overflow" | "threshold" | "idle" | "incomplete";
 		willRetry: boolean;
@@ -7607,6 +7628,7 @@ export class SessionMaintenance {
 			codexCompaction: args.codexCompaction,
 			method: args.method,
 			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
+			sourceRange: args.sourceRange,
 			advisorResetReason: "auto-compaction",
 			detachExtensionEmit: detachPostCommit,
 		});

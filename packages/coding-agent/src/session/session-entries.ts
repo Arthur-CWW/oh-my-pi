@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { CompactionSourceRange } from "@oh-my-pi/pi-agent-core/compaction/compaction";
 import type {
 	ImageContent,
 	MessageAttribution,
@@ -247,6 +248,8 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	method?: CompactionMethod;
 	/** Last branch entry represented by provider-native replay history; later entries replay normally. */
 	providerReplayThroughEntryId?: string;
+	/** The journal entries a portable summary covers; absent on native and legacy compactions. */
+	sourceRange?: CompactionSourceRange;
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
 	details?: T;
 	/** Hook-provided data to persist across compaction */

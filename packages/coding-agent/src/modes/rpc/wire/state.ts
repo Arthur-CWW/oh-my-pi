@@ -223,7 +223,12 @@ export const stateDefs = {
 		"details?": "unknown",
 		"preserveData?": JSON_OBJECT,
 		"providerReplayThroughEntryId?": "string",
+		"sourceRange?": doc(
+			"CompactionSourceRange",
+			"The journal entries a portable summary covers, besides the previous summary it folds in.",
+		),
 	},
+	CompactionSourceRange: { firstEntryId: "string", lastEntryId: "string", "previousCompactionId?": "string" },
 	ModelPickerRole: doc(
 		{
 			role: "string",

@@ -161,6 +161,16 @@ export interface CompactionResult<T = unknown> {
 	 * replay normally after the native history.
 	 */
 	providerReplayThroughEntryId?: string;
+	/** The journal entries this summary covers, besides the previous summary it folds in. */
+	sourceRange?: CompactionSourceRange;
+}
+
+/** A compaction summary's source interval on the branch, so a summary is traceable and reusable. */
+export interface CompactionSourceRange {
+	firstEntryId: string;
+	lastEntryId: string;
+	/** The earlier compaction whose summary this one folds in, if any. */
+	previousCompactionId?: string;
 }
 
 // ============================================================================
@@ -1438,6 +1448,8 @@ export interface CompactionPreparation {
 	recentMessages: AgentMessage[];
 	/** Entry IDs parallel to recentMessages, for an Anthropic-safe keep-tail boundary. */
 	recentEntryIds?: string[];
+	/** First journal entry the summary covers (after the previous boundary it folds in). */
+	firstSummarizedEntryId?: string;
 	/** Last entry before the kept tail; a remote compaction that cannot fit the tail covers history through it. */
 	lastSummarizedEntryId?: string;
 	/** Whether this is a split turn (cut point in middle of turn) */
@@ -1445,6 +1457,8 @@ export interface CompactionPreparation {
 	tokensBefore: number;
 	/** Summary from previous compaction, for iterative update */
 	previousSummary?: string;
+	/** Journal id of that previous compaction. */
+	previousCompactionId?: string;
 	/** ISO timestamp of the previous compaction entry, for iterative update */
 	previousSummaryTimestamp?: string;
 	/** Preserved opaque compaction payload from the previous compaction, if any. */
@@ -1701,10 +1715,12 @@ function prepareCompactionUnlabeled(
 		turnPrefixMessages,
 		recentMessages,
 		recentEntryIds,
+		firstSummarizedEntryId: compactionEntries[0]?.id,
 		lastSummarizedEntryId: compactionEntries[cutPoint.firstKeptEntryIndex - 1]?.id,
 		isSplitTurn: cutPoint.isSplitTurn,
 		tokensBefore,
 		previousSummary: previousCompaction?.summary,
+		previousCompactionId: previousCompaction?.id,
 		previousSummaryTimestamp: previousCompaction?.timestamp,
 		previousPreserveData: previousCompaction?.preserveData,
 		fileOps,
@@ -2500,6 +2516,18 @@ export async function compact(
 		details: { readFiles, modifiedFiles } as CompactionDetails,
 		preserveData: finalPreserveData,
 		...(remoteReplayThroughEntryId ? { providerReplayThroughEntryId: remoteReplayThroughEntryId } : {}),
+		// A native summary chooses its own kept tail, so only the local one names its range.
+		...(nativeSummary === undefined && preparation.firstSummarizedEntryId && lastSummarizedEntryId
+			? {
+					sourceRange: {
+						firstEntryId: preparation.firstSummarizedEntryId,
+						lastEntryId: lastSummarizedEntryId,
+						...(preparation.previousCompactionId
+							? { previousCompactionId: preparation.previousCompactionId }
+							: {}),
+					},
+				}
+			: {}),
 	};
 }
 

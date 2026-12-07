@@ -167,3 +167,24 @@ describe("serializeConversation — useless pairs", () => {
 		expect(out).toContain("<thinking>");
 	});
 });
+
+describe("provider-run tool cards", () => {
+	test("a summary's input carries each tool card as a call and its result, whatever API ran it", () => {
+		const card = assistantMessage([
+			{
+				type: "displayTool",
+				id: "agy-1",
+				name: "bash",
+				status: "completed",
+				replay: { source: "Antigravity", arguments: { command: "cat notes.txt" }, output: "MARKER-42 decided" },
+			},
+			{ type: "text", text: "Read the notes." },
+		]);
+		const text = serializeConversation([card]);
+		expect(text).toContain('[Tool Call]: bash(command="cat notes.txt")');
+		expect(text).toContain("[Tool Result]: MARKER-42 decided");
+		expect(text).toContain("[Assistant]: Read the notes.");
+		// The dialect transcripts render the same pair.
+		expect(serializeConversationForSummary([card], "harmony")).toContain("MARKER-42 decided");
+	});
+});

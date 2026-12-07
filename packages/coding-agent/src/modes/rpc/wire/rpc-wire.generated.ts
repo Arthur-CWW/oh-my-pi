@@ -629,6 +629,14 @@ export interface CompactionResult {
 	details?: unknown;
 	preserveData?: Record<string, unknown>;
 	providerReplayThroughEntryId?: string;
+	/** The journal entries a portable summary covers, besides the previous summary it folds in. */
+	sourceRange?: CompactionSourceRange;
+}
+
+export interface CompactionSourceRange {
+	firstEntryId: string;
+	lastEntryId: string;
+	previousCompactionId?: string;
 }
 
 /** A role a model holds, as picker rows chip it. */

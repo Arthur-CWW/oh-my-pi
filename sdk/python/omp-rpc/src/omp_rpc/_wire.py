@@ -261,6 +261,11 @@ class DisplayToolReplay(TypedDict):
     output: str
 
 
+class DisplayToolLocation(TypedDict):
+    path: str
+    line: NotRequired[float]
+
+
 class DisplayToolContent(TypedDict):
     """Display-only provider tool activity; never an executable tool call."""
     type: Literal["displayTool"]
@@ -270,6 +275,7 @@ class DisplayToolContent(TypedDict):
     arguments: NotRequired[JsonValue]
     useBuiltInRenderer: NotRequired[bool]
     cwd: NotRequired[str]
+    locations: NotRequired[list[DisplayToolLocation]]
     result: NotRequired[DisplayToolResult]
     replay: NotRequired[DisplayToolReplay]
 
@@ -786,6 +792,15 @@ class CompactionResult:
     details: JsonValue | None = None
     preserve_data: JsonObject | None = None
     provider_replay_through_entry_id: str | None = None
+    source_range: CompactionSourceRange | None = None
+    """The journal entries a portable summary covers, besides the previous summary it folds in."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class CompactionSourceRange:
+    first_entry_id: str
+    last_entry_id: str
+    previous_compaction_id: str | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1874,6 +1889,10 @@ parse_display_tool_replay = cast("Decoder[DisplayToolReplay]", open_record(None,
 """Decodes a `DisplayToolReplay` open record: checks the discriminator and keeps every key."""
 
 
+parse_display_tool_location = cast("Decoder[DisplayToolLocation]", open_record(None, None))
+"""Decodes a `DisplayToolLocation` open record: checks the discriminator and keeps every key."""
+
+
 parse_display_tool_content = cast("Decoder[DisplayToolContent]", open_record("type", frozenset({"displayTool"})))
 """Decodes a `DisplayToolContent` open record: checks the discriminator and keeps every key."""
 
@@ -2267,6 +2286,16 @@ def parse_compaction_result(value: object, path: str = "CompactionResult") -> Co
         details=optional(payload, "details", decode_json, path),
         preserve_data=optional(payload, "preserveData", decode_json_object, path),
         provider_replay_through_entry_id=optional(payload, "providerReplayThroughEntryId", decode_str, path),
+        source_range=optional(payload, "sourceRange", parse_compaction_source_range, path),
+    )
+
+
+def parse_compaction_source_range(value: object, path: str = "CompactionSourceRange") -> CompactionSourceRange:
+    payload = expect_object(value, path)
+    return CompactionSourceRange(
+        first_entry_id=required(payload, "firstEntryId", decode_str, path),
+        last_entry_id=required(payload, "lastEntryId", decode_str, path),
+        previous_compaction_id=optional(payload, "previousCompactionId", decode_str, path),
     )
 
 
@@ -4294,6 +4323,7 @@ __all__ = [
     "CancellationResult",
     "CommandOutputEvent",
     "CompactionResult",
+    "CompactionSourceRange",
     "CompactionSummaryMessage",
     "ConfigUpdateEvent",
     "ConfigWarningsChangedEvent",
@@ -4306,6 +4336,7 @@ __all__ = [
     "DictationStateEvent",
     "DictationTranscriptEvent",
     "DisplayToolContent",
+    "DisplayToolLocation",
     "DisplayToolReplay",
     "DisplayToolResult",
     "EditorUiRequest",
@@ -4498,6 +4529,7 @@ __all__ = [
     "parse_cancellation_result",
     "parse_command_output_event",
     "parse_compaction_result",
+    "parse_compaction_source_range",
     "parse_compaction_summary_message",
     "parse_config_update_event",
     "parse_config_warnings_changed_event",
@@ -4509,6 +4541,7 @@ __all__ = [
     "parse_dictation_state_event",
     "parse_dictation_transcript_event",
     "parse_display_tool_content",
+    "parse_display_tool_location",
     "parse_display_tool_replay",
     "parse_display_tool_result",
     "parse_editor_ui_request",

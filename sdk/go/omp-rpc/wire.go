@@ -316,6 +316,36 @@ func (v DisplayToolReplay) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), "", v.Extra)
 }
 
+type DisplayToolLocation struct {
+	Path string   `json:"path"`
+	Line *float64 `json:"line,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *DisplayToolLocation) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DisplayToolLocation", v.decodeFrom)
+}
+
+func (v *DisplayToolLocation) decodeFrom(raw map[string]json.RawMessage) error {
+	var out DisplayToolLocation
+	d := fieldDecoder{raw: raw, owner: "DisplayToolLocation", open: true}
+	d.required("path", &out.Path)
+	d.optional("line", &out.Line)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v DisplayToolLocation) MarshalJSON() ([]byte, error) {
+	type plain DisplayToolLocation
+	return encodeObject(plain(v), "", v.Extra)
+}
+
 // Display-only provider tool activity; never an executable tool call.
 type DisplayToolContent struct {
 	ID                 string                   `json:"id"`
@@ -324,6 +354,7 @@ type DisplayToolContent struct {
 	Arguments          json.RawMessage          `json:"arguments,omitempty"`
 	UseBuiltInRenderer *bool                    `json:"useBuiltInRenderer,omitempty"`
 	Cwd                *string                  `json:"cwd,omitempty"`
+	Locations          []DisplayToolLocation    `json:"locations,omitempty"`
 	Result             *DisplayToolResult       `json:"result,omitempty"`
 	Replay             *DisplayToolReplay       `json:"replay,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
@@ -345,6 +376,7 @@ func (v *DisplayToolContent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("arguments", &out.Arguments)
 	d.optional("useBuiltInRenderer", &out.UseBuiltInRenderer)
 	d.optional("cwd", &out.Cwd)
+	d.optional("locations", &out.Locations)
 	d.optional("result", &out.Result)
 	d.optional("replay", &out.Replay)
 	out.Extra = d.rest()
@@ -2932,6 +2964,8 @@ type CompactionResult struct {
 	Details                      json.RawMessage            `json:"details,omitempty"`
 	PreserveData                 map[string]json.RawMessage `json:"preserveData,omitempty"`
 	ProviderReplayThroughEntryID *string                    `json:"providerReplayThroughEntryId,omitempty"`
+	// The journal entries a portable summary covers, besides the previous summary it folds in.
+	SourceRange *CompactionSourceRange `json:"sourceRange,omitempty"`
 }
 
 func (v *CompactionResult) UnmarshalJSON(data []byte) error {
@@ -2948,6 +2982,30 @@ func (v *CompactionResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("details", &out.Details)
 	d.optional("preserveData", &out.PreserveData)
 	d.optional("providerReplayThroughEntryId", &out.ProviderReplayThroughEntryID)
+	d.optional("sourceRange", &out.SourceRange)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type CompactionSourceRange struct {
+	FirstEntryID         string  `json:"firstEntryId"`
+	LastEntryID          string  `json:"lastEntryId"`
+	PreviousCompactionID *string `json:"previousCompactionId,omitempty"`
+}
+
+func (v *CompactionSourceRange) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "CompactionSourceRange", v.decodeFrom)
+}
+
+func (v *CompactionSourceRange) decodeFrom(raw map[string]json.RawMessage) error {
+	var out CompactionSourceRange
+	d := fieldDecoder{raw: raw, owner: "CompactionSourceRange"}
+	d.required("firstEntryId", &out.FirstEntryID)
+	d.required("lastEntryId", &out.LastEntryID)
+	d.optional("previousCompactionId", &out.PreviousCompactionID)
 	if d.err != nil {
 		return d.err
 	}
