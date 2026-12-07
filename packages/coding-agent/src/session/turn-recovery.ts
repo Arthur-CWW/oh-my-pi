@@ -114,6 +114,8 @@ const EMPTY_STOP_MAX_RETRIES = 3;
 const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
+/** Longer provider waits are decisions for the owner, not active worker retries. */
+const DELEGATED_RATE_LIMIT_MAX_DELAY_MS = 2 * 60_000;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 /** Bounds best-effort usage-limit bookkeeping so a stalled report or sibling probe cannot hold the terminal agent_end event. */
 const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
@@ -357,6 +359,8 @@ export interface TurnRecoveryHost {
 
 /** Construction-time retry state restored from model selection. */
 export interface TurnRecoveryOptions {
+	/** Workers report long rate-limit waits to their owner instead of sleeping. */
+	delegated?: boolean;
 	initialRetryFallback?: InitialRetryFallbackState;
 	/** Skip construction-time fallback-chain validation; the owner runs {@link TurnRecovery.validateRetryFallbackChains}. */
 	deferFallbackChainValidation?: boolean;
@@ -407,6 +411,7 @@ type IssuedProviderAssistantMessage = AssistantMessage & { [kUsageLimitRequestPr
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
 	readonly #host: TurnRecoveryHost;
+	readonly #delegated: boolean;
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
@@ -486,6 +491,7 @@ export class TurnRecovery {
 
 	constructor(host: TurnRecoveryHost, options: TurnRecoveryOptions = {}) {
 		this.#host = host;
+		this.#delegated = options.delegated === true;
 		this.#unexpectedStopJudgeTimeoutMs = options.unexpectedStopJudgeTimeoutMs ?? UNEXPECTED_STOP_TIMEOUT_MS;
 		if (options.initialRetryFallback) {
 			this.#activeRetryFallback = {
@@ -2885,6 +2891,16 @@ export class TurnRecovery {
 			((classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
 				this.#unexecutedToolCallsReplaySafe(message));
 		const rateLimitReason = parseRateLimitReason(errorMessage);
+		const rateLimited =
+			message.errorStatus === 429 ||
+			AIError.is(id, AIError.Flag.UsageLimit) ||
+			rateLimitReason === "RATE_LIMIT_EXCEEDED" ||
+			rateLimitReason === "CONCURRENT_LIMIT";
+		const configuredMaxDelayMs = retrySettings.maxDelayMs;
+		const delegatedRateLimit = this.#delegated && rateLimited;
+		const maxDelayMs = delegatedRateLimit
+			? Math.min(configuredMaxDelayMs > 0 ? configuredMaxDelayMs : Infinity, DELEGATED_RATE_LIMIT_MAX_DELAY_MS)
+			: configuredMaxDelayMs;
 		// A rate limit is a cap the next attempt on this model re-hits, so
 		// retry.rateLimitWalksChain lets it skip the signed-thinking deferral in
 		// #tryRetryModelFallback and walk the chain at once. A chain entry may sit
@@ -2965,8 +2981,7 @@ export class TurnRecovery {
 							result.retryAfterMs,
 							calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, attempt + 1),
 						);
-						if (retrySettings.maxDelayMs > 0 && Date.now() - startedAtMs + readDelayMs > retrySettings.maxDelayMs)
-							break;
+						if (maxDelayMs > 0 && Date.now() - startedAtMs + readDelayMs > maxDelayMs) break;
 						await sleepLong(readDelayMs, resetAbortController.signal);
 					}
 				} catch (error) {
@@ -3119,7 +3134,7 @@ export class TurnRecovery {
 		const waitForSiblingCredential =
 			siblingAvailabilityWaitMs !== undefined &&
 			effectiveUsageLimitWaitMs !== undefined &&
-			effectiveUsageLimitWaitMs <= retrySettings.maxDelayMs;
+			effectiveUsageLimitWaitMs <= maxDelayMs;
 		const longUsageLimitFallback =
 			currentModel !== undefined &&
 			resolveModelPolicy(currentModel).catalog.longUsageLimitFallback === true &&
@@ -3147,12 +3162,13 @@ export class TurnRecovery {
 		// through repeated heuristic sleeps instead of surfacing it. Bounded
 		// by the stated wait so an unrelated large backoff cannot sneak
 		// through.
-		const maxDelayMs = retrySettings.maxDelayMs;
+		// Delegated waits are capped even if the operator opted into long waits for their own session.
 		// An out-of-credit account has no reset to wait for. Even when the
 		// 30-minute quota heuristic fits the cap, only a fallback can recover it.
 		const billingCap = !staleUsageLimit && isBillingCapUsageLimit(message.errorStatus, errorMessage);
 		const exceedsDelayCap = (waitMs: number): boolean => {
 			const waitForUsageReset =
+				!delegatedRateLimit &&
 				retrySettings.waitForUsageReset === true &&
 				recordedUsageLimitOutcome !== undefined &&
 				(parsedRetryAfterMs !== undefined || recordedUsageLimitOutcome.reportResetAtMs !== undefined) &&
@@ -3294,13 +3310,14 @@ export class TurnRecovery {
 			}
 		}
 
+		const handOffRateLimit = delegatedRateLimit && !staleUsageLimit && !billingCap && exceedsDelayCap(delayMs);
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.
 			// Give the selected model its first request without inheriting the old
 			// provider's fail-fast cap or reset window.
 			this.#retryAttempt = 1;
 			delayMs = 0;
-		} else if (retryBudgetExhausted) {
+		} else if (retryBudgetExhausted && !handOffRateLimit) {
 			if (!switchedModel && !switchedCredential) {
 				const attempt = this.#retryAttempt - 1;
 				message.errorMessage = `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${errorMessage}`;
@@ -3364,6 +3381,18 @@ export class TurnRecovery {
 			return false;
 		}
 
+		const quotaWait = rateLimited && !staleUsageLimit && !switchedCredential && !switchedModel && delayMs > 0;
+		const rateLimitDeadline = quotaWait ? Date.now() + delayMs : undefined;
+		let rateLimitSummary: string | undefined;
+		if (rateLimitDeadline !== undefined) {
+			const retryAt = new Date(rateLimitDeadline);
+			const clock = retryAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+			const day = retryAt.toDateString() === new Date().toDateString() ? "" : `${retryAt.toLocaleDateString()} `;
+			const reason =
+				rateLimitReason === "UNKNOWN" ? "provider throttle" : rateLimitReason.toLowerCase().replaceAll("_", " ");
+			rateLimitSummary = `Rate-limited until ${day}${clock} (${message.provider}, ${reason})`;
+		}
+
 		// The fail-fast cap (`exceedsDelayCap`, defined above the chain consult).
 		if (!switchedCredential && !switchedModel && (billingCap || exceedsDelayCap(delayMs))) {
 			const attempt = this.#retryAttempt;
@@ -3376,7 +3405,9 @@ export class TurnRecovery {
 					// money — so the message the user acts on is the provider's own.
 					finalError: billingCap
 						? errorMessage
-						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms). Original error: ${errorMessage}`,
+						: delegatedRateLimit && rateLimitSummary
+							? `${rateLimitSummary}. The worker stopped rather than waiting ${Math.ceil(delayMs / 1_000)}s (automatic wait limit ${maxDelayMs / 1_000}s). No authorized fallback recovered it. Wait until the retry time and resume the worker if retained, redelegate on a configured model or account, or leave it stopped. Provider error: ${errorMessage}`
+							: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms). Original error: ${errorMessage}`,
 				},
 				{ terminalTurn: message },
 			);
@@ -3385,14 +3416,16 @@ export class TurnRecovery {
 
 		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs });
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
-		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() + delayMs : undefined;
+		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit)
+			? (rateLimitDeadline ?? Date.now() + delayMs)
+			: undefined;
 
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_start",
 			attempt: this.#retryAttempt,
 			maxAttempts: maxRetries,
 			delayMs,
-			errorMessage,
+			errorMessage: rateLimitSummary ?? errorMessage,
 			errorId: message.errorId,
 		});
 		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {

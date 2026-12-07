@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import type { TurnWorkers } from "../src/extensibility/extensions/types";
+import { AgentLifecycleManager } from "../src/registry/agent-lifecycle";
 import { createAgentSession } from "../src/sdk";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -130,3 +133,99 @@ test("a subagent's turn gets workers up to the task depth limit, like its task t
 		}
 	}
 });
+
+test("a detached Anthropic 429 hands off a long retry-after to the owner without polling", async () => {
+	using dir = TempDir.createSync("omp-turn-workers-retry-");
+	const cwd = dir.path();
+	const agentId = "LimitedWorker";
+	const error = `429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}} retry-after-ms=2959000`;
+	const child = createMockModel({ provider: "anthropic", id: "claude-sonnet-4-5", responses: [{ throw: error }] });
+	let ownerWoken = false;
+	const parent = createMockModel({
+		responses: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						name: "task",
+						arguments: {
+							context: "Report your result.",
+							tasks: [{ name: agentId, agent: "task", task: "Report a result.", solutionSpace: "Report only." }],
+						},
+					},
+				],
+			},
+		],
+		handler: context => {
+			if (JSON.stringify(context.messages).includes("Rate-limited until")) {
+				ownerWoken = true;
+			}
+			return { content: ["Acknowledged"] };
+		},
+	});
+	const authStorage = await AuthStorage.create(join(cwd, "auth.db"));
+	authStorage.keys.setRuntime("anthropic", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage, join(cwd, "models.yml"));
+	const find = modelRegistry.find.bind(modelRegistry);
+	modelRegistry.find = (provider, id) => (provider === child.provider && id === child.id ? child : find(provider, id));
+	modelRegistry.getAvailable = () => [child];
+	const source = "test/turn-workers-retry";
+	registerMockApi(source);
+	const { session } = await createAgentSession({
+		cwd,
+		agentDir: cwd,
+		authStorage,
+		modelRegistry,
+		sessionManager: SessionManager.create(cwd, join(cwd, "sessions")),
+		model: child,
+		settings: Settings.isolated({
+			"async.enabled": true,
+			"task.batch": true,
+			"task.completionProbe": false,
+			"task.agentIdleTtlMs": 0,
+			"compaction.enabled": false,
+			"retry.waitForUsageReset": true,
+			"retry.modelFallback": false,
+			"todo.enabled": false,
+			"advisor.enabled": false,
+			modelRoles: { default: `${child.provider}/${child.id}` },
+		}),
+		disableExtensionDiscovery: true,
+		enableMCP: false,
+		enableLsp: false,
+		enableIrc: false,
+		skipPythonPreflight: true,
+		cacheWarming: "off",
+		toolNames: ["task"],
+		skills: [],
+		rules: [],
+		promptTemplates: [],
+		slashCommands: [],
+	});
+	session.agent.streamFn = parent.stream;
+	try {
+		await session.prompt("Delegate briefly and acknowledge the worker's result.");
+		const job = session.asyncJobManager?.getJob(agentId);
+		if (!job) throw new Error(`Task did not detach: ${JSON.stringify(session.messages.at(-2))}`);
+		await job.promise;
+		await session.asyncJobManager?.drainDeliveries({ filter: { ownerId: job.ownerId } });
+		await session.waitForIdle();
+		const deadline = /Rate-limited until (?:.* )?\d\d:\d\d \(anthropic, quota exhausted\)/;
+		expect(child.calls).toHaveLength(1);
+		expect(job?.status).toBe("failed");
+		expect(job?.latestDetails).toMatchObject({
+			progress: [{ status: "failed", retryFailure: { errorMessage: expect.stringMatching(deadline) } }],
+		});
+		const notices = session.sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "custom_message" && entry.customType === "async-result");
+		expect(notices).toHaveLength(1);
+		expect(JSON.stringify(notices[0])).toMatch(deadline);
+		expect(ownerWoken).toBe(true);
+	} finally {
+		await session.dispose();
+		await AgentLifecycleManager.global().release(agentId);
+		unregisterCustomApis(source);
+		authStorage.close();
+	}
+}, 15_000);

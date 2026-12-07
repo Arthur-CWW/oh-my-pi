@@ -1852,12 +1852,17 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		onProgress?.({ ...progress });
 		const activityGist =
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
-		if (activeSession && nativeRequests !== undefined && progress.nativeActivityAt !== publishedNativeActivityAt) {
+		if (
+			!progress.retryState &&
+			activeSession &&
+			nativeRequests !== undefined &&
+			progress.nativeActivityAt !== publishedNativeActivityAt
+		) {
 			publishedNativeActivityAt = progress.nativeActivityAt;
 			const tool = progress.currentTool ?? progress.nativeTool;
 			const phase = tool ? `running ${tool}` : progress.streaming?.kind === "text" ? "writing" : "thinking";
 			AgentRegistry.global().setActivity(id, phase, activeSession);
-		} else if (activityGist && activeSession && nativeRequests === undefined) {
+		} else if (!progress.retryState && activityGist && activeSession && nativeRequests === undefined) {
 			AgentRegistry.global().setActivity(id, activityGist, activeSession);
 		}
 		const progressPayload = {
@@ -2568,6 +2573,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					startedAtMs: Date.now(),
 				};
 				progress.retryFailure = undefined;
+				AgentRegistry.global().setActivity(id, event.errorMessage, session);
 				scheduleProgress(true);
 				return;
 			}
@@ -2581,6 +2587,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					};
 				}
 				scheduleProgress(true);
+				AgentRegistry.global().setActivity(
+					id,
+					event.success ? (progress.lastIntent ?? "finishing turn") : (event.finalError ?? "Auto-retry failed"),
+					session,
+				);
 				return;
 			}
 			if (isMonitoredEvent(event)) {
@@ -3151,7 +3162,10 @@ async function driveSessionToResult(
 				}
 			} else if (lastAssistant.stopReason === "error") {
 				exitCode = 1;
-				error ??= attributeSubagentError(lastAssistant.errorMessage, lastAssistant);
+				error ??= attributeSubagentError(
+					monitor.progress.retryFailure?.errorMessage ?? lastAssistant.errorMessage,
+					lastAssistant,
+				);
 			}
 		}
 
@@ -3827,7 +3841,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// into another agent's model context is noise, not signal.
 			const providerError =
 				lastAssistant?.stopReason === "error"
-					? attributeSubagentError(lastAssistant.errorMessage, lastAssistant)
+					? attributeSubagentError(
+							turnMonitor.progress.retryFailure?.errorMessage ?? lastAssistant.errorMessage,
+							lastAssistant,
+						)
 					: undefined;
 			const thrown = providerError === undefined && turnError !== undefined && !yielded ? turnError : undefined;
 			const error =

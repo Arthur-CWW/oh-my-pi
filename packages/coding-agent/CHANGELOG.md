@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- Rate-limited workers show the provider, reason and retry time. They try configured credential and model recovery before waiting, and report waits over two minutes to their owner rather than sleeping. The main session can still opt into waiting for a provider-stated quota reset.
 - Antigravity Task workers show live requests, occupied context, and their last observed activity while the native peer works. `history://<worker>` and `agent://<worker>` show unfinished native tool calls and results without persisting a partial assistant message. Progress estimates use an authorized `smol` model, without worker history or tools.
 - Input that a provider adapter refuses before sending stays in the transcript without inflating the next request, even after switching models, resuming, or forking at the rejected input.
 - A `/tree` move without a summary survives a restart, and a terminal `/fork` made after it starts at the selected entry instead of the abandoned head. The move records a payload-free `custom` entry (`customType: "session-navigation"`) under the selected entry that replays to it; it never joins a branch or model context.

@@ -855,7 +855,7 @@ export const cfgRetryWaitForUsageReset = register({
 		group: "Retry & Fallback",
 		label: "Wait For Usage Reset",
 		get description() {
-			return `Usage-limit waits within retry.maxDelayMs are already allowed. Enable this to also wait past that cap when the provider reports a reset time, such as a 5-hour or weekly quota window. Waits are abortable (${formatKeyHint("escape")}) but also hold subagents, so leave off for unattended runs.`;
+			return `Allow the main session to wait past retry.maxDelayMs when the provider reports a reset time. Waits can be cancelled (${formatKeyHint("escape")}). Delegated workers never wait more than two minutes for a rate limit: they try configured recovery, then report the retry time to their owner.`;
 		},
 	},
 });

@@ -200,6 +200,77 @@ describe("AgentSession retry delay cap", () => {
 	});
 
 	it.each([
+		{ name: "hands off a 49-minute wait even with inherited opt-in", retryAfterMs: 2_959_000, outcome: "report" },
+		{ name: "keeps short retries and exposes their deadline", retryAfterMs: 1_000, outcome: "retry" },
+		{ name: "switches to a configured fallback before handing off", retryAfterMs: 2_959_000, outcome: "fallback" },
+	])("delegated Anthropic session $name", async ({ retryAfterMs, outcome }) => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const alternate = getBundledModel("openai", "gpt-4o-mini");
+		if (!model || !alternate) throw new Error("Expected the Anthropic and OpenAI test models");
+		authStorage.keys.setRuntime(alternate.provider, "openai-test-key");
+		const original = `${model.provider}/${model.id}`;
+		const fallback = `${alternate.provider}/${alternate.id}`;
+		const error = `429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}} retry-after-ms=${retryAfterMs}`;
+		const mock = createMockModel({
+			provider: model.provider,
+			responses: [{ throw: error }, { content: ["Recovered"] }],
+		});
+		const requests: string[] = [];
+		const agent = new Agent({
+			getApiKey: requested => `${requested.provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (requested, context, options) => {
+				requests.push(`${requested.provider}/${requested.id}`);
+				return mock.stream(requested, context, options);
+			},
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 1,
+			"retry.maxDelayMs": 0,
+			"retry.maxRetries": 1,
+			"retry.waitForUsageReset": true,
+			"retry.modelFallback": outcome === "fallback",
+			"retry.fallbackOn": "usage-limit",
+			"retry.fallbackChains": { [original]: [fallback] },
+		});
+		settings.setModelRole("default", original);
+		session = new AgentSession({
+			agent,
+			agentKind: "sub",
+			settings,
+			sessionManager: SessionManager.inMemory(),
+			modelRegistry,
+		});
+		const starts: AutoRetryStartEvent[] = [];
+		const ends: AutoRetryEndEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") starts.push(event);
+			if (event.type === "auto_retry_end") ends.push(event);
+		});
+
+		mockSchedulerWaitWithClock();
+		await session.prompt("Return a short answer for the owner");
+		await session.waitForIdle();
+		if (outcome === "report") {
+			expect(requests).toEqual([original]);
+			expect(starts).toHaveLength(0);
+			expect(ends[0]?.finalError).toMatch(/^Rate-limited until (?:.* )?\d\d:\d\d \(anthropic, quota exhausted\)/);
+			expect(ends[0]?.finalError).toContain("automatic wait limit 120s");
+			expect(ends[0]?.finalError).toContain("resume the worker if retained");
+			expect(lastAssistant(session)).toMatchObject({ stopReason: "error", errorMessage: error });
+		} else {
+			expect(requests).toEqual([original, outcome === "fallback" ? fallback : original]);
+			expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "Recovered" });
+			if (outcome === "retry") {
+				expect(starts[0]?.errorMessage).toMatch(
+					/^Rate-limited until (?:.* )?\d\d:\d\d \(anthropic, quota exhausted\)/,
+				);
+			}
+		}
+	});
+
+	it.each([
 		{ name: "waits for an in-cap reset", maxDelayMs: 3_000_000, outcome: "wait" },
 		{ name: "reports the actual over-cap reset and configured cap", maxDelayMs: 1_500_000, outcome: "fail" },
 		{ name: "waits for an over-cap reset when opted in", maxDelayMs: 1_500_000, outcome: "opt-in" },
