@@ -16,8 +16,8 @@ For packaged user-facing extension CLIs/features, see [`user-facing-packages.md`
 
 ## Turn-scoped Task workers
 
-`before_agent_start` may expose `event.workers` on a main turn when the native
-`task` tool is active. `workers.agents` lists the agent types and descriptions
+`before_agent_start` may expose `event.workers` on any turn, main or subagent,
+when the native `task` tool is active and the task depth limit allows a spawn. `workers.agents` lists the agent types and descriptions
 a `task` call would offer in that session, with the same disabled agents and
 spawn policy. The usual Task routing, spawn hooks, plan mode, and semaphore
 apply; the extension selects an agent type, not a model.

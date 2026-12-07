@@ -10856,16 +10856,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Task workers a main session's turn offers `before_agent_start` handlers; they stay usable while
-	 * their controller is the turn's, `isCurrent` holds, the model's route is unchanged and the turn streams.
+	 * Task workers a session's turn offers `before_agent_start` handlers, wherever its `task` tool is
+	 * active (a subagent up to the task depth limit); they stay usable while their controller is the
+	 * turn's, `isCurrent` holds, the model's route is unchanged and the turn streams.
 	 */
 	#openTurnWorkers(
 		isCurrent: () => boolean,
 	): { controller: AbortController; workers: TurnWorkers | undefined } | undefined {
 		const task =
-			this.#agentKind === "main" &&
-			this.#extensionRunner?.hasHandlers("before_agent_start") &&
-			this.#tools.getEnabledToolNames().includes("task")
+			this.#extensionRunner?.hasHandlers("before_agent_start") && this.#tools.getEnabledToolNames().includes("task")
 				? this.#extensionRunner.getNativeTool("task")
 				: undefined;
 		if (!(task instanceof TaskTool)) return undefined;
