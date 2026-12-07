@@ -13,6 +13,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { UNADMITTED_INPUT_CUSTOM_TYPE } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
+import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -36,6 +37,7 @@ function bundled(provider: GeneratedProvider, modelId: string): Model {
 
 const gpt = bundled("openai", "gpt-5.4");
 const claude = bundled("anthropic", "claude-opus-5-5");
+const anthropicClaude = getBundledModel<"anthropic-messages">("anthropic", "claude-opus-5-5");
 
 function assistant(model: Model, text: string, input = 0): AssistantMessage {
 	return {
@@ -198,6 +200,17 @@ describe("cross-provider session switches", () => {
 		expect(toClaude).not.toContain(PLACEHOLDER);
 		expect(toClaude).not.toContain(NATIVE_STATE);
 		expect(toClaude).toContain("Post-compaction reply.");
+		// What the Anthropic encoder puts on the wire: the portable text, never GPT's blob or placeholder,
+		// at the size of a summary plus the kept tail rather than the six compacted turns.
+		const wire = JSON.stringify(convertAnthropicMessages(mock.calls[0]!.context.messages, anthropicClaude, false));
+		expect(wire).toContain("PORTABLE-SUMMARY of 6 facts");
+		expect(wire).not.toContain(NATIVE_STATE);
+		expect(wire).not.toContain("encrypted_content");
+		expect(wire).not.toContain(PLACEHOLDER);
+		expect(countFacts(wire)).toBe(0);
+		// Re-expanding the six compacted turns would send twelve messages of this size; the kept tail holds one.
+		const turn = `${FACT} 0: ${"the quick brown fox jumps over the lazy dog. ".repeat(20)}`.length;
+		expect(wire.length).toBeLessThan(4 * turn);
 
 		await session.setModel(gpt);
 		await session.prompt("Continue.");
