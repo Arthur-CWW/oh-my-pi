@@ -2294,9 +2294,10 @@ export class ExtensionRunner {
 						// Only hooks reached inside the side-turn pipeline are blocked. The caller's own
 						// delivery callback runs outside the guard so work it starts (lazy subscriptions,
 						// timers) does not inherit a permanent block on later consultations.
-						const onTextDelta = options.onTextDelta;
+						// An extension's side turn is never the operator's, whatever options it passes.
+						const { operatorInvoked: _operatorInvoked, onTextDelta, ...rest } = options;
 						const request = {
-							...options,
+							...rest,
 							// Unnamed extension turns still journal their spend.
 							purpose: options.purpose ?? "extension",
 							onTextDelta: onTextDelta
@@ -3283,6 +3284,7 @@ export class ExtensionRunner {
 		purpose: BeforeOperatorRequestEvent["purpose"],
 		prompt: string,
 		systemPrompt: string[],
+		side?: Pick<BeforeOperatorRequestEvent, "images" | "history">,
 	): Promise<string[] | undefined> {
 		if (!this.hasHandlers("before_operator_request")) return undefined;
 		const ctx = this.createContext();
@@ -3295,6 +3297,7 @@ export class ExtensionRunner {
 					type: "before_operator_request",
 					purpose,
 					prompt,
+					...side,
 					systemPrompt: current ?? systemPrompt,
 				};
 				const result = (await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs)) as

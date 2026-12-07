@@ -33,7 +33,9 @@ import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
 	testSetExtensionHandlerTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { BeforeOperatorRequestEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { RegisteredToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
 import * as imageVisionFallback from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
@@ -681,6 +683,91 @@ describe("AgentSession message pipeline", () => {
 		await expect(nested).resolves.toMatchObject({ replyText: "Answer" });
 		expect(inferences).toBe(3);
 		expect(hookErrors).toHaveLength(3);
+	});
+
+	it("admits an operator-typed /btw on an explicit-prompt model only through before_operator_request", async () => {
+		const runtime = new ExtensionRuntime();
+		const manager = SessionManager.inMemory();
+		const requests: BeforeOperatorRequestEvent[] = [];
+		let admit = true;
+		const extension = await loadExtensionFromFactory(
+			api => {
+				api.on("before_operator_request", event => {
+					requests.push(event);
+					return admit ? { systemPrompt: [...event.systemPrompt, "[admitted]"] } : undefined;
+				});
+			},
+			manager.getCwd(),
+			new EventBus(),
+			runtime,
+			"operator-side-turn-test",
+		);
+		const registry = {
+			...createModelRegistryStub(),
+			requiresExplicitUserPrompt: vi.fn(() => true),
+		} as unknown as ModelRegistry;
+		const runner = new ExtensionRunner([extension], runtime, manager.getCwd(), manager, registry);
+		const systemPrompts: (string[] | undefined)[] = [];
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: { model: getBundledModel("openai", "gpt-4o-mini"), systemPrompt: ["Base"], tools: [] },
+			}),
+			sessionManager: manager,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry: registry,
+			extensionRunner: runner,
+			sideStreamFn: (_model, context) => {
+				systemPrompts.push(context.systemPrompt);
+				const stream = new AssistantMessageEventStream();
+				const message = createAssistantMessage("Answer");
+				stream.push({ type: "text_delta", contentIndex: 0, delta: "Answer", partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+				return stream;
+			},
+		});
+		sessions.push(session);
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+		const earlier = {
+			question: "Which marker?",
+			answer: "CEDAR",
+			status: "complete" as const,
+			createdAt: 1,
+			updatedAt: 2,
+		};
+
+		const reply = await runBtwTurn(session, {
+			question: "And its color?",
+			history: [earlier],
+			conversationKey: "btw:topic:0",
+			onTextDelta: () => {},
+			signal: new AbortController().signal,
+		});
+
+		expect(reply.replyText).toBe("Answer");
+		expect(requests).toHaveLength(1);
+		expect(requests[0]!.purpose).toBe("btw");
+		expect(requests[0]!.prompt).toContain("And its color?");
+		expect(requests[0]!.history?.map(message => message.role)).toEqual(["user", "assistant"]);
+		expect(systemPrompts).toEqual([["Base", "[admitted]"]]);
+
+		// An extension's side turn never carries the operator's mark, whatever it passes.
+		const ctx = runner.createContext();
+		await expect(ctx.runEphemeralTurn!({ promptText: "Question?", operatorInvoked: true })).rejects.toThrow(
+			"side turns are unavailable",
+		);
+		expect(requests).toHaveLength(1);
+
+		// Nothing is sent when no extension admits the operator's question.
+		admit = false;
+		await expect(
+			runBtwTurn(session, {
+				question: "Again?",
+				conversationKey: "btw:topic:1",
+				onTextDelta: () => {},
+				signal: new AbortController().signal,
+			}),
+		).rejects.toThrow("no extension admitted this side question");
+		expect(systemPrompts).toHaveLength(1);
 	});
 
 	it("applies transformContext before convertToLlm", async () => {

@@ -16106,9 +16106,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error("No active model on session");
 		}
 		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
-		// Such a provider admits only operator prompts; a side turn (titles, recaps,
-		// extension consultations) is never one, so fail before journaling a request.
-		if (this.#modelRegistry.requiresExplicitUserPrompt?.(model)) {
+		// Such a provider admits only operator prompts. A side turn (titles, recaps,
+		// extension consultations) is never one, so fail before journaling a request;
+		// a side question the operator typed may be admitted by `before_operator_request`.
+		const explicitPromptOnly = this.#modelRegistry.requiresExplicitUserPrompt?.(model) === true;
+		if (explicitPromptOnly && !args.operatorInvoked) {
 			throw new Error(`${modelDescription} runs only explicit operator prompts; side turns are unavailable`);
 		}
 		const sessionGeneration = this.#sessionGeneration;
@@ -16165,7 +16167,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal);
 		assertEphemeralTurnReady();
-		const sideContext = await this.agent.buildSideRequestContext(llmMessages);
+		let systemPrompt: string[] | undefined;
+		if (args.operatorInvoked) {
+			systemPrompt = await this.#extensionRunner?.emitBeforeOperatorRequest(
+				"btw",
+				args.promptText,
+				this.agent.state.systemPrompt,
+				{ images: promptImages, history: args.history },
+			);
+			assertEphemeralTurnReady();
+			if (explicitPromptOnly && !systemPrompt) {
+				throw new Error(
+					`${modelDescription} runs only explicit operator prompts; no extension admitted this side question`,
+				);
+			}
+		}
+		const sideContext = await this.agent.buildSideRequestContext(llmMessages, systemPrompt);
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||

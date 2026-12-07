@@ -55,6 +55,7 @@ import type {
 	AssistantMessageEventStream,
 	Context,
 	ImageContent,
+	Message,
 	Model,
 	ModelSpec,
 	ProviderResponseMetadata,
@@ -1438,16 +1439,24 @@ export interface BeforeAgentStartEvent {
 
 /**
  * Fired before a side request the operator explicitly invoked is sent on the
- * active model: today the document request of a `/handoff` they ran. Never fired for
+ * active model: the document request of a `/handoff` they ran (`compaction:handoff`),
+ * or a side question they typed (`btw`: `/btw` and `side: true` commands). Never fired for
  * automatic compaction or extension-initiated requests. A provider that runs only
  * explicit operator prompts can admit this one request by returning a
  * `systemPrompt` it recognizes, as it would for `before_agent_start`.
  */
 export interface BeforeOperatorRequestEvent {
 	type: "before_operator_request";
-	purpose: "compaction:handoff";
+	purpose: "compaction:handoff" | "btw";
 	/** The request's final user prompt, as the provider receives it. */
 	prompt: string;
+	/** Images attached to `prompt` (a side question's attachments). */
+	images?: ImageContent[];
+	/**
+	 * Detached messages sent between the session history and `prompt`: a `/btw`
+	 * follow-up's earlier side questions and answers. They are never in the session.
+	 */
+	history?: readonly Message[];
 	systemPrompt: string[];
 }
 

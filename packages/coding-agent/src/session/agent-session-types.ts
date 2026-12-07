@@ -730,6 +730,13 @@ export interface EphemeralTurnOptions {
 	 * with its reply; the prompt is left out, since the turn reads the conversation.
 	 */
 	purpose?: string;
+	/**
+	 * The operator typed this side question (`/btw` or a `side: true` command). On a
+	 * provider that runs only explicit operator prompts, `before_operator_request`
+	 * (purpose `btw`) may then admit it. Only OMP's `/btw` paths set it; extension
+	 * `runEphemeralTurn` calls never carry it.
+	 */
+	operatorInvoked?: boolean;
 	signal?: AbortSignal;
 	dedupeReply?: boolean;
 	/** UTF-8 byte cap of the deduped reply (default 4 KiB); `Infinity` keeps a long answer whole. */

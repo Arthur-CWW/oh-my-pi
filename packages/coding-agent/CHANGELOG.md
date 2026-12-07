@@ -13,6 +13,7 @@
 - OMP sessions write local JSONL lifecycle, model-swap, turn-outcome and tool-completion events to `$XDG_STATE_HOME/omp/events` (default `~/.local/state/omp/events`). Events omit input and output content. Extensions can observe model transitions with `model_change`.
 - Extension compaction reports whether a rewrite was appended and synced. An optional foreground callback can guard a model swap against the refreshed target's prompt budget before queued input is released. Extensions can restrict summarization to the active provider and cap the retained tail per call.
 - Extensions can admit an operator-invoked `/handoff` request on a provider that runs only explicit operator prompts through `before_operator_request`.
+- `/btw` and `side: true` commands work on a provider that runs only explicit operator prompts when an extension admits the question through `before_operator_request` (purpose `btw`, with the question's images and the topic's earlier side turns). Extension `runEphemeralTurn` calls can never claim the operator's mark.
 
 ### Fixed
 

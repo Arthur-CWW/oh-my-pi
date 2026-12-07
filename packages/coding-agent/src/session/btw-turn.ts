@@ -114,6 +114,8 @@ export function runBtwTurn(
 		// repeated-line collapse, but not the 4 KiB cap meant for one-liners.
 		replyMaxBytes: Number.POSITIVE_INFINITY,
 		purpose: "btw",
+		// Both callers (the TUI's `/btw` and side commands, RPC's `btw`) run a question the operator typed.
+		operatorInvoked: true,
 		onTextDelta: args.onTextDelta,
 		signal: args.signal,
 	});
