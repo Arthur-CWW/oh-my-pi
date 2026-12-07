@@ -40,7 +40,7 @@ describe("AgentSession turn started by a triggered custom message", () => {
 	function createSession(beforeAgentStart: () => Promise<{ systemPrompt: string[] }>, explicitPromptOnly = false) {
 		const mock = createMockModel({ responses: [{ content: ["Done"] }] });
 		const systemPrompts: string[][] = [];
-		let hookCalls = 0;
+		const calls: { prompt: string; reason: string }[] = [];
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model: createModel(), systemPrompt: ["base"], tools: [], messages: [] },
@@ -61,15 +61,20 @@ describe("AgentSession turn started by a triggered custom message", () => {
 			extensionRunner: {
 				hasHandlers: (type: string) => type === "before_agent_start",
 				getNativeTool: () => undefined,
-				emitBeforeAgentStart: async () => {
-					hookCalls++;
+				emitBeforeAgentStart: async (
+					prompt: string,
+					_images: unknown,
+					_systemPrompt: unknown,
+					reason = "prompt",
+				) => {
+					calls.push({ prompt, reason });
 					return beforeAgentStart();
 				},
 				emit: async () => undefined,
 			} as unknown as ExtensionRunner,
 			rebuildSystemPrompt: async () => ({ systemPrompt: ["base"] }),
 		});
-		return { session, systemPrompts, hookCalls: () => hookCalls };
+		return { session, systemPrompts, hookCalls: () => calls.length, calls };
 	}
 
 	it("applies the before_agent_start system prompt to a user-attributed message, then drops it", async () => {
@@ -99,54 +104,26 @@ describe("AgentSession turn started by a triggered custom message", () => {
 		expect(systemPrompts).toEqual([["base"]]);
 	});
 
-	it("journals bounded advisor context without starting an explicit-prompt provider turn", async () => {
-		const { session, systemPrompts, hookCalls } = createSession(async () => ({ systemPrompt: [OVERRIDE] }), true);
-		const content = "a".repeat(5000);
-		expect(
-			await session.sendCustomMessage({ customType: "advisor", content, display: true }, { triggerTurn: true }),
-		).toBe(false);
-		await session.waitForIdle();
-		expect(systemPrompts).toEqual([]);
-		expect(hookCalls()).toBe(0);
-		expect(session.sessionManager.getBranch()).toContainEqual(
-			expect.objectContaining({
-				type: "custom",
-				customType: "agent-trigger:queued",
-				data: { label: "advisor", content: content.slice(0, 4096) },
-			}),
-		);
-	});
+	it.each([
+		["an advisor note", "advisor"],
+		["a background result", "async-result"],
+	])(
+		"wakes an explicit-prompt provider for %s, preparing the request with reason wake",
+		async (_label, customType) => {
+			const { session, systemPrompts, calls } = createSession(async () => ({ systemPrompt: [OVERRIDE] }), true);
+			const content = "Background Task finished";
+			await session.sendCustomMessage({ customType, content, display: true }, { triggerTurn: true });
+			await session.waitForIdle();
 
-	it("shows a deferred async result without starting an explicit-prompt provider turn", async () => {
-		const { session, systemPrompts } = createSession(async () => ({ systemPrompt: [OVERRIDE] }), true);
-		const content = "Background Task finished";
-		const details = { jobs: [{ jobId: "Scout", type: "task", status: "completed" }] };
-		await session.sendCustomMessage(
-			{ customType: "async-result", content, display: true, details },
-			{ triggerTurn: true },
-		);
-		await session.waitForIdle();
-
-		expect(systemPrompts).toEqual([]);
-		const branch = session.sessionManager.getBranch();
-		expect(branch).toContainEqual(
-			expect.objectContaining({
-				type: "custom",
-				customType: "agent-trigger:queued",
-				data: { label: "async-result", content },
-			}),
-		);
-		expect(branch).toContainEqual(
-			expect.objectContaining({
-				type: "custom_message",
-				customType: "async-result",
-				content,
-				display: true,
-				details,
-				excludeFromContext: true,
-			}),
-		);
-	});
+			expect(calls).toEqual([{ prompt: content, reason: "wake" }]);
+			expect(systemPrompts).toEqual([[OVERRIDE]]);
+			expect(
+				session.sessionManager
+					.getBranch()
+					.some(entry => entry.type === "custom" && entry.customType === "agent-trigger:queued"),
+			).toBe(false);
+		},
+	);
 
 	it("keeps the message without a turn when abort cancels its preparation", async () => {
 		let entered!: () => void;

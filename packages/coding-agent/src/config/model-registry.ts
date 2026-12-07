@@ -4484,7 +4484,7 @@ export class ModelRegistry {
 		}
 	}
 
-	/** Whether the registered adapter for this model requires an operator prompt. */
+	/** Whether the registered adapter for this model serves only requests prepared through `before_agent_start`. */
 	requiresExplicitUserPrompt(model: Pick<Model<Api>, "provider" | "api"> | undefined): boolean {
 		if (!model) return false;
 		return (
@@ -4963,7 +4963,10 @@ export interface ProviderDiscoveryContext {
  * Input type for registerProvider API (from extensions).
  */
 export interface ProviderConfigInput {
-	/** This registered API can serve only operator-initiated session prompts. */
+	/**
+	 * This registered API serves only requests OMP prepares through `before_agent_start`: prompts,
+	 * and wakes (`reason: "wake"`), which it runs like any other provider.
+	 */
 	requiresExplicitUserPrompt?: boolean;
 	baseUrl?: string;
 	apiKey?: string;

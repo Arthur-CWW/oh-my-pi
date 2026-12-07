@@ -256,39 +256,28 @@ it("warm-revives with the tools an extension registered at its first turn", asyn
 	}
 }, 30_000);
 
-it("prepares an explicit-prompt child’s owner wake, but queues peers and owner progress", async () => {
+it("prepares every request of an explicit-prompt child’s wake turn, peers and progress included", async () => {
 	const run = await spawnAndPark(true);
 	try {
 		expect(AgentRegistry.global().get(AGENT_ID)?.status).toBe("parked");
 		const revived = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
-		const prior = run.requests.length;
-		for (const [from, progress] of [
-			["OutsidePeer", false],
-			["Main", true],
-		] as const) {
-			expect(
-				await revived.deliverIrcMessage({
-					id: from,
-					from,
-					to: AGENT_ID,
-					body: `note from ${from}`,
-					ts: 1,
-					progress,
-				}),
-			).toBe("injected");
-		}
-		await revived.waitForIdle();
-		expect(run.requests).toHaveLength(prior);
-		expect(
-			revived.sessionManager
-				.getBranch()
-				.filter(entry => entry.type === "custom" && entry.customType === "agent-trigger:queued"),
-		).toHaveLength(2);
-
 		const wake = await run.wake(revived);
 		expect(wake.tools).toContain("late_tool");
-		expect(turnStartReasons).toEqual(["prompt", "revive", "prompt"]);
+		// Every model request is prepared: the spawn's prompt, then each later request ("wake"),
+		// including both requests of the wake turn (the tool call, then its answer).
+		const prepared = turnStartReasons.filter(reason => reason !== "revive");
+		expect(prepared).toEqual(["prompt", ...Array(run.requests.length - 1).fill("wake")]);
+		expect(turnStartReasons).toContain("revive");
 		expect(lateToolOutput(revived)).toBe("late_tool ok");
+
+		// A peer's message wakes the child too, as on any other provider.
+		const prior = run.requests.length;
+		await revived.deliverIrcMessage({ id: "peer", from: "OutsidePeer", to: AGENT_ID, body: "note", ts: 2 });
+		// The wake turn starts asynchronously after delivery.
+		for (let i = 0; i < 100 && run.requests.length === prior; i++) await Bun.sleep(20);
+		await revived.waitForIdle();
+		expect(run.requests.length).toBeGreaterThan(prior);
+		expect(turnStartReasons.filter(reason => reason !== "revive")).toHaveLength(run.requests.length);
 	} finally {
 		run.close();
 	}

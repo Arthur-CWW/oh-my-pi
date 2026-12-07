@@ -27,7 +27,6 @@ import { emergencyShutdown } from "./emergency-shutdown";
 import {
 	consumeRestartRecovery,
 	createRestartHandoff,
-	formatRestartInterruption,
 	RESTART_INTERRUPTION_ENTRY,
 	type RestartInterruption,
 	type RestartRecoveryReceipt,
@@ -207,6 +206,7 @@ import type {
 	SetModelOptions,
 	SideRequestMarker,
 	TaskDetachSource,
+	TurnWorkers,
 } from "../extensibility/extensions/types";
 import type { ScheduleTreeNavigationOptions } from "../extensibility/session-handler-types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
@@ -1553,6 +1553,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
 	#promptGeneration = 0;
 	#turnWorkersController?: AbortController;
+	/** A `before_agent_start` preparation was committed and its model request has not been sent yet. */
+	#nextRequestPrepared = false;
 	// abort() can finish in a message_end listener before queued settle work runs.
 	#activeAgentPromptGeneration = this.#promptGeneration;
 	/** Bumped by newSession()/switchSession() at the same point they clear the pending IRC/aside
@@ -1886,37 +1888,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeForIrc(records);
 	}
 
-	/** Journal bounded context for explicit-prompt providers without entering the agent loop. */
-	#deferAgentTriggers(records: readonly AgentMessage[], notify = true): boolean {
-		if (!this.#modelRegistry.requiresExplicitUserPrompt?.(this.model)) return false;
-		for (const record of records) {
-			if (record.role === "custom" && record.excludeFromContext) continue;
-			if (record.role !== "custom" && record.role !== "developer" && record.role !== "user") continue;
-			const label = (record.role === "custom" ? record.customType : record.role).slice(0, 80);
-			const content =
-				typeof record.content === "string"
-					? record.content.slice(0, 4096)
-					: (() => {
-							let text = "";
-							for (const part of record.content) {
-								if (part.type === "text") text += part.text.slice(0, 4096 - text.length);
-								if (text.length === 4096) break;
-							}
-							return text;
-						})();
-			if (!content.trim()) continue;
-			this.sessionManager.appendCustomEntry("agent-trigger:queued", { label, content });
-			if (record.role === "custom" && record.customType === ASYNC_RESULT_MESSAGE_TYPE && record.display) {
-				const notice = { ...record, excludeFromContext: true };
-				if (this.isStreaming) this.#pendingExcludedRows.push(notice);
-				else this.#recordWithoutTurn([notice]);
-			} else if (notify) {
-				this.emitNotice("info", `${label} note queued for your next prompt.`, "agent-trigger");
-			}
-		}
-		return true;
-	}
-
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
 		for (const record of records) {
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
@@ -1978,21 +1949,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  because #canAutoContinueForFollowUp suppresses follow-up auto-resume while a user interrupt is
 	 *  in effect, even though the wake left a provider-valid tail. */
 	#wakeForIrc(wakeRecords: AgentMessage[]): void {
-		const explicitOwnerPrompt = this.#modelRegistry.requiresExplicitUserPrompt?.(this.model) === true;
-		if (explicitOwnerPrompt) {
-			const owner: AgentMessage[] = [];
-			const contextual: AgentMessage[] = [];
-			for (const record of wakeRecords) (this.#irc.isOwnerPrompt(record) ? owner : contextual).push(record);
-			if (contextual.length) this.#deferAgentTriggers(contextual);
-			if (owner.length === 0) return;
-			wakeRecords = owner;
-		}
-		const postpone = (records: AgentMessage[]) => {
-			if (explicitOwnerPrompt) this.#irc.queueDeferredWake(records);
-			else this.#irc.queueAside(records);
-		};
 		if (this.#preparedModelControlInProgress || this.#modeExitDrainSuppressionDepth > 0 || this.#taskDetachStopped) {
-			postpone(wakeRecords);
+			this.#irc.queueAside(wakeRecords);
 			return;
 		}
 		// The owner has not prompted the assignment yet: a wake turn now would run on the
@@ -2001,7 +1959,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// a peer's keep a wake turn of their own once that run allows it, as under a hold.
 		if (this.#ircAwaitingAssignment) {
 			for (const record of wakeRecords) {
-				if (explicitOwnerPrompt || this.#irc.isPeerMessage(record)) this.#irc.queueDeferredWake([record]);
+				if (this.#irc.isPeerMessage(record)) this.#irc.queueDeferredWake([record]);
 				else this.#irc.queueAside([record]);
 			}
 			return;
@@ -2030,7 +1988,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (this.hasAdmittedSubmission) {
 						// Input admitted during the compaction goes first. Prompt setup folds pending IRC
 						// into its turn; whatever is still pending once it settles wakes as usual.
-						postpone(wakeRecords);
+						this.#irc.queueAside(wakeRecords);
 						await this.waitForAdmittedSubmissions();
 						this.#resumeStrandedIrcAsides();
 						return;
@@ -2039,7 +1997,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						// An abort during the wait never saw this wake start, so it does not cancel it: the records
 						// take the stranded-aside path, which wakes for IRC messages as a delivery right after the
 						// abort would, and folds other asides while the user's interrupt holds.
-						postpone(wakeRecords);
+						this.#irc.queueAside(wakeRecords);
 						this.#resumeStrandedIrcAsides();
 						return;
 					}
@@ -2056,10 +2014,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// as the run's result: park a non-parent message for a turn of its own.
 		let records = wakeRecords;
 		if (this.#ircWakeHolds > 0) {
-			if (explicitOwnerPrompt) {
-				this.#irc.queueDeferredWake(records);
-				return;
-			}
 			const held = records.filter(record => this.#irc.isPeerMessage(record));
 			if (held.length > 0) {
 				this.#irc.queueDeferredWake(held);
@@ -2094,17 +2048,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// progress to this now-dead wake monitor.
 		const generation = this.#promptGeneration;
 		const inFlightEpoch = this.#beginInFlight();
-		const ownerSetup = explicitOwnerPrompt ? new AbortController() : undefined;
-		if (ownerSetup) this.#promptSetupAbortController = ownerSetup;
 		let turnError: unknown;
 		// A pooled-turn yield transition (item-set mutation + prompt rebuild) may be
 		// in flight when the wake lands. Starting the turn on the stale prompt would
 		// advertise one yield schema while the runtime enforces the other, so join
 		// the transition before building the turn from a consistent contract.
 		void this.whenWorkPoolYieldSettled()
-			.then(async () => {
+			.then(() => {
 				if (this.#taskDetachStopped) {
-					postpone(records);
+					this.#irc.queueAside(records);
 					return;
 				}
 				// Synchronous ownership check, atomic with the dispatch below:
@@ -2122,39 +2074,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 				if (this.agent.state.isStreaming) {
-					postpone(records);
+					this.#irc.queueAside(records);
 					logger.debug("IRC wake turn deferred behind the running turn");
 					return;
 				}
-				let messages = records;
-				if (ownerSetup) {
-					const sessionGeneration = this.#sessionGeneration;
-					const prompt = records
-						.filter(record => record.role === "custom")
-						.map(record => this.#getCustomMessageTextContent(record))
-						.join("\n\n");
-					const preparation = await this.#prepareAgentStart(
-						records[0]!,
-						prompt,
-						undefined,
-						generation,
-						ownerSetup.signal,
-						"queued",
-					);
-					if (this.#isDisposed || this.#sessionGeneration !== sessionGeneration) return;
-					if (this.agent.state.isStreaming || this.#workPoolYieldItems.length > 0) {
-						postpone(records);
-						return;
-					}
-					const additional = preparation.commit();
-					if (!additional) {
-						this.#recordWithoutTurn(records);
-						return;
-					}
-					if (additional.length) messages = [...records, ...additional];
-				}
 				observation = this.#startTurnObservation(records);
-				return this.agent.prompt(messages);
+				return this.agent.prompt(records);
 			})
 			.catch(error => {
 				if (error instanceof AgentBusyError) {
@@ -2165,7 +2090,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#irc.queueDeferredWake(records);
 						logger.debug("IRC wake turn parked while pooled");
 					} else {
-						postpone(records);
+						this.#irc.queueAside(records);
 						logger.debug("IRC wake turn deferred behind the running turn");
 					}
 					return;
@@ -2186,10 +2111,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						[...this.#releaseHeldQueuedMessages(parkedFollowUps), ...this.agent.peekFollowUpQueue()],
 					);
 					this.#queuedMessageDrainBlocked ||= parkedQueueDrainBlocked;
-				}
-				if (ownerSetup && this.#promptSetupAbortController === ownerSetup) {
-					this.#tools.clearTurnSystemPromptOverride();
-					this.#promptSetupAbortController = undefined;
 				}
 				// Release the in-flight bracket BEFORE settling owned async work.
 				this.#endInFlight(inFlightEpoch);
@@ -2512,8 +2433,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isStreaming: () => this.isStreaming,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
-			requiresExplicitPrompt: () => this.#modelRegistry.requiresExplicitUserPrompt?.(this.model) === true,
-			deferAgentTriggers: records => this.#deferAgentTriggers(records),
 			wakeForIrc: records => this.#wakeForIrc(records),
 		};
 		this.#irc = new IrcBridge(ircHost);
@@ -2879,7 +2798,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A background job may have made a prelude's first call: its guide rides the job's delivery.
 				const guide = this.#tools.takeEvalPreludeGuide();
 				const messages = guide ? [...delivered, guide] : delivered;
-				if (this.#deferAgentTriggers(messages)) return;
 				if (this.#clientBridge?.deferAgentInitiatedTurns) {
 					this.#recordWithoutTurn(messages);
 					return;
@@ -2985,7 +2903,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queued.push(...this.yieldQueue.drainLazy());
 			const thunks: AsideMessage[] = queued.map(entry => () => {
 				const message = typeof entry === "function" ? entry() : entry;
-				if (message && !isUserAuthoredQueuedMessage(message) && this.#deferAgentTriggers([message])) return null;
 				if (message) hasDelivery = true;
 				return message;
 			});
@@ -3443,6 +3360,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.addBeforeModelCallHook((_signal, context) =>
 				this.#maintenance.renderArchiveForModel(context.messages),
 			),
+		);
+		// A provider that runs only prepared turns (`requiresExplicitUserPrompt`) still wakes like any
+		// other: every agent-loop request no `before_agent_start` preparation admitted (a wake turn,
+		// a continuation, a later request of the same run) is prepared here with reason "wake".
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook(async (signal, context) => {
+				const prepared = this.#nextRequestPrepared;
+				this.#nextRequestPrepared = false;
+				if (prepared || !this.#modelRegistry.requiresExplicitUserPrompt?.(this.model)) return;
+				await this.#prepareWakeRequest(context.messages, signal);
+			}),
 		);
 		// A session that moves to another file gets a new id for the same list: no list write tells the todo backend.
 		this.addDisposer(this.sessionManager.onPersistenceNotice(() => this.#mirrorTodoPhases()));
@@ -4220,8 +4148,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * on its own), folds every delivery into context instead.
 	 */
 	#agentInitiatedTurnsSuppressed(): boolean {
-		if (this.#clientBridge?.deferAgentInitiatedTurns || this.#modelRegistry.requiresExplicitUserPrompt?.(this.model))
-			return true;
+		if (this.#clientBridge?.deferAgentInitiatedTurns) return true;
 		return this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt;
 	}
 
@@ -4595,18 +4522,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (!interruption.turn && interruption.children.length === 0) return;
 		this.sessionManager.appendCustomEntry(RESTART_INTERRUPTION_ENTRY, interruption);
-		this.#deferAgentTriggers(
-			[
-				{
-					role: "custom",
-					customType: RESTART_INTERRUPTION_ENTRY,
-					content: formatRestartInterruption(interruption),
-					display: false,
-					timestamp: Date.now(),
-				},
-			],
-			false,
-		);
 		await this.sessionManager.ensureOnDisk();
 		await this.sessionManager.flush();
 	}
@@ -6204,9 +6119,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<AgentContinueOutcome> {
 		try {
 			this.#assertTaskDetachAdmission();
-			if (this.#deferAgentTriggers(request.options.turnRecords ?? [])) {
-				return { status: "skipped", reason: "session-unavailable" };
-			}
 			// During an automatic-retry saga the primary model's selector cooldown
 			// can expire while a chain-tail fallback is still mid-backoff. Restoring
 			// the primary then would reset the retry budget and re-enter a model
@@ -10938,6 +10850,96 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Task workers a main session's turn offers `before_agent_start` handlers; they stay usable while
+	 * their controller is the turn's, `isCurrent` holds, the model's route is unchanged and the turn streams.
+	 */
+	#openTurnWorkers(
+		isCurrent: () => boolean,
+	): { controller: AbortController; workers: TurnWorkers | undefined } | undefined {
+		const task =
+			this.#agentKind === "main" &&
+			this.#extensionRunner?.hasHandlers("before_agent_start") &&
+			this.#tools.getEnabledToolNames().includes("task")
+				? this.#extensionRunner.getNativeTool("task")
+				: undefined;
+		if (!(task instanceof TaskTool)) return undefined;
+		const controller = new AbortController();
+		const model = this.model;
+		const workers = task.openTurnWorkers(controller.signal, () => {
+			const activeModel = this.model;
+			return (
+				this.#turnWorkersController === controller &&
+				isCurrent() &&
+				// Metadata refresh can replace the model object mid-turn without changing its route.
+				(activeModel === model || (activeModel?.api === model?.api && routedModelsAreEqual(activeModel, model))) &&
+				this.agent.state.isStreaming &&
+				!this.isSessionTransitioning
+			);
+		});
+		return { controller, workers };
+	}
+
+	/**
+	 * Prepares one agent-loop request no prompt admitted, on a provider that runs only prepared turns:
+	 * `before_agent_start` (reason "wake") sees what arrived since the model last answered (the
+	 * messages after the last assistant message: results, IRC, reminders, steers) as its prompt,
+	 * and its system prompt applies to this request.
+	 */
+	async #prepareWakeRequest(messages: readonly AgentMessage[], signal: AbortSignal | undefined): Promise<void> {
+		const runner = this.#extensionRunner;
+		if (!runner?.hasHandlers("before_agent_start")) return;
+		const generation = this.#promptGeneration;
+		const sessionGeneration = this.#sessionGeneration;
+		const isCurrent = () =>
+			this.#promptGeneration === generation &&
+			this.#sessionGeneration === sessionGeneration &&
+			!this.#isDisposed &&
+			!signal?.aborted;
+		const text: string[] = [];
+		const images: ImageContent[] = [];
+		for (
+			let index = messages.findLastIndex(message => message.role === "assistant") + 1;
+			index < messages.length;
+			index++
+		) {
+			const message = messages[index]!;
+			if (message.role === "custom") {
+				if (!message.excludeFromContext) text.push(this.#getCustomMessageTextContent(message));
+				continue;
+			}
+			if (message.role !== "user" && message.role !== "developer") continue;
+			if (typeof message.content === "string") {
+				text.push(message.content);
+				continue;
+			}
+			const parts: string[] = [];
+			for (const part of message.content) {
+				if (part.type === "text") parts.push(part.text);
+				else if (part.type === "image") images.push(part);
+			}
+			text.push(parts.join(""));
+		}
+		const { controller, workers } = this.#openTurnWorkers(isCurrent) ?? {};
+		const base = this.#tools.baseSystemPrompt;
+		const prompt = text.filter(part => part.trim()).join("\n\n");
+		const result = await runner.emitBeforeAgentStart(
+			// Nothing new (a retry, a restored interrupted turn): the request continues the last one.
+			prompt || (images.length > 0 ? "" : "Continue."),
+			images.length > 0 ? images : undefined,
+			base,
+			"wake",
+			workers,
+		);
+		if (!isCurrent()) {
+			controller?.abort();
+			return;
+		}
+		this.#revokeTurnWorkers();
+		if (workers) this.#turnWorkersController = controller;
+		if (result?.systemPrompt !== undefined) this.#tools.setTurnSystemPromptOverride(result.systemPrompt, base);
+	}
+
+	/**
 	 * Stage extension results; committing them must remain synchronous with delivery validation.
 	 *
 	 * `signal` cancels awaited setup (memory auto-recall) for both direct and queued turns.
@@ -10980,29 +10982,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const sourceBase = this.#tools.baseSystemPrompt;
 			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(prompt, isCurrent, signal);
 			if (!isCurrent()) return cancelled;
-			const task =
-				this.#agentKind === "main" &&
-				this.#extensionRunner?.hasHandlers("before_agent_start") &&
-				this.#tools.getEnabledToolNames().includes("task")
-					? this.#extensionRunner.getNativeTool("task")
-					: undefined;
-			const controller = task instanceof TaskTool ? new AbortController() : undefined;
-			const model = this.model;
-			const workers =
-				task instanceof TaskTool && controller
-					? task.openTurnWorkers(controller.signal, () => {
-							const activeModel = this.model;
-							return (
-								this.#turnWorkersController === controller &&
-								isCurrent() &&
-								// Metadata refresh can replace the model object mid-turn without changing its route.
-								(activeModel === model ||
-									(activeModel?.api === model?.api && routedModelsAreEqual(activeModel, model))) &&
-								this.agent.state.isStreaming &&
-								!this.isSessionTransitioning
-							);
-						})
-					: undefined;
+			const { controller, workers } = this.#openTurnWorkers(isCurrent) ?? {};
 			const result = await this.#extensionRunner?.emitBeforeAgentStart(
 				prompt,
 				images,
@@ -11068,6 +11048,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (basePreparation.commit?.() === false) return undefined;
 					this.#revokeTurnWorkers();
 					if (workers) this.#turnWorkersController = controller;
+					// The next model request is this preparation's: it needs no wake admission.
+					this.#nextRequestPrepared = true;
 					if (result?.systemPrompt !== undefined) {
 						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
 					} else {
@@ -12462,7 +12444,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Gate for idle-path queued-message auto-continue (see `#scheduleQueuedMessageDrain`).
 	 */
 	#canAutoContinueForFollowUp(): boolean {
-		if (this.#modelRegistry.requiresExplicitUserPrompt?.(this.model)) return false;
 		if (this.#taskDetachStopped) return false;
 		if (this.isRetrying) return false;
 		// An ACP client that defers agent-initiated turns owns turn
@@ -12544,7 +12525,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#queueHiddenNextTurnMessage(message: CustomMessage, triggerTurn: boolean): void {
-		if (triggerTurn && !isUserAuthoredQueuedMessage(message) && this.#deferAgentTriggers([message])) return;
 		this.#pendingNextTurnMessages.push(message);
 		if (!triggerTurn) return;
 		const generation = this.#promptGeneration;
@@ -12902,14 +12882,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			excludeFromContext: normalizedPayload.excludeFromContext,
 			timestamp: Date.now(),
 		};
-		if (
-			!appMessage.excludeFromContext &&
-			!isUserAuthoredQueuedMessage(appMessage) &&
-			(options?.triggerTurn || options?.deliverAs || this.isStreaming) &&
-			this.#deferAgentTriggers([appMessage])
-		) {
-			return false;
-		}
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
 		if (this.#taskDetachStopped) {
 			// This message was admitted before the authorized stop, so retain it.
@@ -15853,7 +15825,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const branch = this.sessionManager.getBranch();
 		if (this.isStreaming || !hasRestorableTurn(branch)) return false;
 		const model = this.model;
-		if (!model || this.#modelRegistry.requiresExplicitUserPrompt?.(model)) return false;
+		if (!model) return false;
 		const abort = createInterruptedTurnAbortMessage(
 			branch,
 			{ api: model.api, provider: model.provider, model: model.id },

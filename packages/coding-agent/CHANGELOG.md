@@ -5,7 +5,7 @@
 ### Added
 
 - The local Subagent Hub displays read-only external agent observations from extensions' `omp-observed-agent` journal entries. These transcripts never create messageable or revivable OMP agents. An invocation that reports no child outcome is shown as unconfirmed.
-- Turn-scoped extension workers can opt into inheriting the active parent model for a real Task run. Background Task completions are displayed without waking explicit-prompt providers and sent with the next user prompt.
+- Turn-scoped extension workers can opt into inheriting the active parent model for a real Task run.
 - Interactive extensions can read the host's effective tool approval policy and distinguish explicit auto-approval from the built-in default.
 - Providers can stream display-only tool cards in the same transcript order as their thinking and prose. Cards survive resume, never run a local tool, and can opt in to historical tool results when switching to another provider API.
 - `archive.search` and `history://` include journaled Antigravity thinking and tool-card content. `archive.search` also finds ACP tool updates and plans without reading the native conversation store.
@@ -22,9 +22,9 @@
 - An agent type with an explicit tool list, such as `scout` or `reviewer`, runs on an explicit-prompt provider. Its `subagent-assignment` entry records `restrictedTools`, so the provider plugin can enforce the roster natively. A session that loads no extensions (`restrictToolNames`) is still refused on such a provider before the child starts, because no plugin can serve it.
 - In Tern, `/fork` and `/fork pane` open a split, and `/fork window` opens a tab. Forks preserve the live model and extension flags without replaying the startup prompt or trying to take the original journal's strict writer lease.
 - The Mac computer satellite starts again after an unclean exit leaves a stale socket, while still refusing live listeners and non-socket paths.
-- A direct IRC message from a Task child’s owner starts a prepared turn on explicit-prompt providers such as Antigravity. Messages from other agents, broadcasts, and progress notes remain queued. Top-level explicit-prompt sessions still wait for human input.
+- Explicit-prompt providers such as Antigravity wake like any other provider: background results, IRC messages from anyone, advisor and agent notes, continuations and queued follow-ups start turns without waiting for the operator. OMP prepares each agent-loop request that no prompt prepared through `before_agent_start` with the new `reason: "wake"`, so the provider can admit it.
 - Failed Task children park as soon as their run settles instead of keeping their journal open until the idle timeout. Their transcript and failure result remain available.
-- `/restart` names the main turn and subagents it interrupted. Their partial transcripts remain readable, and interrupted subagents stay parked for revival instead of starting work silently. Explicit-prompt providers receive the restart note with the next prompt.
+- `/restart` names the main turn and subagents it interrupted. Their partial transcripts remain readable, and interrupted subagents stay parked for revival instead of starting work silently.
 - Restarting a session launched with `--require-lease` still requires its OS writer lease.
 - OMP worker daemons are isolated by build, so development checkouts and older releases cannot serve a different release’s transcript queries. The transcript index rebuilds in a versioned database.
 - Resuming after an idle SIGTERM no longer records an interrupted assistant turn just because an undispatched developer reminder was in the journal.

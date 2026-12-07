@@ -1423,13 +1423,17 @@ export interface AfterProviderResponseEvent extends ProviderResponseMetadata {
 /**
  * Fired before an ordinary prompt or an actually dequeued user-containing batch reaches the provider
  * (`reason: "prompt"`), and once with an empty `prompt` when a parked subagent is revived
- * (`reason: "revive"`, result discarded).
+ * (`reason: "revive"`, result discarded). On a provider that runs only prepared turns
+ * (`requiresExplicitUserPrompt`), it also fires before every other agent-loop request (`reason:
+ * "wake"`: a wake for a result or message, a continuation, a later request of the same run), with
+ * what arrived since the model last answered as `prompt`; only `systemPrompt` applies then, for
+ * that one request.
  */
 export interface BeforeAgentStartEvent {
 	type: "before_agent_start";
 	/** Operator-authorized Task workers for this main turn, never populated on revival. */
 	workers?: TurnWorkers;
-	reason: "prompt" | "revive";
+	reason: "prompt" | "revive" | "wake";
 	/** Already-transformed text; queued batches join user messages with two newlines, excluding agent companions. */
 	prompt: string;
 	/** Already-normalized user images in delivery order. */
