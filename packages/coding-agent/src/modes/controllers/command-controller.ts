@@ -1578,10 +1578,18 @@ export class CommandController {
 			) {
 				childArgs.push("--prompt-cache-key", this.ctx.session.agent.promptCacheKey ?? this.ctx.session.sessionId);
 			}
-			childArgs.push("--fork", sourceSessionFile);
+			const preparedChild = this.ctx.session.extensionRunner?.hasHandlers("session_prepare_fork")
+				? await this.ctx.session.prepareTerminalFork(sourceSessionFile)
+				: undefined;
+			if (preparedChild) childArgs.push("--resume", preparedChild, "--require-lease");
+			else childArgs.push("--fork", sourceSessionFile);
 			// Pin only non-secret scope variables.
 			const command = [
 				...forkScopeEnvCommand({
+					HOME: environment.HOME,
+					TMPDIR: environment.TMPDIR,
+					OMP_AGY_HOME: environment.OMP_AGY_HOME,
+					OMP_ACP_CLIENT_AGY_PATH: environment.OMP_ACP_CLIENT_AGY_PATH,
 					PI_CODING_AGENT_DIR: this.ctx.settings.getAgentDir(),
 					PI_CONFIG_DIR: getConfigDirName(),
 					OMP_PROFILE: activeProfile,

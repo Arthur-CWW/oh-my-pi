@@ -609,6 +609,7 @@ Canonical event unions and payload types are in `types.ts`.
 
 - `session_start`
 - `session_before_switch` / `session_switch`
+- `session_prepare_fork`
 - `session_clear`
 - `session_before_branch` / `session_branch`
 - `session_before_compact` / `session.compacting` / `session_compact`
@@ -649,6 +650,8 @@ Cancelable pre-events:
 Pre-events are gates: handlers may ask the operator before deciding, so time spent awaiting a host dialog (`ctx.ui.select`, `confirm`, `input`, `askDialog`, `formDialog`, `approve`, `editor`, a presented `custom` component) does not count against the 30-second handler budget. The `signal` on `session_before_compact` and `session_before_tree` is cooperative: pass it to your own work, but the operation still waits for your handler. The `signal` on `session_before_shutdown` releases the close: on abort the host stops waiting, closes your pending dialogs, and ignores a late result.
 
 `session_before_branch` and `session_branch` carry `reason`, which decides what `session_before_branch.entryId` means. For `"branch"` (`branch(entryId)`, `/branch`) it is the user message being rewound: it and everything after it are dropped. For `"fork"` (`AgentSession.fork(entryId)`, RPC `fork` with an `entryId`) and `"btw"` (`/btw` promotion) it is the last entry kept in the new session.
+
+`session_prepare_fork` runs in the idle source session before an in-place, terminal, or historical fork is created. `leafId` names the last entry kept on the selected branch. Call `event.addEntry(customType, data)` during the hook to stage provider data in the child only. OMP journals each value as `session-fork-data` with `{ sessionId, customType, data }`. Check `sessionId` before using it: the custom entry may be copied again by a later fork. When the source is busy or the hook has nothing to stage, the normal journal fork proceeds without provider data.
 
 #### Closing the session
 

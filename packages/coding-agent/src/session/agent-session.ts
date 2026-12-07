@@ -571,7 +571,7 @@ import {
 	copySessionArtifacts,
 	type BranchDelivery,
 	type PersistedSessionInit,
-	type SessionManager,
+	SessionManager,
 } from "./session-manager";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
@@ -14865,6 +14865,58 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.sessionManager.flush();
 	}
 
+	async #prepareForkData(leafId: string | null) {
+		const runner = this.#extensionRunner;
+		if (!leafId || this.isBusyForSnapshot || !runner?.hasHandlers("session_prepare_fork")) return;
+		const validate = this.#captureDurableTransition();
+		const sourceLeaf = this.sessionManager.getLeafId();
+		const entries: { customType: string; data: unknown }[] = [];
+		let accepting = true;
+		try {
+			await runner.emit({
+				type: "session_prepare_fork",
+				leafId,
+				addEntry(customType, data) {
+					if (accepting) entries.push({ customType, data });
+				},
+			});
+		} finally {
+			accepting = false;
+		}
+		validate();
+		if (!entries.length || this.isBusyForSnapshot || this.sessionManager.getLeafId() !== sourceLeaf) return;
+		return (child: SessionManager) => {
+			for (const entry of entries) {
+				child.appendCustomEntry("session-fork-data", { sessionId: child.getSessionId(), ...entry });
+			}
+		};
+	}
+
+	/** Prepare an on-disk terminal fork only when an extension has child-only data to hand off. */
+	async prepareTerminalFork(sourceFile: string): Promise<string | undefined> {
+		if (!this.#extensionRunner?.hasHandlers("session_prepare_fork") || this.isBusyForSnapshot) return;
+		const queued = this.#enterSessionTransition(() => this.prepareTerminalFork(sourceFile));
+		if (queued) return queued;
+		using _transition = this.#beginSessionTransition();
+		if (sourceFile !== this.sessionFile) return;
+		const leafId = this.sessionManager.getLeafId();
+		const apply = await this.#prepareForkData(leafId);
+		if (!apply || !leafId) return;
+		const child = await SessionManager.forkFrom(
+			sourceFile,
+			this.sessionManager.getCwd(),
+			this.sessionManager.getSessionDir(),
+		);
+		try {
+			child.branch(leafId);
+			apply(child);
+			await child.flush();
+			return child.getSessionFile();
+		} finally {
+			await child.close();
+		}
+	}
+
 	/**
 	 * Fork the current session, creating a new session file with the exact same state.
 	 * Copies all entries and artifacts to the new session.
@@ -14928,6 +14980,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// stop and settle in-flight advisors before muting their feeds.
 			await this.#advisors.drainAndDetachRecorders();
 			validate();
+			const prepareChild = previousSessionFile
+				? await this.#prepareForkData(this.sessionManager.getLeafId())
+				: undefined;
+			if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 			const bashTransition = this.#bash.beginSessionTransition();
 
 			// Fork the session (creates new session file with same entries)
@@ -14951,6 +15007,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// under a fresh id, so the work already produced is still this session's.
 			this.#recovery.reanchorServedAttribution(previousSessionId);
 
+			if (prepareChild) {
+				prepareChild(this.sessionManager);
+				await this.sessionManager.flush();
+			}
 			await copySessionArtifacts(forkResult.oldSessionFile, forkResult.newSessionFile);
 
 			// Update agent session ID
@@ -17118,6 +17178,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				advisorRecordersDetached = true;
 				await this.#advisors.drainAndDetachRecorders();
 				validate();
+				const prepareChild = reason === "fork" ? await this.#prepareForkData(leafId) : undefined;
+				if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 				// Clear pending messages only after the durable source has settled.
 				this.#pendingNextTurnMessages = [];
 				this.#pendingExcludedRows = [];
@@ -17134,6 +17196,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (title) await this.sessionManager.setSessionName(title, titleSource);
 				} else {
 					this.sessionManager.createBranchedSession(leafId, { copyArtifacts: options?.copyArtifacts });
+				}
+				if (prepareChild) {
+					prepareChild(this.sessionManager);
+					await this.sessionManager.flush();
 				}
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();

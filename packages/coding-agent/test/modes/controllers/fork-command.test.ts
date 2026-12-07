@@ -67,7 +67,7 @@ function createContext(
 		agent: { promptCacheKey: options.promptCacheKey },
 		model: options.activeModel ?? { provider: "provider", id: "model" },
 		configuredThinkingLevel: () => options.thinkingLevel,
-		extensionRunner: options.extensionFlags && { getFlags: () => options.extensionFlags },
+		extensionRunner: options.extensionFlags && { getFlags: () => options.extensionFlags, hasHandlers: () => false },
 	};
 	const flush = vi.fn(async () => undefined);
 	const sessionManager = {

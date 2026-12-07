@@ -2056,10 +2056,19 @@ export interface ModelChangeEvent {
 	model: Model;
 }
 
+/** An idle source journal is about to fork at this entry. Data goes only to the resulting child. */
+export interface SessionPrepareForkEvent {
+	type: "session_prepare_fork";
+	leafId: string;
+	/** Stage a `session-fork-data` custom entry bound to the new journal id. */
+	addEntry(customType: string, data: unknown): void;
+}
+
 /** Union of all event types */
 export type ExtensionEvent =
 	| ResourcesDiscoverEvent
 	| SessionEvent
+	| SessionPrepareForkEvent
 	| ModelChangeEvent
 	| ContextEvent
 	| CacheWarmingDecisionEvent
@@ -2311,6 +2320,7 @@ export interface ExtensionAPI {
 
 	on(event: "resources_discover", handler: ExtensionHandler<ResourcesDiscoverEvent, ResourcesDiscoverResult>): void;
 	on(event: "session_start", handler: ExtensionHandler<SessionStartEvent>): void;
+	on(event: "session_prepare_fork", handler: ExtensionHandler<SessionPrepareForkEvent>): void;
 	on(
 		event: "session_before_switch",
 		handler: ExtensionHandler<SessionBeforeSwitchEvent, SessionBeforeSwitchResult>,
