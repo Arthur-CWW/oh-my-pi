@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
+	Context,
 	CredentialDisabledEvent,
 	ImageContent,
 	Model,
@@ -68,10 +69,11 @@ import type {
 	AssistantThinkingRenderer,
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
-	BeforeOperatorRequestEvent,
-	BeforeOperatorRequestEventResult,
 	BeforeProviderRequestEvent,
 	BeforeProviderRequestEventResult,
+	BeforeSideRequestEvent,
+	BeforeSideRequestEventResult,
+	SideRequest,
 	ProviderRequestSnapshotEvent,
 	ProviderRequestFinishedEvent,
 	BeforeSubagentSpawnEvent,
@@ -3279,34 +3281,45 @@ export class ExtensionRunner {
 		return undefined;
 	}
 
-	/** Runs `before_operator_request` handlers in order; each sees the system prompt the previous one returned. */
-	async emitBeforeOperatorRequest(
-		purpose: BeforeOperatorRequestEvent["purpose"],
-		prompt: string,
-		systemPrompt: string[],
-		side?: Pick<BeforeOperatorRequestEvent, "images" | "history">,
-	): Promise<string[] | undefined> {
-		if (!this.hasHandlers("before_operator_request")) return undefined;
+	/** Runs `before_side_request` handlers in order; each sees the system prompt the previous one returned. */
+	async emitBeforeSideRequest(request: SideRequest, systemPrompt: string[]): Promise<string[] | undefined> {
+		if (!this.hasHandlers("before_side_request")) return undefined;
 		const ctx = this.createContext();
 		let current: string[] | undefined;
 		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("before_operator_request");
+			const handlers = ext.handlers.get("before_side_request");
 			if (!handlers || handlers.length === 0) continue;
 			for (const handler of handlers) {
-				const event: BeforeOperatorRequestEvent = {
-					type: "before_operator_request",
-					purpose,
-					prompt,
-					...side,
+				const event: BeforeSideRequestEvent = {
+					type: "before_side_request",
+					...request,
 					systemPrompt: current ?? systemPrompt,
 				};
 				const result = (await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs)) as
-					| BeforeOperatorRequestEventResult
+					| BeforeSideRequestEventResult
 					| undefined;
 				if (result?.systemPrompt !== undefined) current = result.systemPrompt;
 			}
 		}
 		return current;
+	}
+
+	/**
+	 * Runs `before_side_request` for a summary request built by a request builder, whose
+	 * final user message is the prompt. Returns the context with the handlers' system prompt.
+	 */
+	async markSideRequest(request: Omit<SideRequest, "prompt" | "operatorInvoked">, context: Context): Promise<Context> {
+		if (!this.hasHandlers("before_side_request")) return context;
+		const last = context.messages.findLast(message => message.role === "user");
+		const prompt =
+			typeof last?.content === "string"
+				? last.content
+				: (last?.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n") ?? "");
+		const systemPrompt = await this.emitBeforeSideRequest(
+			{ ...request, operatorInvoked: false, prompt },
+			context.systemPrompt ?? [],
+		);
+		return systemPrompt ? { ...context, systemPrompt } : context;
 	}
 
 	/**

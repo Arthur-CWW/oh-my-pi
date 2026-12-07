@@ -2232,9 +2232,21 @@ describe("chat judgment backend images", () => {
 		}) as typeof fetch);
 
 		try {
-			const backend = chatTextBackend(chatModel, { apiKey: "test-key" });
+			// The owning session may mark the request for its provider through the system prompt.
+			const marks: Array<[string[], string]> = [];
+			const backend = chatTextBackend(chatModel, {
+				apiKey: "test-key",
+				markRequest: async (systemPrompt, prompt) => {
+					marks.push([systemPrompt, prompt]);
+					return [...systemPrompt, "[marked]"];
+				},
+			});
 			await backend.complete({ system: "Judge.", user: "Inspect these.", images: IMAGE_REFS }, {});
 
+			expect(marks).toEqual([[["Judge."], "Inspect these."]]);
+			expect(
+				requests[0].messages.filter(message => message.role === "system").map(message => message.content),
+			).toEqual(["Judge.", "[marked]"]);
 			const userMessage = requests[0].messages.find(message => message.role === "user");
 			expect(userMessage?.content).toEqual([
 				{ type: "text", text: "Inspect these." },

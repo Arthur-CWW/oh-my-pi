@@ -19,6 +19,7 @@ import { type ChoiceQuestion, Effort, judgeQuestions, type Model, renderQuestion
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
+import type { SideRequestMarker } from "../extensibility/extensions/types";
 import { type JudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import questionFile from "../prompts/judge/auto-thinking.json" with { type: "json" };
 import { clampAutoThinkingEffort } from "@oh-my-pi/pi-tui/thinking";
@@ -124,6 +125,8 @@ export interface ClassifyDifficultyDeps {
 	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
 	onUsage?: (usage: JudgmentUsage) => void;
 	telemetry?: AgentTelemetryConfig;
+	/** The owning session's `before_side_request` for each prompted judge attempt. */
+	markRequest?: SideRequestMarker;
 }
 
 /**
@@ -155,6 +158,7 @@ export async function classifyDifficulty(
 		sessionId: deps.sessionId,
 		metadataResolver: deps.metadataResolver,
 		purpose: "auto-thinking",
+		markRequest: deps.markRequest,
 		onUsage: deps.onUsage,
 		telemetry: deps.telemetry,
 		cache: sharedJudgmentCache(),

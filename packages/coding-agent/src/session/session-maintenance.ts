@@ -227,14 +227,6 @@ function sourceProviderSummarizerUnavailable(provider: Model["provider"]): Error
 	return new Error(`No source-provider summarizer is available for ${provider}`);
 }
 
-function explicitPromptSummarizerUnavailable(model: Pick<Model, "provider" | "id">): Error {
-	return new Error(
-		`${model.provider}/${model.id} runs only explicit operator prompts, so it cannot write this summary, ` +
-			"and no other authenticated model is available. Assign a summarizer role such as modelRoles.smol; " +
-			"a /handoff you run yourself can still use the active model.",
-	);
-}
-
 function clampManualCompactionTail(settings: EngineCompactionSettings, requested?: number): EngineCompactionSettings {
 	return requested !== undefined && requested < settings.keepRecentTokens
 		? { ...settings, keepRecentTokens: Math.max(1, Math.floor(requested)) }
@@ -4353,8 +4345,8 @@ export class SessionMaintenance {
 	/**
 	 * Antigravity holds its conversation natively: the built-in transport sends
 	 * only new input and replays at most 160 KB of omp history, and a provider
-	 * that requires explicit operator prompts (the omp-agy plugin) runs every
-	 * turn in its own native session. Routine compaction is left to the native
+	 * that runs its own native agent (the omp-agy plugin) runs every turn in
+	 * its own native session. Routine compaction is left to the native
 	 * side; the omp branch is compacted on demand if a later model needs to
 	 * send it. Neither can summarize an oversized branch, and reported usage
 	 * measures the native conversation, not the omp branch, so it cannot
@@ -4366,9 +4358,11 @@ export class SessionMaintenance {
 
 	/**
 	 * The model that writes a one-request summary (a handoff document or a
-	 * branch summary). The active model writes its own unless it only runs
-	 * explicit operator prompts and the operator did not invoke this handoff;
-	 * then the first authenticated summarizer candidate does.
+	 * branch summary). The active model writes its own, and the native
+	 * conversation of an operator-invoked handoff writes it too. A model that
+	 * runs its own native agent has a small native context, so an automatic
+	 * summary prefers the first authenticated summarizer candidate; candidates
+	 * list such models last, so it falls back to itself.
 	 */
 	async resolveSummaryModel(operatorInvoked: boolean): Promise<Model> {
 		const active = this.#model;
@@ -4377,7 +4371,7 @@ export class SessionMaintenance {
 		for (const candidate of this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable())) {
 			if (await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId())) return candidate;
 		}
-		throw explicitPromptSummarizerUnavailable(active);
+		return active;
 	}
 
 	#getCompactionModelCandidates(availableModels: Model[], filter?: (model: Model) => boolean): Model[] {
@@ -4395,12 +4389,17 @@ export class SessionMaintenance {
 		const settings = this.#host.settings;
 		availableModels = availableModels.map(model => registry.fitContextWindow(model, settings));
 		const candidates: Model[] = [];
+		// A model that runs its own native agent (omp-agy) has a small native
+		// context and receives the summary request as a fresh conversation, so it
+		// summarizes only when no other candidate can.
+		const nativeAgents: Model[] = [];
 		const seen = new Set<string>();
 		const activeProvider = this.#model?.provider;
 		const offline = cfgOffline.get(settings);
 		// Offline mode keeps auxiliary requests on the active provider.
 		const offlineBlocked = (model: Model): boolean =>
 			offline && (!activeProvider || model.provider !== activeProvider);
+		const nativeAgent = (model: Model): boolean => registry.requiresExplicitUserPrompt?.(model) === true;
 
 		const addCandidate = (model: Model | undefined): void => {
 			if (!model || offlineBlocked(model)) return;
@@ -4411,11 +4410,7 @@ export class SessionMaintenance {
 			// scan below doesn't reintroduce them; the filter just suppresses
 			// inclusion in this caller's candidate chain.
 			if (filter && !filter(model)) return;
-			// A provider that only runs explicit operator prompts never takes an
-			// internal summarization request; the operator-invoked handoff path
-			// admits it separately (see `resolveSummaryModel`).
-			if (registry.requiresExplicitUserPrompt?.(model)) return;
-			candidates.push(model);
+			(nativeAgent(model) ? nativeAgents : candidates).push(model);
 		};
 
 		if (preferredModel) {
@@ -4431,15 +4426,16 @@ export class SessionMaintenance {
 		const sortedByContext = [...availableModels].sort((a, b) => (b.contextWindow ?? 0) - (a.contextWindow ?? 0));
 		for (const model of sortedByContext) {
 			// Offline skips other providers' models without consuming the single
-			// largest-context slot; a caller-filter rejection still consumes it.
-			if (offlineBlocked(model)) continue;
+			// largest-context slot, and so does a native-agent model, which is
+			// already a last resort; a caller-filter rejection still consumes it.
+			if (offlineBlocked(model) || nativeAgent(model)) continue;
 			if (!seen.has(`${model.provider}/${model.id}`)) {
 				addCandidate(model);
 				break;
 			}
 		}
 
-		return candidates;
+		return [...candidates, ...nativeAgents];
 	}
 
 	#buildCompactionAuthError(): Error {
@@ -4448,9 +4444,6 @@ export class SessionMaintenance {
 			return new Error(
 				"Compaction requires a model with usable credentials, but no authenticated compaction model is available.",
 			);
-		}
-		if (this.#host.modelRegistry.requiresExplicitUserPrompt?.(currentModel)) {
-			return explicitPromptSummarizerUnavailable(currentModel);
 		}
 		return new Error(
 			`Compaction requires usable credentials for ${currentModel.provider}/${currentModel.id}. ` +
@@ -4551,7 +4544,12 @@ export class SessionMaintenance {
 						// summary requests in parallel (chatgpt-codex review on
 						// #3751).
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+							const marked =
+								(await this.#host.extensionRunner?.markSideRequest(
+									{ purpose: `compaction:${method}`, model: requestModel },
+									requestContext,
+								)) ?? requestContext;
+							const stream = await this.#host.sideStreamFn(requestModel, marked, requestOptions);
 							const message = await stream.result();
 							// One call per provider attempt, so a retried or failed one is billed too.
 							journal?.(message);

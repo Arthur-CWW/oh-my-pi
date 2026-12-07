@@ -45,7 +45,7 @@ import {
 	toReasoningEffort,
 } from "@oh-my-pi/pi-tui/thinking";
 import type { EditModeSetting } from "../edit/settings";
-import type { SetModelOptions } from "../extensibility/extensions/types";
+import type { SetModelOptions, SideRequestMarker } from "../extensibility/extensions/types";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle, RoleModelCycleResult } from "./agent-session-types";
 import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
@@ -162,6 +162,8 @@ export interface ModelControlsHost {
 	clearActiveRetryFallback(): void;
 	clearInheritedProviderPromptCacheKey(): void;
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
+	/** The session's `before_side_request` for internal requests of `purpose` built outside it. */
+	sideRequestMarker(purpose: string): SideRequestMarker;
 	emit(event: AgentSessionEvent): void;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
@@ -888,6 +890,7 @@ export class ModelControls {
 						sessionId: this.#host.sessionId(),
 						signal: controller.signal,
 						metadataResolver: provider => this.#host.agent.metadataForProvider(provider),
+						markRequest: this.#host.sideRequestMarker("auto-thinking"),
 						onUsage: usage => {
 							const entryId = this.#host.sessionManager.appendModelUsage(usage, usageOwner);
 							if (entryId) usageOwner.parentId = entryId;

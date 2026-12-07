@@ -205,6 +205,7 @@ import type {
 	ModelAdmission,
 	PreparedShutdownAdmission,
 	SetModelOptions,
+	SideRequestMarker,
 	TaskDetachSource,
 } from "../extensibility/extensions/types";
 import type { ScheduleTreeNavigationOptions } from "../extensibility/session-handler-types";
@@ -2657,6 +2658,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
+			sideRequestMarker: purpose => this.#sideRequestMarker(purpose),
 			emit: event => this.#emit(event),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
@@ -2709,6 +2711,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptGeneration: () => this.#promptGeneration,
 			promptSequence: () => this.#promptSequence,
 			unexpectedStopAbortSignal: () => this.#postPromptTasksAbortController.signal,
+			sideRequestMarker: purpose => this.#sideRequestMarker(purpose),
 			sessionId: () => this.sessionId,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
@@ -3470,8 +3473,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: () => this.sessionId,
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
 			baseSystemPrompt: () => this.#tools.baseSystemPrompt,
-			prepareOperatorRequest: async (purpose, prompt, systemPrompt) =>
-				this.#extensionRunner?.emitBeforeOperatorRequest(purpose, prompt, systemPrompt),
+			prepareSideRequest: async (request, systemPrompt) =>
+				this.#extensionRunner?.emitBeforeSideRequest(request, systemPrompt),
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			deobfuscateFromProvider: text => this.#deobfuscateFromProvider(text),
 			convertMessagesToLlm: (messages, signal, model) => this.convertMessagesToLlm(messages, signal, model),
@@ -4429,6 +4432,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: this.sessionId,
 			metadataResolver: provider => this.agent.metadataForProvider(provider),
 			purpose: "ttsr",
+			markRequest: this.#sideRequestMarker("ttsr"),
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
@@ -4448,6 +4452,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: this.sessionId,
 			metadataResolver: provider => this.agent.metadataForProvider(provider),
 			purpose: "auto-graph",
+			markRequest: this.#sideRequestMarker("auto-graph"),
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
@@ -13949,6 +13954,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#startAutoTitle(context, sessionId);
 	}
 
+	/** `before_side_request` for internal requests of `purpose` that are built outside this session (titles, judgments). */
+	#sideRequestMarker(purpose: string): SideRequestMarker {
+		return async (model, systemPrompt, prompt) =>
+			this.#extensionRunner?.emitBeforeSideRequest({ purpose, operatorInvoked: false, model, prompt }, systemPrompt);
+	}
+
 	#resolveTitleProviderSessionId(parentSessionId: string): string {
 		if (this.#titleProviderParentSessionId === parentSessionId && this.#titleProviderSessionId) {
 			return this.#titleProviderSessionId;
@@ -14004,6 +14015,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					costGate.record(message.usage.cost.total);
 					this.#reportTitleUsage(usageOwner, "title", message, prompt);
 				},
+				this.#sideRequestMarker("title"),
 			),
 		);
 		if (await this.#sessionGenerationChanged(sessionGeneration)) return null;
@@ -14141,6 +14153,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: this.sessionId,
 			metadataResolver: provider => this.agent.metadataForProvider(provider),
 			purpose: "title-drift",
+			markRequest: this.#sideRequestMarker("title-drift"),
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
@@ -16106,13 +16119,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error("No active model on session");
 		}
 		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
-		// Such a provider admits only operator prompts. A side turn (titles, recaps,
-		// extension consultations) is never one, so fail before journaling a request;
-		// a side question the operator typed may be admitted by `before_operator_request`.
-		const explicitPromptOnly = this.#modelRegistry.requiresExplicitUserPrompt?.(model) === true;
-		if (explicitPromptOnly && !args.operatorInvoked) {
-			throw new Error(`${modelDescription} runs only explicit operator prompts; side turns are unavailable`);
-		}
 		const sessionGeneration = this.#sessionGeneration;
 		const assertEphemeralTurnReady = () => {
 			this.#assertTaskDetachAdmission();
@@ -16167,21 +16173,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal);
 		assertEphemeralTurnReady();
-		let systemPrompt: string[] | undefined;
-		if (args.operatorInvoked) {
-			systemPrompt = await this.#extensionRunner?.emitBeforeOperatorRequest(
-				"btw",
-				args.promptText,
-				this.agent.state.systemPrompt,
-				{ images: promptImages, history: args.history },
-			);
-			assertEphemeralTurnReady();
-			if (explicitPromptOnly && !systemPrompt) {
-				throw new Error(
-					`${modelDescription} runs only explicit operator prompts; no extension admitted this side question`,
-				);
-			}
-		}
+		const operatorInvoked = args.operatorInvoked === true;
+		const systemPrompt = await this.#extensionRunner?.emitBeforeSideRequest(
+			{
+				purpose: operatorInvoked ? "btw" : (args.purpose ?? "side"),
+				operatorInvoked,
+				model,
+				prompt: args.promptText,
+				images: promptImages,
+				history: args.history,
+			},
+			this.agent.state.systemPrompt,
+		);
+		assertEphemeralTurnReady();
 		const sideContext = await this.agent.buildSideRequestContext(llmMessages, systemPrompt);
 		const toolHistory = sideContext.messages.some(
 			message =>
@@ -17538,7 +17542,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Same per-provider concurrency cap rationale as the compaction
 				// path above (chatgpt-codex review on #3751).
 				completeImpl: async (requestModel, requestContext, requestOptions) => {
-					const stream = await this.#sideStreamFn(requestModel, requestContext, requestOptions);
+					const marked =
+						(await this.#extensionRunner?.markSideRequest(
+							{ purpose: "branch-summary", model: requestModel },
+							requestContext,
+						)) ?? requestContext;
+					const stream = await this.#sideStreamFn(requestModel, marked, requestOptions);
 					const message = await stream.result();
 					// One call per provider attempt, so a retried or failed one is billed too.
 					journal?.(message);

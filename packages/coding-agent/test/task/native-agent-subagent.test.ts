@@ -1,7 +1,7 @@
 /**
  * A child on an explicit-prompt provider runs its provider's own native agent. That agent never sees the
- * OMP system prompt, so the task's shared context reaches it as a journal entry, and it cannot enforce an
- * agent type's explicit tool roster, so such a spawn is refused before the child session exists.
+ * OMP system prompt, so the task's shared context reaches it as a journal entry. The entry also marks an
+ * agent type with an explicit tool roster, which the provider plugin enforces natively.
  */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -150,22 +150,22 @@ it("keeps the assignment out of a child that OMP runs itself", async () => {
 	expect(assignments).toEqual([]);
 }, 30_000);
 
-it("refuses a restricted agent type on a native model before its session exists", async () => {
+it("runs a restricted agent type on a native model and records its roster for the plugin", async () => {
 	const scout: AgentDefinition = { ...TASK, name: "scout", tools: ["read", "grep"] };
-	const refused = await spawn({ nativeAgent: true, agent: scout, context: "Token: CTX-7319" });
-	expect(refused.result.exitCode).not.toBe(0);
-	expect(refused.result.error).toContain(
-		'Agent type "scout" has a restricted tool policy that the native model mock/mock-model cannot enforce',
-	);
-	expect(refused.requests).toBe(0);
-	expect(refused.assignments).toEqual([]);
+	const native = await spawn({ nativeAgent: true, agent: scout, context: "Token: CTX-7319" });
+	expect(native.result.error).toBeUndefined();
+	expect(native.result.exitCode).toBe(0);
+	expect(native.requests).toBeGreaterThan(0);
+	expect(native.assignments).toEqual([{ context: "Token: CTX-7319", restrictedTools: true }]);
 
-	const restricted = await spawn({ nativeAgent: true, restrictToolNames: true });
-	expect(restricted.result.error).toContain("restricted tool policy");
+	// A session that loads no extensions has no provider plugin to serve it.
+	const restricted = await spawn({ nativeAgent: true, restrictToolNames: true, id: "RestrictedChild" });
+	expect(restricted.result.error).toContain("runs without extensions");
 	expect(restricted.requests).toBe(0);
 
-	// The same roster runs on a model OMP enforces call by call.
-	const enforced = await spawn({ nativeAgent: false, agent: scout });
+	// A model OMP runs itself enforces the roster call by call and needs no entry.
+	const enforced = await spawn({ nativeAgent: false, agent: scout, id: "EnforcedChild" });
 	expect(enforced.result.exitCode).toBe(0);
 	expect(enforced.requests).toBeGreaterThan(0);
+	expect(enforced.assignments).toEqual([]);
 }, 60_000);

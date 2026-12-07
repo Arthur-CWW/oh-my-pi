@@ -241,16 +241,18 @@ describe("structured subagent primitive", () => {
 		}
 		const journalEntry = { customType: "provider-account", data: { account: "test-profile" } };
 		expect(workers.supportsUnrestrictedModelInheritance).toBe(true);
-		const started = run.mock.calls.length;
-		await expect(
-			workers.delegate(
-				"scout",
-				{ name: "RestrictedScout", task: "Run a native-preapproved shell command: pwd." },
-				undefined,
-				{ requiresUnrestrictedTools: true, journalEntry },
-			),
-		).rejects.toThrow("restricted tool policy");
-		expect(run.mock.calls).toHaveLength(started);
+		// A tool roster is no reason to refuse a native worker: the executor records it for the plugin.
+		const restricted = await workers.delegate(
+			"scout",
+			{ name: "RestrictedScout", task: "Inspect the target read-only." },
+			undefined,
+			{ requiresUnrestrictedTools: true, journalEntry },
+		);
+		await workers.result(restricted);
+		expect(run.mock.lastCall?.[0]).toMatchObject({
+			id: "RestrictedScout",
+			modelOverride: ["mock/inherited-parent"],
+		});
 		const inherited = await workers.delegate(
 			"scout",
 			{ name: "InheritedScout", task: "Inspect the target." },

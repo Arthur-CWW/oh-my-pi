@@ -1438,16 +1438,28 @@ export interface BeforeAgentStartEvent {
 }
 
 /**
- * Fired before a side request the operator explicitly invoked is sent on the
- * active model: the document request of a `/handoff` they ran (`compaction:handoff`),
- * or a side question they typed (`btw`: `/btw` and `side: true` commands). Never fired for
- * automatic compaction or extension-initiated requests. A provider that runs only
- * explicit operator prompts can admit this one request by returning a
- * `systemPrompt` it recognizes, as it would for `before_agent_start`.
+ * Fired before each side request a session sends outside its agent loop: a `/btw`
+ * question, a handoff document, a compaction or branch summary, a title, or an
+ * ephemeral side turn (idle recaps, task completion probes, an extension's
+ * `runEphemeralTurn`). A provider that needs its owning session to serve a request,
+ * such as an extension provider that runs its own native agent, can mark this one
+ * request by returning a `systemPrompt` it recognizes, as for `before_agent_start`.
  */
-export interface BeforeOperatorRequestEvent {
-	type: "before_operator_request";
-	purpose: "compaction:handoff" | "btw";
+export interface BeforeSideRequestEvent {
+	type: "before_side_request";
+	/**
+	 * What the request is for: `btw`, `compaction:handoff`, `compaction:<method>`,
+	 * `branch-summary`, `title`, a session judgment's purpose (`auto-thinking`, `title-drift`, …),
+	 * or an ephemeral turn's own purpose (`side` when it names none).
+	 */
+	purpose: string;
+	/**
+	 * The operator ran this request: a side question they typed (`/btw`, a `side: true`
+	 * command) or a `/handoff` they ran. Extension and automatic requests never carry it.
+	 */
+	operatorInvoked: boolean;
+	/** The model the request is sent on, which need not be the session's active model. */
+	model: Pick<Model, "provider" | "id" | "api">;
 	/** The request's final user prompt, as the provider receives it. */
 	prompt: string;
 	/** Images attached to `prompt` (a side question's attachments). */
@@ -1460,9 +1472,18 @@ export interface BeforeOperatorRequestEvent {
 	systemPrompt: string[];
 }
 
-export interface BeforeOperatorRequestEventResult {
+export interface BeforeSideRequestEventResult {
 	systemPrompt?: string[];
 }
+
+/** A side request as its sender describes it to `before_side_request`. */
+export type SideRequest = Omit<BeforeSideRequestEvent, "type" | "systemPrompt">;
+
+/**
+ * Runs the owning session's `before_side_request` for one internal request built outside the
+ * session (a title or a judgment); returns the system prompt to send, if a handler changed it.
+ */
+export type SideRequestMarker = (model: Model, systemPrompt: string[], prompt: string) => Promise<string[] | undefined>;
 
 export type TurnWorkerStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
@@ -1485,7 +1506,7 @@ export interface TurnWorkers {
 	readonly agents: readonly Readonly<{ name: string; description: string }>[];
 	/** This host can pin a new worker to the parent's exact active model. */
 	readonly supportsModelInheritance?: true;
-	/** This host can refuse restricted agent types before starting a native worker. */
+	/** This host can refuse a constrained workspace policy before starting a native worker. */
 	readonly supportsUnrestrictedModelInheritance?: true;
 	/** Aborted when the turn ends or is invalidated. */
 	readonly signal: AbortSignal;
@@ -1494,7 +1515,10 @@ export interface TurnWorkers {
 		assignment: TurnWorkerAssignment,
 		onUpdate?: (update: TurnWorkerUpdate) => void,
 		inherit?: {
-			/** Refuse to start if the agent type has an explicit tool roster or a constrained workspace policy. */
+			/**
+			 * Refuse to start under a constrained workspace policy (plan mode, or a session that loads no
+			 * extensions). An agent type's explicit tool roster is recorded in the native child instead.
+			 */
 			requiresUnrestrictedTools?: true;
 			/** Trusted extension state, persisted in the child before its startup hooks run. Never take this from model tool input. */
 			journalEntry?: { customType: string; data: unknown };
@@ -2012,7 +2036,7 @@ export type ExtensionEvent =
 	| ProviderRequestFinishedEvent
 	| AfterProviderResponseEvent
 	| BeforeAgentStartEvent
-	| BeforeOperatorRequestEvent
+	| BeforeSideRequestEvent
 	| BeforeSubagentSpawnEvent
 	| SubagentSpawnFinishedEvent
 	| AgentStartEvent
@@ -2300,8 +2324,8 @@ export interface ExtensionAPI {
 	on(event: "after_provider_response", handler: ExtensionHandler<AfterProviderResponseEvent>): void;
 	on(event: "before_agent_start", handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>): void;
 	on(
-		event: "before_operator_request",
-		handler: ExtensionHandler<BeforeOperatorRequestEvent, BeforeOperatorRequestEventResult>,
+		event: "before_side_request",
+		handler: ExtensionHandler<BeforeSideRequestEvent, BeforeSideRequestEventResult>,
 	): void;
 	on(
 		event: "before_subagent_spawn",

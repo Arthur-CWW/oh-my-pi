@@ -88,6 +88,7 @@ import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
+import type { SideRequestMarker } from "../extensibility/extensions/types";
 import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
 
@@ -305,6 +306,8 @@ export interface TurnRecoveryHost {
 	 * the judge path need not provide it.
 	 */
 	unexpectedStopAbortSignal?(): AbortSignal;
+	/** The session's `before_side_request` for internal requests of `purpose` built outside it. */
+	sideRequestMarker?(purpose: string): SideRequestMarker;
 	sessionId(): string;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	scheduleAgentContinue(options: {
@@ -1306,6 +1309,7 @@ export class TurnRecovery {
 					onUsage: journalJudgmentUsage(this.#host.sessionManager),
 					telemetry: this.#host.agent.telemetry,
 					signal: controller.signal,
+					markRequest: this.#host.sideRequestMarker?.("unexpected-stop"),
 				});
 			} finally {
 				clearTimeout(timeout);

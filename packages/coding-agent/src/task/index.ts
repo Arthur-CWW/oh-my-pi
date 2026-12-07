@@ -1023,12 +1023,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					if (inherit && !model) throw new Error("The parent has no active model to inherit.");
 					const route = model ? { model, journalEntry: inherit?.journalEntry } : true;
 					const policy = await this.#resolveSpawnPreflight(params, route);
-					if (
-						inherit?.requiresUnrestrictedTools &&
-						(policy.effectiveAgent.tools !== undefined || this.session.restrictToolNames || policy.planMode)
-					) {
+					// An agent type's own tool roster reaches a native child as its `subagent-assignment`
+					// entry; a session without extensions or in plan mode has no native route.
+					if (inherit?.requiresUnrestrictedTools && (this.session.restrictToolNames || policy.planMode)) {
 						throw new Error(
-							`Agent type "${agent}" has a restricted tool policy that the inherited native model cannot enforce. Omit model: "inherit" to use the normal OMP route.`,
+							`This session's restricted workspace policy cannot pass to the inherited native model. Omit model: "inherit" to use the normal OMP route.`,
 						);
 					}
 					const manager =

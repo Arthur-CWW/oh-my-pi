@@ -8,6 +8,7 @@ import { type AssistantMessage, type JudgmentState, judgeQuestions, type Model }
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
+import type { SideRequestMarker } from "../extensibility/extensions/types";
 import { type JudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import questionFile from "../prompts/judge/unexpected-stop.json" with { type: "json" };
 
@@ -53,6 +54,8 @@ export interface ClassifyUnexpectedStopDeps {
 	onUsage?: (usage: JudgmentUsage) => void;
 	telemetry?: AgentTelemetryConfig;
 	signal?: AbortSignal;
+	/** The owning session's `before_side_request` for each prompted judge attempt. */
+	markRequest?: SideRequestMarker;
 }
 
 /** Detects terminal turns eligible for mechanical recovery or smart classification. */
@@ -92,6 +95,7 @@ export async function classifyUnexpectedStop(
 			sessionId: deps.sessionId,
 			metadataResolver: deps.metadataResolver,
 			purpose: "unexpected-stop",
+			markRequest: deps.markRequest,
 			onUsage: deps.onUsage,
 			telemetry: deps.telemetry,
 			cache: sharedJudgmentCache(),

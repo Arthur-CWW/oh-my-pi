@@ -22,6 +22,7 @@ import { SPINNER_FRAMES } from "@oh-my-pi/pi-tui/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import type { SideRequestMarker } from "../extensibility/extensions/types";
 
 import { roleCandidatePool } from "../config/model-roles";
 import { formatModelStringWithRouting } from "../config/model-resolver";
@@ -261,6 +262,8 @@ export function unmeteredMessage(model: Model<Api>, text: string): AssistantMess
  * @param onUsage Optional reporter for every title attempt the provider billed
  *   and for a local model's title, so the caller can journal the request on
  *   the session's cost ledger.
+ * @param markRequest Optional owning session's `before_side_request` for each
+ *   online attempt; returns the system prompt its handlers chose, if any.
  */
 export async function generateSessionTitle(
 	firstMessage: string,
@@ -273,6 +276,7 @@ export async function generateSessionTitle(
 	signal?: AbortSignal,
 	credentialSourceSessionId?: string,
 	onUsage?: TitleUsageReporter,
+	markRequest?: SideRequestMarker,
 ): Promise<string | null> {
 	// Defer titling for greetings / acknowledgements / empty input. The default
 	// tiny title model can't reliably decline trivial input, so this happens
@@ -302,6 +306,7 @@ export async function generateSessionTitle(
 			titleSystemPrompt,
 			credentialSourceSessionId,
 			onUsage,
+			markRequest,
 		);
 	}
 
@@ -391,6 +396,7 @@ async function generateTitleOnlineWithModels(
 	customSystemPrompt?: string,
 	credentialSourceSessionId?: string,
 	onUsage?: TitleUsageReporter,
+	markRequest?: SideRequestMarker,
 ): Promise<string | null> {
 	const titleSystemPrompt = customSystemPrompt?.trim() || undefined;
 	// The model is always asked to wrap the title in `<title>...</title>` and
@@ -456,13 +462,14 @@ async function generateTitleOnlineWithModels(
 			// of the disable flag, burning the whole output budget on thinking and never emitting
 			// a title. Committing the marker first skips the reasoning channel entirely.
 			if (model.supportsAssistantPrefill) messages.push(unmeteredMessage(model, "<title>"));
+			const requestSystemPrompt = (await markRequest?.(model, systemPrompt, userMessage)) ?? systemPrompt;
 
 			const response = await retryTransientCompletion(
 				async () => {
 					const message = await completeSimple(
 						model,
 						{
-							systemPrompt,
+							systemPrompt: requestSystemPrompt,
 							messages,
 						},
 						{

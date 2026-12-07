@@ -58,6 +58,7 @@ import { type FittedImage, fitImage } from "../utils/image-resize";
 import { cfgNoJudge, cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
+import type { SideRequestMarker } from "../extensibility/extensions/types";
 import {
 	formatModelStringWithRouting,
 	resolveModelRoleValue,
@@ -103,6 +104,8 @@ export interface JudgeDeps {
 	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
 	/** Why the judgment runs (`find`, `ttsr`, `judge_batch`, …); labels ledger entries and telemetry spans. */
 	purpose: string;
+	/** The owning session's `before_side_request` for each prompted (chat) attempt. */
+	markRequest?: SideRequestMarker;
 	/**
 	 * Receives every billed attempt exactly once — failed ones included, cache
 	 * hits never — and every answered on-device completion with zero usage.
@@ -799,10 +802,12 @@ export class ChainJudge implements Judge {
 		}
 		// Resolve metadata after getApiKey so the session-sticky credential is recorded first.
 		const metadata = this.#deps.metadataResolver?.(model.provider);
+		const markRequest = this.#deps.markRequest;
 		const backend = chatTextBackend(model, {
 			apiKey,
 			sessionId: this.#deps.sessionId,
 			metadata,
+			markRequest: markRequest && ((systemPrompt, prompt) => markRequest(model, systemPrompt, prompt)),
 			// Sole attribution point for prompted judgments: TextJudge's result.usage
 			// aggregates these same attempts and must never be billed again.
 			onAttempt: attempt =>

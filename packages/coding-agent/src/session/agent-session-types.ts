@@ -731,10 +731,9 @@ export interface EphemeralTurnOptions {
 	 */
 	purpose?: string;
 	/**
-	 * The operator typed this side question (`/btw` or a `side: true` command). On a
-	 * provider that runs only explicit operator prompts, `before_operator_request`
-	 * (purpose `btw`) may then admit it. Only OMP's `/btw` paths set it; extension
-	 * `runEphemeralTurn` calls never carry it.
+	 * The operator typed this side question (`/btw` or a `side: true` command):
+	 * `before_side_request` reports it with purpose `btw` and `operatorInvoked`.
+	 * Only OMP's `/btw` paths set it; extension `runEphemeralTurn` calls never carry it.
 	 */
 	operatorInvoked?: boolean;
 	signal?: AbortSignal;

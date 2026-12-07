@@ -37,6 +37,8 @@ const SUBMIT_JUDGMENT: Tool = {
 export type ChatTextBackendOptions = Pick<SimpleStreamOptions, "apiKey" | "sessionId" | "metadata"> & {
 	/** Receives every completed attempt (including transient failures) for usage accounting. */
 	onAttempt?: (message: AssistantMessage) => void;
+	/** Lets the owning session mark each request for its provider; returns the system prompt to send, if changed. */
+	markRequest?: (systemPrompt: string[], prompt: string) => Promise<string[] | undefined>;
 };
 
 /** Chat completions with reasoning disabled, temperature 0, and transient-failure retry. */
@@ -54,12 +56,13 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 					`Chat judgment backend ${model.provider}/${model.id} does not support image inputs`,
 				);
 			}
+			const systemPrompt = (await options.markRequest?.([prompt.system], prompt.user)) ?? [prompt.system];
 			const response = await retryTransientCompletion(
 				() =>
 					completeSimple(
 						model,
 						{
-							systemPrompt: [prompt.system],
+							systemPrompt,
 							messages: [
 								{
 									role: "user",

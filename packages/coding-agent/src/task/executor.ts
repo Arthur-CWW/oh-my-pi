@@ -230,12 +230,15 @@ export const SOFT_REQUEST_BUDGET: Record<string, number> = {
 
 /**
  * Custom entry persisted in a child on an explicit-prompt provider before its startup hooks run.
- * Its native agent never receives the OMP system prompt that carries the task's shared context.
+ * Its native agent never receives the OMP system prompt that carries the task's shared context,
+ * and its provider plugin enforces an agent type's explicit tool roster natively.
  */
 export const SUBAGENT_ASSIGNMENT_ENTRY = "subagent-assignment";
 export interface SubagentAssignmentEntry {
 	context?: string;
 	solutionSpace?: string;
+	/** The agent type has its own tool roster (`scout`, `reviewer`): the native agent must run read-only. */
+	restrictedTools?: true;
 }
 
 /**
@@ -5184,13 +5187,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					`${source} cannot resolve ${JSON.stringify(modelPatterns)} to an available model. Check the selector, disabled providers and provider credentials; refusing to substitute the parent/default model.`,
 				);
 			}
-			// An explicit-prompt provider runs its own native agent: it never sees this session's
-			// system prompt, and it can run calls it pre-approves without asking OMP, so it cannot
-			// enforce an agent type's explicit tool roster.
+			// An explicit-prompt provider runs its own native agent, which never sees this session's
+			// system prompt. Its provider plugin serves the child, so a session that loads no
+			// extensions (`restrictToolNames`) cannot run on it. An agent type's explicit tool roster
+			// is recorded for the plugin below, which enforces it natively.
 			const nativeAgent = model !== undefined && modelRegistry.requiresExplicitUserPrompt(model);
-			if (nativeAgent && (agent.tools !== undefined || restrictToolNames)) {
+			if (nativeAgent && restrictToolNames) {
 				throw new Error(
-					`Agent type "${agent.name}" has a restricted tool policy that the native model ${model.provider}/${model.id} cannot enforce. Spawn it on a model OMP runs itself.`,
+					`Agent type "${agent.name}" runs without extensions, so the native model ${model.provider}/${model.id} cannot serve it. Spawn it on a model OMP runs itself.`,
 				);
 			}
 			if (modelResolutionWarning) {
@@ -5522,10 +5526,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (inheritedEntry) sessionManager.appendCustomEntry(inheritedEntry.customType, inheritedEntry.data);
 			const context = options.context?.trim();
 			const solutionSpace = options.solutionSpace?.trim();
-			if (nativeAgent && (context || solutionSpace)) {
+			const restrictedTools = agent.tools !== undefined;
+			if (nativeAgent && (context || solutionSpace || restrictedTools)) {
 				const assignment: SubagentAssignmentEntry = {
 					...(context ? { context } : {}),
 					...(solutionSpace ? { solutionSpace } : {}),
+					...(restrictedTools ? { restrictedTools } : {}),
 				};
 				sessionManager.appendCustomEntry(SUBAGENT_ASSIGNMENT_ENTRY, assignment);
 			}

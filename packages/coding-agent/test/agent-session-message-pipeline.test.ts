@@ -33,7 +33,7 @@ import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
 	testSetExtensionHandlerTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { BeforeOperatorRequestEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { BeforeSideRequestEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { RegisteredToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -685,16 +685,15 @@ describe("AgentSession message pipeline", () => {
 		expect(hookErrors).toHaveLength(3);
 	});
 
-	it("admits an operator-typed /btw on an explicit-prompt model only through before_operator_request", async () => {
+	it("reports operator /btw questions and extension side turns to before_side_request on a native-agent model", async () => {
 		const runtime = new ExtensionRuntime();
 		const manager = SessionManager.inMemory();
-		const requests: BeforeOperatorRequestEvent[] = [];
-		let admit = true;
+		const requests: BeforeSideRequestEvent[] = [];
 		const extension = await loadExtensionFromFactory(
 			api => {
-				api.on("before_operator_request", event => {
+				api.on("before_side_request", event => {
 					requests.push(event);
-					return admit ? { systemPrompt: [...event.systemPrompt, "[admitted]"] } : undefined;
+					return { systemPrompt: [...event.systemPrompt, `[${event.purpose}]`] };
 				});
 			},
 			manager.getCwd(),
@@ -746,28 +745,24 @@ describe("AgentSession message pipeline", () => {
 		expect(reply.replyText).toBe("Answer");
 		expect(requests).toHaveLength(1);
 		expect(requests[0]!.purpose).toBe("btw");
+		expect(requests[0]!.operatorInvoked).toBe(true);
+		expect(requests[0]!.model.id).toBe("gpt-4o-mini");
 		expect(requests[0]!.prompt).toContain("And its color?");
 		expect(requests[0]!.history?.map(message => message.role)).toEqual(["user", "assistant"]);
-		expect(systemPrompts).toEqual([["Base", "[admitted]"]]);
+		expect(systemPrompts).toEqual([["Base", "[btw]"]]);
 
-		// An extension's side turn never carries the operator's mark, whatever it passes.
+		// An extension's side turn runs like on any provider, and never carries the operator's mark.
 		const ctx = runner.createContext();
-		await expect(ctx.runEphemeralTurn!({ promptText: "Question?", operatorInvoked: true })).rejects.toThrow(
-			"side turns are unavailable",
-		);
-		expect(requests).toHaveLength(1);
-
-		// Nothing is sent when no extension admits the operator's question.
-		admit = false;
 		await expect(
-			runBtwTurn(session, {
-				question: "Again?",
-				conversationKey: "btw:topic:1",
-				onTextDelta: () => {},
-				signal: new AbortController().signal,
-			}),
-		).rejects.toThrow("no extension admitted this side question");
-		expect(systemPrompts).toHaveLength(1);
+			ctx.runEphemeralTurn!({ promptText: "Question?", purpose: "recap", operatorInvoked: true }),
+		).resolves.toMatchObject({ replyText: "Answer" });
+		expect(requests).toHaveLength(2);
+		expect(requests[1]!.purpose).toBe("recap");
+		expect(requests[1]!.operatorInvoked).toBe(false);
+		expect(systemPrompts).toEqual([
+			["Base", "[btw]"],
+			["Base", "[recap]"],
+		]);
 	});
 
 	it("applies transformContext before convertToLlm", async () => {
