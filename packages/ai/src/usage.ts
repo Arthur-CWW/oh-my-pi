@@ -51,6 +51,8 @@ export interface UsageScope {
 	projectId?: string;
 	orgId?: string;
 	modelId?: string;
+	/** Provider-defined family of models that share this quota bucket. */
+	modelFamily?: string;
 	tier?: string;
 	windowId?: string;
 	shared?: boolean;

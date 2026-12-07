@@ -2,6 +2,7 @@ import { afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "b
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { getProjectDir, removeSyncWithRetries, setProjectDir } from "@oh-my-pi/pi-utils";
 import type { TspProps } from "@oh-my-pi/pi-wire";
@@ -169,6 +170,7 @@ function sessionStatusLine(
 	cacheStatus: (nowMs: number) => PromptCacheStatus | undefined,
 	treePosition?: () => SessionTreePosition | undefined,
 	context?: Pick<StatusLineSession, "state" | "getContextUsage" | "contextUsageRevision">,
+	hostOverrides?: Partial<StatusLineHost>,
 ): StatusLineComponent {
 	const session: StatusLineSession = {
 		state: context?.state ?? { messages: [] },
@@ -208,12 +210,16 @@ function sessionStatusLine(
 		calculateTokensPerSecond: () => null,
 		limitMatchesActiveAccount: () => false,
 		computeCompactionBoundaries: () => null,
+		...hostOverrides,
 	};
 	return new StatusLineComponent(session, host);
 }
 
+const NATIVE_GEMINI = { ...getBundledModel("google-antigravity", "claude-opus-4-6"),
+	provider: "antigravity-cli", api: "antigravity-acp", id: "gemini-4-neon", name: "Gemini 4 Neon", contextWindow: 1_000_000 } as const;
+
 it("shows only measured Antigravity occupancy, even with no billed tokens yet", () => {
-	const model = getBundledModel("antigravity-cli", "gemini-4-neon");
+	const model = NATIVE_GEMINI;
 	let revision = 0;
 	let nativeContextTokens: number | undefined;
 	const line = sessionStatusLine({ preset: "default" }, () => undefined, undefined, {
@@ -248,6 +254,54 @@ it("shows only measured Antigravity occupancy, even with no billed tokens yet", 
 		expectUnknown();
 	} finally {
 		line.dispose();
+	}
+});
+
+it("selects both native quota windows by exact account and model family", async () => {
+	vi.useFakeTimers();
+	const gemini = NATIVE_GEMINI;
+	const state: StatusLineSession["state"] = { messages: [], model: gemini };
+	const provider = "antigravity-cli";
+	const limits: UsageReport["limits"] = [];
+	for (const [account, offset] of [["primary", 0], ["secondary", 4]] as const) {
+		for (const [modelFamily, used] of [["gemini", 15], ["third-party", 55]] as const) {
+			for (const [windowId, durationMs, extra] of [["5h", 18_000_000, 0], ["weekly", 604_800_000, 10]] as const) {
+				limits.push({ id: `${account}:${modelFamily}:${windowId}`, label: windowId,
+					scope: { provider, accountId: account, modelFamily, windowId },
+					window: { id: windowId, label: windowId, durationMs }, amount: { unit: "percent", usedFraction: (used + offset + extra) / 100 },
+				});
+			}
+		}
+	}
+	const line = sessionStatusLine({ preset: "custom", leftSegments: ["usage"], rightSegments: [] }, () => undefined, undefined, { state, getContextUsage: () => undefined }, {
+		canFetchUsageReports: () => true,
+		fetchUsageReports: async () => [{ provider, limits, fetchedAt: Date.now() }],
+		limitMatchesActiveAccount: (_report, limit, identity) => limit.scope.accountId === identity?.accountId,
+	});
+	try {
+		setNativeRendering(true);
+		for (const [id, account, expected] of [
+			[gemini.id, "primary", [15, 25]],
+			["claude-opus-4-6", "primary", [55, 65]],
+			["gpt-6", "secondary", [59, 69]],
+			[gemini.id, "secondary", [19, 29]],
+		] as const) {
+			state.model = { ...gemini, id };
+			const updated = Promise.withResolvers<void>();
+			line.watchBranch(updated.resolve);
+			line.setUsageAccount("", provider, account);
+			line.refreshUsageInBackground();
+			vi.advanceTimersByTime(1);
+			await updated.promise;
+			const usage = facts(line).find(segment => segment.key === "usage");
+			expect(Array.from(JSON.stringify(usage)?.match(/\d+%/g) ?? [])).toEqual(expected.map(fraction => `${fraction}%`));
+		}
+		line.setUsageAccount("", provider, undefined);
+		expect(facts(line).find(segment => segment.key === "usage")).toBeUndefined();
+		expect(limits).toHaveLength(8);
+	} finally {
+		line.dispose();
+		vi.useRealTimers();
 	}
 });
 

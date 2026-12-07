@@ -434,6 +434,8 @@ export interface ExtensionUIContext {
 
 	/** Set status text in the footer/status bar. Pass undefined to clear. */
 	setStatus(key: string, text: string | undefined): void;
+	/** Publish the selected named account for a provider that manages its own credentials. */
+	setUsageAccount?(provider: string, accountId: string | undefined): void;
 
 	/** Set the working/loading message shown during streaming. Call with no argument to restore default. */
 	setWorkingMessage(message?: string): void;

@@ -862,6 +862,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#cachedUsage: SegmentContext["usage"] = null;
 	#cachedUsageContextKey: string | null = null;
 	#usageFetchedAt = 0;
+	#usageAccount?: { sessionId: string; provider: string; accountId: string };
 	#usageInFlight = false;
 	#usageStartTimer: Timer | null = null;
 	// A timed-out request may still resolve. Its result remains eligible only
@@ -2154,9 +2155,31 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		].join("\0");
 	}
 
+	/** Usage attribution only: provider credential routing is unchanged. */
+	setUsageAccount(sessionId: string, provider: string, accountId: string | undefined): void {
+		const previous = this.#usageAccount;
+		if (accountId) {
+			if (previous?.sessionId === sessionId && previous.provider === provider && previous.accountId === accountId) return;
+			this.#usageAccount = { sessionId, provider, accountId };
+		} else {
+			if (!previous || previous.provider !== provider) return;
+			this.#usageAccount = undefined;
+		}
+		this.refreshUsageInBackground();
+		this.#invalidateStatusLineRenderCache();
+	}
+
+	#getUsageAccount(session: TSession, provider: string | undefined): OAuthAccountIdentity | undefined {
+		if (!provider) return undefined;
+		const selected = this.#usageAccount;
+		return selected?.provider === provider && selected.sessionId === session.sessionManager.getSessionId()
+			? { accountId: selected.accountId }
+			: this.host.activeAccount(session, provider);
+	}
+
 	#getUsageContextKey(session: TSession): string {
 		const activeProvider = session.state.model?.provider ?? session.model?.provider;
-		const identity = activeProvider ? this.host.activeAccount(session, activeProvider) : undefined;
+		const identity = this.#getUsageAccount(session, activeProvider);
 		// Model id is part of the invalidation key (but not the account-scoped
 		// fireworks key): normalized usage now selects a model-scoped window group,
 		// so switching models must drop the previous model's cached scope instead
@@ -2222,7 +2245,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		this.#latestAppliedUsageRefreshSequence = sequence;
 		const activeProvider = session.state.model?.provider ?? session.model?.provider;
 		const activeModelId = session.state.model?.id ?? session.model?.id;
-		const activeIdentity = activeProvider ? this.host.activeAccount(session, activeProvider) : undefined;
+		const activeIdentity = this.#getUsageAccount(session, activeProvider);
 		const normalized = this.#normalizeUsageReports(reports, {
 			provider: activeProvider,
 			modelId: activeModelId,
@@ -2372,6 +2395,9 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		let failure: "unavailable" | "unparsed" | undefined;
 		const resetReports: UsageReport[] = [];
 		const activeModelId = normalizeUsageScopeValue(context.modelId);
+		const nativeAntigravity = context.provider === "antigravity-cli";
+		const nativeFamily = activeModelId?.startsWith("gemini-") ? "gemini"
+			: /^(?:claude|gpt)-/.test(activeModelId ?? "") ? "third-party" : undefined;
 		const activeAntigravityCounter =
 			context.provider === "google-antigravity" ? getAntigravityCounterKeyForModel(context.modelId) : undefined;
 		const monthlySubscriptionProvider =
@@ -2422,6 +2448,8 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				// The matcher only reads scope identity fields, whose object boundary
 				// is validated above; other required UsageLimit fields are irrelevant.
 				const usageLimit = limit as UsageLimit;
+				if (nativeAntigravity && (!context.identity || !nativeFamily || usageLimit.scope.modelFamily !== nativeFamily))
+					continue;
 				if (context.identity && !this.host.limitMatchesActiveAccount(usageReport, usageLimit, context.identity))
 					continue;
 

@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- The Antigravity quota footer follows the selected named account and model family; `/usage` still shows every reported bucket.
 - Extensions can veto a nonforced restart or a durable quiescent remote close, including when a worker session still owns live work. Explicit force still bypasses the veto.
 - Interrupting an Antigravity turn keeps it open until the native request settles, so late text and tool-card updates are recorded with the provider's final outcome. Direct API streams still abort immediately.
 - Side requests (`/btw`, extension `runEphemeralTurn` calls such as the pre-compaction notes capture) fit the model's window like any request to it. When the conversation is larger, they leave out the oldest whole exchanges (a leading summary stays). A request that does not fit even without earlier conversation fails before anything is sent. Before, a capture on a branch over the window was sent whole and failed with "prompt is too long".

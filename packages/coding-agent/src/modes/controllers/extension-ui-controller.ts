@@ -217,6 +217,8 @@ export class ExtensionUiController {
 			refreshTranscript: ids => this.ctx.refreshTranscriptPresentation(new Set(ids)),
 			getLinkClicksAvailable: extensionLinkClicksAvailable,
 			setStatus: (key, text) => this.setHookStatus(key, text),
+			setUsageAccount: (provider, accountId) =>
+				this.ctx.statusLine.setUsageAccount(this.ctx.sessionManager.getSessionId(), provider, accountId),
 			setWorkingMessage: message => this.ctx.setWorkingMessage(message),
 			setWidget: (key, content, options) => this.setHookWidget(key, content, options),
 			setTitle: title => setExtensionTerminalTitle(title),
