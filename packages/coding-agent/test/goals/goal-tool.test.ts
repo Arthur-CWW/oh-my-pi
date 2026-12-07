@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "bun:test";
+import type { AssistantMessage, DisplayToolContent } from "@oh-my-pi/pi-ai";
 import { completionBudgetReport, GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
+import { goalContinuationActivity, type GoalModeState, type GoalTokenUsage } from "@oh-my-pi/pi-coding-agent/goals/state";
 import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
-import type { GoalModeState, GoalTokenUsage } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
@@ -56,6 +57,38 @@ function createRuntimeHarness(initialState?: GoalModeState) {
 		getState: () => cloneState(state),
 	};
 }
+
+describe("goal continuation activity", () => {
+	it("counts completed native calls, distinguishes their results, and ignores fresh call IDs", () => {
+		const card: DisplayToolContent = {
+			type: "displayTool",
+			id: "native-1",
+			name: "read_file",
+			status: "completed",
+			arguments: { path: "inventory.txt" },
+			result: { content: [{ type: "text", text: "Copper" }] },
+		};
+		const usage = { ...createUsage(), totalTokens: 0, cost: { ...createUsage(), total: 0 } };
+		const digest = (content: AssistantMessage["content"]) =>
+			goalContinuationActivity([
+				{
+					role: "assistant",
+					provider: "antigravity-cli",
+					api: "omp-agy-acp",
+					model: "gemini-4-neon",
+					stopReason: "stop",
+					usage,
+					timestamp: 0,
+					content,
+				},
+			]);
+		const first = digest([card]);
+		expect(first).not.toBe("");
+		expect(digest([{ ...card, id: "native-2" }])).toBe(first);
+		expect(digest([{ ...card, result: { content: [{ type: "text", text: "Silver" }] } }])).not.toBe(first);
+		expect(digest([{ ...card, status: "unconfirmed" }, { type: "text", text: "Still working" }])).toBe("");
+	});
+});
 
 describe("GoalTool", () => {
 	it("routes create/get/complete operations and returns completion budget details", async () => {

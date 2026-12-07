@@ -61,6 +61,16 @@ export function goalContinuationActivity(messages: readonly AgentMessage[]): str
 		if (message.role === "assistant") {
 			for (const block of message.content) {
 				if (block.type === "toolCall") record(["call", block.name, block.arguments]);
+				else if (block.type === "displayTool" && block.status === "completed") {
+					// Native agents execute their own tools, so the call and result arrive together.
+					record([
+						"display",
+						block.name,
+						block.replay?.arguments ?? block.arguments,
+						block.replay?.output ?? block.result?.content,
+						block.result?.isError === true,
+					]);
+				}
 			}
 		} else if (message.role === "toolResult") {
 			record(["result", message.toolName, message.content, message.isError === true]);
