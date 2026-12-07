@@ -65,7 +65,7 @@ describe("late branch delivery", () => {
 
 		const cardId = delivery.append([reply, card]);
 		expect(cardId).toBeDefined();
-		expect(manager.getLeafId()).toBe(cardId);
+		expect(cardId).toBe(manager.getLeafId() ?? undefined);
 		const [replyEntry, cardEntry] = manager.getBranch().slice(-2);
 		expect(replyEntry).toMatchObject({ parentId: parent, message: reply });
 		expect(cardEntry).toMatchObject({ id: cardId, parentId: replyEntry?.id, message: card });
