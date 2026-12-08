@@ -595,15 +595,17 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 								opts?.transformExpandedToolIO,
 							),
 						);
-					} else if ((includeAgy || opts?.includeThinking) && block.type === "thinking" && block.thinking.trim()) {
+					} else if ((opts?.includeThinking ?? includeAgy) && block.type === "thinking" && block.thinking.trim()) {
 						body.push(`_thinking:_ ${block.thinking}`);
 					} else if (includeAgy && block.type === "displayTool") {
 						body.push(`→ ${block.name} [${block.result?.isError ? "failed" : block.status}]`);
+						const transform = opts?.transformExpandedToolIO;
 						if (block.arguments !== undefined) {
-							body.push(boundedFencedToolContext(JSON.stringify(block.arguments, null, 2), "json").content);
+							const args = JSON.stringify(block.arguments, null, 2);
+							body.push(boundedFencedToolContext(transform?.(args) ?? args, "json").content);
 						}
 						const result = block.result && contentToText(block.result.content);
-						if (result) body.push(boundedFencedToolContext(result, "text").content);
+						if (result) body.push(boundedFencedToolContext(transform?.(result) ?? result, "text").content);
 					}
 					// redactedThinking elided entirely (no readable text)
 				}
@@ -668,9 +670,10 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 				const custom = msg as CustomMessage | HookMessage;
 				if (custom.role === "custom" && custom.excludeFromContext) {
 					if (opts?.includeAgyActivity && custom.customType === "omp-agy-action" && custom.details !== undefined) {
+						const details = JSON.stringify(custom.details, null, 2);
 						lines.push(
 							contentToText(custom.content),
-							boundedFencedToolContext(JSON.stringify(custom.details, null, 2), "json").content,
+							boundedFencedToolContext(opts.transformExpandedToolIO?.(details) ?? details, "json").content,
 							"",
 						);
 						lastWatchedLabel = undefined;

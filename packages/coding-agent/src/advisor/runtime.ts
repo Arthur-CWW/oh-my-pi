@@ -243,6 +243,9 @@ const MAX_COALESCE_ROUNDS = 3;
  */
 const MAX_QUARANTINE_RETRIES = 2;
 
+// Marks advisor-owned copies that may consult, but must not advance, transcript dedup.
+const TRANSIENT_CONTEXT = Symbol("advisor-transient-context");
+
 interface PendingDelta {
 	text: string;
 	rawMessages: AgentMessage[];
@@ -473,6 +476,29 @@ export class AdvisorRuntime {
 			return;
 		}
 		this.#dispatch(rendered ? { ...rendered, turns: 1 } : undefined);
+	}
+
+	/** Queue a native provider step without consuming any of the primary transcript. */
+	onProgress(messages: readonly AgentMessage[], opts: { dispatch: boolean }): void {
+		if (this.disposed || this.#quotaExhausted || this.#halted) return;
+		try {
+			const text = this.#formatRawDelta(messages, true, false);
+			const delta: PendingDelta | undefined = text
+				? {
+						text,
+						rawMessages: messages.map(message =>
+							message.role === "custom" ? { ...message, [TRANSIENT_CONTEXT]: true } : { ...message },
+						),
+						renderRevision: this.#renderRevision,
+						turns: 1,
+						wip: true,
+					}
+				: undefined;
+			if (opts.dispatch) this.#dispatch(delta);
+			else if (delta) this.#held.push(delta);
+		} catch (err) {
+			logger.warn("advisor provider progress failed", { err: String(err) });
+		}
 	}
 
 	/**
@@ -957,7 +983,7 @@ export class AdvisorRuntime {
 		});
 	}
 
-	#formatRawDelta(rawMessages: AgentMessage[], wip = false, updateSeenContext = true): string | null {
+	#formatRawDelta(rawMessages: readonly AgentMessage[], wip = false, updateSeenContext = true): string | null {
 		const delta = rawMessages
 			.filter(message => !(message.role === "custom" && message.customType === "advisor"))
 			.map(message =>
@@ -1093,7 +1119,7 @@ export class AdvisorRuntime {
 		if (this.#seenContext.get(msg.customType) === msg.content) {
 			return { ...msg, content: "(unchanged — still in effect)" };
 		}
-		this.#seenContext.set(msg.customType, msg.content);
+		if (!(TRANSIENT_CONTEXT in msg)) this.#seenContext.set(msg.customType, msg.content);
 		return msg;
 	}
 

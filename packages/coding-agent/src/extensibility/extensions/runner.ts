@@ -754,6 +754,7 @@ export class ExtensionRunner {
 	#sessionModes?: ExtensionContextActions["sessionModes"];
 	#getToolApprovalState?: ExtensionContextActions["getToolApprovalState"];
 	#reportNativeProviderProgress?: ExtensionContextActions["reportNativeProviderProgress"];
+	#reviewProviderProgress?: ExtensionContextActions["reviewProviderProgress"];
 	#nativeWork: JournalNativeWork | undefined;
 	#keybindings?: ExtensionContextActions["keybindings"];
 	#getMemoryFn?: () => MemoryRuntimeContext | undefined;
@@ -1169,6 +1170,7 @@ export class ExtensionRunner {
 		this.#sessionModes = contextActions.sessionModes;
 		this.#getToolApprovalState = contextActions.getToolApprovalState;
 		this.#reportNativeProviderProgress = contextActions.reportNativeProviderProgress;
+		this.#reviewProviderProgress = contextActions.reviewProviderProgress;
 		this.#keybindings = contextActions.keybindings;
 		this.#getContextUsageFn = contextActions.getContextUsage;
 		this.#compactFn = contextActions.compact;
@@ -2253,6 +2255,8 @@ export class ExtensionRunner {
 			reportNativeWork: this.#reportNativeWork,
 			getNativeWork: this.#getContextNativeWork,
 			reportNativeProviderProgress: this.#reportNativeProviderProgress,
+			reviewProviderProgress:
+				agent === this.agent && agent.kind === "main" ? this.#reviewProviderProgress : undefined,
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),

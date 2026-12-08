@@ -6939,6 +6939,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
+	reviewProviderProgress(messages: readonly AgentMessage[]): void {
+		if (this.#isDisposed || !this.agent.state.isStreaming) return;
+		const model = this.model;
+		if (!model || this.#modelRegistry.getSessionCapabilities?.(model).contextOwner !== "native") return;
+		this.#advisors.onProviderProgress(messages);
+	}
+
 	reportNativeProviderProgress(progress: NativeProviderProgress): void {
 		if (!this.isStreaming) return;
 		try {

@@ -300,6 +300,7 @@ export class ExtensionUiController {
 		const contextActions: ExtensionContextActions = {
 			getModel: () => this.ctx.session.model,
 			getToolApprovalState: () => this.ctx.session.getToolApprovalState(),
+			reviewProviderProgress: this.ctx.session.reviewProviderProgress.bind(this.ctx.session),
 			isIdle: () => !this.ctx.session.isStreaming,
 			abort: () => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, operatorStop: true }),
 			captureBranchDelivery: entryId => this.ctx.session.captureBranchDelivery(entryId),
@@ -530,6 +531,7 @@ export class ExtensionUiController {
 		const contextActions: ExtensionContextActions = {
 			getModel: () => this.ctx.session.model,
 			getToolApprovalState: () => this.ctx.session.getToolApprovalState(),
+			reviewProviderProgress: this.ctx.session.reviewProviderProgress.bind(this.ctx.session),
 			isIdle: () => !this.ctx.session.isStreaming,
 			abort: () => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, operatorStop: true }),
 			captureBranchDelivery: entryId => this.ctx.session.captureBranchDelivery(entryId),

@@ -962,6 +962,12 @@ export interface ExtensionContext {
 	getNativeWork?: () => JournalNativeWork | undefined;
 	/** Report provider-side work from the current foreground worker turn. */
 	reportNativeProviderProgress?: (progress: NativeProviderProgress) => void;
+	/**
+	 * Submit one completed internal step of this session's running main request for in-progress advisor review.
+	 * Only native-context providers should call this, and only from their owning main request (not side requests).
+	 * Transient messages do not enter the primary transcript; review follows advisor cadence and never blocks.
+	 */
+	reviewProviderProgress?(messages: readonly AgentMessage[]): void;
 	/** Trusted provenance for this exact mounted-command execution, absent for direct calls. */
 	readonly mountedCommand?: Readonly<{
 		toolCallId: string;
@@ -3002,6 +3008,7 @@ export interface ExtensionActions {
 /** Actions for ExtensionContext (ctx.* in event handlers). */
 export interface ExtensionContextActions {
 	reportNativeProviderProgress?: ExtensionContext["reportNativeProviderProgress"];
+	reviewProviderProgress?: ExtensionContext["reviewProviderProgress"];
 	getToolApprovalState?: ExtensionContext["getToolApprovalState"];
 	distress?: ExtensionDistressAPI;
 	scheduleTreeNavigation?: (targetId: string, options: ScheduleTreeNavigationOptions) => void;

@@ -673,6 +673,30 @@ export class SessionAdvisors {
 		if (this.#advisorEnabled) this.#buildAdvisorRuntime();
 	}
 
+	/** Queues a native provider step without opening a primary turn boundary or waiting for reviews. */
+	onProviderProgress(messages: readonly AgentMessage[]): void {
+		if (this.#advisors.length === 0) return;
+		this.#advisorPrimaryWillContinue = true;
+		const continuation = this.#advisorContinuation;
+		const advisorContinuation =
+			continuation !== undefined &&
+			lastPrimaryUserMessage(this.#host.agent.state.messages) === continuation.userMessage;
+		const defaultReviewMode = cfgAdvisorReviewMode.get(this.#host.settings);
+		const defaultReviewInterval = this.#defaultReviewInterval();
+		for (const advisor of this.#advisors) {
+			if (advisor.runtime.disposed || (advisor.reviewMode ?? defaultReviewMode) === "agent-end") continue;
+			const dispatch =
+				!advisorContinuation && ++advisor.eligibleUpdates % (advisor.reviewInterval ?? defaultReviewInterval) === 0;
+			if (dispatch) advisor.pendingCoveredTurn = this.#advisorPrimaryTurnsCompleted;
+			advisor.runtime.onProgress(messages, { dispatch });
+		}
+	}
+
+	#defaultReviewInterval(): number {
+		const interval = cfgAdvisorReviewInterval.get(this.#host.settings);
+		return Number.isFinite(interval) && interval >= 1 ? Math.trunc(interval) : 1;
+	}
+
 	/** Queues eligible primary updates for each live advisor. */
 	async onPrimaryTurnEnd(
 		messages: AgentMessage[],
@@ -708,9 +732,7 @@ export class SessionAdvisors {
 			if (!advisorContinuation || !this.#advisorPrimaryWillContinue) this.#advisorContinuation = undefined;
 			// The roster-less default advisor follows the cadence settings live.
 			const defaultReviewMode = cfgAdvisorReviewMode.get(this.#host.settings);
-			const configuredInterval = cfgAdvisorReviewInterval.get(this.#host.settings);
-			const defaultReviewInterval =
-				Number.isFinite(configuredInterval) && configuredInterval >= 1 ? Math.trunc(configuredInterval) : 1;
+			const defaultReviewInterval = this.#defaultReviewInterval();
 			let scheduledAdvisors: ActiveAdvisor[] | undefined;
 			for (const advisor of this.#advisors) {
 				if (advisor.runtime.disposed) continue;
