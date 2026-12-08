@@ -9,7 +9,13 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { BeforeAgentStartEvent, Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type {
+	BeforeAgentStartEvent,
+	Extension,
+	HeldComposerOutcome,
+	InputEvent,
+	InputEventResult,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
@@ -70,7 +76,12 @@ describe("queued user delivery policy", () => {
 	function setup(
 		responses: MockResponseSource = Array.from({ length: 8 }, () => ({ content: ["done"] })),
 		rebuildSystemPrompt?: AgentSessionConfig["rebuildSystemPrompt"],
-		options: { settings?: Settings; tools?: AgentTool[]; policy?: boolean } = {},
+		options: {
+			settings?: Settings;
+			tools?: AgentTool[];
+			policy?: boolean;
+			input?: (event: InputEvent) => InputEventResult | Promise<InputEventResult>;
+		} = {},
 	) {
 		const mock = createMockModel({ responses });
 		const requests: Context[] = [];
@@ -99,6 +110,8 @@ describe("queued user delivery policy", () => {
 				options.policy === false ? undefined : { systemPrompt: [...event.systemPrompt, "independent policy"] },
 			),
 		];
+		const input = options.input;
+		if (input) extensions[0].handlers.set("input", [async (event: unknown) => input(event as InputEvent)]);
 		const runner = new ExtensionRunner(extensions, new ExtensionRuntime(), manager.getCwd(), manager, registry);
 		const model = buildModel({
 			id: "mock",
@@ -185,6 +198,146 @@ describe("queued user delivery policy", () => {
 		expect(events.map(event => event.prompt)).toEqual(["initial", "first", "second"]);
 		expect(session.getQueuedMessages().followUp).toEqual([]);
 		expect(restore).not.toHaveBeenCalled();
+	});
+
+	it("replays a held follow-up through the input hook and atomically publishes the transformed steer", async () => {
+		const oldCompletion = Promise.withResolvers<boolean>();
+		const steerEntered = Promise.withResolvers<void>();
+		const finishSteer = Promise.withResolvers<void>();
+		const events: InputEvent[] = [];
+		const { agent, delivered } = setup(undefined, undefined, {
+			async input(event) {
+				events.push(event);
+				if (event.delivery === "followUp") return { holdFollowUp: oldCompletion.promise };
+				steerEntered.resolve();
+				await finishSteer.promise;
+				return { text: `Steered: ${event.text}` };
+			},
+		});
+		const streaming = Promise.withResolvers<void>();
+		const finishTurn = Promise.withResolvers<void>();
+		agent.setOnBeforeYield(async () => {
+			streaming.resolve();
+			await finishTurn.promise;
+		});
+		const initial = session.prompt("initial");
+		await streaming.promise;
+		const image: ImageContent = {
+			type: "image",
+			mimeType: "image/png",
+			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+		};
+		const snapshot = { text: "check the screenshot", images: [image] };
+		const restore = vi.fn();
+		const updates: { steering: string[]; followUp: string[] }[] = [];
+		try {
+			const admit = session.captureHeldComposerFollowUp();
+			const result = await session.extensionRunner!.emitInput(
+				snapshot.text,
+				snapshot.images,
+				"interactive",
+				"followUp",
+			);
+			expect(admit(snapshot, result.holdFollowUp!, restore)).toBe(true);
+			session.subscribe(event => {
+				if (event.type === "queue_update") updates.push({ steering: event.steering, followUp: event.followUp });
+			});
+			expect(await session.promoteQueuedMessage("missing")).toBe(false);
+			expect(events).toHaveLength(1);
+			const promoted = session.promoteQueuedMessage(snapshot.text);
+			await steerEntered.promise;
+			oldCompletion.resolve(false);
+			expect(await session.promoteQueuedMessage(snapshot.text)).toBe(false);
+			expect(session.getQueuedMessages().followUp).toEqual([snapshot.text]);
+			expect(updates).toEqual([]);
+			finishSteer.resolve();
+			expect(await promoted).toBe(true);
+			expect(events.map(({ delivery, text, images }) => ({ delivery, text, images }))).toEqual([
+				{ delivery: "followUp", ...snapshot },
+				{ delivery: "steer", ...snapshot },
+			]);
+			expect(updates).toEqual([{ steering: [`Steered: ${snapshot.text}`], followUp: [] }]);
+		} finally {
+			finishSteer.resolve();
+			finishTurn.resolve();
+			await initial;
+		}
+		await session.waitForIdle();
+		expect(delivered.filter(message => message.role === "user").slice(1)).toMatchObject([
+			{ content: [{ type: "text", text: `Steered: ${snapshot.text}` }, { type: "image" }], steering: true },
+		]);
+		expect(restore).not.toHaveBeenCalled();
+	});
+
+	it("admits a promoted steer held for acknowledgement without waiting or resending", async () => {
+		const completion = Promise.withResolvers<HeldComposerOutcome>();
+		const input = vi.fn(() => ({ holdFollowUp: completion.promise }));
+		const { agent, delivered, requests } = setup(undefined, undefined, { input });
+		const snapshot = { text: "check the current response" };
+		const original = Promise.withResolvers<boolean>();
+		const restore = vi.fn();
+		expect(session.captureHeldComposerFollowUp()(snapshot, original.promise, restore)).toBe(true);
+		const [oldMessage] = agent.peekFollowUpQueue();
+		expect(await session.promoteQueuedMessage(snapshot.text)).toBe(true);
+		expect(agent.peekFollowUpQueue()).toHaveLength(1);
+		expect(agent.peekFollowUpQueue()[0]).not.toBe(oldMessage);
+		expect(await session.promoteQueuedMessage(snapshot.text)).toBe(false);
+		expect(input).toHaveBeenCalledTimes(1);
+		original.resolve(false);
+		completion.resolve({ delivered: snapshot });
+		await setImmediate();
+		expect(session.getQueuedMessages().followUp).toEqual([]);
+		expect(delivered).toMatchObject([{ role: "user", content: snapshot.text }]);
+		expect(requests).toEqual([]);
+		expect(restore).not.toHaveBeenCalled();
+	});
+
+	it("does not resend an original steer hold awaiting acknowledgement when promoted", async () => {
+		const input = vi.fn(() => ({ handled: true }));
+		setup(undefined, undefined, { input });
+		const snapshot = { text: "already steering" };
+		const pendingAck = Promise.withResolvers<HeldComposerOutcome>();
+		const restore = vi.fn();
+		expect(session.captureHeldComposerFollowUp("steer")(snapshot, pendingAck.promise, restore)).toBe(true);
+		expect(await session.promoteQueuedMessage(snapshot.text)).toBe(false);
+		expect(input).not.toHaveBeenCalled();
+		pendingAck.resolve({ delivered: snapshot });
+		await setImmediate();
+		expect(session.getQueuedMessages().followUp).toEqual([]);
+		expect(restore).not.toHaveBeenCalled();
+	});
+
+	it("drops the original hold without queueing another prompt when the hook handles the steer", async () => {
+		const { requests } = setup(undefined, undefined, { input: () => ({ handled: true }) });
+		const completion = Promise.withResolvers<boolean>();
+		const restore = vi.fn();
+		expect(session.captureHeldComposerFollowUp()({ text: "consume me" }, completion.promise, restore)).toBe(true);
+		expect(await session.promoteQueuedMessage("consume me")).toBe(true);
+		completion.resolve(false);
+		await setImmediate();
+		expect(session.getQueuedMessages()).toEqual({ steering: [], followUp: [], liveSteered: 0 });
+		expect(requests).toEqual([]);
+		expect(restore).not.toHaveBeenCalled();
+	});
+
+	it("keeps the original hold and queue order when the replay cannot be admitted", async () => {
+		const { agent } = setup(undefined, undefined, { input: () => ({ text: "", images: [] }) });
+		const completion = Promise.withResolvers<boolean>();
+		const restore = vi.fn();
+		const admit = session.captureHeldComposerFollowUp();
+		const before = { text: "first" };
+		const target = { text: "  second  ", images: [{ type: "image" as const, mimeType: "image/png", data: "YQ==" }] };
+		const after = { text: "third" };
+		for (const draft of [before, target, after]) expect(admit(draft, completion.promise, restore)).toBe(true);
+		const original = agent.peekFollowUpQueue().slice();
+		expect(await session.promoteQueuedMessage(target.text)).toBe(false);
+		expect(agent.peekSteeringQueue()).toEqual([]);
+		expect(agent.peekFollowUpQueue()).toEqual(original);
+		expect(agent.peekFollowUpQueue()[1]).toBe(original[1]);
+		expect(restore).not.toHaveBeenCalled();
+		completion.resolve(false);
+		await setImmediate();
+		expect(restore).toHaveBeenCalledWith([before, target, after]);
 	});
 
 	it("records acknowledged held input without submitting a second turn", async () => {

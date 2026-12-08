@@ -2341,7 +2341,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (typeof command.message !== "string") {
 					return error(id, "promote_queued_message", "message must be a string");
 				}
-				return success(id, "promote_queued_message", { promoted: session.promoteQueuedMessage(command.message) });
+				return success(id, "promote_queued_message", {
+					promoted: await session.promoteQueuedMessage(command.message),
+				});
 			}
 
 			case "abort": {

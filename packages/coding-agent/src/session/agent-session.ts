@@ -977,6 +977,10 @@ type HeldComposerFollowUp = {
 	restore: (drafts: ComposerSnapshot[]) => void;
 	removeAbortListener?: () => void;
 	ready: boolean;
+	/** This steer may have reached the provider; do not resend it while it awaits an outcome. */
+	promotedSteer?: boolean;
+	/** An old completion that races a promotion applies only if the promotion fails. */
+	promotion?: { outcome?: HeldComposerOutcome };
 };
 
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
@@ -1204,7 +1208,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #queuedMessageRawText = new WeakMap<AgentMessage, string>();
 	readonly #heldComposerFollowUps = new Map<AgentMessage, HeldComposerFollowUp>();
 	readonly #isHeldComposerFollowUp = (message: AgentMessage): boolean => this.#heldComposerFollowUps.has(message);
-	#heldComposerDispatching = false;
+	#heldComposerDispatching: AgentMessage | undefined;
 	#heldComposerEpoch = 0;
 	#extensionLoopEndNotification: Promise<void> | undefined;
 
@@ -11809,6 +11813,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Queue a steering message to interrupt the agent mid-run.
 	 */
 	async steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
+		await this.#queueSteeringMessage(text, images, options);
+	}
+
+	#queueSteeringMessage(
+		text: string,
+		images: ImageContent[] | undefined,
+		options?: SteerOptions,
+		replaceHeldFollowUp?: AgentMessage,
+	): Promise<boolean> {
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
@@ -11821,12 +11834,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Stamp before image preprocessing so a queued image steer measures from
 		// the operator's submission, not after the vision-model description.
 		const submittedAt = Date.now();
-		await this.#queueUserMessage(queued.text, images, "steer", {
+		return this.#queueUserMessage(queued.text, images, "steer", {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
 			prependMessages: queued.prependMessages,
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
+			replaceHeldFollowUp,
 		});
 	}
 
@@ -12098,6 +12112,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
+			/** Keep the original held input pending until its replacement is ready to publish. */
+			replaceHeldFollowUp?: AgentMessage;
 		},
 	): Promise<boolean> {
 		if (this.#isDisposed) throw new Error("Session is closing; new messages are not accepted");
@@ -12172,6 +12188,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#resumeStrandedIrcAsides();
 			return true;
 		}
+		let remainingFollowUps: AgentMessage[] | undefined;
+		if (options?.replaceHeldFollowUp) {
+			remainingFollowUps = this.#takeHeldComposerFollowUpForPromotion(options.replaceHeldFollowUp);
+			if (!remainingFollowUps) return false;
+		}
 		// The session-agent notice rides in prependMessages (from prompt() or
 		// #expandQueuedMentions), so it arrives alongside the user message in the same turn (#14093).
 		const queued = this.#pushQueuedUserMessage(
@@ -12181,6 +12202,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution,
 			timestamp ?? Date.now(),
 			rawText,
+			remainingFollowUps,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -12204,6 +12226,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		attribution: MessageAttribution,
 		timestamp: number,
 		rawText: string,
+		remainingFollowUps?: AgentMessage[],
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage =
@@ -12216,7 +12239,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const message of group) this.agent.followUp(message);
 			return group;
 		}
-		for (const message of group) this.agent.steer(message);
+		if (remainingFollowUps) this.agent.moveFollowUpsToSteering(remainingFollowUps, group);
+		else for (const message of group) this.agent.steer(message);
 		// Wake any listener parked on steering arrival (the ACP permission
 		// gate): the message is on the queue now, so its wait ends even
 		// though the streaming boundary poll has not run yet. The whole
@@ -12430,7 +12454,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Capture the journal, model and prompt generation before an asynchronous TUI input hook. */
-	captureHeldComposerFollowUp(): HeldComposerAdmission {
+	captureHeldComposerFollowUp(delivery: "steer" | "followUp" = "followUp"): HeldComposerAdmission {
+		return this.#captureHeldComposerFollowUp(undefined, delivery);
+	}
+
+	#captureHeldComposerFollowUp(
+		replaceHeldFollowUp?: AgentMessage,
+		delivery: "steer" | "followUp" = "followUp",
+	): HeldComposerAdmission {
 		const sessionId = this.sessionManager.getSessionId();
 		const sessionFile = this.sessionManager.getSessionFile();
 		const generation = this.#promptGeneration;
@@ -12452,6 +12483,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				void Promise.resolve(completion).catch(() => {});
 				return false;
 			}
+			let remainingFollowUps: AgentMessage[] | undefined;
+			if (replaceHeldFollowUp) {
+				remainingFollowUps = this.#takeHeldComposerFollowUpForPromotion(replaceHeldFollowUp);
+				if (!remainingFollowUps) {
+					void Promise.resolve(completion).catch(() => {});
+					return false;
+				}
+			}
 			const message = this.#composerMessage(snapshot);
 			const onAbort = signal
 				? () => {
@@ -12464,12 +12503,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				snapshot,
 				restore,
 				ready: false,
+				promotedSteer: replaceHeldFollowUp !== undefined || delivery === "steer",
 				removeAbortListener: onAbort ? () => signal?.removeEventListener("abort", onAbort) : undefined,
 			});
 			this.#queuedMessageRawText.set(message, snapshot.text);
 			this.#observeHeldComposerCompletion(message, completion);
 			this.agent.isFollowUpDeliveryBlocked = this.#isHeldComposerFollowUp;
-			this.agent.followUp(message);
+			if (remainingFollowUps) {
+				remainingFollowUps.push(message);
+				this.agent.replaceQueue("followUp", remainingFollowUps);
+			} else this.agent.followUp(message);
 			return true;
 		};
 	}
@@ -12486,27 +12529,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const settle = (outcome: HeldComposerOutcome) => {
 			const session = sessionRef.deref();
 			const record = messageRef.deref();
-			if (!session || !record) return;
-			const held = session.#heldComposerFollowUps.get(record);
-			if (!held) return;
-			if (outcome === true) held.ready = true;
-			else if (outcome && typeof outcome === "object" && "delivered" in outcome) {
-				const { text, images } = outcome.delivered;
-				session.#forgetHeldComposerEntry(record);
-				session.agent.replaceQueue(
-					"followUp",
-					session.agent.peekFollowUpQueue().filter(message => message !== record),
-				);
-				session.#appendAcknowledgedSteer({ text, images, customPrompt: held.snapshot.customPrompt });
-			} else {
-				if (outcome && typeof outcome === "object" && typeof outcome.unconfirmed === "string") {
-					session.emitNotice("warning", outcome.unconfirmed, "composer-delivery");
-				}
-				session.restoreHeldComposerFollowUps();
-			}
-			session.#scheduleQueuedMessageDrain();
+			if (session && record) session.#settleHeldComposerCompletion(record, outcome);
 		};
 		void Promise.resolve(completion).then(settle, () => settle(false));
+	}
+
+	#settleHeldComposerCompletion(message: AgentMessage, outcome: HeldComposerOutcome): void {
+		const held = this.#heldComposerFollowUps.get(message);
+		if (!held) return;
+		if (held.promotion) {
+			held.promotion.outcome = outcome;
+			return;
+		}
+		if (outcome === true) held.ready = true;
+		else if (outcome && typeof outcome === "object" && "delivered" in outcome) {
+			const { text, images } = outcome.delivered;
+			this.#forgetHeldComposerEntry(message);
+			this.agent.replaceQueue(
+				"followUp",
+				this.agent.peekFollowUpQueue().filter(candidate => candidate !== message),
+			);
+			this.#appendAcknowledgedSteer({ text, images, customPrompt: held.snapshot.customPrompt });
+		} else {
+			if (outcome && typeof outcome === "object" && typeof outcome.unconfirmed === "string") {
+				this.emitNotice("warning", outcome.unconfirmed, "composer-delivery");
+			}
+			this.restoreHeldComposerFollowUps();
+		}
+		this.#scheduleQueuedMessageDrain();
 	}
 
 	/** Return unsent held input to its composer, ordered before any newer draft. */
@@ -12549,6 +12599,65 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return held;
 	}
 
+	/** Forget the original hold at commit time, without returning it to its composer. */
+	#takeHeldComposerFollowUpForPromotion(message: AgentMessage): AgentMessage[] | undefined {
+		if (
+			!this.#heldComposerFollowUps.get(message)?.promotion ||
+			this.#isDisposed ||
+			this.#abortInProgress ||
+			this.#taskDetachStopped ||
+			this.isSessionTransitioning
+		)
+			return undefined;
+		const followUp = this.agent.peekFollowUpQueue();
+		const index = followUp.indexOf(message);
+		if (index < 0) return undefined;
+		const remaining = this.#withoutQueuedUserMessage(followUp, index);
+		this.#forgetHeldComposerEntry(message);
+		return remaining;
+	}
+
+	async #promoteHeldComposerFollowUp(message: AgentMessage, held: HeldComposerFollowUp): Promise<boolean> {
+		if (held.promotion || (held.promotedSteer && !held.ready) || this.#heldComposerDispatching === message) {
+			return false;
+		}
+		// Reserve the existing queue slot across the hook and image preprocessing. If the
+		// replay fails, the original hold, position and attachments are still intact.
+		const promotion: NonNullable<HeldComposerFollowUp["promotion"]> = {};
+		held.promotion = promotion;
+		const admit = this.#captureHeldComposerFollowUp(message);
+		const { snapshot } = held;
+		try {
+			const text = snapshot.text.trim();
+			const result = await this.extensionRunner?.emitInput(
+				text,
+				snapshot.images?.map(image => ({ ...image })),
+				snapshot.customPrompt ? "collab" : "interactive",
+				"steer",
+			);
+			if (result?.holdFollowUp !== undefined) {
+				return admit(snapshot, result.holdFollowUp, held.restore, result.holdFollowUpSignal);
+			}
+			if (result?.handled) {
+				const remaining = this.#takeHeldComposerFollowUpForPromotion(message);
+				if (!remaining) return false;
+				this.agent.replaceQueue("followUp", remaining);
+				return true;
+			}
+			const steeredText = result?.text?.trim() ?? text;
+			const images = result?.images ?? snapshot.images;
+			if (!steeredText && !images?.length) return false;
+			return await this.#queueSteeringMessage(steeredText, images, undefined, message);
+		} catch {
+			return false;
+		} finally {
+			held.promotion = undefined;
+			if (promotion.outcome !== undefined) this.#settleHeldComposerCompletion(message, promotion.outcome);
+			this.#reconcileQueuedMessageDrain();
+			this.#scheduleQueuedMessageDrain();
+		}
+	}
+
 	#takeComposerQueueEntry(message: AgentMessage): ComposerSnapshot {
 		return this.#forgetHeldComposerEntry(message)?.snapshot ?? toRestoredQueuedMessage(message);
 	}
@@ -12572,14 +12681,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		)
 			return undefined;
 		const message = this.agent.peekFollowUpQueue()[0];
-		return this.#heldComposerFollowUps.get(message)?.ready ? message : undefined;
+		const held = this.#heldComposerFollowUps.get(message);
+		return held?.ready && !held.promotion ? message : undefined;
 	}
 
 	#scheduleHeldComposerFollowUp(): void {
 		if (this.#heldComposerDispatching) return;
 		const message = this.#readyHeldComposerFollowUp();
 		if (!message) return;
-		this.#heldComposerDispatching = true;
+		this.#heldComposerDispatching = message;
 		queueMicrotask(async () => {
 			try {
 				if (this.#readyHeldComposerFollowUp() !== message) return;
@@ -12597,7 +12707,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!(error instanceof PromptDroppedError)) this.emitNotice("error", String(error));
 				}
 			} finally {
-				this.#heldComposerDispatching = false;
+				this.#heldComposerDispatching = undefined;
 				this.#scheduleQueuedMessageDrain();
 			}
 		});
@@ -13508,14 +13618,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Move the first matching user follow-up and its hidden companions to the end of the
-	 * steering queue without preprocessing them again. Matches exactly like
-	 * {@link removeQueuedMessage}; agent-attributed handoffs are never promoted. A missing
-	 * or already delivered target changes nothing; repeated calls may promote duplicates.
+	 * steering queue without preprocessing them again. A composer hold has not gone through
+	 * normal admission yet, so replay its input hook with steering intent instead. Matches
+	 * exactly like {@link removeQueuedMessage}; agent-attributed handoffs are never promoted.
 	 */
-	promoteQueuedMessage(text: string): boolean {
+	async promoteQueuedMessage(text: string): Promise<boolean> {
 		const followUp = this.agent.peekFollowUpQueue();
 		const index = this.#findQueuedUserMessage(followUp, text);
-		if (index < 0 || this.#heldComposerFollowUps.has(followUp[index])) return false;
+		if (index < 0) return false;
+		const selected = followUp[index];
+		const held = this.#heldComposerFollowUps.get(selected);
+		if (held) return this.#promoteHeldComposerFollowUp(selected, held);
 
 		const promoted = followUp.slice(this.#queuedUserGroupStart(followUp, index), index + 1);
 		const message = promoted[promoted.length - 1];

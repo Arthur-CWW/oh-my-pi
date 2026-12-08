@@ -434,16 +434,18 @@ The official Python client exposes `remove_queued_message(message, queue) -> Rem
 
 ### `promote_queued_message` payload
 
-Move the first matching user-authored follow-up to the end of the steering queue:
+Promote the first matching user-authored follow-up to steer now:
 
 ```json
 {"id":"req_3","type":"promote_queued_message","message":"Use the existing parser"}
 {"id":"req_3","type":"response","command":"promote_queued_message","success":true,"data":{"promoted":true}}
 ```
 
-The command moves the existing queued message, including its attachments and contiguous preceding hidden user companions, without reprocessing or duplicating it. `message` matches exactly as for `remove_queued_message`, so agent-authored entries never match. With duplicate text, each request moves only the first matching follow-up; repeating a successful request can move another occurrence.
+`message` matches exactly as for `remove_queued_message`, so agent-authored entries never match. With duplicate text, each request targets only the first matching follow-up; repeating a successful request can target another occurrence.
 
-`data.promoted: false` means no matching user follow-up is pending at dispatch time (for example, it was already delivered). Non-string `message` values produce an error response. Existing steering, follow-up, and interrupt modes still apply; promotion does not abort the model stream or guarantee cancellation of running tools. While the agent is idle, a promoted message starts a turn right away, including after a user `abort` — promoting is an explicit request to steer now. The move is reported as one `queue_update` in which the message has already left `followUp` and joined `steering`.
+Ordinary follow-ups move to the end of the steering queue with their attachments and contiguous preceding hidden user companions, without reprocessing. A single `queue_update` reports the move from `followUp` to `steering`. For a composer follow-up held by an extension, the input hook receives the original text and attachments again with `delivery: "steer"`. `data.promoted: true` means that input was admitted, not that it reached the model: the hook may consume it, transform it, or hold the steer pending delivery. The original hold no longer delivers or restores the message. If the steer cannot be admitted, the original hold stays in place.
+
+`data.promoted: false` means there was no matching pending follow-up or its steer could not be admitted. Non-string `message` values produce an error response. Existing steering, follow-up, and interrupt modes still apply; promotion does not abort the model stream or guarantee cancellation of running tools. While the agent is idle, an item moved to the steering queue starts a turn right away, including after a user `abort`.
 
 Since `prompt` acknowledges only once the message is admitted (see above), a `promote_queued_message` sent immediately after a queued `prompt`'s acknowledgement reliably observes it. Older runtimes reject this command; clients must not fall back to `steer`, which would enqueue a duplicate. The TypeScript client exposes `promoteQueuedMessage(message): Promise<{ promoted: boolean }>`, and its `prompt(message, images?, streamingBehavior?)` accepts `"steer"` or `"followUp"` to queue a prompt sent while the agent is busy.
 

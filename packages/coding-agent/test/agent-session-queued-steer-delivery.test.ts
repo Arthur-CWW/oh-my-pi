@@ -1105,9 +1105,9 @@ describe("AgentSession queued steer delivery", () => {
 					"followUp",
 				).catch(error => queued.reject(error));
 				await withTimeout(queued.promise, 2_000, "Skill did not reach the native queue");
-				promoted = session.promoteQueuedMessage(invocation);
+				promoted = await session.promoteQueuedMessage(invocation);
 				queueAfterPromotion = session.getQueuedMessages();
-				promotedAgain = session.promoteQueuedMessage(invocation);
+				promotedAgain = await session.promoteQueuedMessage(invocation);
 			});
 
 			await session.prompt("start");
@@ -1149,7 +1149,7 @@ describe("AgentSession queued steer delivery", () => {
 				[first, , second] = session.agent.peekFollowUpQueue();
 				first!.timestamp = 1_000;
 				second!.timestamp = 2_000;
-				promoted = session.promoteQueuedMessage("duplicate");
+				promoted = await session.promoteQueuedMessage("duplicate");
 				queued = session.getQueuedMessages();
 			});
 
@@ -1196,8 +1196,8 @@ describe("AgentSession queued steer delivery", () => {
 			const steering = structuredClone(session.agent.peekSteeringQueue());
 			const followUp = structuredClone(session.agent.peekFollowUpQueue());
 
-			expect(session.promoteQueuedMessage("target")).toBe(false);
-			expect(session.promoteQueuedMessage("absent")).toBe(false);
+			expect(await session.promoteQueuedMessage("target")).toBe(false);
+			expect(await session.promoteQueuedMessage("absent")).toBe(false);
 			expect(session.agent.peekSteeringQueue()).toEqual(steering);
 			expect(session.agent.peekFollowUpQueue()).toEqual(followUp);
 		});
@@ -1216,11 +1216,11 @@ describe("AgentSession queued steer delivery", () => {
 				await session.followUp("/review raw", undefined, { expandPromptTemplates: false });
 				await session.followUp("/review expanded");
 				await session.followUp("/review chip");
-				promoted = [
+				promoted = await Promise.all([
 					session.promoteQueuedMessage("/review raw"),
 					session.promoteQueuedMessage("/review expanded"),
 					session.promoteQueuedMessage("Review chip"),
-				];
+				]);
 			});
 
 			await session.prompt("start");
@@ -1248,7 +1248,7 @@ describe("AgentSession queued steer delivery", () => {
 				// Promotion moves the same message object into the steering queue; its
 				// raw-text record must follow so the caller can still remove it by the
 				// exact "/cmd args" it originally submitted.
-				expect(session.promoteQueuedMessage("/cmd args")).toBe(true);
+				expect(await session.promoteQueuedMessage("/cmd args")).toBe(true);
 				expect(session.getQueuedMessages()).toEqual({ steering: ["Expanded args"], followUp: [], liveSteered: 0 });
 
 				expect(session.removeQueuedMessage("/cmd args", "steering")).toBe(true);
@@ -1309,22 +1309,23 @@ describe("AgentSession queued steer delivery", () => {
 			};
 			const otherCompanion: AgentMessage = { ...companion, content: "Other image description", timestamp: 13 };
 			const otherPrompt: AgentMessage = { role: "user", content: "Other request", timestamp: 14 };
-			let promoted: boolean[] = [];
-			let injected = false;
+			let promoted: Promise<boolean[]> | undefined;
 			session.subscribe(event => {
-				if (event.type !== "turn_end" || injected) return;
-				injected = true;
+				if (event.type !== "turn_end" || promoted) return;
 				session.agent.replaceQueues(
 					[],
 					[videoNotice, keywordNotice, companion, imagePrompt, customPrompt, otherCompanion, otherPrompt],
 				);
-				promoted = [session.promoteQueuedMessage("[Image]"), session.promoteQueuedMessage("/guest request")];
+				promoted = Promise.all([
+					session.promoteQueuedMessage("[Image]"),
+					session.promoteQueuedMessage("/guest request"),
+				]);
 			});
 
 			await session.prompt("start");
 			await session.waitForIdle();
 
-			expect(promoted).toEqual([true, true]);
+			expect(await promoted).toEqual([true, true]);
 			const delivered = session.messages.filter(message => message.role === "custom" || message.role === "user");
 			expect(delivered.slice(1)).toEqual([
 				videoNotice,
@@ -1372,7 +1373,7 @@ describe("AgentSession queued steer delivery", () => {
 				if (injected) return;
 				injected = true;
 				await session.followUp("Inspect [Image #1]", [PATH_PASTED_IMAGE]);
-				promoted = session.promoteQueuedMessage("Inspect [Image #1]");
+				promoted = await session.promoteQueuedMessage("Inspect [Image #1]");
 				steering = [...session.agent.peekSteeringQueue()];
 				followUp = [...session.agent.peekFollowUpQueue()];
 			});
@@ -1450,7 +1451,7 @@ describe("AgentSession queued steer delivery", () => {
 					streamingBehavior: "followUp",
 				});
 				await followUpPromise;
-				promoted = session.promoteQueuedMessage("follow-up with ?ultrathink");
+				promoted = await session.promoteQueuedMessage("follow-up with ?ultrathink");
 			});
 
 			await session.prompt("start");
@@ -1470,11 +1471,11 @@ describe("AgentSession queued steer delivery", () => {
 			expect(session.getQueuedMessages()).toEqual({ steering: [], followUp: ["wake me"], liveSteered: 0 });
 			const delivered = nextUserMessage(session, "wake me");
 
-			expect(session.promoteQueuedMessage("wake me")).toBe(true);
+			expect(await session.promoteQueuedMessage("wake me")).toBe(true);
 			await delivered;
 			await session.waitForIdle();
 
-			expect(session.promoteQueuedMessage("wake me")).toBe(false);
+			expect(await session.promoteQueuedMessage("wake me")).toBe(false);
 			expect(session.agent.hasQueuedMessages()).toBe(false);
 			expect(mock.calls).toHaveLength(1);
 			expect(session.messages.filter(message => message.role === "user")).toHaveLength(1);
@@ -1489,9 +1490,10 @@ describe("AgentSession queued steer delivery", () => {
 					updates.push({ steering: event.steering, followUp: event.followUp, liveSteered: event.liveSteered });
 			});
 			try {
-				expect(session.promoteQueuedMessage("keep me visible")).toBe(true);
+				const promoted = session.promoteQueuedMessage("keep me visible");
 				// Synchronous snapshot: the idle drain has not dequeued it yet.
 				expect(updates).toEqual([{ steering: ["keep me visible"], followUp: [], liveSteered: 0 }]);
+				expect(await promoted).toBe(true);
 			} finally {
 				unsubscribe();
 			}
@@ -1546,7 +1548,7 @@ describe("AgentSession queued steer delivery", () => {
 				try {
 					await withTimeout(started.promise, 2_000, "The first tool did not start");
 					await session.followUp("change direction");
-					expect(session.promoteQueuedMessage("change direction")).toBe(true);
+					expect(await session.promoteQueuedMessage("change direction")).toBe(true);
 					if (mode === "immediate")
 						await withTimeout(interrupted.promise, 2_000, "Promotion did not wake the tool interrupt");
 				} finally {

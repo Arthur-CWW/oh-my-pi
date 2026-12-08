@@ -1170,7 +1170,7 @@ export class CollabHost {
 			const customPrompt = { customType: COLLAB_PROMPT_MESSAGE_TYPE, details };
 			const runner = session.extensionRunner;
 			if (session.isStreaming && runner?.hasHandlers("input") && !/^[\/!$]/.test(text.trimStart())) {
-				const hold = session.captureHeldComposerFollowUp();
+				const hold = session.captureHeldComposerFollowUp(delivery);
 				const result = await runner.emitInput(
 					text,
 					images?.map(image => ({ ...image })),

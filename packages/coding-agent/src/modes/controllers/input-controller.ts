@@ -1244,7 +1244,7 @@ export class InputController {
 			const submittedImages = inputImages;
 			const admitHeld =
 				!this.ctx.collabGuest && (runner?.hasHandlers("input") || this.ctx.session.hasPendingDeferredExtensions)
-					? this.ctx.session.captureHeldComposerFollowUp?.()
+					? this.ctx.session.captureHeldComposerFollowUp?.("steer")
 					: undefined;
 
 			// Input hooks pass in submission order with the follow-up key's (see `#submissionHookOrder`):
@@ -2259,7 +2259,7 @@ export class InputController {
 		const runner = this.ctx.session.extensionRunner;
 		const admitHeld =
 			!this.ctx.collabGuest && (runner?.hasHandlers("input") || this.ctx.session.hasPendingDeferredExtensions)
-				? this.ctx.session.captureHeldComposerFollowUp?.()
+				? this.ctx.session.captureHeldComposerFollowUp?.("followUp")
 				: undefined;
 		// The conversation this was sent in; a queued `/compact` must not land in another one.
 		const origin = conversationPosition(this.ctx.sessionManager);
