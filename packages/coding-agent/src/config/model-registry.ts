@@ -5034,6 +5034,10 @@ export interface ProviderConfigInput {
 		login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials | string>;
 		refreshToken?(credentials: OAuthCredentials): Promise<OAuthCredentials>;
 		getApiKey?(credentials: OAuthCredentials): string;
+		checkAccount?(
+			credentials: OAuthCredentials,
+			request: { model: Model<Api>; signal: AbortSignal },
+		): Promise<string | undefined>;
 		modifyModels?(models: Model<Api>[], credentials: OAuthCredentials): Model<Api>[];
 	};
 	/**

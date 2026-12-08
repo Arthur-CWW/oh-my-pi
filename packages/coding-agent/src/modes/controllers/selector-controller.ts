@@ -66,7 +66,7 @@ import { FileSessionStorage } from "../../session/session-storage";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import type { LogoutAccount } from "@oh-my-pi/pi-tui/overlays/logout-account-selector";
 import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
-import { toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
+import { pinSessionAccountTui, toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
 import {
 	accountIdentityLabel,
 	collectStoredAccounts,
@@ -2526,15 +2526,23 @@ export class SelectorController {
 			const selector = new SessionAccountSelectorComponent(
 				providerName,
 				accounts,
-				account => {
+				async account => {
 					done();
-					if (!session.pinCurrentProviderOAuthAccount(account.credentialId)) {
-						this.ctx.showWarning(`${account.label} is no longer available to pin.`);
+					const result = await pinSessionAccountTui(this.ctx, session, {
+						provider: accountList.provider,
+						providerName,
+						accounts,
+						account,
+					});
+					if (result.status === "unavailable") {
+						this.ctx.showWarning(result.message);
 						return;
 					}
-					this.ctx.showStatus(`Pinned ${account.label} to this session for ${providerName}.`);
-					this.ctx.statusLine.invalidate();
-					this.ctx.ui.requestRender();
+					this.ctx.showStatus(result.message);
+					if (result.status === "pinned") {
+						this.ctx.statusLine.invalidate();
+						this.ctx.ui.requestRender();
+					}
 				},
 				() => {
 					done();

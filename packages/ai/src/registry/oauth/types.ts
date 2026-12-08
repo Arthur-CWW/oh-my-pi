@@ -1,5 +1,5 @@
 import type { OAuthRefreshReason } from "../../auth/types";
-import type { FetchImpl } from "../../types";
+import type { Api, FetchImpl, Model } from "../../types";
 import type { OAuthProviderUnion } from "../registry";
 
 export type OAuthCredentials = {
@@ -138,6 +138,11 @@ export interface OAuthProviderInterface {
 		reason?: OAuthRefreshReason,
 	): Promise<OAuthCredentials>;
 	getApiKey?(credentials: OAuthCredentials): string;
+	/** Return a reason this stored account cannot serve the model now, or undefined if it can. */
+	checkAccount?(
+		credentials: OAuthCredentials,
+		request: { model: Model<Api>; signal: AbortSignal },
+	): Promise<string | undefined>;
 	/** Store resulting OAuth credentials under a different provider id. */
 	readonly storeCredentialsAs?: string;
 }

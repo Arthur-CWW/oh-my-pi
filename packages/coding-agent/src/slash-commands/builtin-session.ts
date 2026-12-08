@@ -30,7 +30,12 @@ import {
 	toResetUsageAccounts,
 } from "./helpers/reset-usage";
 import type { ResetUsageAccount } from "@oh-my-pi/pi-tui/overlays/reset-usage-selector";
-import { matchSessionPinAccounts, toSessionPinAccounts } from "./helpers/session-pin";
+import {
+	matchSessionPinAccounts,
+	pinSessionAccount,
+	pinSessionAccountTui,
+	toSessionPinAccounts,
+} from "./helpers/session-pin";
 import {
 	launchStatsDashboard,
 	parseStatsDashboardArgs,
@@ -40,7 +45,7 @@ import {
 import { StatsNotice } from "@oh-my-pi/pi-tui/overlays/stats-notice";
 import { handleTodoAcp } from "./helpers/todo";
 import { buildUsageReportText } from "./helpers/usage-report";
-import type { SlashCommandRuntime, SlashCommandSpec } from "./types";
+import type { SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 
 async function handleUsageResetCommand(
 	arg: string,
@@ -122,6 +127,7 @@ async function handleSessionPinCommand(
 	arg: string,
 	session: AgentSession,
 	output: SlashCommandRuntime["output"],
+	options: Pick<SlashCommandRuntime, "signal" | "runCommandInBackground"> & { tui?: TuiSlashCommandRuntime["ctx"] },
 ): Promise<void> {
 	if (session.isStreaming) {
 		await output("Cannot pin an account while the session is streaming.");
@@ -176,11 +182,24 @@ async function handleSessionPinCommand(
 		return;
 	}
 	const account = matches[0];
-	if (!account || !session.pinCurrentProviderOAuthAccount(account.credentialId)) {
-		await output(`${account?.label ?? selector} is no longer available to pin.`);
+	if (!account) {
+		await output(`${selector} is no longer available to pin.`);
 		return;
 	}
-	await output(`Pinned ${account.label} to this session for ${providerName}.`);
+	const target = { provider: accountList.provider, providerName, accounts, account };
+	if (options.tui) {
+		await output((await pinSessionAccountTui(options.tui, session, target)).message);
+		return;
+	}
+	const result = pinSessionAccount(session, target, options.signal);
+	if (result instanceof Promise && options.runCommandInBackground) {
+		// RPC must release its queue so an abort request can cancel validation.
+		options.runCommandInBackground(async () => {
+			await output((await result).message);
+		});
+		return;
+	}
+	await output((await result).message);
 }
 
 /**
@@ -301,7 +320,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return commandConsumed();
 			}
 			if (verb === "pin") {
-				await handleSessionPinCommand(rest, runtime.session, runtime.output);
+				await handleSessionPinCommand(rest, runtime.session, runtime.output, runtime);
 				return commandConsumed();
 			}
 			return usage("Usage: /session [info|delete|pin [account]]", runtime);
@@ -315,7 +334,9 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			if (verb === "pin") {
 				if (rest) {
-					await handleSessionPinCommand(rest, runtime.ctx.session, text => runtime.ctx.showStatus(text));
+					await handleSessionPinCommand(rest, runtime.ctx.session, text => runtime.ctx.showStatus(text), {
+						tui: runtime.ctx,
+					});
 					refreshStatusLine(runtime.ctx);
 				} else {
 					await runtime.ctx.showSessionPinSelector();

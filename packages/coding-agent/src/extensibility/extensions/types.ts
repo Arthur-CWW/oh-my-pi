@@ -2833,6 +2833,11 @@ export interface ProviderConfig extends Pick<
 		refreshToken?(credentials: OAuthCredentials): Promise<OAuthCredentials>;
 		/** Convert credentials to an API key string for requests. */
 		getApiKey?(credentials: OAuthCredentials): string;
+		/** Validate the selected stored account before `/session pin`; return a one-line reason to keep the old selection. */
+		checkAccount?(
+			credentials: OAuthCredentials,
+			request: { model: Model<Api>; signal: AbortSignal },
+		): Promise<string | undefined>;
 		/** Optional model rewrite hook for credential-aware routing (e.g., enterprise URLs). */
 		modifyModels?(models: Model<Api>[], credentials: OAuthCredentials): Model<Api>[];
 	};

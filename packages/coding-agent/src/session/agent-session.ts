@@ -99,6 +99,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { type Effort, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { getOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { isPromptPerturbationEnabled, perturbPromptText } from "@oh-my-pi/pi-ai/prompts/perturbation";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
@@ -18254,6 +18255,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			provider,
 			accounts: authStorage.oauth.accounts(provider, this.sessionId),
 		};
+	}
+
+	/** Check the exact stored account without refreshing credentials or changing session affinity. */
+	checkCurrentProviderOAuthAccount(
+		credentialId: number,
+		commandSignal?: AbortSignal,
+	): Promise<string | undefined> | undefined {
+		const model = this.model;
+		if (!model) return undefined;
+		const provider = getOAuthProvider(model.provider);
+		const checkAccount = provider?.checkAccount;
+		if (!checkAccount) return undefined;
+
+		const timeout = AbortSignal.timeout(30_000);
+		const signal = commandSignal ? AbortSignal.any([commandSignal, timeout]) : timeout;
+		return untilAborted(signal, async () => {
+			const row = this.#modelRegistry.authStorage.credentials
+				.list(model.provider)
+				.find(row => row.id === credentialId);
+			if (row?.credential.type !== "oauth") return "The selected account is no longer available to pin.";
+			return checkAccount.call(provider, row.credential, { model, signal });
+		});
 	}
 
 	/**

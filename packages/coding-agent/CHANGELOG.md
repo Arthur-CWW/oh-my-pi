@@ -10,6 +10,7 @@
 ### Added
 
 - `/session` shows a Runtime block for the session in view: agent, parent and root, host and pid, model and thinking, the omp release with its profile generation (and a restart hint once the default profile selects a newer one), the release each plugin was imported from, and launch flag names without their values.
+- Extension OAuth providers can validate an account's model access and quota before `/session pin` switches to it. Failed checks keep the previous selection and explain why.
 - While a subagent is focused, `/session`, `/context`, `/tools`, `/todo` (view and copy) and `/trace` act on that subagent, including one running on a worker thread. `/hotkeys`, `/changelog`, `/hub`, `/extensions` and `/stats` also open from its view. Commands that change a session or global state still need Main, and the refusal names the command.
 
 - Extensions can report native background work for the active journal. RPC `get_state` reports it as `nativeWork`, and the TUI status line shows busy providers, independently of foreground settlement and process-wide shutdown admission.
