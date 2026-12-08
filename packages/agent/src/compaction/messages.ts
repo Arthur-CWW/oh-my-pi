@@ -107,12 +107,22 @@ function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | 
 	return content;
 }
 
+const SUMMARY_SLOT = "OMP-SUMMARY-SLOT-7c1e";
+
+/**
+ * The template is formatted (`prompt.render` normalizes line ends, trailing spaces and blank lines); the
+ * summary is put in afterwards, so the model reads it byte for byte, like the text it summarizes.
+ */
+function renderSummary(template: string, summary: string): string {
+	return prompt.render(template, { summary: SUMMARY_SLOT }).replace(SUMMARY_SLOT, () => summary);
+}
+
 export function renderBranchSummaryContext(summary: string): string {
-	return prompt.render(BRANCH_SUMMARY_TEMPLATE, { summary });
+	return renderSummary(BRANCH_SUMMARY_TEMPLATE, summary);
 }
 
 export function renderCompactionSummaryContext(summary: string): string {
-	return prompt.render(COMPACTION_SUMMARY_TEMPLATE, { summary });
+	return renderSummary(COMPACTION_SUMMARY_TEMPLATE, summary);
 }
 /**
  * Wrap a handoff document for injection into the successor context. Unlike the
@@ -122,7 +132,7 @@ export function renderCompactionSummaryContext(summary: string): string {
  * instructions (or tries to write the handoff again).
  */
 export function renderHandoffSummaryContext(summary: string): string {
-	return prompt.render(HANDOFF_SUMMARY_TEMPLATE, { summary });
+	return renderSummary(HANDOFF_SUMMARY_TEMPLATE, summary);
 }
 
 export function createBranchSummaryMessage(summary: string, fromId: string, timestamp: string): BranchSummaryMessage {
