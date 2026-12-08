@@ -92,6 +92,7 @@ import compactionTurnPrefixPrompt from "./prompts/compaction-turn-prefix.md" wit
 import compactionUpdateSummaryPrompt from "./prompts/compaction-update-summary.md" with { type: "text" };
 import handoffDocumentPrompt from "./prompts/handoff-document.md" with { type: "text" };
 import snapcompactArchiveContextPrompt from "./prompts/snapcompact-archive-context.md" with { type: "text" };
+import workingStateRecordPrompt from "./prompts/working-state-record.md" with { type: "text" };
 
 import {
 	escapeSummaryBoundaryTags,
@@ -621,13 +622,20 @@ export function findCutPoint(
 // Summarization
 // ============================================================================
 
-const SUMMARIZATION_PROMPT = prompt.render(compactionSummaryPrompt);
+/**
+ * The working-state record every summary a later model continues from is written to: the
+ * initial and update summaries, portable summaries of native compactions, native Anthropic
+ * compaction instructions and handoff documents.
+ */
+const WORKING_STATE_RECORD = prompt.render(workingStateRecordPrompt);
 
-const UPDATE_SUMMARIZATION_PROMPT = prompt.render(compactionUpdateSummaryPrompt);
+const SUMMARIZATION_PROMPT = prompt.render(compactionSummaryPrompt, { record: WORKING_STATE_RECORD });
+
+const UPDATE_SUMMARIZATION_PROMPT = prompt.render(compactionUpdateSummaryPrompt, { record: WORKING_STATE_RECORD });
 
 const SHORT_SUMMARY_PROMPT = prompt.render(compactionShortSummaryPrompt);
 
-const HANDOFF_DOCUMENT_PROMPT = prompt.render(handoffDocumentPrompt);
+const HANDOFF_DOCUMENT_PROMPT = prompt.render(handoffDocumentPrompt, { record: WORKING_STATE_RECORD });
 
 export const AUTO_HANDOFF_THRESHOLD_FOCUS = prompt.render(autoHandoffThresholdFocusPrompt);
 
@@ -1185,6 +1193,7 @@ export interface HandoffOptions {
 export function renderHandoffPrompt(customInstructions?: string): string {
 	if (!customInstructions) return HANDOFF_DOCUMENT_PROMPT;
 	return prompt.render(handoffDocumentPrompt, {
+		record: WORKING_STATE_RECORD,
 		additionalFocus: customInstructions,
 	});
 }
@@ -1539,10 +1548,7 @@ export function remotePreserveReusable(
 export const PORTABLE_COMPACTION_SUMMARY_TYPE = "compaction-portable-summary";
 
 /** The portable summary written for compaction `compactionId` on this path, if any. */
-export function findPortableCompactionSummary(
-	path: readonly SessionEntry[],
-	compactionId: string,
-): string | undefined {
+export function findPortableCompactionSummary(path: readonly SessionEntry[], compactionId: string): string | undefined {
 	for (let i = path.length - 1; i >= 0; i--) {
 		const entry = path[i];
 		if (entry.type !== "custom" || entry.customType !== PORTABLE_COMPACTION_SUMMARY_TYPE) continue;
@@ -1638,7 +1644,9 @@ function prepareCompactionUnlabeled(
 		prevCompactionIndex >= 0 ? (pathEntries[prevCompactionIndex] as CompactionEntry) : undefined;
 	// A native compaction this model cannot replay is read through its portable summary, like a local one.
 	const portablePrevious =
-		previousCompaction && activeModel && !remotePreserveReusable(previousCompaction.preserveData, activeModel, settings)
+		previousCompaction &&
+		activeModel &&
+		!remotePreserveReusable(previousCompaction.preserveData, activeModel, settings)
 			? findPortableCompactionSummary(pathEntries, previousCompaction.id)
 			: undefined;
 	let boundaryStart = Math.max(prevCompactionIndex, resetBoundaryIndex) + 1;

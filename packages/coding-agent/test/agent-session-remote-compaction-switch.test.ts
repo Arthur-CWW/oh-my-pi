@@ -225,6 +225,66 @@ describe("cross-provider session switches", () => {
 		expect(requestText(mock.calls[2]?.context)).toContain("PORTABLE-SUMMARY of 6 facts");
 	});
 
+	it("writes the portable summary with the session's own model, not the smol role", async () => {
+		const sessionManager = SessionManager.inMemory();
+		seedRemoteCompaction(sessionManager, 2);
+		const smol = bundled("openai", "gpt-5.4-mini");
+		const { session } = startSession(
+			sessionManager,
+			gpt,
+			Settings.isolated({ "compaction.enabled": false, modelRoles: { smol: `${smol.provider}/${smol.id}` } }),
+		);
+		const summarySpy = vi.spyOn(compactionModule, "generateSummary").mockResolvedValue("PORTABLE-SUMMARY");
+
+		await session.setModel(claude);
+		await session.prompt("What came before the compaction?");
+
+		expect(summarySpy).toHaveBeenCalledTimes(1);
+		expect(summarySpy.mock.calls[0]?.[1]).toMatchObject({ provider: claude.provider, id: claude.id });
+	});
+
+	it("writes the portable summary before a native context owner's first prompt, and never refuses the prompt over it", async () => {
+		vi.spyOn(modelRegistry, "getSessionCapabilities").mockImplementation(candidate =>
+			(candidate as Model | undefined)?.provider === claude.provider
+				? { contextOwner: "native", invocation: "prepared" }
+				: { contextOwner: "host", invocation: "direct" },
+		);
+		const portable = (manager: SessionManager) =>
+			manager
+				.getBranch()
+				.filter(entry => entry.type === "custom" && entry.customType === "compaction-portable-summary");
+
+		const written = SessionManager.inMemory();
+		seedRemoteCompaction(written, 2);
+		// What the native owner's fresh import could read when its prompt went out.
+		let portableAtPrompt = -1;
+		const first = startSession(
+			written,
+			gpt,
+			Settings.isolated({ "compaction.enabled": false }),
+			createMockModel({
+				handler: () => {
+					portableAtPrompt = portable(written).length;
+					return { content: ["ok"] };
+				},
+			}),
+		);
+		const summarySpy = vi.spyOn(compactionModule, "generateSummary").mockResolvedValue("PORTABLE-SUMMARY");
+		await first.session.setModel(claude);
+		await first.session.prompt("Continue natively.");
+		expect(summarySpy).toHaveBeenCalledTimes(1);
+		expect(portableAtPrompt).toBe(1);
+
+		const failed = SessionManager.inMemory();
+		seedRemoteCompaction(failed, 2);
+		const second = startSession(failed, gpt, Settings.isolated({ "compaction.enabled": false }));
+		summarySpy.mockRejectedValue(new Error("summarizer unavailable"));
+		await second.session.setModel(claude);
+		await second.session.prompt("Still sent.");
+		expect(second.mock.calls).toHaveLength(1);
+		expect(portable(failed)).toHaveLength(0);
+	});
+
 	it("summarizes a compacted history too large for the target without compacting the target's branch", async () => {
 		const sessionManager = SessionManager.inMemory();
 		seedRemoteCompaction(sessionManager, 160);

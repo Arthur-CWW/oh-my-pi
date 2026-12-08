@@ -14,4 +14,4 @@ MUST summarize prefix for retained suffix:
 
 MUST output only the structured summary; NEVER extra text.
 
-MUST concise. MUST preserve exact file paths, function names, error messages, relevant tool outputs, and command results if present. MUST focus on information needed to understand the retained suffix.
+Drop repetition, not rationale: keep each decision with its reason and each rejected option with why. MUST preserve exact file paths, function names, error messages, relevant tool outputs, and command results if present. MUST focus on information needed to understand the retained suffix.

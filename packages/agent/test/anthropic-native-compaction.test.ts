@@ -324,6 +324,10 @@ describe("compact() Anthropic native lane", () => {
 		const instructions = options.anthropicCompaction?.instructions ?? "";
 		expect(instructions).toContain("<additional-context>\n- Branch: main\n- Fresh memory\n</additional-context>");
 		expect(instructions).toContain("## Goal");
+		// The native slot carries the same working-state record as the local summaries.
+		expect(instructions).toContain("A working-state record is not a recap.");
+		expect(instructions).toContain("## Rejected Options");
+		expect(instructions).not.toContain("concise");
 		expect(instructions).toContain("The conversation above is the complete history to summarize.");
 		expect(instructions).not.toContain("retained");
 		expect(instructions.endsWith("respond with the summary text only.")).toBe(true);

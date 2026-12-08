@@ -128,7 +128,7 @@ export function renderCompactionSummaryContext(summary: string): string {
  * Wrap a handoff document for injection into the successor context. Unlike the
  * generic compaction wrapper, this names the mechanism and pins authorship —
  * the document was written by a prior instance in its own voice, so without
- * this framing the successor misreads first-person "Next Steps" as fresh user
+ * this framing the successor misreads first-person "Next Action" as fresh user
  * instructions (or tries to write the handoff again).
  */
 export function renderHandoffSummaryContext(summary: string): string {

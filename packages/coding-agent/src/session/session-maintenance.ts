@@ -869,7 +869,7 @@ export class SessionMaintenance {
 	/**
 	 * Write the portable summary of the branch's newest compaction when `reader` cannot replay its
 	 * provider-native payload (a Codex remote compaction read by Opus), so the reader gets what the
-	 * source model had instead of the raw history behind it. The `smol` role writes it. Resolves
+	 * source model had instead of the raw history behind it, as a working-state record. Resolves
 	 * whether one was written; a summary already written, or in progress, is reused.
 	 */
 	ensurePortableCompactionSummary(reader: Model, signal?: AbortSignal): Promise<boolean> {
@@ -892,10 +892,12 @@ export class SessionMaintenance {
 		compaction: CompactionEntry,
 		signal: AbortSignal | undefined,
 	): Promise<boolean> {
-		const available = this.#host.modelRegistry.getAvailable();
-		const summarizer =
-			resolveRoleModelFull(this.#host.settings, "smol", available, this.#model).model ??
-			this.#getCompactionModelCandidates(available).find(model => !this.#holdsConversationNatively(model));
+		// The same candidates as any compaction (the configured compaction model, then the session's
+		// own model, then the chat roles): the record is all another model gets of this history, so it
+		// is not left to `smol`.
+		const summarizer = this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable()).find(
+			model => !this.#holdsConversationNatively(model),
+		);
 		if (!summarizer) throw new Error("No model is available to write a portable compaction summary");
 		// The history that compaction covers, as a reader that replays no provider payload sees it.
 		const index = branch.indexOf(compaction);
@@ -3611,10 +3613,20 @@ export class SessionMaintenance {
 
 	async runPrePromptCompactionIfNeeded(messages: AgentMessage[]): Promise<void> {
 		const model = this.#model;
-		if (!model || this.#holdsConversationNatively(model)) return;
+		if (!model) return;
+		if (this.#holdsConversationNatively(model)) {
+			// Never compacted here, but a fresh import into it reads the latest compaction like any other
+			// model, through its portable summary. A native continuation does not read it, so a failure
+			// leaves only an import on the raw history and does not refuse the prompt; Esc still does.
+			await this.#readPortableCompactionSummary(model).catch(error => {
+				if (error instanceof ContextWindowAdmissionError) throw error;
+				logger.warn("Portable compaction summary failed", { error: String(error) });
+			});
+			return;
+		}
+		await this.#readPortableCompactionSummary(model);
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
-		await this.#readPortableCompactionSummary(model);
 		if (await this.enforceContextWindow(messages, true, { phase: "pre_turn" })) return;
 		const compactionSettings = this.#compactionSettings;
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);

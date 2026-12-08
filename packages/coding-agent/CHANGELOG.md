@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Compaction summaries, portable summaries, Anthropic native compaction instructions and `/handoff` documents are written as a working-state record that any model can continue from: every live decision with its rationale, live hypotheses with their evidence, rejected options and why, open questions, the exact next action, and exact paths, IDs and error strings. They drop repetition, not rationale, and are no longer asked to be concise.
+- The portable summary of a Codex remote compaction is written by the session's compaction model or its own model instead of `smol`. A provider extension that keeps its own native conversation (Antigravity) also waits for it before its prompt, so a fresh import can start from it; a failure there no longer refuses the prompt.
+
 ### Added
 
 - `/session` shows a Runtime block for the session in view: agent, parent and root, host and pid, model and thinking, the omp release with its profile generation (and a restart hint once the default profile selects a newer one), the release each plugin was imported from, and launch flag names without their values.
@@ -30,7 +35,7 @@
 - Antigravity Task workers show live requests, occupied context, and their last observed activity while the native peer works. `history://<worker>` and `agent://<worker>` show unfinished native tool calls and results without persisting a partial assistant message. Progress estimates use an authorized `smol` model, without worker history or tools.
 - Input that a provider adapter refuses before sending stays in the transcript without inflating the next request, even after switching models, resuming, or forking at the rejected input.
 - A `/tree` move without a summary survives a restart, and a terminal `/fork` made after it starts at the selected entry instead of the abandoned head. The move records a payload-free `custom` entry (`customType: "session-navigation"`) under the selected entry that replays to it; it never joins a branch or model context.
-- A switch after a provider-native compaction no longer re-sends the history behind it. When a model cannot replay another provider's compacted state (Codex remote compaction read by Opus), it reads a portable summary of the same span. The `smol` role writes that summary in the background when the compaction happens, or before the first such request (Esc cancels it). Codex keeps replaying its own payload, so switching back stays exact. The summary is stored as a `compaction-portable-summary` entry on the branch, so a rewind above it drops it.
+- A switch after a provider-native compaction no longer re-sends the history behind it. When a model cannot replay another provider's compacted state (Codex remote compaction read by Opus), it reads a portable summary of the same span. The summary is written in the background when the compaction happens, or before the first such request (Esc cancels it). Codex keeps replaying its own payload, so switching back stays exact. The summary is stored as a `compaction-portable-summary` entry on the branch, so a rewind above it drops it.
 - Extensions can record a compaction a provider made inside its own conversation with `ctx.recordProviderCompaction({ summary, firstKeptEntryId, details, tokensBefore })`. omp-agy uses it for Antigravity's context. It is committed like any compaction, so every model reads that summary. `tokensBefore` is the provider's own occupancy, shown as the "before" figure in place of OMP's estimate of the stored branch, which no model read.
 - `session.compacting` handlers receive the compaction's abort `signal` and whether it is a `windowRecovery` pass (a switch to a smaller window or an overflow). Side requests started from it can stop when Esc cancels the compaction.
 - After a switch away from a provider that keeps its own conversation, the meter shows what the next model will read: the provider's own size of its context (`sessionCapabilities.contextForOtherModels`) plus the messages after its last answer. On the SI fork it showed 3.3M (327%) for an Opus request that billed 262K. The provider's "on switch" figure uses the same size.
