@@ -841,6 +841,7 @@ export class SessionMaintenance {
 		summary: string;
 		firstKeptEntryId: string;
 		details?: Record<string, unknown>;
+		tokensBefore?: number;
 	}): Promise<CompactionEntry | undefined> {
 		if (this.isCompacting || this.isBackgroundCompacting) throw new Error("Another compaction is running");
 		const branch = this.#host.sessionManager.getBranch();
@@ -851,7 +852,8 @@ export class SessionMaintenance {
 			summary: args.summary,
 			shortSummary: undefined,
 			firstKeptEntryId: args.firstKeptEntryId,
-			tokensBefore: this.#estimateStoredContextTokens(),
+			// No model read the stored branch at OMP's estimate; the provider's own occupancy is what it held.
+			tokensBefore: args.tokensBefore ?? this.#estimateStoredContextTokens(),
 			details: args.details,
 			fromExtension: true,
 			preserveData: undefined,

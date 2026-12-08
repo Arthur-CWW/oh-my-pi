@@ -91,9 +91,15 @@ describe("recordProviderCompaction", () => {
 			summary: "NATIVE-CHECKPOINT: turns 0 and 1 decided X.",
 			firstKeptEntryId: inputs[2]!,
 			details: { kind: "native-checkpoint", nativeId: "native-1", step: 28 },
+			tokensBefore: 207_275,
 		});
 		const entry = sessionManager.getBranch().findLast(item => item.type === "compaction");
-		expect(entry).toMatchObject({ fromExtension: true, details: { kind: "native-checkpoint", step: 28 } });
+		// The "before" figure is what the provider held, not OMP's estimate of the stored branch.
+		expect(entry).toMatchObject({
+			fromExtension: true,
+			tokensBefore: 207_275,
+			details: { kind: "native-checkpoint", step: 28 },
+		});
 
 		await session.prompt("Continue.");
 		const sent = JSON.stringify(mock.calls[0]?.context.messages);
@@ -102,6 +108,30 @@ describe("recordProviderCompaction", () => {
 		expect(sent).not.toContain("NEON-TURN-1");
 		expect(sent).toContain("NEON-TURN-2");
 		expect(sent).toContain("NEON-TURN-3");
+	});
+
+	it("keeps the request prefix stable across the other model's turns, and the meter reads the compacted size", async () => {
+		const { sessionManager } = seed();
+		// Make the history the checkpoint covers dominate the transcript.
+		for (let i = 0; i < 40; i++) sessionManager.appendMessage(reply(`NEON-BULK ${"ledger line ".repeat(200)}`));
+		sessionManager.appendMessage({ role: "user", content: "NEON-TURN-LAST", timestamp: Date.now() });
+		const { session, mock } = start(sessionManager);
+		const before = session.getContextUsage()!.tokens!;
+		await session.recordProviderCompaction({
+			summary: "NATIVE-CHECKPOINT",
+			firstKeptEntryId: sessionManager.getLeafId()!,
+		});
+		const after = session.getContextUsage()!.tokens!;
+		expect(after).toBeLessThan(before / 10);
+
+		await session.prompt("First Opus turn.");
+		await session.prompt("Second Opus turn.");
+		const first = mock.calls[0]!.context.messages;
+		const second = mock.calls[1]!.context.messages;
+		// The second request extends the first: the provider's prompt cache holds across turns.
+		expect(JSON.stringify(second.slice(0, first.length))).toBe(JSON.stringify(first));
+		expect(JSON.stringify(first)).toContain("NATIVE-CHECKPOINT");
+		expect(JSON.stringify(first)).not.toContain("NEON-BULK");
 	});
 
 	it("refuses an entry that is not on the current branch, and a rewind above it drops it", async () => {

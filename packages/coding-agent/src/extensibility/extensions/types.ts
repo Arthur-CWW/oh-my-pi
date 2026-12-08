@@ -3043,6 +3043,11 @@ export interface ProviderCompaction {
 	firstKeptEntryId: string;
 	/** Stored as the compaction entry's `details`, e.g. `{ kind: "native-checkpoint", nativeId, step }`. */
 	details?: Record<string, unknown>;
+	/**
+	 * What the provider itself held before this compaction (its reported occupancy), shown as the
+	 * compaction's "before" figure. Omitted: OMP's estimate of the stored branch.
+	 */
+	tokensBefore?: number;
 }
 
 /** Actions for ExtensionCommandContext (ctx.* in command handlers). */
