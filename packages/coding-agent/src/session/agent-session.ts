@@ -17485,7 +17485,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				advisorRecordersDetached = true;
 				await this.#advisors.drainAndDetachRecorders();
 				validate();
-				const prepareChild = reason === "fork" ? await this.#prepareForkData(leafId) : undefined;
+				const prepareChild = await this.#prepareForkData(leafId);
 				if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 				// Clear pending messages only after the durable source has settled.
 				this.#pendingNextTurnMessages = [];

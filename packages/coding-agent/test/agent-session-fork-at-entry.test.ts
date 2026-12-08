@@ -241,4 +241,70 @@ describe("AgentSession.fork(entryId)", () => {
 		expect(session.messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "call-b" });
 		expect(emit).toHaveBeenCalledWith({ type: "session_before_branch", reason: "fork", entryId: lastResult });
 	});
+
+	it("prepares fork data when branching an idle session at an earlier user message", async () => {
+		const preparedLeafs: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (eventType: string) => eventType === "session_prepare_fork",
+			emit: async (event: {
+				type: string;
+				leafId?: string;
+				addEntry?: (customType: string, data: unknown) => void;
+			}) => {
+				if (event.type === "session_prepare_fork" && event.leafId) {
+					preparedLeafs.push(event.leafId);
+					event.addEntry?.("native-fork-marker", { leaf: event.leafId });
+				}
+				return undefined;
+			},
+		} as unknown as ExtensionRunner;
+		const { session: seeded, forkAt } = await createSeededSession(extensionRunner);
+		const secondUser = seeded.sessionManager
+			.getBranch()
+			.find(entry => entry.type === "message" && entry.message.role === "user" && entry.parentId === forkAt);
+		if (!secondUser) throw new Error("Expected second user entry");
+
+		const result = await seeded.branch(secondUser.id);
+		expect(result.cancelled).toBe(false);
+		expect(preparedLeafs).toEqual([forkAt]);
+		const forkEntry = seeded.sessionManager
+			.getEntries()
+			.find(entry => entry.type === "custom" && entry.customType === "session-fork-data");
+		expect(forkEntry).toMatchObject({
+			type: "custom",
+			customType: "session-fork-data",
+			data: {
+				sessionId: seeded.sessionId,
+				customType: "native-fork-marker",
+				data: { leaf: forkAt },
+			},
+		});
+	});
+
+	it("skips fork data preparation when branching while busy", async () => {
+		const preparedLeafs: string[] = [];
+		const extensionRunner = {
+			hasHandlers: (eventType: string) => eventType === "session_prepare_fork",
+			emit: async (event: { type: string; leafId?: string }) => {
+				if (event.type === "session_prepare_fork" && event.leafId) preparedLeafs.push(event.leafId);
+				return undefined;
+			},
+		} as unknown as ExtensionRunner;
+		const { session: seeded, forkAt } = await createSeededSession(extensionRunner);
+		const secondUser = seeded.sessionManager
+			.getBranch()
+			.find(entry => entry.type === "message" && entry.message.role === "user" && entry.parentId === forkAt);
+		if (!secondUser) throw new Error("Expected second user entry");
+		const userEval = new AbortController();
+		startUserEval(seeded, userEval);
+		expect(seeded.isBusyForSnapshot).toBe(true);
+
+		try {
+			const result = await seeded.branch(secondUser.id);
+			expect(result.cancelled).toBe(false);
+			expect(preparedLeafs).toEqual([]);
+		} finally {
+			userEval.abort();
+		}
+	});
 });
