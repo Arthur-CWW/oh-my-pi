@@ -2558,7 +2558,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					this.showModelSelector({ temporaryOnly: true });
 					return;
 				case "status.context":
-					this.handleContextCommand();
+					void this.handleContextCommand();
 					return;
 				case "status.git":
 					this.showGitUi();
@@ -9704,12 +9704,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#commandController.handleHotkeysCommand();
 	}
 
-	handleToolsCommand(): void {
-		this.#commandController.handleToolsCommand();
+	handleToolsCommand(): Promise<void> {
+		return this.#commandController.handleToolsCommand();
 	}
 
-	handleContextCommand(): void {
-		this.#commandController.handleContextCommand();
+	handleContextCommand(): Promise<void> {
+		return this.#commandController.handleContextCommand();
 	}
 
 	#vibeSessionTransitionBlocked(): boolean {

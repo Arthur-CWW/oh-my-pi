@@ -179,22 +179,43 @@ const OMP_STATUS_LINE_RE = /^\s*in:\s+\d+\s+out:\s+\d+(?:\s+cache\s+\S+)?\s+t:\s
 
 /**
  * Slash commands that also run from a focused subagent view, keyed by canonical name to
- * a check on their arguments: viewer-scoped reads, plus the model and effort controls,
- * which act on the focused agent's session. Every other command (and mutating forms such
- * as `/usage reset`, which spends a saved rate-limit reset, or `/jobs kill`, which cancels
- * a running job) still needs the main session.
+ * a check on their arguments. Three kinds (the table and its reasons are in agents
+ * `packages/omp-session/docs/design/agent-self-knowledge.md`):
+ * - reads of the focused agent: `/session`, `/context`, `/tools`, `/todo` (view, copy),
+ *   `/trace`, `/btw`, `/copy`, `/export`, `/jobs`, `/usage`;
+ * - its model and effort: `/model`, `/switch`, `/effort`;
+ * - process-wide read-only views: `/hotkeys`, `/changelog`, `/hub`, `/extensions`, `/stats`.
+ * Every other command, and mutating forms such as `/session delete`, `/usage reset`
+ * (spends a saved rate-limit reset) or `/jobs kill` (cancels a running job), still needs
+ * the main session.
  */
 const FOCUSED_VIEW_COMMANDS: Record<string, (args: string) => boolean> = {
 	btw: () => true,
+	changelog: () => true,
+	context: () => true,
 	copy: () => true,
 	effort: () => true,
 	export: () => true,
+	extensions: () => true,
+	hotkeys: () => true,
+	hub: () => true,
 	jobs: args => {
 		const { verb, rest } = parseSubcommand(args);
 		return !verb || (verb === "full" && !rest);
 	},
 	model: () => true,
+	session: args => {
+		const { verb, rest } = parseSubcommand(args);
+		return !verb || (verb === "info" && !rest);
+	},
+	stats: () => true,
 	switch: () => true,
+	todo: args => {
+		const { verb, rest } = parseSubcommand(args);
+		return !verb || (verb === "copy" && !rest);
+	},
+	tools: () => true,
+	trace: () => true,
 	usage: args => {
 		const { verb, rest } = parseSubcommand(args);
 		return !verb || (verb === "show" && !rest);
@@ -1748,10 +1769,8 @@ export class InputController {
 			const parsed = parseSlashCommand(text);
 			const name = parsed && lookupBuiltinSlashCommand(parsed.name)?.name;
 			if (parsed && name && FOCUSED_VIEW_COMMANDS[name]?.(parsed.args)) {
-				// Viewer-scoped commands: /btw asks about the focused transcript, /copy picks
-				// from it, /export writes it (with its own subagents), /jobs lists the focused
-				// agent's jobs without a way to cancel them, /usage reports account-wide limits,
-				// and /model, /switch, /effort change the focused agent's model and thinking.
+				// Viewer-scoped commands (see FOCUSED_VIEW_COMMANDS): their handlers read
+				// `ctx.viewSession`, so they act on the focused agent rather than Main.
 				this.#recordSlashCommandUsage(text);
 				const input = images ? { images, imageLinks } : undefined;
 				if ((await executeBuiltinSlashCommand(text, { ctx: this.ctx, input })) === true) {
@@ -1773,8 +1792,9 @@ export class InputController {
 			return;
 		}
 		if (text && (text.startsWith("/") || text.startsWith("!") || parsePythonCommandInput(text))) {
+			const refused = text.startsWith("/") ? text.split(/\s/, 1)[0] : "Shell and Python input";
 			this.ctx.showStatus(
-				`Only ${FOCUSED_VIEW_COMMAND_LIST} run here; other commands run in the main session — press ${formatDoubleTap("left")} to return first`,
+				`${refused} runs in the main session — press ${formatDoubleTap("left")} to return first. Here: ${FOCUSED_VIEW_COMMAND_LIST}`,
 			);
 			return; // editor text not cleared: Editor does not auto-clear on submit
 		}

@@ -13,6 +13,7 @@ import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, Usage
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
+import type { ToolsMarkdownBindings } from "@oh-my-pi/pi-tui/prompt/tools-markdown";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -45,6 +46,7 @@ import type {
 	SteerOptions,
 } from "./agent-session-types";
 import type { BlobPutOptions, BlobPutResult } from "./blob-store";
+import type { SessionContextViewResult } from "./context-view";
 import type { IdleMaintenanceOptions } from "./idle-maintenance";
 import type { CustomMessage } from "./messages";
 import type { ServingModel } from "./retry-fallback-chains";
@@ -412,6 +414,10 @@ export interface AgentViewSession extends AgentSessionHandle {
 	ephemeralMaxTokensPreservesRequest(): boolean;
 	/** Export the transcript to HTML; returns the written path. */
 	exportToHtml(outputPath?: string, useUserThemes?: boolean): Promise<string>;
+	/** `/context` data, built where the session lives (its worker, for a subagent). */
+	contextView(): Promise<SessionContextViewResult>;
+	/** `/tools` rows: the tools the agent sees and the tools it has mounted as commands. */
+	toolsView(): Promise<ToolsMarkdownBindings>;
 	/** Bind idle maintenance to this session. */
 	enableIdleMaintenance(options?: IdleMaintenanceOptions): void;
 	/** Re-evaluate idle maintenance scheduling. */

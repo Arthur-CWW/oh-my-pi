@@ -658,6 +658,8 @@ import {
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
 } from "./context-settings";
+import { buildSessionContextViewResult, type SessionContextViewResult } from "./context-view";
+import type { ToolsMarkdownBindings } from "@oh-my-pi/pi-tui/prompt/tools-markdown";
 import {
 	cfgTitleGenerator,
 	cfgTitleIcons,
@@ -18804,6 +18806,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				: undefined,
 		});
+	}
+
+	async contextView(): Promise<SessionContextViewResult> {
+		return buildSessionContextViewResult(this);
+	}
+
+	async toolsView(): Promise<ToolsMarkdownBindings> {
+		return {
+			tools: this.agent.state.tools.map(tool => ({ name: tool.name, description: tool.description })),
+			mountedCommands: this.getToolCommandEntries(),
+		};
 	}
 
 	// =========================================================================

@@ -88,7 +88,8 @@ describe("context command viewer", () => {
 		await withTimeout(entered.promise, 2000, "fixture never entered model call");
 		try {
 			const messages = JSON.stringify(session.messages);
-			mode.handleContextCommand();
+			// Main samples synchronously, so the sheet is open before the pending turn can move.
+			void mode.handleContextCommand();
 			const overlay = mode.ui.overlayStack.at(-1)!;
 			expect(overlay.options?.fullscreen).toBe(true);
 			expect(mode.ui.getFocused()).toBe(overlay.component);
@@ -117,8 +118,8 @@ describe("context command viewer", () => {
 			expect(mode.editor.getText()).toBe("draft must survive");
 			expect(abort).not.toHaveBeenCalled();
 			expect(requests).toBe(1);
-			mode.handleContextCommand();
-			mode.handleToolsCommand();
+			await mode.handleContextCommand();
+			await mode.handleToolsCommand();
 			expect(mode.ui.overlayStack).toHaveLength(0);
 			expect(mode.reportContainer.children).toHaveLength(1);
 		} finally {

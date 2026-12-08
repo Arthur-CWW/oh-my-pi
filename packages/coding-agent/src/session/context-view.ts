@@ -419,6 +419,20 @@ function finalizeToolOutputGroups(state: SnapshotBuildState): void {
 	for (const group of toolOutputCategory.children) group.entries.sort(chronological);
 }
 
+/** `/context` for one session: the panel data, or why it can't be built. Plain data, so it crosses a worker. */
+export type SessionContextViewResult = { readonly data: ContextViewData } | { readonly unavailable: string };
+
+/** Validate the session can be measured, then sample it; runs where the session lives. */
+export function buildSessionContextViewResult(session: AgentSession): SessionContextViewResult {
+	if (!session.model) return { unavailable: "Context usage is unavailable: no model is selected for this session." };
+	// Validate capacity before tokenizing the whole history into a snapshot.
+	const breakdown = computeSessionContextBreakdown(session, { snapcompactSavings: true });
+	if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) {
+		return { unavailable: "Context usage is unavailable: the model's context window is unknown or invalid." };
+	}
+	return { data: buildSessionContextView(session, breakdown) };
+}
+
 /** Sample once on open without session hooks, provider transforms, or file I/O. */
 export function buildSessionContextView(
 	session: AgentSession,

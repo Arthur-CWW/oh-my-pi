@@ -65,14 +65,14 @@ describe("issue #4806 command output during streaming", () => {
 		resetSettingsForTest();
 	});
 
-	it("docks a short report above the editor without touching the streaming transcript; Esc removes it", () => {
+	it("docks a short report above the editor without touching the streaming transcript; Esc removes it", async () => {
 		const streamedReply = new Text("agent is streaming", 0, 0);
 		mode.chatContainer.addChild(streamedReply);
 		mode.ui.setFocus(mode.editor);
 		new InputController(mode).setupKeyHandlers();
 		const abort = vi.spyOn(session, "abort");
 
-		mode.handleToolsCommand();
+		await mode.handleToolsCommand();
 
 		expect(mode.chatContainer.children).toEqual([streamedReply]);
 		expect(mode.reportContainer.render(80).join("\n")).toContain("Available Tools");
@@ -94,7 +94,7 @@ describe("issue #4806 command output during streaming", () => {
 			type Described = { scroll?: { by: string; n: number }; c?: Described[] };
 			const sheet = () => mode.ui.overlayStack.at(-1)?.component;
 
-			mode.handleToolsCommand();
+			await mode.handleToolsCommand();
 			expect(sheet()?.nativeOverlay).toMatchObject({ role: "omp.overlay.report", size: "lg" });
 			expect(mode.ui.getFocused()).toBe(sheet() ?? null);
 			expect(mode.chatContainer.children).toHaveLength(0);
@@ -120,12 +120,12 @@ describe("issue #4806 command output during streaming", () => {
 		}
 	});
 
-	it("closes an open native report sheet when the transcript is reset for another session", () => {
+	it("closes an open native report sheet when the transcript is reset for another session", async () => {
 		const wasNative = isNativeRendering();
 		setNativeRendering(true);
 		try {
 			streaming = false;
-			mode.handleContextCommand();
+			await mode.handleContextCommand();
 			expect(mode.ui.hasOverlay()).toBe(true);
 
 			mode.resetTranscript();

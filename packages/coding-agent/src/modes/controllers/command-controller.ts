@@ -59,15 +59,16 @@ import { ContextViewer } from "@oh-my-pi/pi-tui/overlays/context-viewer";
 import type { OverlayHandle } from "@oh-my-pi/pi-tui";
 import { ReportPanel } from "@oh-my-pi/pi-tui/overlays/report-panel";
 import type { TspText } from "@oh-my-pi/pi-wire";
-import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
-import { buildSessionContextView } from "../../session/context-view";
+import { buildSessionContextViewResult, type SessionContextViewResult } from "../../session/context-view";
 import { buildHotkeysMarkdown, HotkeysSheetComponent } from "@oh-my-pi/pi-tui/hotkeys-markdown";
 import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
-import { buildToolsMarkdown } from "@oh-my-pi/pi-tui/prompt/tools-markdown";
+import { buildToolsMarkdown, type ToolsMarkdownBindings } from "@oh-my-pi/pi-tui/prompt/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "@oh-my-pi/pi-tui/overlays/job-tree";
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
 import { type CompactMode, findCompactMode } from "../../session/compact-modes";
+import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import { currentOmpRelease, pluginReleases, restartWouldUpgrade } from "../../session/process-release";
 import {
 	currentRuntimeIdentity,
 	formatRuntimeIdentity,
@@ -95,7 +96,7 @@ import { formatCompactQuota } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import { resolveTernPane, type TernPane } from "../../tools/browser/tern/kind";
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
-import { replaceTabs, shortenEmbeddedPaths, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
+import { replaceTabs, shortenEmbeddedPaths, shortenPath, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
 import {
 	getChangelogPath,
 	parseChangelog,
@@ -119,7 +120,7 @@ import type { UnavailableUsageAccount } from "@oh-my-pi/pi-tui/overlays/usage-da
 import { cfgTerminalShowImages } from "../settings";
 import { cfgProviderAppendOnlyContext } from "../../session/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../commands/settings";
-import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
+import { flagConsumesValue, launchFlagNames, restartArgv } from "../../cli/flag-tables";
 import {
 	createDefaultTerminalLaunchRequest,
 	getTerminalLaunchPlacement,
@@ -380,8 +381,9 @@ export class CommandController {
 			this.ctx.showError(`Failed to export session: ${error instanceof Error ? error.message : "Unknown error"}`);
 		}
 	}
+	/** `/trace`: the viewed session's journal (a focused subagent's own) in the stats dashboard. */
 	async handleTraceCommand(): Promise<void> {
-		const sessionFile = this.ctx.session.sessionFile;
+		const sessionFile = this.ctx.viewSession.sessionFile;
 		if (!sessionFile) {
 			this.ctx.showWarning("No session file yet — send a message first.");
 			return;
@@ -575,19 +577,27 @@ export class CommandController {
 		}
 	}
 
+	/**
+	 * `/session`: the viewed session (Main, or the focused subagent). Process facts
+	 * (release, plugins, launch flags) are shared by every session of this process;
+	 * LSP and MCP servers belong to Main and are listed only there.
+	 */
 	async handleSessionCommand(): Promise<void> {
-		const stats = this.ctx.session.getSessionStats();
+		const target = this.ctx.viewSession;
+		const isMain = target === this.ctx.session;
+		const local = isLocalAgentSession(target) ? target : undefined;
+		const stats = target.getSessionStats();
 		const premiumRequests =
 			"premiumRequests" in stats && typeof stats.premiumRequests === "number"
 				? stats.premiumRequests
-				: this.ctx.session.sessionManager.getUsageStatistics().premiumRequests;
+				: target.sessionManager.getUsageStatistics().premiumRequests;
 		const normalizedPremiumRequests = Math.round((premiumRequests + Number.EPSILON) * 100) / 100;
 
 		let info = "";
 		info += `${theme.fg("dim", "File:")} ${stats.sessionFile ?? "In-memory"}\n`;
 		info += `${theme.fg("dim", "ID:")} ${stats.sessionId}\n`;
-		info += `${theme.fg("dim", "Local:")} ${this.ctx.session.localRoot}\n`;
-		const builds = runtimeIdentityHistory(this.ctx.session.sessionManager.getEntries());
+		if (local) info += `${theme.fg("dim", "Local:")} ${local.localRoot}\n`;
+		const builds = runtimeIdentityHistory(target.sessionManager.getEntries());
 		const running = currentRuntimeIdentity();
 		// A source checkout's diff hash changes with each edit, so a long-lived session can collect
 		// many builds: keep the first and the latest few. Every row is keyed so the overlay never
@@ -604,23 +614,21 @@ export class CommandController {
 		if (!sameRuntimeIdentity(builds[builds.length - 1], running)) {
 			info += `${theme.fg("dim", "Running:")} ${replaceTabs(sanitizeText(formatRuntimeIdentity(running)))}\n`;
 		}
+		info += this.#runtimeSection(target);
 		info += `\n${theme.bold("Provider")}\n`;
-		const model = this.ctx.session.model;
+		const model = target.model;
 		if (!model) {
 			info += `${theme.fg("dim", "No model selected")}\n`;
 		} else {
-			const authMode = resolveProviderAuthMode(this.ctx.session.modelRegistry.authStorage, model.provider);
-			const credentialSource = this.ctx.session.modelRegistry.authStorage.keys.describe(
-				model.provider,
-				stats.sessionId,
-			);
+			const authMode = resolveProviderAuthMode(target.modelRegistry.authStorage, model.provider);
+			const credentialSource = target.modelRegistry.authStorage.keys.describe(model.provider, stats.sessionId);
 			const providerDetails = getProviderDetails({
 				model,
 				sessionId: stats.sessionId,
 				authMode,
 				credentialSource,
-				preferWebsockets: this.ctx.session.preferWebsockets,
-				providerSessionState: this.ctx.session.providerSessionState,
+				preferWebsockets: local?.preferWebsockets,
+				providerSessionState: local?.providerSessionState,
 			});
 			info += renderProviderSection(providerDetails, theme);
 			if (stats.routedModels !== undefined) {
@@ -651,8 +659,8 @@ export class CommandController {
 		info += `${theme.fg("dim", "Total:")} ${stats.totalMessages}\n\n`;
 		// Append-only context
 		{
-			const setting = cfgProviderAppendOnlyContext.get(this.ctx.settings);
-			const model = this.ctx.session.model;
+			const setting = cfgProviderAppendOnlyContext.get(target.settings);
+			const model = target.model;
 			const mode = shouldEnableAppendOnlyContext(setting, model);
 			const activeLabel = mode ? theme.fg("success", "active") : theme.fg("dim", "inactive");
 			const settingLabel = setting === "auto" ? `${setting} (${model?.provider ?? "?"})` : setting;
@@ -669,7 +677,7 @@ export class CommandController {
 		}
 		info += `${theme.fg("dim", "Total:")} ${stats.tokens.total.toLocaleString()}\n`;
 
-		const cacheStatus = this.ctx.session.getPromptCacheStatus();
+		const cacheStatus = local?.getPromptCacheStatus();
 		if (cacheStatus) {
 			info += `\n${theme.bold("Prompt Cache")}\n`;
 			for (const row of promptCacheDetails(cacheStatus, Date.now())) {
@@ -693,7 +701,7 @@ export class CommandController {
 			}
 		}
 
-		if (this.ctx.lspServers && this.ctx.lspServers.length > 0) {
+		if (isMain && this.ctx.lspServers && this.ctx.lspServers.length > 0) {
 			info += `\n${theme.bold("LSP Servers")}\n`;
 			for (const server of this.ctx.lspServers) {
 				const statusColor =
@@ -710,7 +718,7 @@ export class CommandController {
 			}
 		}
 
-		if (this.ctx.mcpManager) {
+		if (isMain && this.ctx.mcpManager) {
 			const mcpServers = this.ctx.mcpManager.getConnectedServers();
 			info += `\n${theme.bold("MCP Servers")}\n`;
 			if (mcpServers.length === 0) {
@@ -724,7 +732,60 @@ export class CommandController {
 			}
 		}
 
-		this.ctx.showSessionInfo(info, this.ctx.session.getContextUsage());
+		this.ctx.showSessionInfo(info, target.getContextUsage());
+	}
+
+	/**
+	 * Who the viewed agent is and what this process runs: agent, parent and root,
+	 * host, model and thinking, omp release (with a restart hint when the profile
+	 * moved on), the plugin releases it imported, and launch flag names.
+	 */
+	#runtimeSection(target: AgentViewSession): string {
+		const row = (key: string, value: string): string =>
+			`${theme.fg("dim", `${key}:`)} ${replaceTabs(sanitizeText(value))}\n`;
+		let section = `\n${theme.bold("Runtime")}\n`;
+		const agentId = target === this.ctx.session ? undefined : this.ctx.focusedAgentId;
+		section += row("Agent", agentId ?? "Main");
+		if (agentId) {
+			const dot = agentId.lastIndexOf(".");
+			section += row("Parent", dot < 0 ? "Main" : agentId.slice(0, dot));
+			section += row("Root", this.ctx.session.sessionId);
+		}
+		section += row("Host", `${os.hostname()} · pid ${process.pid}`);
+		section += row("CWD", target.sessionManager.getCwd());
+		const model = target.model;
+		if (model) {
+			const thinking = target.configuredThinkingLevel() ?? target.thinkingLevel;
+			section += row("Model", `${model.provider}/${model.id}${thinking ? ` · thinking ${thinking}` : ""}`);
+		}
+		const release = currentOmpRelease();
+		if (release) {
+			const parts = [
+				release.generation !== undefined ? `gen ${release.generation}` : "generation unknown",
+				release.version,
+				release.forkSha ? `fork ${release.forkSha.slice(0, 10)}` : undefined,
+			].filter(Boolean);
+			section += row("Release", parts.join(" · "));
+			section += row("Store", release.storePath);
+			if (restartWouldUpgrade(release)) {
+				section += `${theme.fg("dim", "Restart:")} ${theme.fg("warning", `profile now selects gen ${release.profileGeneration}; restart to pick it up`)}\n`;
+			}
+		}
+		// Plugins and launch flags belong to the process; a worker-homed subagent renders through Main's runner.
+		const runner = this.ctx.session.extensionRunner;
+		for (const plugin of pluginReleases(runner?.getLoadedExtensions() ?? [])) {
+			const [first, ...others] = plugin.extensions;
+			const key = others.length > 0 ? `${first} +${others.length}` : first;
+			const revision = plugin.commit
+				? `${plugin.branch ? `${plugin.branch}@` : ""}${plugin.commit.slice(0, 10)} `
+				: plugin.branch
+					? `${plugin.branch} `
+					: "";
+			section += row(key, `${revision}${shortenPath(plugin.root)}`);
+		}
+		const flags = launchFlagNames(process.argv.slice(2), runner?.getFlags());
+		section += row("Launch", flags.length > 0 ? flags.join(" ") : "no flags");
+		return section;
 	}
 
 	static readonly #advisorStatusGlyph: Record<string, string> = {
@@ -989,27 +1050,37 @@ export class CommandController {
 		this.#showMarkdownPanel("Keyboard Shortcuts", buildHotkeysMarkdown(bindings));
 	}
 
-	handleToolsCommand(): void {
-		const tools = buildToolsMarkdown({
-			tools: this.ctx.session.agent.state.tools,
-			mountedCommands: this.ctx.session.getToolCommandEntries(),
-		});
-		this.#showMarkdownPanel("Available Tools", tools);
+	/** `/tools`: the viewed session's tools, read where it lives. */
+	async handleToolsCommand(): Promise<void> {
+		const target = this.ctx.viewSession;
+		let view: ToolsMarkdownBindings;
+		try {
+			view = await target.toolsView();
+		} catch (error: unknown) {
+			this.ctx.showError(`Failed to read tools: ${error instanceof Error ? error.message : String(error)}`);
+			return;
+		}
+		if (this.ctx.viewSession !== target) return; // focus moved while the worker answered
+		this.#showMarkdownPanel("Available Tools", buildToolsMarkdown(view));
 	}
 
-	handleContextCommand(): void {
-		const session = this.ctx.session;
-		if (!session.model) {
-			this.ctx.showWarning("Context usage is unavailable: no model is selected for this session.");
+	/** `/context`: the viewed session's context, built where it lives (a subagent's worker). */
+	async handleContextCommand(): Promise<void> {
+		const target = this.ctx.viewSession;
+		let result: SessionContextViewResult;
+		try {
+			// A session on this thread samples synchronously: no turn progresses between the command and its snapshot.
+			result = isLocalAgentSession(target) ? buildSessionContextViewResult(target) : await target.contextView();
+		} catch (error: unknown) {
+			this.ctx.showError(`Failed to read context: ${error instanceof Error ? error.message : String(error)}`);
 			return;
 		}
-		// Validate capacity before tokenizing the whole history into a snapshot.
-		const breakdown = computeSessionContextBreakdown(session, { snapcompactSavings: true });
-		if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) {
-			this.ctx.showWarning("Context usage is unavailable: the model's context window is unknown or invalid.");
+		if (this.ctx.viewSession !== target) return; // focus moved while the worker answered
+		if ("unavailable" in result) {
+			this.ctx.showWarning(result.unavailable);
 			return;
 		}
-		const data = buildSessionContextView(session, breakdown);
+		const data = result.data;
 		this.#clearReport();
 		this.#closeReportSheet();
 		const viewer = new ContextViewer(data, {

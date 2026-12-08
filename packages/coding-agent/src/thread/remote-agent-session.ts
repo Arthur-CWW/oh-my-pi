@@ -35,6 +35,7 @@
 import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { ToolsMarkdownBindings } from "@oh-my-pi/pi-tui/prompt/tools-markdown";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
@@ -86,6 +87,7 @@ import {
 	runningJobWidgets,
 } from "../session/async-job-views";
 import { BlobStore, type BlobPutOptions, type BlobPutResult, lazyImageDataSync } from "../session/blob-store";
+import type { SessionContextViewResult } from "../session/context-view";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-controls";
@@ -784,6 +786,15 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	exportToHtml(outputPath?: string, useUserThemes?: boolean): Promise<string> {
 		return this.#command("exportToHtml", outputPath, useUserThemes);
+	}
+
+	/** Built on the home worker, which holds the system prompt sources and tool infos the panel itemizes. */
+	contextView(): Promise<SessionContextViewResult> {
+		return this.#command("contextView");
+	}
+
+	toolsView(): Promise<ToolsMarkdownBindings> {
+		return this.#command("toolsView");
 	}
 
 	/** Idle maintenance runs on the home worker; its blocking predicates are answered synchronously from main. */

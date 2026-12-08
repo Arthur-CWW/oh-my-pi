@@ -381,6 +381,20 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(mirrored[0]?.id.startsWith("pending:")).toBe(false);
 		expect(remote.sessionManager.getLeafId()).toBe(mirrored[0]?.id ?? null);
 	});
+
+	it("builds /context and /tools for the focused agent on its worker", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+
+		const context = await remote.contextView();
+		if (!("data" in context)) throw new Error(`context unavailable: ${context.unavailable}`);
+		expect(context.data.breakdown.contextWindow).toBeGreaterThan(0);
+		const systemPrompt = context.data.categories.find(category => category.id === "system-prompt");
+		expect(systemPrompt?.entries.map(entry => entry.text).join("")).toContain("Focus fixture");
+
+		expect(await remote.toolsView()).toEqual({ tools: [], mountedCommands: [] });
+	});
 });
 
 describe("queued messages of a focused worker-homed session", () => {

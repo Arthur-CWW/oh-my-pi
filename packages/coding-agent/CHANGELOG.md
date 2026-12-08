@@ -4,6 +4,9 @@
 
 ### Added
 
+- `/session` shows a Runtime block for the session in view: agent, parent and root, host and pid, model and thinking, the omp release with its profile generation (and a restart hint once the default profile selects a newer one), the release each plugin was imported from, and launch flag names without their values.
+- While a subagent is focused, `/session`, `/context`, `/tools`, `/todo` (view and copy) and `/trace` act on that subagent, including one running on a worker thread. `/hotkeys`, `/changelog`, `/hub`, `/extensions` and `/stats` also open from its view. Commands that change a session or global state still need Main, and the refusal names the command.
+
 - Extensions can report native background work for the active journal. RPC `get_state` reports it as `nativeWork`, and the TUI status line shows busy providers, independently of foreground settlement and process-wide shutdown admission.
 
 - Extensions receive `session_deleted { sessionFile }` after this process deletes a session transcript (`/delete`, the session picker, `/session delete`), so they can remove the sidecars they keep beside it. Deletes in the `--resume` startup picker are reported once the chosen session has started; a picker cancelled after a delete exits with no session, so nothing is reported.

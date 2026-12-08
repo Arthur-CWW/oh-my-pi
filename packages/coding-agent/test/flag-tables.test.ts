@@ -9,6 +9,7 @@ import {
 } from "../src/cli/args";
 import {
 	EXTENSION_SHADOWABLE_STRING_FLAGS,
+	launchFlagNames,
 	OPTIONAL_VALUE_FLAGS,
 	restartArgv,
 	STRING_VALUE_FLAGS,
@@ -397,5 +398,33 @@ describe("--system-prompt-template", () => {
 		expect(result.systemPromptTemplate).toBe("--profile");
 		expect(result.profile).toBeUndefined();
 		expect(result.messages).toEqual(["hello"]);
+	});
+});
+
+describe("launchFlagNames", () => {
+	it("names known flags and never their values", () => {
+		const names = launchFlagNames([
+			"--api-key",
+			"sk-secret",
+			"--system-prompt=be terse",
+			"--model",
+			"opus",
+			"-c",
+			"--restore",
+			"01a238cd",
+			"write a poem",
+			"--no-lsp",
+		]);
+		expect(names).toEqual(["--api-key", "--system-prompt", "--model", "-c", "--restore", "--no-lsp"]);
+		expect(names.join(" ")).not.toMatch(/secret|terse|opus|01a238cd|poem/);
+	});
+
+	it("skips unknown tokens and stops at --", () => {
+		expect(launchFlagNames(["--sk-live-abc", "--print", "--", "--model", "x"])).toEqual(["--print"]);
+	});
+
+	it("names registered extension flags and skips their values", () => {
+		const extensionFlags = new Map([["plan", { type: "string" as const }]]);
+		expect(launchFlagNames(["--plan", "opus", "--offline"], extensionFlags)).toEqual(["--plan", "--offline"]);
 	});
 });

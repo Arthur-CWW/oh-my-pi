@@ -503,3 +503,49 @@ export function restartArgv(
 	if (restoreSessionSource !== undefined) kept.push("--restore", restoreSessionSource);
 	return kept;
 }
+
+/** Short aliases `parseArgs` accepts besides the long flags in the tables above. */
+const SHORT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
+	"-c": true,
+	"-e": true,
+	"-h": true,
+	"-p": true,
+	"-r": true,
+	"-v": true,
+};
+
+/**
+ * Names of the launch flags in `argv`, in launch order without repeats, and never
+ * their values: `/session` shows this, and a value can be an API key, a system
+ * prompt or a prompt. A name is listed only when this parser knows it (or an
+ * extension registered it), so an unknown token is not echoed either. Scanning
+ * stops at `--`; positionals are skipped.
+ */
+export function launchFlagNames(
+	argv: readonly string[],
+	extensionFlags?: ReadonlyMap<string, { type: "boolean" | "string" }>,
+): string[] {
+	const names = new Set<string>();
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		if (arg === "--") break;
+		if (arg === PROFILE_BOOTSTRAP_BOUNDARY_ARG || arg === "-" || !arg.startsWith("-")) continue;
+		const flag = arg.startsWith("--") ? arg.split("=", 1)[0] : arg;
+		const extension = flag.startsWith("--") ? extensionFlags?.get(flag.slice(2)) : undefined;
+		const next = argv[i + 1];
+		const consumesNext = extension
+			? extension.type === "string" && arg === flag && next !== undefined && !next.startsWith("-")
+			: flagConsumesValue(arg, next);
+		if (
+			extension ||
+			Object.hasOwn(SHORT_LAUNCH_FLAGS, flag) ||
+			STRING_VALUE_FLAGS.has(flag) ||
+			OPTIONAL_VALUE_FLAGS.has(flag) ||
+			VALUELESS_FLAGS.has(flag)
+		) {
+			names.add(flag);
+		}
+		if (consumesNext) i++;
+	}
+	return [...names];
+}

@@ -631,6 +631,8 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	recordProviderCompaction: (publisher, compaction) => publisher.session.recordProviderCompaction(compaction),
 	exportToHtml: async (publisher, outputPath, useUserThemes) =>
 		publisher.session.exportToHtml(outputPath, useUserThemes),
+	contextView: async publisher => toWireData(await publisher.session.contextView()),
+	toolsView: async publisher => toWireData(await publisher.session.toolsView()),
 	enableIdleMaintenance: (publisher, options) => publisher.session.enableIdleMaintenance(options),
 	refreshIdleMaintenance: publisher => publisher.session.refreshIdleMaintenance(),
 };
