@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, Usage, UserMessage } from "@oh-my-pi/pi-ai";
@@ -68,6 +68,7 @@ describe("AgentSession session stats", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		await session?.dispose();
 		session = undefined;
 	});
@@ -336,6 +337,36 @@ describe("AgentSession session stats", () => {
 		expect(usage?.tokens).toBe(80_000);
 		// The 200k-character tool card Neon read reaches another model in full.
 		expect(usage?.transcriptTokens).toBeGreaterThan(40_000);
+	});
+
+	it("before the other model's first answer, and as agy's 'on switch', shows the provider's projection, not OMP's transcript", () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		// OMP journaled 400k characters of tool output Neon read; Neon itself held 207k tokens.
+		const answer = manager.appendMessage(
+			assistantWith(neon, 207_275, [toolCard("x".repeat(400_000)), { type: "text", text: "hi" }]),
+		);
+		manager.appendMessage({ role: "user", content: "after the switch", timestamp: 3 });
+		const native = {
+			contextOwner: "native",
+			invocation: "prepared",
+			contextForOtherModels: () => ({ tokens: 183_261, throughEntryId: answer }),
+		} as const;
+		vi.spyOn(modelRegistry, "getSessionCapabilities").mockImplementation(model =>
+			model?.provider === neon.provider ? native : { contextOwner: "host", invocation: "direct" },
+		);
+		session = createStatsSession(manager, opus);
+		const onOpus = session.getContextUsage()!.tokens;
+		// Neon's view plus Opus's own system prompt and the one message after Neon's answer.
+		expect(onOpus).toBeGreaterThan(183_261);
+		expect(onOpus).toBeLessThan(183_261 + 1_000);
+		void session.dispose();
+		session = createStatsSession(manager, neon);
+		const onNeon = session.getContextUsage()!;
+		// Neon's own occupancy (plus the message after it), and beside it what a switch would send.
+		expect(onNeon.tokens).toBeGreaterThanOrEqual(207_275);
+		expect(onNeon.transcriptTokens).toBeGreaterThan(183_261);
+		expect(onNeon.transcriptTokens).toBeLessThan(183_261 + 1_000);
 	});
 
 	it("treats persisted assistant messages without usage as zero-cost history", async () => {

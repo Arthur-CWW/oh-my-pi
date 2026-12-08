@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Compaction, handoff and branch summaries reach the model byte for byte. The summary context template used to be formatted with the summary inside it, which turned `\r\n` into `\n`, dropped trailing spaces and collapsed blank lines in the summary itself. On an Antigravity switch that altered 56 of 235 records of the tool output the next model was handed.
 - A remote compaction that the reading model cannot replay counts as a compaction boundary when the branch holds a portable summary for it (`compaction-portable-summary`). The next compaction folds in that summary instead of re-reading the history behind it.
 - Compaction and branch summaries now see provider-run tool cards (Antigravity) as tool calls and results. Before, a summary of Antigravity work saw only its prose.
 - A local compaction summary records the journal entries it covers (`sourceRange`: first and last entry, and the earlier compaction it folds in), so a summary can be traced and reused.

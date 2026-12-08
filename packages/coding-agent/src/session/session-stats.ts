@@ -280,6 +280,32 @@ export class SessionStatsTracker {
 		};
 	}
 
+	/**
+	 * The provider's own size of what another model reads in place of the branch through its last
+	 * answer (`ProviderSessionCapabilities.contextForOtherModels`), and the messages after it. Only
+	 * when that answer is the branch's newest and no compaction was made after it.
+	 */
+	#otherModelsProjection(
+		branchEntries: readonly SessionEntry[],
+		compactionIndex: number,
+		activeMessages: readonly AgentMessage[],
+	): { tokens: number; after: AgentMessage[] } | undefined {
+		const registry = this.#host.modelRegistry;
+		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {
+			const entry = branchEntries[index];
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			const projection = registry.getSessionCapabilities?.(entry.message).contextForOtherModels?.(branchEntries);
+			if (!projection) return undefined;
+			const through = branchEntries.findIndex(item => item.id === projection.throughEntryId);
+			const throughEntry = branchEntries[through];
+			if (through <= compactionIndex || throughEntry?.type !== "message") return undefined;
+			const position = activeMessages.indexOf(throughEntry.message);
+			if (position === -1) return undefined;
+			return { tokens: projection.tokens, after: activeMessages.slice(position + 1) };
+		}
+		return undefined;
+	}
+
 	/** Returns the current provider-context token breakdown. */
 	getContextBreakdown(options?: {
 		contextWindow?: number;
@@ -377,18 +403,30 @@ export class SessionStatsTracker {
 				anchored = true;
 			}
 		}
+		// After a provider that keeps its own conversation (Antigravity), another model reads what that
+		// provider held through its last answer, not OMP's transcript of the same turns.
+		const projection = this.#otherModelsProjection(branchEntries, compactionIndex, activeMessages);
 		if (!anchored) {
-			usedTokens = current.nonMessageTokens + this.#tokenizer.countMessages(activeMessages) + pendingTokens;
+			usedTokens = projection
+				? current.nonMessageTokens +
+					projection.tokens +
+					this.#tokenizer.countMessages(projection.after) +
+					pendingTokens
+				: current.nonMessageTokens + this.#tokenizer.countMessages(activeMessages) + pendingTokens;
 		}
-		// A provider that keeps its own conversation (Antigravity) reports the occupancy of that
-		// conversation; the transcript another model would be sent on a switch is counted beside it.
+		// A provider that keeps its own conversation reports the occupancy of that conversation;
+		// what another model would be sent on a switch is counted beside it.
 		let transcriptTokens: number | undefined;
 		if (model && this.#host.modelRegistry.getSessionCapabilities?.(model).contextOwner === "native") {
 			if (this.#transcriptTokenizer?.encoding !== this.#tokenizer.encoding) {
 				this.#transcriptTokenizer = new Tokenizer({ tokenizer: model.tokenizer });
 			}
-			transcriptTokens =
-				current.nonMessageTokens + this.#transcriptTokenizer.countMessages(activeMessages) + pendingTokens;
+			transcriptTokens = projection
+				? current.nonMessageTokens +
+					projection.tokens +
+					this.#transcriptTokenizer.countMessages(projection.after) +
+					pendingTokens
+				: current.nonMessageTokens + this.#transcriptTokenizer.countMessages(activeMessages) + pendingTokens;
 		}
 		return {
 			contextWindow,

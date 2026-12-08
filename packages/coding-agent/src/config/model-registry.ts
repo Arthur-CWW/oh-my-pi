@@ -64,6 +64,7 @@ import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-
 import { resolveProviderModelReference } from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
 import type { AuthStorage } from "../session/auth-storage";
+import type { SessionEntry } from "../session/session-entries";
 import { redactUrlForLog } from "../utils/redact-url";
 import type { SearchParams } from "../web/search/providers/base";
 import type { SearchResponse } from "../web/search/types";
@@ -4977,6 +4978,14 @@ export interface ProviderSessionCapabilities {
 	readonly contextOwner: "host" | "native";
 	/** Whether agent-loop requests require extension preparation through `before_agent_start`. */
 	readonly invocation: "direct" | "prepared";
+	/**
+	 * For `contextOwner: "native"`: the size of what another model reads in place of this provider's
+	 * conversation (in the provider's own count) and the last branch entry it covers. The context meter
+	 * uses it instead of OMP's transcript, which no model read. Undefined: the transcript stands.
+	 */
+	readonly contextForOtherModels?: (
+		branch: readonly SessionEntry[],
+	) => { readonly tokens: number; readonly throughEntryId: string } | undefined;
 }
 
 const HOST_SESSION_CAPABILITIES: ProviderSessionCapabilities = { contextOwner: "host", invocation: "direct" };
