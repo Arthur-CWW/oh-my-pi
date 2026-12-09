@@ -133,9 +133,13 @@ export class TodoTracker {
 		this.#host.phasesChanged?.();
 	}
 
-	/** Rehydrates todo phases from the current transcript branch. */
+	/** Rehydrates todo phases from the current transcript branch, skipping inherited fork seed entries. */
 	syncFromBranch(): void {
-		this.setPhases(getLatestTodoPhasesFromEntries(this.#host.sessionManager.getBranch()));
+		this.setPhases(
+			getLatestTodoPhasesFromEntries(
+				this.#host.sessionManager.getBranch().filter(entry => !entry.inheritedFromFork),
+			),
+		);
 	}
 
 	/** Returns a defensive clone suitable for snapshots and branch state. */

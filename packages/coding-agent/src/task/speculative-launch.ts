@@ -1,13 +1,17 @@
 /**
  * Speculative subagent launch for streamed batch `task` calls.
  *
- * While a `{ context, tasks[] }` call streams, {@link TaskLaunchSession} starts
- * each item's subagent as soon as that item's JSON object closes, instead of
- * waiting for the whole call. When the call finishes streaming:
+ * While a `{ context, tasks[] }` call streams, {@link TaskLaunchSession} scans
+ * incremental argument JSON without launching prefix items early, because a
+ * trailing top-level `fork` key can still appear after `context` and closed
+ * `tasks[]` items (even when `task.fork.enabled` is off, where a fork call must
+ * fail closed with zero children launched). When the call finishes streaming
+ * (`finalize`):
  *
- * - invalid call (parse/validation error) → every launched run is aborted;
- * - launched items differ from the finished call → every launched run is aborted;
- * - otherwise the not-yet-launched remainder starts too.
+ * - fork call or invalid call (parse/validation error) → session is discarded
+ *   with zero children launched;
+ * - otherwise valid non-fork batch spawns start immediately while the rest of
+ *   the assistant response streams.
  *
  * Dispatch then adopts the runs whose spawn params still match
  * ({@link TaskLaunchSession.adopt}); anything unadopted is aborted when the
@@ -45,6 +49,7 @@ export class BatchArgsScanner {
 	#inTasks = false;
 	#itemStart = -1;
 	#context: string | undefined;
+	#hasFork = false;
 	#items: Record<string, unknown>[] = [];
 	#itemsOpened = 0;
 	#malformed = false;
@@ -52,6 +57,11 @@ export class BatchArgsScanner {
 	/** Shared `context`, once its string has closed. */
 	get context(): string | undefined {
 		return this.#context;
+	}
+
+	/** True once a top-level `fork` key has been observed in the streamed call. */
+	get hasFork(): boolean {
+		return this.#hasFork;
 	}
 
 	/** Closed `tasks[]` elements, in order. */
@@ -158,8 +168,10 @@ export class BatchArgsScanner {
 			this.#malformed = true;
 			return;
 		}
-		if (this.#expectKey) this.#key = typeof value === "string" ? value : undefined;
-		else if (this.#key === "context" && typeof value === "string") this.#context = value;
+		if (this.#expectKey) {
+			this.#key = typeof value === "string" ? value : undefined;
+			if (this.#key === "fork") this.#hasFork = true;
+		} else if (this.#key === "context" && typeof value === "string") this.#context = value;
 	}
 
 	#closeItem(literal: string): void {
@@ -181,6 +193,7 @@ export class BatchArgsScanner {
 		this.#inTasks = false;
 		this.#itemStart = -1;
 		this.#context = undefined;
+		this.#hasFork = false;
 		this.#items = [];
 		this.#itemsOpened = 0;
 		this.#malformed = false;
@@ -222,29 +235,31 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		this.#options = options;
 	}
 
-	update(toolCall: AgentToolCall, partialJson?: string): void {
+	update(_toolCall: AgentToolCall, partialJson?: string): void {
 		if (this.#closed || this.#halted || partialJson === undefined) return;
 		const scanner = this.#scanner;
 		scanner.feed(partialJson);
-		// Items are launchable only once `context` closed before them: every
-		// spawn carries it, and a later `context` would change launched params.
-		const context = scanner.context;
-		if (scanner.malformed || context === undefined) return;
-		const items = scanner.items;
-		for (let index = this.#planned.size; index < items.length; index++) {
-			const batch = { context, tasks: items.slice(0, index + 1) };
-			const spawn = this.#options.launcher.spawns(batch)?.[index];
-			if (!spawn) {
-				this.#halted = true;
-				return;
-			}
-			this.#schedule(toolCall, batch, spawn, index);
+		// Fork calls must validate the full batch and pin their source seed first; never speculate.
+		if (scanner.hasFork) {
+			this.discard("fork batches disable speculative dispatch");
+			this.#halted = true;
+			return;
 		}
+		// Never launch prefix items while the top-level JSON object is still streaming:
+		// a trailing top-level `fork` key can arrive after `context` and closed `tasks[]`
+		// items (even when `task.fork.enabled` is off, where a fork call must fail closed
+		// with zero children launched). Defer authorization/start until `finalize()` proves
+		// the final args are a valid non-fork batch.
 	}
 
-	/** The call finished streaming: abort on error or delta, else launch the remainder. */
+	/** The call finished streaming: prove final args are valid and non-fork before launching. */
 	finalize(context: ToolSpeculationAssessmentContext): void {
 		if (this.#closed) return;
+		if (this.#scanner.hasFork || (Object.hasOwn(context.args, "fork") && context.args.fork !== undefined)) {
+			this.discard("fork batches disable speculative dispatch");
+			this.#halted = true;
+			return;
+		}
 		const spawns = this.#options.launcher.spawns(context.args);
 		if (!spawns) {
 			this.discard("finished task call is invalid");
@@ -261,6 +276,9 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 	}
 
 	matchesFinalArgs(args: Readonly<Record<string, unknown>>): boolean {
+		if (this.#scanner.hasFork || (Object.hasOwn(args, "fork") && args.fork !== undefined)) {
+			return false;
+		}
 		const spawns = this.#options.launcher.spawns(args);
 		return spawns !== undefined && this.#matches(spawns);
 	}

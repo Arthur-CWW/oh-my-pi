@@ -8,7 +8,7 @@ import type {
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
-import type { StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
+import type { ForkFramingLabel, StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { CompactionMethod } from "./compaction-methods";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -23,6 +23,21 @@ export const SESSION_TITLE_SLOT_BYTES = 256;
 export const SESSION_TITLE_SLOT_ENTRY_TYPE = "title";
 
 export const TITLE_CHANGE_ENTRY_TYPE = "title_change";
+
+/** Custom entry marking the boundary between inherited fork seed entries and a child's own turns. */
+export const FORK_SEED_BOUNDARY_ENTRY_TYPE = "fork_seed_boundary";
+
+/** Persisted lineage for a forked child session journal. */
+export interface ForkLineageMetadata {
+	sourceSessionId: string;
+	requestedFork: string;
+	actualEntryId: string | null;
+	seedBoundaryId: string;
+	framing: ForkFramingLabel;
+	framingReason?: string;
+	seedMessageCount: number;
+	pinnedArtifactIds?: string[];
+}
 
 export type SessionTitleSource = "auto" | "user";
 
@@ -134,6 +149,11 @@ export interface SessionEntryBase {
 	 * cleared leaf.
 	 */
 	activeLeafId?: string | null;
+	/**
+	 * True for entries copied from a parent session into a forked child's seed.
+	 * Preserved on reopen/display/export, never counted as child usage or work.
+	 */
+	inheritedFromFork?: true;
 }
 
 export interface SessionMessageEntry extends SessionEntryBase {
@@ -402,6 +422,8 @@ export interface SessionInitEntry extends SessionEntryBase {
 	isolated?: boolean;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	/** Lineage recorded when this child session was seeded via `task({ fork })`. */
+	forkLineage?: ForkLineageMetadata;
 }
 
 /** Mode change entry - tracks agent mode transitions (e.g. plan mode). */

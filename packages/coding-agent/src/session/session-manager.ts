@@ -58,6 +58,7 @@ import {
 } from "./messages";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { createInterruptedToolResults, sessionExitFollowsLastMessage } from "./exit-diagnostics";
+import { extractForkLineage, type ForkSeedItem } from "./fork-seed";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
 	type BuildSessionContextOptions,
@@ -76,6 +77,8 @@ import {
 	PREWALK_MODEL_CHANGE_ROLE,
 	TEMPORARY_MODEL_CHANGE_ROLE,
 	type FileEntry,
+	FORK_SEED_BOUNDARY_ENTRY_TYPE,
+	type ForkLineageMetadata,
 	type LabelEntry,
 	type ModeChangeEntry,
 	type ModelChangeEntry,
@@ -451,6 +454,7 @@ function taskUsageFrom(details: unknown): Usage | undefined {
 }
 
 function entryUsage(entry: SessionEntry): Usage | undefined {
+	if (entry.inheritedFromFork === true) return undefined;
 	if (entry.type === "model_usage") return entry.usage;
 	if (entry.type !== "message") return undefined;
 	const message = entry.message;
@@ -4913,6 +4917,83 @@ export class SessionManager {
 	}
 
 	/**
+	 * Seed an independent child journal from an immutable fork seed before the
+	 * child session executes its first turn. Every inherited entry is stamped
+	 * `inheritedFromFork: true` so reopen/display/export can distinguish it and
+	 * usage accounting never double-counts parent history.
+	 */
+	seedFromFork(seed: {
+		items: readonly ForkSeedItem[];
+		lineage: Omit<ForkLineageMetadata, "seedBoundaryId">;
+	}): ForkLineageMetadata {
+		for (const item of seed.items) {
+			if (item.kind === "message") {
+				const entry: SessionMessageEntry = {
+					type: "message",
+					...this.#freshEntryFields(),
+					inheritedFromFork: true,
+					message: structuredClone(item.message),
+				};
+				this.#recordEntry(entry);
+			} else if (item.kind === "custom_message") {
+				const entry: CustomMessageEntry = {
+					type: "custom_message",
+					...this.#freshEntryFields(),
+					timestamp: item.timestamp,
+					inheritedFromFork: true,
+					customType: item.customType,
+					content: structuredClone(item.content),
+					display: item.display,
+					...(item.attribution !== undefined ? { attribution: item.attribution } : {}),
+				};
+				this.#recordEntry(entry);
+			} else if (item.kind === "compaction") {
+				const entry: CompactionEntry = {
+					type: "compaction",
+					...this.#freshEntryFields(),
+					timestamp: item.timestamp,
+					inheritedFromFork: true,
+					summary: item.summary,
+					shortSummary: item.shortSummary,
+					firstKeptEntryId: "",
+					tokensBefore: item.tokensBefore,
+					tokensAfter: item.tokensAfter,
+					method: item.method,
+				};
+				this.#recordEntry(entry);
+			} else if (item.kind === "branch_summary") {
+				const entry: BranchSummaryEntry = {
+					type: "branch_summary",
+					...this.#freshEntryFields(),
+					timestamp: item.timestamp,
+					inheritedFromFork: true,
+					fromId: item.fromId,
+					summary: item.summary,
+				};
+				this.#recordEntry(entry);
+			}
+		}
+		const fields = this.#freshEntryFields();
+		const lineage: ForkLineageMetadata = {
+			...seed.lineage,
+			seedBoundaryId: fields.id,
+		};
+		const boundary: CustomEntry<ForkLineageMetadata> = {
+			type: "custom",
+			...fields,
+			customType: FORK_SEED_BOUNDARY_ENTRY_TYPE,
+			data: lineage,
+		};
+		this.#recordEntry(boundary);
+		return lineage;
+	}
+
+	/** Fork lineage recorded on this session journal, or null for non-forked sessions. */
+	getForkLineage(): ForkLineageMetadata | null {
+		return extractForkLineage(this.#entries);
+	}
+
+	/**
 	 * Rewrite the session file after in-place entry updates (e.g. pruning old tool
 	 * outputs). Use sparingly.
 	 */
@@ -6055,6 +6136,7 @@ export interface PersistedSessionInit {
 	advisor?: string;
 	compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
 	isolated?: boolean;
+	forkLineage?: ForkLineageMetadata;
 	workPoolYieldItems?: WorkPoolYieldItem[];
 	promptSnapshot?: SessionInitEntry["promptSnapshot"];
 }
@@ -6090,6 +6172,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			spawns: entry.spawns,
 			advisor: entry.advisor,
 			isolated: entry.isolated,
+			...(entry.forkLineage !== undefined ? { forkLineage: entry.forkLineage } : undefined),
 			...(entry.compactionThreshold !== undefined ? { compactionThreshold: entry.compactionThreshold } : undefined),
 			...(entry.workPoolYieldItems !== undefined ? { workPoolYieldItems: entry.workPoolYieldItems } : undefined),
 		};

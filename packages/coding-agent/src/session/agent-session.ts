@@ -9917,6 +9917,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let pending: { entryId: string; startedAt: string; messageCount: number } | undefined;
 		let messageCount = 0;
 		for (const entry of this.sessionManager.getBranch()) {
+			if (entry.inheritedFromFork) continue;
 			if (entry.type === "message") messageCount++;
 			if (isSuccessfulCheckpointEntry(entry)) {
 				completed = undefined;

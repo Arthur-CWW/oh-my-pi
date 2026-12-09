@@ -47,6 +47,7 @@ import { isIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
+import type { ForkExecutionSeed } from "./fork";
 import { renderStepPrompts } from "./steps";
 import { type ExecutorOptions, runSubprocess, type SubagentToolResult, usesYield } from "./executor";
 import {
@@ -161,6 +162,10 @@ export interface StructuredSubagentRequest {
 	perCallModel?: string;
 	/** Apply the turn-scoped agent allowlist in addition to ordinary Task admission. */
 	extensionWorker?: boolean | InheritedWorkerRoute;
+	/** Frozen immutable fork seed prepared by `prepareForkBatch` (fork mode only). */
+	forkSeed?: ForkExecutionSeed;
+	/** Validated read-only agent profile resolved by `prepareForkBatch` (fork mode only). */
+	forkAgent?: AgentDefinition;
 
 	/** Presence, rather than truthiness, makes this the highest-priority schema. */
 	outputSchema?: unknown;
@@ -546,6 +551,46 @@ export async function resolveEffectiveSubagentPolicy(
 		diagnosticExit("omp.task.admission.settings", settingsStart, diagnosticData);
 	}
 	const spawnPolicy = resolveSpawnPolicy(request.session.getSessionSpawns());
+	if (request.forkSeed && request.forkAgent) {
+		const forkAgent = request.forkAgent;
+		const modelIdentity = formatModelStringWithRouting(request.forkSeed.model);
+		const allowYield = request.forkSeed.allowedToolNames.includes("yield");
+		const schema = resolveSchema(
+			request,
+			forkAgent,
+			allowYield && (request.structured !== false || forkAgent.structured === true),
+		);
+		const structured = allowYield && usesYield(schema.schema);
+		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
+		const oauthAccountPools = Object.hasOwn(agentAccountPools, forkAgent.name)
+			? agentAccountPools[forkAgent.name]
+			: undefined;
+		return {
+			discovery: { agents: [forkAgent], projectAgentsDir: null },
+			agentName: forkAgent.name,
+			agent: forkAgent,
+			effectiveAgent: forkAgent,
+			modelOverride: [modelIdentity],
+			modelRole: undefined,
+			modelSelectionExplicit: true,
+			modelSelection: { kind: "spawn", pattern: [modelIdentity] },
+			modelRoute: `fork: ${modelIdentity}`,
+			serviceTierOverride: undefined,
+			compactionThresholdOverride: undefined,
+			oauthAccountPools,
+			parentActiveModelPattern: undefined,
+			perCallModelGrants: undefined,
+			structured,
+			schema,
+			planMode: request.session.getPlanModeState?.()?.enabled === true,
+			isIsolated: false,
+			mergeMode: "patch",
+			applyChanges: false,
+			enableLsp: false,
+			enableIrc: false,
+			effort: undefined,
+		};
+	}
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
 	const planMode = request.session.getPlanModeState?.()?.enabled === true;
 	if (request.extensionWorker) {
@@ -822,8 +867,9 @@ function buildExecutorOptions(
 	const parentSession = new WeakRef(session);
 	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
-	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
-	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
+	const isFork = request.forkSeed !== undefined;
+	const restrictToolNames = isFork || policy.planMode || session.restrictToolNames === true;
+	const enableMCP = !isFork && !restrictToolNames && (session.enableMCP ?? true);
 	const steps = request.steps?.length ? renderStepPrompts(request.steps, policy.structured) : undefined;
 	return {
 		cwd,
@@ -832,13 +878,16 @@ function buildExecutorOptions(
 		getApiKey: session.getApiKey,
 		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
 		inheritedWorkerRoute: typeof request.extensionWorker === "object" ? request.extensionWorker : undefined,
+		forkSeed: request.forkSeed,
 		spawnJournalEntries: policy.spawnJournalEntries,
 		agent: policy.effectiveAgent,
-		// A stepped spawn starts on its first step prompt; the executor sends the rest.
-		task: renderSubagentUserPrompt(steps ? steps[0] : request.assignment),
+		// A forked child receives its suffix prompt (optional batch context + assignment) after the shared history.
+		task: request.forkSeed
+			? request.forkSeed.suffixPrompt
+			: renderSubagentUserPrompt(steps ? steps[0] : request.assignment),
 		steps,
 		assignment: request.assignment.trim(),
-		context: request.context?.trim() || undefined,
+		context: request.forkSeed ? undefined : request.context?.trim() || undefined,
 		planReference: undefined,
 		// Task `name` is the spawn handle (id allocation). Eval `label` is a
 		// real UI description. Copy it only for eval so generateTaskLabel can run.
@@ -924,7 +973,7 @@ function buildExecutorOptions(
 		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
 		parentTelemetry: session.getTelemetry?.(),
 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
-		parentPromptCacheKey: session.getPromptCacheKey?.(),
+		parentPromptCacheKey: isFork ? undefined : session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
 	};
 }

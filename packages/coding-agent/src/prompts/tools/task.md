@@ -32,7 +32,10 @@ Run one agent synchronously.
 {{/if}}
   - Prefer one agent to investigate + edit.
 {{#if batchEnabled}}
-- `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.
+- `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.{{#if forkEnabled}} Optional when `fork` is set (appended in the common suffix before each item's `task`).{{/if}}
+{{/if}}
+{{#if forkEnabled}}
+- `fork`: `"here"` or an exact active-branch session entry ID; seeds read-only children from one frozen model-context cut on the caller's exact resolved model/route.
 {{/if}}
 {{#if steps}}
 - `steps`: ordered stages for one agent; each is sent only after it finishes the previous one. Earlier stages' reports arrive as progress messages; the last stage's result is returned.

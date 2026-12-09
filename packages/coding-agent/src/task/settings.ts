@@ -439,6 +439,38 @@ export const cfgTaskPerCallModelAllow = register({
 	},
 });
 
+export const cfgTaskForkEnabled = register({
+	id: "task.fork.enabled",
+	protocolDefault: ["rpc", "acp"],
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Allow Forked Subagents",
+		description:
+			'Allow `task({ fork: "here" | entryId })` to seed read-only children from the caller\'s model context on supported routes. Project settings can turn it off, never on.',
+	},
+});
+
+/**
+ * Whether `task.fork.enabled` allows fork-mode `task` calls. The operator's
+ * layers ({@link Settings.grantAuthority}) must opt in; project and
+ * subagent-injected settings can only disable it.
+ */
+export function taskForkEnabled(settings: Settings): boolean {
+	return [settings.grantAuthority(), settings].every(layers => cfgTaskForkEnabled.get(layers) === true);
+}
+
+/** Refusal reason when `task.fork.enabled` denies fork mode, or `undefined` when enabled. */
+export function taskForkDisabledReason(settings: Settings): string | undefined {
+	if (taskForkEnabled(settings)) return undefined;
+	const live = cfgTaskForkEnabled.get(settings);
+	const operator = cfgTaskForkEnabled.get(settings.grantAuthority());
+	const detail = live === operator ? String(live) : `operator: ${operator}, project: ${live}`;
+	return `Fork mode is disabled (task.fork.enabled: ${detail}). Operator opt-in is required; project settings cannot grant fork mode.`;
+}
+
 export const cfgTaskMaxConcurrency = register({
 	id: "task.maxConcurrency",
 	protocolDefault: ["rpc", "acp"],

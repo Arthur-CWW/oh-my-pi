@@ -26,6 +26,7 @@ import {
 	prompt,
 	pushLoopPhase,
 	sanitizeText,
+	spillFileName,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
 import {
@@ -73,6 +74,8 @@ import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
+import type { ForkLineageMetadata } from "../session/session-entries";
+import type { ForkExecutionSeed } from "./fork";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
 import type { MCPManagerApi, MCPToolScope } from "../mcp/manager";
@@ -487,6 +490,8 @@ export interface ExecutorOptions {
 	/** Parent session whose stored credential affinities seed the child session. */
 	credentialSourceSessionId?: string;
 	inheritedWorkerRoute?: InheritedWorkerRoute;
+	/** Immutable fork seed and framing contract when launched via `task({ fork })`. */
+	forkSeed?: ForkExecutionSeed;
 	/** Custom entries contributed by `before_subagent_spawn`, persisted before child `session_start`. */
 	spawnJournalEntries?: ReadonlyArray<{ customType: string; data?: unknown }>;
 	worktree?: string;
@@ -1486,6 +1491,8 @@ interface SubagentRunMonitor {
 	lastReportTurnText(): string | undefined;
 	/** Whether any assistant message ended while this monitor was attached. */
 	sawAssistantMessage(): boolean;
+	/** Milliseconds to first streamed token on the first assistant turn, when available. */
+	firstTokenMs(): number | undefined;
 	/** Final raw output: end-of-run assistant text when available, else accumulated chunks. */
 	rawOutput(): string;
 	scheduleProgress(flush?: boolean): void;
@@ -1631,6 +1638,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// finalize the preceding report.
 	let lastReportTurnText: string | undefined;
 	let sawAssistantMessage = false;
+	let firstAssistantStartMs: number | undefined;
+	let firstTokenMs: number | undefined;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 
 	const abortActiveSession = (): Promise<void> => {
@@ -2087,6 +2096,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		switch (event.type) {
 			case "message_start":
 				if (event.message?.role === "assistant") {
+					if (firstAssistantStartMs === undefined) firstAssistantStartMs = now;
 					assistantStreaming = true;
 					if (nativeRequests === undefined) setStreaming(undefined);
 					resetRecentOutput();
@@ -2340,6 +2350,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				}
 				switch (update.type) {
 					case "text_delta":
+						if (firstTokenMs === undefined && firstAssistantStartMs !== undefined) {
+							firstTokenMs = Math.max(0, now - firstAssistantStartMs);
+						}
 						appendRecentOutputTail(update.delta);
 						setStreaming(STREAMING_TEXT);
 						break;
@@ -2348,10 +2361,24 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						break;
 					case "thinking_start":
 					case "thinking_delta":
+						if (
+							update.type === "thinking_delta" &&
+							firstTokenMs === undefined &&
+							firstAssistantStartMs !== undefined
+						) {
+							firstTokenMs = Math.max(0, now - firstAssistantStartMs);
+						}
 						setStreaming(STREAMING_THINKING);
 						break;
 					case "toolcall_start":
 					case "toolcall_delta": {
+						if (
+							update.type === "toolcall_delta" &&
+							firstTokenMs === undefined &&
+							firstAssistantStartMs !== undefined
+						) {
+							firstTokenMs = Math.max(0, now - firstAssistantStartMs);
+						}
 						const block = update.partial.content[update.contentIndex];
 						if (block?.type === "toolCall" && block.name) {
 							streamingCall = block;
@@ -2371,6 +2398,15 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				// Extract text from assistant and toolResult messages (not user prompts)
 				const role = event.message?.role;
 				if (role === "assistant") {
+					const reportedTtft =
+						isRecord(event.message) &&
+						typeof event.message.ttft === "number" &&
+						Number.isFinite(event.message.ttft)
+							? event.message.ttft
+							: undefined;
+					if (reportedTtft !== undefined && reportedTtft >= 0 && !sawAssistantMessage) {
+						firstTokenMs = reportedTtft;
+					}
 					assistantStreaming = false;
 					// Reasoning and prose end with the response; a call it wrote stays until it runs.
 					if (!streamingCall) setStreaming(undefined);
@@ -2735,6 +2771,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
 		lastReportTurnText: () => lastReportTurnText,
 		sawAssistantMessage: () => sawAssistantMessage,
+		firstTokenMs: () => firstTokenMs,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
 		finish: () => {
@@ -3261,6 +3298,7 @@ interface FinalizeRunArgs {
 	publishMessageResult?: boolean;
 	sessionFile?: string;
 	startTime: number;
+	forkLineage?: ForkLineageMetadata;
 }
 
 /**
@@ -3441,6 +3479,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	};
 	emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
 
+	const firstTokenMs = monitor.firstTokenMs();
 	return {
 		index,
 		id,
@@ -3476,6 +3515,20 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		extractedToolData: progress.extractedToolData,
 		retryFailure: progress.retryFailure,
 		outputMeta,
+		...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
+		...(args.forkLineage
+			? {
+					fork: {
+						sourceSessionId: args.forkLineage.sourceSessionId,
+						requestedFork: args.forkLineage.requestedFork,
+						actualEntryId: args.forkLineage.actualEntryId,
+						seedBoundaryId: args.forkLineage.seedBoundaryId,
+						framing: args.forkLineage.framing,
+						...(args.forkLineage.framingReason ? { framingReason: args.forkLineage.framingReason } : {}),
+						...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
+					},
+				}
+			: {}),
 	};
 }
 
@@ -4512,6 +4565,8 @@ interface SubagentPromptInputs {
 	ircRoster?: IrcPeerRosterData;
 	/** Set while a warm revive rebuilds the session. */
 	reviving: boolean;
+	/** Frozen system prompt blocks for a forked child; bypasses normal subagent system prompt wrapping. */
+	forkSystemPrompt?: readonly string[];
 }
 
 /**
@@ -4571,43 +4626,45 @@ async function buildSubagentSessionOptions(
 		onFirstChatDispatch: launch?.onFirstChatDispatch,
 		// A launch prompts its assignment only after setup; a revive's turns are its IRC wakes.
 		awaitingAssignment: launch !== undefined,
-		systemPrompt: defaultPrompt => {
-			// A revive shows the roster the parked session's prompt held, and a rebuild that leaves the
-			// rest of the prompt unchanged keeps the roster the prompt it replaces showed: peer rows carry
-			// each peer's live activity, so a re-collected roster changed the prompt's bytes on every such
-			// rebuild and the provider wrote the whole conversation to its prompt cache again. A rebuild
-			// whose default blocks changed loses the cached prefix anyway, so it catches the roster up.
-			const ircRoster = !inputs.ircEnabled
-				? undefined
-				: inputs.reviving && inputs.ircRoster
-					? inputs.ircRoster
-					: (heldIrcRoster(inputs, defaultPrompt) ??
-						collectIrcPeerRoster(AgentRegistry.global(), inputs.id, inputs.ircRoot.sessionFile));
-			const subagentPrompt = prompt.render(subagentSystemPromptTemplate, {
-				agent: inputs.agentSystemPrompt,
-				context: inputs.context,
-				planReference: inputs.planReference,
-				planReferencePath: inputs.planReferencePath,
-				worktree: inputs.worktree,
-				structured: inputs.structured,
-				outputSchema: inputs.outputSchema,
-				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
-				// Read the live item set through the registry instead of capturing the session, which
-				// would pin its whole graph past park. A revive builds while the registry session is
-				// null, so it renders the cleared set rather than the launch-time pooled instructions.
-				workPoolYieldItems:
-					ownAttachedSession(inputs.id)?.getWorkPoolYieldItems?.() ?? launch?.workPoolYieldItems ?? [],
-				ircPeers: ircRoster?.peers ?? [],
-				ircParkedCount: ircRoster?.parkedCount ?? 0,
-				ircOmittedCount: ircRoster?.omittedCount ?? 0,
-				ircSelfId: inputs.ircEnabled ? inputs.id : "",
-			});
-			if (ircRoster) recordIrcRender(inputs, subagentPrompt, ircRoster);
-			// Per-spawn text (context, worktree, IRC roster) goes after the trailing
-			// `<project-context>` block so spawns of the same agent share the static
-			// prompt prefix as a cache hit.
-			return [...defaultPrompt, subagentPrompt];
-		},
+		systemPrompt: inputs.forkSystemPrompt
+			? () => [...inputs.forkSystemPrompt!]
+			: defaultPrompt => {
+					// A revive shows the roster the parked session's prompt held, and a rebuild that leaves the
+					// rest of the prompt unchanged keeps the roster the prompt it replaces showed: peer rows carry
+					// each peer's live activity, so a re-collected roster changed the prompt's bytes on every such
+					// rebuild and the provider wrote the whole conversation to its prompt cache again. A rebuild
+					// whose default blocks changed loses the cached prefix anyway, so it catches the roster up.
+					const ircRoster = !inputs.ircEnabled
+						? undefined
+						: inputs.reviving && inputs.ircRoster
+							? inputs.ircRoster
+							: (heldIrcRoster(inputs, defaultPrompt) ??
+								collectIrcPeerRoster(AgentRegistry.global(), inputs.id, inputs.ircRoot.sessionFile));
+					const subagentPrompt = prompt.render(subagentSystemPromptTemplate, {
+						agent: inputs.agentSystemPrompt,
+						context: inputs.context,
+						planReference: inputs.planReference,
+						planReferencePath: inputs.planReferencePath,
+						worktree: inputs.worktree,
+						structured: inputs.structured,
+						outputSchema: inputs.outputSchema,
+						outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
+						// Read the live item set through the registry instead of capturing the session, which
+						// would pin its whole graph past park. A revive builds while the registry session is
+						// null, so it renders the cleared set rather than the launch-time pooled instructions.
+						workPoolYieldItems:
+							ownAttachedSession(inputs.id)?.getWorkPoolYieldItems?.() ?? launch?.workPoolYieldItems ?? [],
+						ircPeers: ircRoster?.peers ?? [],
+						ircParkedCount: ircRoster?.parkedCount ?? 0,
+						ircOmittedCount: ircRoster?.omittedCount ?? 0,
+						ircSelfId: inputs.ircEnabled ? inputs.id : "",
+					});
+					if (ircRoster) recordIrcRender(inputs, subagentPrompt, ircRoster);
+					// Per-spawn text (context, worktree, IRC roster) goes after the trailing
+					// `<project-context>` block so spawns of the same agent share the static
+					// prompt prefix as a cache hit.
+					return [...defaultPrompt, subagentPrompt];
+				},
 	};
 	await bindTaskFactoryAuthority(options, spec.sourceAuthority, sessionManager);
 	return options;
@@ -4890,7 +4947,8 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
  * read from `options.settings`; a call without settings runs here.
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
-	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
+	const pool =
+		!options.forkSeed && isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
 	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
 }
 
@@ -4936,6 +4994,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		signal,
 		onProgress,
 	} = options;
+	const forkSeed = options.forkSeed;
+	let forkLineage: ForkLineageMetadata | undefined;
 	const cleanupGraceMs = options.cleanupGraceMs ?? TASK_ABORT_CLEANUP_GRACE_MS;
 	const structured = usesYield(outputSchema);
 	const startTime = Date.now();
@@ -5205,36 +5265,45 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						: undefined) ??
 					null)
 				: undefined;
-			const inheritedModel = options.inheritedWorkerRoute?.model;
+			const inheritedModel = options.inheritedWorkerRoute?.model ?? forkSeed?.model;
 			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
 			const inheritedRetryFallbackChain =
-				configuredModelPatterns.length === 1
+				!forkSeed && configuredModelPatterns.length === 1
 					? resolveSubagentInheritedRetryFallbackChain(
 							subagentSettings,
 							modelRegistry,
 							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
 						)
 					: undefined;
+			const resolvedResult = forkSeed
+				? {
+						model: forkSeed.model,
+						thinkingLevel: forkSeed.thinkingLevel,
+						explicitThinkingLevel: forkSeed.thinkingLevel !== undefined,
+						authFallbackUsed: false,
+						warning: undefined,
+					}
+				: await awaitAbortable(
+						resolveModelOverrideWithAuthFallback(
+							modelPatterns,
+							options.parentActiveModelPattern,
+							modelRegistry,
+							settings,
+							id,
+							{
+								exactOnly: Boolean(options.perCallModelGrants || inheritedModel),
+								allowedProvider,
+								allowParentFallback: options.perCallModelGrants || selectionIsExplicit ? false : undefined,
+							},
+						),
+					);
 			const {
 				model,
 				thinkingLevel: resolvedThinkingLevel,
 				explicitThinkingLevel,
 				authFallbackUsed,
 				warning: modelResolutionWarning,
-			} = await awaitAbortable(
-				resolveModelOverrideWithAuthFallback(
-					modelPatterns,
-					options.parentActiveModelPattern,
-					modelRegistry,
-					settings,
-					id,
-					{
-						exactOnly: Boolean(options.perCallModelGrants || inheritedModel),
-						allowedProvider,
-						allowParentFallback: options.perCallModelGrants || selectionIsExplicit ? false : undefined,
-					},
-				),
-			);
+			} = resolvedResult;
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
@@ -5293,22 +5362,26 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								resolvedModel,
 								inheritedSubagentServiceTiers(settings, options.parentServiceTier),
 							);
-			const retryFallbackRole = installSubagentRetryFallbackChain({
-				settings: subagentSettings,
-				id,
-				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, modelRegistry, subagentSettings).filter(
-					candidate => allowedProvider === undefined || candidate.model.provider === allowedProvider,
-				),
-				inheritedFallbackChain:
-					allowedProvider === undefined
-						? inheritedRetryFallbackChain
-						: inheritedRetryFallbackChain?.filter(entry => {
-								const candidate = resolveModelOverride([entry], modelRegistry, subagentSettings).model;
-								return candidate?.provider === allowedProvider;
-							}),
-				model,
-				authFallbackUsed,
-			});
+			const retryFallbackRole = forkSeed
+				? undefined
+				: installSubagentRetryFallbackChain({
+						settings: subagentSettings,
+						id,
+						candidates: resolveSubagentRetryFallbackCandidates(
+							modelPatterns,
+							modelRegistry,
+							subagentSettings,
+						).filter(candidate => allowedProvider === undefined || candidate.model.provider === allowedProvider),
+						inheritedFallbackChain:
+							allowedProvider === undefined
+								? inheritedRetryFallbackChain
+								: inheritedRetryFallbackChain?.filter(entry => {
+										const candidate = resolveModelOverride([entry], modelRegistry, subagentSettings).model;
+										return candidate?.provider === allowedProvider;
+									}),
+						model,
+						authFallbackUsed,
+					});
 			if (retryFallbackRole) {
 				logger.debug("Configured subagent runtime model fallback chain", {
 					role: retryFallbackRole,
@@ -5354,13 +5427,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel));
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
-			const sessionManagerPromise = sessionFile
-				? SessionManager.open(sessionFile, undefined, undefined, {
-						initialCwd: effectiveCwd,
-						parentSession: options.sessionFile ?? undefined,
-						suppressBreadcrumb: true,
-					})
-				: Promise.resolve(SessionManager.inMemory(effectiveCwd));
+			const sessionManagerPromise =
+				sessionFile && (!forkSeed || options.sessionFile !== null)
+					? SessionManager.open(sessionFile, undefined, undefined, {
+							initialCwd: effectiveCwd,
+							parentSession: forkSeed ? forkSeed.seed.sourceSessionId : (options.sessionFile ?? undefined),
+							suppressBreadcrumb: true,
+						})
+					: Promise.resolve(SessionManager.inMemory(effectiveCwd));
 			// Setup below can fail before this promise's consumption boundary.
 			// Observe rejection immediately while preserving it for the later await.
 			sessionManagerPromise.catch(() => {});
@@ -5485,23 +5559,41 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					getApiKey: options.getApiKey,
 					credentialSourceSessionId: options.credentialSourceSessionId,
 					oauthAccountPools: options.oauthAccountPools,
-					inheritedSessionAgents: options.inheritedSessionAgents,
+					inheritedSessionAgents: forkSeed ? undefined : options.inheritedSessionAgents,
 					model,
-					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
+					modelPattern: forkSeed || model || modelOverride === undefined ? undefined : modelPatterns,
 					modelPatternParentFallback:
-						model || modelOverride === undefined ? undefined : options.parentActiveModelPattern,
+						forkSeed || model || modelOverride === undefined ? undefined : options.parentActiveModelPattern,
 					modelPatternFallbackRole:
-						model || modelOverride === undefined ? undefined : subagentRetryFallbackRole(id),
+						forkSeed || model || modelOverride === undefined ? undefined : subagentRetryFallbackRole(id),
 					modelPatternDefaultFallbackChain:
-						model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
+						forkSeed || model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
 					thinkingLevel: effectiveThinkingLevel,
+					...(forkSeed
+						? {
+								forkSeed: {
+									framing: forkSeed.framing,
+									preservedPromptSnapshot: forkSeed.preservedPromptSnapshot,
+									dateCwdReminders: forkSeed.dateCwdReminders,
+									reminderEnvironment: forkSeed.reminderEnvironment,
+									assertDispatchScope: forkSeed.assertDispatchScope,
+								},
+								...(forkSeed.promptCacheKey
+									? {
+											providerPromptCacheKey: forkSeed.promptCacheKey,
+											providerPromptCacheKeySource: "explicit" as const,
+										}
+									: {}),
+							}
+						: {}),
 					...(perCallModelGrants || inheritedModel || allowedProvider !== undefined
 						? {
 								assertDispatchModel: (dispatchModel: Model) => {
 									if (
 										inheritedModel &&
-										formatModelStringWithRouting(dispatchModel) !==
-											formatModelStringWithRouting(inheritedModel)
+										(formatModelStringWithRouting(dispatchModel) !==
+											formatModelStringWithRouting(inheritedModel) ||
+											(forkSeed && dispatchModel.api !== forkSeed.model.api))
 									) {
 										throw new Error("This worker must dispatch on its inherited parent model.");
 									}
@@ -5521,47 +5613,47 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					thinkingLevelCeiling: spawnEffortCeiling,
 					// Bridge long tool waits (a third of them happen in subagents), but never
 					// warm after the subagent settles; the user's `off` still wins.
-					cacheWarming: "streaming",
-					toolNames,
+					cacheWarming: forkSeed ? "off" : "streaming",
+					toolNames: forkSeed ? [...forkSeed.allowedToolNames] : toolNames,
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
-					restrictToolNames,
+					restrictToolNames: forkSeed ? true : restrictToolNames,
 					requireYieldTool: structured,
-					contextFiles: options.contextFiles,
-					noContextFiles: options.noContextFiles,
+					contextFiles: forkSeed ? [] : options.contextFiles,
+					noContextFiles: forkSeed ? true : options.noContextFiles,
 					// Subagents never receive AGENTS.md, including from additional workspace roots they rediscover.
 					excludeAgentsMd: true,
-					skills: options.skills,
-					promptTemplates: options.promptTemplates,
-					workspaceTree: options.workspaceTree,
-					rules: options.rules,
-					extensionRoots: options.extensionRoots,
-					preloadedExtensionPaths: restrictToolNames ? [] : options.preloadedExtensionPaths,
-					preloadedPreparedExtensions: options.preloadedPreparedExtensions,
-					preloadedCustomToolPaths: restrictToolNames ? [] : options.preloadedCustomToolPaths,
+					skills: forkSeed ? [] : options.skills,
+					promptTemplates: forkSeed ? [] : options.promptTemplates,
+					workspaceTree: forkSeed ? undefined : options.workspaceTree,
+					rules: forkSeed ? [] : options.rules,
+					extensionRoots: forkSeed ? undefined : options.extensionRoots,
+					preloadedExtensionPaths: forkSeed || restrictToolNames ? [] : options.preloadedExtensionPaths,
+					preloadedPreparedExtensions: forkSeed ? [] : options.preloadedPreparedExtensions,
+					preloadedCustomToolPaths: forkSeed || restrictToolNames ? [] : options.preloadedCustomToolPaths,
 					hasUI: false,
-					prewalk,
-					spawns: spawnsEnv,
+					prewalk: forkSeed ? undefined : prewalk,
+					spawns: forkSeed ? "" : spawnsEnv,
 					taskDepth: childDepth,
 					// The whole spawn tree shares the root session's observability bus,
 					// so nested lifecycle/progress/event frames reach its surfaces
 					// without leaking into another root session's traffic.
 					subagentEventBus: options.subagentEventBus,
-					parentHindsightSessionState: options.parentHindsightSessionState,
-					parentMnemopiSessionState: options.parentMnemopiSessionState,
+					parentHindsightSessionState: forkSeed ? undefined : options.parentHindsightSessionState,
+					parentMnemopiSessionState: forkSeed ? undefined : options.parentMnemopiSessionState,
 					parentTaskPrefix: id,
 					asyncJobManager: options.asyncJobManager,
 					parentAgentId: options.parentAgentId,
 					agentId: id,
 					agentDisplayName: agent.name,
 					agentName: agent.name,
-					enableLsp: lspEnabled,
-					enableIrc: options.enableIrc,
-					skipPythonPreflight,
-					enableMCP,
-					mcpManager,
+					enableLsp: forkSeed ? false : lspEnabled,
+					enableIrc: forkSeed ? false : options.enableIrc,
+					skipPythonPreflight: forkSeed ? true : skipPythonPreflight,
+					enableMCP: forkSeed ? false : enableMCP,
+					mcpManager: forkSeed ? undefined : mcpManager,
 					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
-					customTools: options.customTools,
+					customTools: forkSeed ? undefined : options.customTools,
 					localProtocolOptions: options.localProtocolOptions,
 					telemetry: subagentTelemetry,
 				},
@@ -5569,21 +5661,42 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					id,
 					model: progress.resolvedModel,
 					agentSystemPrompt: agent.systemPrompt,
-					context: options.context?.trim() ?? "",
-					planReference: options.planReference?.content ?? "",
-					planReferencePath: options.planReference?.path ?? "",
+					context: forkSeed ? "" : (options.context?.trim() ?? ""),
+					planReference: forkSeed ? "" : (options.planReference?.content ?? ""),
+					planReferencePath: forkSeed ? "" : (options.planReference?.path ?? ""),
 					worktree: worktree ?? "",
 					structured,
 					outputSchema: normalizedOutputSchema,
 					outputSchemaOverridesAgent: options.outputSchemaOverridesAgent === true,
-					ircEnabled,
+					ircEnabled: forkSeed ? false : ircEnabled,
 					ircRoot: {},
 					ircRenders: new Map(),
 					reviving: false,
+					...(forkSeed ? { forkSystemPrompt: forkSeed.systemPrompt } : {}),
 				},
 			};
 
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
+			if (forkSeed) {
+				forkLineage = sessionManager.seedFromFork({
+					items: forkSeed.seed.items,
+					lineage: {
+						sourceSessionId: forkSeed.seed.sourceSessionId,
+						requestedFork: forkSeed.seed.requestedFork,
+						actualEntryId: forkSeed.seed.actualEntryId,
+						framing: forkSeed.framing,
+						framingReason: forkSeed.framingReason,
+						seedMessageCount: forkSeed.seed.items.length,
+						...(forkSeed.seed.pinnedArtifactIds.length > 0
+							? { pinnedArtifactIds: [...forkSeed.seed.pinnedArtifactIds] }
+							: {}),
+					},
+				});
+				sessionManager.appendModelChange(formatModelStringWithRouting(forkSeed.model));
+				if (effectiveThinkingLevel && effectiveThinkingLevel !== AUTO_THINKING) {
+					sessionManager.appendThinkingLevelChange(effectiveThinkingLevel);
+				}
+			}
 			const inheritedEntry = options.inheritedWorkerRoute?.journalEntry;
 			if (inheritedEntry) sessionManager.appendCustomEntry(inheritedEntry.customType, inheritedEntry.data);
 			if (options.spawnJournalEntries) {
@@ -5607,7 +5720,24 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				};
 				sessionManager.appendCustomEntry(SUBAGENT_ASSIGNMENT_ENTRY, assignment);
 			}
-			if (options.parentArtifactManager) {
+			if (forkSeed) {
+				// Forked children never adopt the parent's mutable artifact store. Materialize
+				// only the pinned spill dependencies into the child's own dedicated `local://`
+				// artifact root so reopen and retention stay completely independent of the parent.
+				if (forkSeed.seed.pinnedArtifacts.length > 0) {
+					const childArtifactsDir = sessionManager.getArtifactsDir();
+					if (!childArtifactsDir) {
+						throw new Error(
+							"Forked child cannot materialize pinned spill artifacts without a dedicated child artifact directory.",
+						);
+					}
+					const childLocalRoot = sessionManager.getArtifactManager().dir;
+					await fs.mkdir(childLocalRoot, { recursive: true });
+					for (const artifact of forkSeed.seed.pinnedArtifacts) {
+						await writeArtifact(path.join(childLocalRoot, spillFileName(artifact.id)), artifact.content);
+					}
+				}
+			} else if (options.parentArtifactManager) {
 				sessionManager.adoptArtifactManager(options.parentArtifactManager);
 			}
 			sessionOpenedAt = performance.now();
@@ -5811,7 +5941,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// stamp the contract so cold revival leaves them transcript-only
 				// even when the workspace was retained for recovery.
 				isolated: worktree !== undefined || undefined,
+				...(forkLineage ? { forkLineage } : {}),
 			});
+			if (forkSeed && session.sessionManager.getSessionFile()) {
+				await awaitAbortable(session.sessionManager.ensureOnDisk());
+			}
 
 			abortSignal.addEventListener(
 				"abort",
@@ -5870,12 +6004,36 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// last report turn, or a `yield`) as the run's result. Only a kept-alive
 			// agent has wake turns left to answer held messages in.
 			if (options.keepAlive !== false) releaseIrcWakes = session.holdIrcWakes();
-			const outcome = await driveSessionToResult(session, monitor, task, {
-				solutionSpace: options.solutionSpace,
-				structured,
-				steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
-				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
-			});
+			// Do not compact per arm before the initial seed request completes; restore
+			// normal auto-compaction immediately after the first assistant turn lands.
+			let restoreAutoCompaction: (() => void) | undefined;
+			if (forkSeed && session.autoCompactionEnabled) {
+				session.setAutoCompactionEnabled(false);
+				const unsubCompactionRestore = session.subscribe(event => {
+					if (event.type === "message_end" && event.message.role === "assistant") {
+						unsubCompactionRestore();
+						session.setAutoCompactionEnabled(true);
+					}
+				});
+				restoreAutoCompaction = () => {
+					unsubCompactionRestore();
+					if (!session.autoCompactionEnabled) session.setAutoCompactionEnabled(true);
+				};
+			}
+			let outcome: DriveOutcome;
+			try {
+				outcome = await driveSessionToResult(session, monitor, task, {
+					solutionSpace: options.solutionSpace,
+					structured,
+					steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
+					stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
+				});
+			} finally {
+				restoreAutoCompaction?.();
+			}
+			if (forkSeed && session.sessionManager.getSessionFile()) {
+				await session.sessionManager.flush().catch(() => {});
+			}
 			// Acceptance boundary (#11079): the run's final result is settled, so
 			// stamp the lifecycle and terminalize a ref the run-state mirror left
 			// `running` before the (possibly slow) cleanup below.
@@ -6074,6 +6232,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			detached: options.detached,
 			sessionFile: subtaskSessionFile,
 			startTime,
+			forkLineage,
 		});
 		AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
 		return result;

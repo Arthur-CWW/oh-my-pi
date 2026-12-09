@@ -3,10 +3,11 @@
  *
  * 1. The scanner surfaces a `tasks[]` item only once its object closes —
  *    braces/quotes inside strings never close it early.
- * 2. An item's subagent starts while later items still stream; dispatch
- *    adopts the running agents instead of spawning duplicates.
- * 3. A finished call that is invalid, or whose items differ from what was
- *    launched, aborts every speculative agent.
+ * 2. Prefix updates never launch items early (a trailing top-level `fork` key
+ *    could still arrive); once `finalize` proves non-fork final args, batch
+ *    agents start before dispatch and `execute` adopts them without duplicates.
+ * 3. An invalid or fork finalized call launches zero agents, and unadopted or
+ *    mismatched finalized agents are aborted on adoption/discard.
  * 4. The host only authorizes launches under auto-allow approval with no
  *    extension lifecycle handlers.
  */
@@ -186,14 +187,15 @@ describe("task speculative launch", () => {
 		AgentRegistry.resetGlobalForTests();
 	});
 
-	it("starts each item as it closes and dispatch adopts the running agents", async () => {
+	it("defers launch until final args prove non-fork and dispatch adopts the running agents", async () => {
 		const { tool, manager, session } = await openSession();
 
 		session.update(toolCall, alphaClosed);
-		await spawn("Alpha").started.promise;
-		expect(startedIds.has("Beta")).toBe(false);
+		await Bun.sleep(15);
+		expect(startedIds.size).toBe(0);
 
 		session.finalize({ toolCall, args });
+		await spawn("Alpha").started.promise;
 		await spawn("Beta").started.promise;
 
 		const result = await tool.execute(toolCall.id, args);
@@ -216,8 +218,10 @@ describe("task speculative launch", () => {
 		};
 		const original = structuredClone(submitted);
 		session.update(toolCall, JSON.stringify(submitted));
-		await spawn("Alpha").started.promise;
+		await Bun.sleep(15);
+		expect(startedIds.size).toBe(0);
 		session.finalize({ toolCall, args: submitted });
+		await spawn("Alpha").started.promise;
 		const result = await tool.execute(toolCall.id, submitted);
 		expect(executorModule.runSubprocess).toHaveBeenCalledTimes(1);
 		expect(submitted).toEqual(original);
@@ -227,10 +231,11 @@ describe("task speculative launch", () => {
 		expect(manager.getJob("Alpha")!.status).toBe("completed");
 	});
 
-	it("aborts launched agents when the finished call is invalid", async () => {
+	it("launches zero agents when the finished call is invalid", async () => {
 		const { session } = await openSession();
 		session.update(toolCall, alphaClosed);
-		await spawn("Alpha").started.promise;
+		await Bun.sleep(15);
+		expect(startedIds.size).toBe(0);
 
 		session.finalize({
 			toolCall,
@@ -243,14 +248,16 @@ describe("task speculative launch", () => {
 			},
 		});
 
-		await spawn("Alpha").aborted.promise;
-		expect([...startedIds]).toEqual(["Alpha"]);
+		await Bun.sleep(15);
+		expect([...startedIds]).toEqual([]);
 	});
 
-	it("aborts launched agents when finished items differ from what launched", async () => {
+	it("aborts launched agents when dispatch args differ from finalized items", async () => {
 		const { session } = await openSession();
 		session.update(toolCall, alphaClosed);
+		session.finalize({ toolCall, args });
 		await spawn("Alpha").started.promise;
+		await spawn("Beta").started.promise;
 
 		const changed = {
 			context: "ctx",
@@ -260,10 +267,15 @@ describe("task speculative launch", () => {
 			],
 		};
 		expect(session.matchesFinalArgs(changed)).toBe(false);
-		session.finalize({ toolCall, args: changed });
+		const adopted = await session.adopt([
+			{ context: "ctx", agent: "task", task: "Do something else." },
+			{ context: "ctx", agent: "task", task: "Do B." },
+		]);
 
+		expect(adopted.size).toBe(0);
 		await spawn("Alpha").aborted.promise;
-		expect([...startedIds]).toEqual(["Alpha"]);
+		await spawn("Beta").aborted.promise;
+		expect([...startedIds].sort()).toEqual(["Alpha", "Beta"]);
 	});
 });
 

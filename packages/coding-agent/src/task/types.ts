@@ -105,16 +105,28 @@ const taskSchemaNoIsolation = type({
 	"tools?": "string[]",
 	"+": "delete",
 });
+function keepRootForkKeys(schema: BaseType): BaseType {
+	return schema.in.onUndeclaredKey("ignore").pipe((input: unknown): unknown => {
+		const out: unknown = schema(input);
+		if (out instanceof type.errors || !isRecord(out) || !isRecord(input)) return out;
+		if (Object.hasOwn(input, "fork") && !Object.hasOwn(out, "fork")) out.fork = input.fork;
+		if (Object.hasOwn(input, "compare") && !Object.hasOwn(out, "compare")) out.compare = input.compare;
+		return out;
+	});
+}
+
 function guardBatchAgent(schema: BaseType): BaseType {
 	// Inspect the input before undeclared-key deletion can erase the requested agent.
-	return schema.in
-		.narrow((params, ctx) => {
-			if (params !== null && typeof params === "object" && Object.hasOwn(params, "agent")) {
-				return ctx.reject("a batch with `agent` specified in `tasks[].agent`, not at the top level");
-			}
-			return true;
-		})
-		.pipe(schema);
+	return keepRootForkKeys(
+		schema.in
+			.narrow((params, ctx) => {
+				if (params !== null && typeof params === "object" && Object.hasOwn(params, "agent")) {
+					return ctx.reject("a batch with `agent` specified in `tasks[].agent`, not at the top level");
+				}
+				return true;
+			})
+			.pipe(schema),
+	);
 }
 
 const taskSchemaBatch = guardBatchAgent(
@@ -131,6 +143,8 @@ const taskSchemaBatchNoIsolation = guardBatchAgent(
 		"+": "delete",
 	}),
 );
+const taskSchemaFlat = keepRootForkKeys(taskSchema);
+const taskSchemaFlatNoIsolation = keepRootForkKeys(taskSchemaNoIsolation);
 const ALL_TASK_SCHEMAS = [taskSchema, taskSchemaNoIsolation, taskSchemaBatch, taskSchemaBatchNoIsolation] as const;
 
 type DynamicTaskSchema = (typeof ALL_TASK_SCHEMAS)[number];
@@ -158,8 +172,10 @@ function createTaskSchema(options: {
 	structured: boolean;
 	steps: boolean;
 	perCallModel: boolean;
+	forkEnabled: boolean;
 }): BaseType {
-	const agent = taskAgentSchemaRule(options.defaultAgent);
+	const agent = options.forkEnabled ? "string?" : taskAgentSchemaRule(options.defaultAgent);
+	const agentField = options.forkEnabled ? { "agent?": "string" } : { agent };
 	const taskFields = options.steps ? { steps: "string[]" } : { task: "string" };
 	const effortField = options.effortEnabled ? { "effort?": effortRule } : {};
 	const schemaFields = options.structured
@@ -171,11 +187,13 @@ function createTaskSchema(options: {
 	// undeclared `model` still reaches preflight (root keys survive lenient
 	// validation; batch items keep it via keepItemModelKey) and is refused there.
 	const gatedFields = options.perCallModel ? { "model?": "string" } : {};
+	const forkField = options.forkEnabled ? { "fork?": "string" } : {};
+	const contextField = options.forkEnabled ? { "context?": "string" } : { context: "string" };
 	if (options.batchEnabled) {
 		if (options.isolationEnabled) {
 			const item = type.raw({
 				"name?": "string",
-				agent,
+				...agentField,
 				...taskFields,
 				solutionSpace: "string",
 				...effortField,
@@ -187,7 +205,8 @@ function createTaskSchema(options: {
 			});
 			return guardBatchAgent(
 				type.raw({
-					context: "string",
+					...forkField,
+					...contextField,
 					tasks: keepItemModelKey(item).array(),
 					"+": "delete",
 				}),
@@ -195,7 +214,7 @@ function createTaskSchema(options: {
 		}
 		const item = type.raw({
 			"name?": "string",
-			agent,
+			...agentField,
 			...taskFields,
 			solutionSpace: "string",
 			...effortField,
@@ -206,37 +225,44 @@ function createTaskSchema(options: {
 		});
 		return guardBatchAgent(
 			type.raw({
-				context: "string",
+				...forkField,
+				...contextField,
 				tasks: keepItemModelKey(item).array(),
 				"+": "delete",
 			}),
 		);
 	}
 	if (options.isolationEnabled) {
-		return type.raw({
+		return keepRootForkKeys(
+			type.raw({
+				...forkField,
+				"name?": "string",
+				...agentField,
+				...taskFields,
+				solutionSpace: "string",
+				...effortField,
+				...schemaFields,
+				...toolsField,
+				...gatedFields,
+				"isolated?": "boolean",
+				"+": "delete",
+			}),
+		);
+	}
+	return keepRootForkKeys(
+		type.raw({
+			...forkField,
 			"name?": "string",
-			agent,
+			...agentField,
 			...taskFields,
 			solutionSpace: "string",
 			...effortField,
 			...schemaFields,
 			...toolsField,
 			...gatedFields,
-			"isolated?": "boolean",
 			"+": "delete",
-		});
-	}
-	return type.raw({
-		"name?": "string",
-		agent,
-		...taskFields,
-		solutionSpace: "string",
-		...effortField,
-		...schemaFields,
-		...toolsField,
-		...gatedFields,
-		"+": "delete",
-	});
+		}),
+	);
 }
 
 /** Build the task wire schema for the current settings and spawn policy. */
@@ -253,6 +279,8 @@ export function getTaskSchema(options: {
 	defaultAgent?: string;
 	/** Advertise the per-call `model` field (`task.perCallModel` allows task calls); default off. */
 	perCallModel?: boolean;
+	/** Advertise the call-level `fork` field (`task.fork.enabled` operator opt-in); default off. */
+	forkEnabled?: boolean;
 }): TaskToolSchemaInstance {
 	const defaultAgent = options.defaultAgent ?? "task";
 	const effortEnabled = options.effortEnabled ?? false;
@@ -260,11 +288,20 @@ export function getTaskSchema(options: {
 	const structured = options.structured ?? true;
 	const steps = options.steps ?? false;
 	const perCallModel = options.perCallModel ?? false;
-	if (defaultAgent === "task" && !effortEnabled && evalToolsEnabled && structured && !steps && !perCallModel) {
+	const forkEnabled = options.forkEnabled ?? false;
+	if (
+		defaultAgent === "task" &&
+		!effortEnabled &&
+		evalToolsEnabled &&
+		structured &&
+		!steps &&
+		!perCallModel &&
+		!forkEnabled
+	) {
 		if (options.batchEnabled) return options.isolationEnabled ? taskSchemaBatch : taskSchemaBatchNoIsolation;
-		return options.isolationEnabled ? taskSchema : taskSchemaNoIsolation;
+		return options.isolationEnabled ? taskSchemaFlat : taskSchemaFlatNoIsolation;
 	}
-	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${defaultAgent}`;
+	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${forkEnabled ? "fork" : "nofork"}:${defaultAgent}`;
 	const cached = taskSchemaCache.get(key);
 	if (cached) return cached;
 	const schema = createTaskSchema({
@@ -275,6 +312,7 @@ export function getTaskSchema(options: {
 		structured,
 		defaultAgent,
 		perCallModel,
+		forkEnabled,
 	});
 	taskSchemaCache.set(key, schema);
 	return schema;

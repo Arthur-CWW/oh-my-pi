@@ -35,7 +35,12 @@ import type {
 	SimpleStreamOptions,
 	TextContent,
 } from "@oh-my-pi/pi-ai";
-import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
+import {
+	type ApiKeyResolution,
+	type ApiKeyResolver,
+	isApiKeyResolver,
+	resolveApiKeyOnce,
+} from "@oh-my-pi/pi-ai/auth-retry";
 import type { DiscoverAuthStorageOptions } from "@oh-my-pi/pi-ai/auth-broker/discover";
 import { type Dialect, encodeInbandToolHistory } from "@oh-my-pi/pi-ai/dialect";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
@@ -46,8 +51,9 @@ import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import type { Component } from "@oh-my-pi/pi-tui";
-import { $env, isBunTestRuntime, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { getAgentDir, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
+import { $env, isBunTestRuntime, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
@@ -238,8 +244,19 @@ import {
 	createSessionDateCwdReminderJournal,
 	type DateCwdReminderJournal,
 	DateCwdReminderInjector,
+	type DateCwdReminderSnapshot,
 } from "./session/date-cwd-reminder";
 import { createInterruptedToolResults, createInterruptedTurnAbortMessage } from "./session/exit-diagnostics";
+import { sessionMessagePersistenceKey } from "./session/turn-persistence";
+import {
+	canonicalJsonForWire,
+	computeDeliveredMessagesDigest,
+	computeWireInputDigest,
+	type ForkSourceCapture,
+	stripLeadingDeveloperItems,
+} from "./session/fork-seed";
+import { type ForkDispatchScopeGuard, resolveForkDataScope } from "./task/fork";
+import type { ForkFramingLabel } from "@oh-my-pi/pi-tui/tools/task";
 import { recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
 import {
 	type CustomMessage,
@@ -673,6 +690,14 @@ export interface CreateAgentSessionOptions {
 	preservePrompt?: boolean;
 	/** Live-captured source PromptSnapshot JSON, appended to the transcript when preserving a session that has none. */
 	promptSnapshotFile?: string;
+	/** Frozen fork framing, reminder state, and per-request dispatch scope guard for a forked child session. */
+	forkSeed?: {
+		readonly framing: ForkFramingLabel;
+		readonly preservedPromptSnapshot?: PromptSnapshot;
+		readonly dateCwdReminders?: DateCwdReminderSnapshot;
+		readonly reminderEnvironment?: { cwd: string; date: string };
+		readonly assertDispatchScope?: ForkDispatchScopeGuard;
+	};
 	/** Working directory for project-local discovery. Default: getProjectDir() */
 	cwd?: string;
 	/** Additional workspace directories beyond cwd (multi-root), absolute or cwd-relative. */
@@ -2897,6 +2922,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				activeToolNames.add(name);
 			}
 		};
+		let pendingForkCapture:
+			| {
+					capture: { -readonly [K in keyof ForkSourceCapture]: ForkSourceCapture[K] };
+					sessionId: string;
+			  }
+			| undefined;
+		const forkSourceByToolCallId = new Map<string, ForkSourceCapture>();
+		let forkSourceMapSessionId = sessionManager.getSessionId();
+
 		const toolSession: ToolSession = {
 			get cwd() {
 				return sessionManager.getCwd();
@@ -3006,6 +3040,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getModelString: () => (hasExplicitModel && model ? formatModelStringWithRouting(model) : undefined),
 			getActiveModelString,
 			getActiveModel: () => agent?.state.model ?? model,
+			getForkSourceSnapshot: toolCallId => {
+				if (forkSourceMapSessionId !== sessionManager.getSessionId()) {
+					forkSourceByToolCallId.clear();
+					forkSourceMapSessionId = sessionManager.getSessionId();
+					return undefined;
+				}
+				return forkSourceByToolCallId.get(toolCallId);
+			},
+			getBaseSystemPrompt: () => session?.baseSystemPrompt ?? agent?.state.systemPrompt ?? [],
+			getActiveThinkingLevel: () => session?.thinkingLevel,
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			getPlanModeState: () => session?.getPlanModeState(),
@@ -5338,8 +5382,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		disposeCallbacks.add(() => blobBroker.dispose());
 		let dateCwdReminder = new DateCwdReminderInjector();
 		let seededPreservedReminder = false;
-		let reminderEnvironment = sourceSnapshot?.reminderEnvironment ?? sourceSnapshot?.environment;
-		let reminderState = sourceSnapshot?.dateCwdReminders;
+		const forkSeedOptions = options.forkSeed;
+		const forkPreservedSnapshot = forkSeedOptions?.preservedPromptSnapshot;
+		let reminderEnvironment =
+			forkSeedOptions?.reminderEnvironment ?? sourceSnapshot?.reminderEnvironment ?? sourceSnapshot?.environment;
+		let reminderState = forkSeedOptions?.dateCwdReminders ?? sourceSnapshot?.dateCwdReminders;
 		let requestSessionId = sessionManager.getSessionId();
 		// Always installed; the getter-backed options are snapshotted per request,
 		// so `snapcompact.*` changes apply on the next call (a no-op while both are off).
@@ -5426,23 +5473,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// The replayed prefix carries the reminders the transcript already
 			// answers; restore their state instead of anchoring new ones, so the
 			// message bytes before the new turn stay identical too.
-			const replayed = sourceSnapshot ?? resumedPrefixFor(transformModel);
-			if (replayed && !seededPreservedReminder) {
-				if (replayed.dateCwdReminders) {
-					dateCwdReminder.restore(transformed.messages, replayed.dateCwdReminders);
-				} else if (replayed.initialReminder) {
+			const replayed = sourceSnapshot ?? forkPreservedSnapshot ?? resumedPrefixFor(transformModel);
+			if ((replayed || forkSeedOptions) && !seededPreservedReminder) {
+				const savedReminders = forkSeedOptions?.dateCwdReminders ?? replayed?.dateCwdReminders;
+				const savedReminderEnv =
+					forkSeedOptions?.reminderEnvironment ?? replayed?.reminderEnvironment ?? replayed?.environment;
+				if (savedReminders) {
+					dateCwdReminder.restore(transformed.messages, savedReminders);
+				} else if (replayed?.initialReminder) {
 					dateCwdReminder.restoreFirstUserReminder(transformed.messages, replayed.initialReminder);
-				} else if (replayed.reminderEnvironment ?? replayed.environment) {
-					const reminder = replayed.reminderEnvironment ?? replayed.environment;
-					dateCwdReminder.transform(transformed, reminder.date, reminder.cwd);
+				} else if (savedReminderEnv) {
+					dateCwdReminder.transform(transformed, savedReminderEnv.date, savedReminderEnv.cwd);
 				}
 				seededPreservedReminder = true;
 			}
-			const reminded = dateCwdReminder.transform(
-				transformed,
-				formatLocalCalendarDate(),
-				normalizePromptPath(sessionManager.getCwd()),
-			);
+			const effectiveReminderDate = forkSeedOptions?.reminderEnvironment?.date ?? formatLocalCalendarDate();
+			const effectiveReminderCwd =
+				forkSeedOptions?.reminderEnvironment?.cwd ?? normalizePromptPath(sessionManager.getCwd());
+			const reminded = dateCwdReminder.transform(transformed, effectiveReminderDate, effectiveReminderCwd);
 			reminderState = dateCwdReminder.snapshot(transformed.messages);
 			return reminded;
 		};
@@ -5534,12 +5582,31 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
 				return Promise.reject(new Error("Offline mode restricts model calls to the active session provider."));
 			}
-			return withCredentialRedaction(cfgSecretsEnabled.get(settings), () =>
-				settingsBoundStreamFn(streamModel, context, {
-					...streamOptions,
-					thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
-				}),
-			);
+			const invoke = (effectiveModel: Model, effectiveOptions: SimpleStreamOptions | undefined) =>
+				withCredentialRedaction(cfgSecretsEnabled.get(settings), () =>
+					settingsBoundStreamFn(effectiveModel, context, {
+						...effectiveOptions,
+						// Fork Slice 1 strictly enforces full-history stateless replay on every child
+						// request (never `previous_response_id` chaining or WebSocket delta anchors).
+						...(forkSeedOptions ? { statefulResponses: false, preferWebsockets: false } : {}),
+						thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
+					}),
+				);
+			const assertForkScope = forkSeedOptions?.assertDispatchScope;
+			if (assertForkScope) {
+				return assertForkScope(streamModel, {
+					apiKey: streamOptions?.apiKey,
+					headers: streamOptions?.headers,
+					sessionId: streamOptions?.sessionId ?? providerSessionId,
+				}).then(pinned =>
+					invoke(pinned.model, {
+						...streamOptions,
+						apiKey: pinned.apiKey,
+						headers: pinned.headers,
+					}),
+				);
+			}
+			return invoke(streamModel, streamOptions);
 		};
 		// Primary-agent (and its auto-learn capture twin) provider options read per
 		// request, so `/settings` changes to budgets, Kimi format, or the Codex
@@ -5623,7 +5690,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			transformProviderContext,
 			pruneDisplayToolOutput: () => session.prunesToolOutput(),
 			prepareRequestContext: (context, requestModel, executionContext, request) => {
-				const replayed = sourceSnapshot ?? resumedPrefixFor(requestModel);
+				const replayed = sourceSnapshot ?? forkPreservedSnapshot ?? resumedPrefixFor(requestModel);
 				if (replayed && replayed.dialect !== request.dialect) {
 					// A moved session has no compatible prefix to preserve; a plain
 					// resume just renders current state instead of failing the turn.
@@ -5676,135 +5743,285 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					session.reportCostCapRefusal(refusal);
 					return Promise.reject(new CostCapError(refusal));
 				}
-				// The persisted prefix, not today's render: a resume replays the
-				// bytes the provider already cached (see `resumedPrefixFor`).
-				const replaySnapshot = sourceSnapshot ?? resumedPrefixFor(streamModel);
-				if (replaySnapshot) context = preservedRequestPrefix(context, replaySnapshot);
-				if (notifyFirstChatDispatch) {
-					const cb = notifyFirstChatDispatch;
-					notifyFirstChatDispatch = undefined;
-					try {
-						cb();
-					} catch (error) {
-						logger.warn("onFirstChatDispatch hook threw", {
-							error: error instanceof Error ? error.message : String(error),
-						});
+				const runDispatch = () => {
+					// The persisted prefix, not today's render: a resume replays the
+					// bytes the provider already cached (see `resumedPrefixFor`).
+					const replaySnapshot = sourceSnapshot ?? forkPreservedSnapshot ?? resumedPrefixFor(streamModel);
+					if (replaySnapshot) context = preservedRequestPrefix(context, replaySnapshot);
+					if (notifyFirstChatDispatch) {
+						const cb = notifyFirstChatDispatch;
+						notifyFirstChatDispatch = undefined;
+						try {
+							cb();
+						} catch (error) {
+							logger.warn("onFirstChatDispatch hook threw", {
+								error: error instanceof Error ? error.message : String(error),
+							});
+						}
 					}
-				}
-				const externalThinking =
-					cfgExternalThinking.get(settings) &&
-					agent.state.tools.some(tool => tool.name === "think") &&
-					supportsExternalThinking(streamModel);
-				const fallbackCreditRedemption = session?.consumeActiveFallbackCreditRedemption(streamModel);
-				if (streamOptions?.promptCacheKey === undefined) session?.promoteTaskSiblingCandidate(streamModel);
-				// After request transforms and the dispatch gate, exactly once per actual main request.
-				const requestSnapshot: PromptSnapshot = {
-					systemPrompt: context.systemPrompt ?? [],
-					toolSchemas: context.tools ? snapshotTools(context.tools) : undefined,
-					executionToolSchemas:
-						sourceSnapshot?.executionToolSchemas ??
-						snapshotTools(
-							session.getEnabledToolNames().flatMap(name => {
-								const tool = session.getToolForEvalBridge(name);
-								return tool ? [tool] : [];
-							}),
-						),
-					environment: promptEnvironment(sessionManager.getCwd(), formatLocalCalendarDate()),
-					environmentPrompt: agent.state.systemPrompt,
-					promptCacheKey:
-						streamOptions?.promptCacheKey ?? session.getPromptCacheKeyForModel(streamModel) ?? agent.sessionId,
-					reminderEnvironment,
-					dateCwdReminders: reminderState,
-					evalPreludeNames:
-						sourceSnapshot?.evalPreludeNames ??
-						session.getAdvertisedEvalPreludes().map(definition => definition.name),
-					inbandToolSchemas: pendingRequestPreparation?.inbandTools
-						? snapshotTools(pendingRequestPreparation.inbandTools)
-						: undefined,
-					dialect: pendingRequestPreparation?.dialect,
-					activeToolNames: sourceSnapshot?.activeToolNames ?? pendingExecutionTools?.map(tool => tool.name),
-					// The conversation this prefix belongs to: a later compaction
-					// makes it stale, and the next resume renders current state.
-					compactionThroughEntryId: newestCompactionEntryId(sessionManager.getBranch()),
-					sourceHashes: promptSourceHashes(session.systemPromptSources),
-				};
-				const dispatchedSessionId = sessionManager.getSessionId();
-				let wirePrefix = replaySnapshot?.providerPrefix;
-				const merged: SimpleStreamOptions = {
-					...streamOptions,
-					providerOptions:
-						streamModel.api === "antigravity-acp"
-							? { ...streamOptions?.providerOptions, sessionFile: sessionManager.getSessionFile() }
-							: streamOptions?.providerOptions,
-					promptCacheKey: streamOptions?.promptCacheKey ?? session?.getPromptCacheKeyForModel(streamModel),
-					forceReasoningOff: externalThinking || streamOptions?.forceReasoningOff,
-					omitDemotedReasoning: session?.omitsDemotedReasoning(streamModel) || streamOptions?.omitDemotedReasoning,
-					requestPurpose: streamOptions?.requestPurpose ?? "agent",
-					onRequestSnapshot: streamOptions?.onRequestSnapshot ?? onRequestSnapshot,
-					onRequestFinished: streamOptions?.onRequestFinished ?? onRequestFinished,
-					onPayload: async (payload, payloadModel, signal, metadata) => {
-						const replaced = await (streamOptions?.onPayload ?? onPayload)(
-							payload,
-							payloadModel,
-							signal,
-							metadata,
-						);
-						let effective = replaced === undefined ? payload : replaced;
-						if (wirePrefix && replaySnapshot) {
-							effective = applyProviderPromptPrefix(effective, wirePrefix, streamModel.api);
+					const externalThinking =
+						cfgExternalThinking.get(settings) &&
+						agent.state.tools.some(tool => tool.name === "think") &&
+						supportsExternalThinking(streamModel);
+					const fallbackCreditRedemption = session?.consumeActiveFallbackCreditRedemption(streamModel);
+					if (streamOptions?.promptCacheKey === undefined) session?.promoteTaskSiblingCandidate(streamModel);
+					// After request transforms and the dispatch gate, exactly once per actual main request.
+					const currentBranch = sessionManager.getBranch();
+					const currentLeafId = sessionManager.getLeafId();
+					const requestSnapshot: PromptSnapshot = {
+						systemPrompt: context.systemPrompt ?? [],
+						toolSchemas: context.tools ? snapshotTools(context.tools) : undefined,
+						executionToolSchemas:
+							sourceSnapshot?.executionToolSchemas ??
+							snapshotTools(
+								session.getEnabledToolNames().flatMap(name => {
+									const tool = session.getToolForEvalBridge(name);
+									return tool ? [tool] : [];
+								}),
+							),
+						environment: promptEnvironment(sessionManager.getCwd(), formatLocalCalendarDate()),
+						environmentPrompt: agent.state.systemPrompt,
+						promptCacheKey:
+							streamOptions?.promptCacheKey ?? session.getPromptCacheKeyForModel(streamModel) ?? agent.sessionId,
+						reminderEnvironment,
+						dateCwdReminders: reminderState,
+						evalPreludeNames:
+							sourceSnapshot?.evalPreludeNames ??
+							session.getAdvertisedEvalPreludes().map(definition => definition.name),
+						inbandToolSchemas: pendingRequestPreparation?.inbandTools
+							? snapshotTools(pendingRequestPreparation.inbandTools)
+							: undefined,
+						dialect: pendingRequestPreparation?.dialect,
+						activeToolNames: sourceSnapshot?.activeToolNames ?? pendingExecutionTools?.map(tool => tool.name),
+						// The conversation this prefix belongs to: a later compaction
+						// makes it stale, and the next resume renders current state.
+						compactionThroughEntryId: newestCompactionEntryId(currentBranch),
+						sourceHashes: promptSourceHashes(session.systemPromptSources),
+					};
+					const dispatchedSessionId = sessionManager.getSessionId();
+					let currentResetBoundaryId: string | undefined;
+					for (let i = currentBranch.length - 1; i >= 0; i--) {
+						if (currentBranch[i]?.type === "reset_boundary") {
+							currentResetBoundaryId = currentBranch[i]!.id;
+							break;
 						}
-						wirePrefix = captureProviderPromptPrefix(effective, streamModel.api);
-						if (requestSnapshot && wirePrefix && dispatchedSessionId === sessionManager.getSessionId()) {
-							// A replayed prefix keeps its own capture: persisting the live
-							// render beside it would make the next resume diff against
-							// values the provider never saw and hide what was announced.
-							const promptSnapshot =
-								preservePrompt || !replaySnapshot
-									? { ...requestSnapshot, providerPrefix: wirePrefix }
-									: { ...replaySnapshot, providerPrefix: wirePrefix };
-							sessionManager.appendPromptSnapshot(promptSnapshot, `${streamModel.provider}/${streamModel.id}`);
-							if (preservePrompt) sourceSnapshot = promptSnapshot;
+					}
+					const lastDeliveredMessage = context.messages.at(-1);
+					const deliveredLastMessageKey = lastDeliveredMessage
+						? sessionMessagePersistenceKey(lastDeliveredMessage)
+						: undefined;
+					const deliveredMessagesDigest =
+						context.messages.length > 0 ? computeDeliveredMessagesDigest(context.messages) : undefined;
+					const captureObj: { -readonly [K in keyof ForkSourceCapture]: ForkSourceCapture[K] } = {
+						sourceSessionId: dispatchedSessionId,
+						requestToken: Bun.randomUUIDv7(),
+						cutLeafId: currentLeafId,
+						branchEntryIds: currentBranch.map(entry => entry.id),
+						resetBoundaryId: currentResetBoundaryId,
+						...(deliveredLastMessageKey !== undefined ? { deliveredLastMessageKey } : {}),
+						...(deliveredMessagesDigest !== undefined ? { deliveredMessagesDigest } : {}),
+						model: streamModel,
+						thinkingLevel: session?.thinkingLevel,
+						serviceTier: session?.serviceTierByFamily,
+						promptCacheKey: requestSnapshot.promptCacheKey,
+						promptSnapshot: requestSnapshot,
+						compactionEntryId: requestSnapshot.compactionThroughEntryId,
+					};
+					pendingForkCapture = { capture: captureObj, sessionId: dispatchedSessionId };
+					// Observe the parent's ACTUAL serving transport attempt (credential resolver
+					// including auth-retry rotations + dynamic `model.resolveHeaders`) so
+					// `captureObj.dataScope` is bound from the exact attempt that serves the
+					// response rather than from a preflight check that could diverge before send.
+					const rawParentApiKey = streamOptions?.apiKey;
+					let observedParentCredential: ApiKeyResolution | undefined =
+						typeof rawParentApiKey === "string" ? rawParentApiKey : undefined;
+					let parentCredentialObserved = typeof rawParentApiKey === "string";
+					let observedParentModelHeaders: Record<string, string> | undefined = streamModel.headers;
+					let parentModelHeadersObserved = streamModel.resolveHeaders === undefined;
+					let observedParentStreamModel: Model = streamModel;
+					let wrappedParentApiKey: ApiKeyResolver | undefined;
+					if (streamModel.api === "openai-responses") {
+						if (isApiKeyResolver(rawParentApiKey)) {
+							wrappedParentApiKey = async ctx => {
+								captureObj.dataScope = undefined;
+								parentCredentialObserved = false;
+								if (streamModel.resolveHeaders) {
+									parentModelHeadersObserved = false;
+								}
+								const resolved = await rawParentApiKey(ctx);
+								observedParentCredential = resolved;
+								parentCredentialObserved = true;
+								return resolved;
+							};
 						}
-						logPromptPrefixRequest(streamModel, wirePrefix, replaySnapshot?.providerPrefix);
-						return effective;
-					},
+						if (streamModel.resolveHeaders) {
+							const origResolveHeaders = streamModel.resolveHeaders;
+							observedParentStreamModel = {
+								...streamModel,
+								resolveHeaders: async signal => {
+									captureObj.dataScope = undefined;
+									parentModelHeadersObserved = false;
+									const resolved = await origResolveHeaders(signal);
+									observedParentModelHeaders = resolved;
+									parentModelHeadersObserved = true;
+									return resolved;
+								},
+							};
+						}
+					}
+					let wirePrefix = replaySnapshot?.providerPrefix;
+					const merged: SimpleStreamOptions = {
+						...streamOptions,
+						providerOptions:
+							streamModel.api === "antigravity-acp"
+								? { ...streamOptions?.providerOptions, sessionFile: sessionManager.getSessionFile() }
+								: streamOptions?.providerOptions,
+						promptCacheKey: streamOptions?.promptCacheKey ?? session?.getPromptCacheKeyForModel(streamModel),
+						forceReasoningOff: externalThinking || streamOptions?.forceReasoningOff,
+						omitDemotedReasoning:
+							session?.omitsDemotedReasoning(streamModel) || streamOptions?.omitDemotedReasoning,
+						requestPurpose: streamOptions?.requestPurpose ?? "agent",
+						onRequestSnapshot: streamOptions?.onRequestSnapshot ?? onRequestSnapshot,
+						onRequestFinished: streamOptions?.onRequestFinished ?? onRequestFinished,
+						onPayload: async (payload, payloadModel, signal, metadata) => {
+							captureObj.providerHookMutatedInput = false;
+							captureObj.deliveredWireInputDigest = undefined;
+							captureObj.deliveredWireInputHistoryDigest = undefined;
+							const preHookInputJson =
+								isRecord(payload) && Array.isArray(payload.input)
+									? canonicalJsonForWire(payload.input)
+									: undefined;
+							const replaced = await (streamOptions?.onPayload ?? onPayload)(
+								payload,
+								payloadModel,
+								signal,
+								metadata,
+							);
+							let effective = replaced === undefined ? payload : replaced;
+							if (wirePrefix && replaySnapshot) {
+								effective = applyProviderPromptPrefix(effective, wirePrefix, streamModel.api);
+							}
+							const postHookInputJson =
+								isRecord(effective) && Array.isArray(effective.input)
+									? canonicalJsonForWire(effective.input)
+									: undefined;
+							if (
+								(preHookInputJson !== undefined) !== (postHookInputJson !== undefined) ||
+								(preHookInputJson !== undefined &&
+									postHookInputJson !== undefined &&
+									preHookInputJson !== postHookInputJson)
+							) {
+								captureObj.providerHookMutatedInput = true;
+							}
+							if (isRecord(effective) && Array.isArray(effective.input)) {
+								captureObj.deliveredWireInputDigest = computeWireInputDigest(effective.input);
+								captureObj.deliveredWireInputHistoryDigest = computeWireInputDigest(
+									stripLeadingDeveloperItems(effective.input),
+								);
+							}
+							if (streamModel.api === "openai-responses") {
+								// Bind parent serving scope from THIS EXACT transport attempt (after
+								// apiKeyResolver initial/retry resolution and dynamic model.resolveHeaders).
+								// If serving provenance was not observed or cannot be verified, leave
+								// `dataScope` unset so fork admission fails closed.
+								captureObj.dataScope = undefined;
+								if (
+									parentCredentialObserved &&
+									parentModelHeadersObserved &&
+									observedParentCredential !== undefined
+								) {
+									try {
+										const baseServingModel = payloadModel ?? streamModel;
+										const servingModel: Model = {
+											...baseServingModel,
+											headers: observedParentModelHeaders ?? baseServingModel.headers,
+											resolveHeaders: undefined,
+										};
+										captureObj.dataScope = await resolveForkDataScope({
+											model: servingModel,
+											sessionId: streamOptions?.sessionId ?? providerSessionId,
+											authStorage: modelRegistry.authStorage,
+											modelRegistry,
+											getApiKey: options.getApiKey,
+											recordedCredentialPinHash: sessionManager.getCredentialPins().get(streamModel.provider)
+												?.hash,
+											resolvedRequestCredential: observedParentCredential,
+											requestHeaders: streamOptions?.headers,
+										});
+									} catch {
+										captureObj.dataScope = undefined;
+									}
+								}
+							}
+							wirePrefix = captureProviderPromptPrefix(effective, streamModel.api);
+							if (requestSnapshot && wirePrefix && dispatchedSessionId === sessionManager.getSessionId()) {
+								// A replayed prefix keeps its own capture: persisting the live
+								// render beside it would make the next resume diff against
+								// values the provider never saw and hide what was announced.
+								const promptSnapshot =
+									preservePrompt || !replaySnapshot
+										? { ...requestSnapshot, providerPrefix: wirePrefix }
+										: { ...replaySnapshot, providerPrefix: wirePrefix };
+								captureObj.promptSnapshot = promptSnapshot;
+								sessionManager.appendPromptSnapshot(
+									promptSnapshot,
+									`${streamModel.provider}/${streamModel.id}`,
+								);
+								if (preservePrompt) sourceSnapshot = promptSnapshot;
+							}
+							logPromptPrefixRequest(streamModel, wirePrefix, replaySnapshot?.providerPrefix);
+							return effective;
+						},
+					};
+					// The provider calls `onPayload` as it sends, past any wait for an in-flight
+					// slot: the prompt cache entry's lifetime starts there, not here.
+					const dispatchOnPayload = merged.onPayload;
+					const extensionTurnTokens = session.takeRequestTurnTokens();
+					const sendPrimary = () => {
+						mainRequestProvider = streamModel.provider;
+						const stream = primaryStreamFn(observedParentStreamModel, context, {
+							...merged,
+							...(wrappedParentApiKey ? { apiKey: wrappedParentApiKey } : {}),
+							extensionTurnTokens,
+							...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
+							...(streamModel.api === "antigravity-acp"
+								? {
+										onAntigravityCliCancelledPrompt: journalAntigravityCancellation(
+											sessionManager,
+											streamModel,
+										),
+									}
+								: {}),
+							onPayload: (...args) => {
+								session.markPromptCacheDispatched(context);
+								return dispatchOnPayload?.(...args);
+							},
+						});
+						// A request that waited for a provider slot is checked again when it goes out.
+						if (stream instanceof Promise) {
+							stream.catch(error => {
+								if (error instanceof CostCapError) session.reportCostCapRefusal(error.refusal);
+							});
+						}
+						// Every request through this streamFn is this session's own main
+						// loop (side-channel, advisor, and maintenance requests use
+						// dedicated wrappers), so it owns the warmer. The replay omits the
+						// one-shot fallback-credit redemption.
+						session.startCacheWarming(streamModel, context, {
+							...merged,
+							cacheWarmOnPayload: async (payload, payloadModel, signal, metadata) => {
+								const replaced = await cacheWarmOnPayload(payload, payloadModel, signal, metadata);
+								const effective = replaced === undefined ? payload : replaced;
+								return wirePrefix
+									? applyProviderPromptPrefix(effective, wirePrefix, streamModel.api)
+									: effective;
+							},
+						});
+						return stream;
+					};
+					return sendPrimary();
 				};
-				// The provider calls `onPayload` as it sends, past any wait for an in-flight
-				// slot: the prompt cache entry's lifetime starts there, not here.
-				const dispatchOnPayload = merged.onPayload;
-				const extensionTurnTokens = session.takeRequestTurnTokens();
-				mainRequestProvider = streamModel.provider;
-				const stream = primaryStreamFn(streamModel, context, {
-					...merged,
-					extensionTurnTokens,
-					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
-					...(streamModel.api === "antigravity-acp"
-						? { onAntigravityCliCancelledPrompt: journalAntigravityCancellation(sessionManager, streamModel) }
-						: {}),
-					onPayload: (...args) => {
-						session.markPromptCacheDispatched(context);
-						return dispatchOnPayload?.(...args);
-					},
-				});
-				// A request that waited for a provider slot is checked again when it goes out.
-				if (stream instanceof Promise) {
-					stream.catch(error => {
-						if (error instanceof CostCapError) session.reportCostCapRefusal(error.refusal);
-					});
-				}
-				// Every request through this streamFn is this session's own main
-				// loop (side-channel, advisor, and maintenance requests use
-				// dedicated wrappers), so it owns the warmer. The replay omits the
-				// one-shot fallback-credit redemption.
-				session.startCacheWarming(streamModel, context, {
-					...merged,
-					cacheWarmOnPayload: async (payload, payloadModel, signal, metadata) => {
-						const replaced = await cacheWarmOnPayload(payload, payloadModel, signal, metadata);
-						const effective = replaced === undefined ? payload : replaced;
-						return wirePrefix ? applyProviderPromptPrefix(effective, wirePrefix, streamModel.api) : effective;
-					},
-				});
-				return stream;
+				return runDispatch();
 			},
 			cursorExecHandlers,
 			getCursorTools: () => (toolSession.toolCommands ? listToolCommands(toolSession.toolCommands) : []),
@@ -5862,12 +6079,38 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The main Agent's issued provider is available before AgentSession accounts
 		// for the finalized message, including errors synthesized after a stream throws.
 		agent.subscribe(event => {
-			if (event.type === "message_end" && event.message.role === "assistant" && mainRequestProvider !== undefined) {
-				(event.message as typeof event.message & { [kUsageLimitRequestProvider]?: string })[
-					kUsageLimitRequestProvider
-				] = mainRequestProvider;
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				if (mainRequestProvider !== undefined) {
+					(event.message as typeof event.message & { [kUsageLimitRequestProvider]?: string })[
+						kUsageLimitRequestProvider
+					] = mainRequestProvider;
+				}
+				if (pendingForkCapture && pendingForkCapture.sessionId === sessionManager.getSessionId()) {
+					if (forkSourceMapSessionId !== pendingForkCapture.sessionId) {
+						forkSourceByToolCallId.clear();
+						forkSourceMapSessionId = pendingForkCapture.sessionId;
+					}
+					const emittedToolCallIds = new Set<string>();
+					for (const block of event.message.content) {
+						if (block.type === "toolCall") emittedToolCallIds.add(block.id);
+					}
+					if (emittedToolCallIds.size > 0) {
+						// Bind emitted toolCallIds to the exact snapshot frozen at `streamFn` dispatch.
+						// Do NOT replace the dispatch cursor with the `message_end` leaf (mid-stream
+						// steering/queued entries appended after dispatch must stay excluded).
+						const frozen = Object.freeze({ ...pendingForkCapture.capture });
+						for (const toolCallId of emittedToolCallIds) {
+							forkSourceByToolCallId.set(toolCallId, frozen);
+							if (forkSourceByToolCallId.size > 128) {
+								const oldestKey = forkSourceByToolCallId.keys().next().value;
+								if (oldestKey !== undefined) forkSourceByToolCallId.delete(oldestKey);
+							}
+						}
+					}
+				}
 			} else if (event.type === "turn_end" || event.type === "agent_end") {
 				mainRequestProvider = undefined;
+				pendingForkCapture = undefined;
 			}
 		});
 		// Catalog rows carry the registry settings' extended-window opt-ins; this

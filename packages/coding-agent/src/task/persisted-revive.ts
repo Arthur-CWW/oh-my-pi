@@ -233,6 +233,10 @@ export function createPersistedSubagentReviverFactory(
 		// restart + peer message revives the agent outside isolation, in the
 		// parent cwd, contradicting the delivery notice.
 		if (peek.init.isolated) return undefined;
+		// Forked children carry a frozen source seed & transport scope guard that
+		// cannot be reconstructed from a transcript alone; leave them transcript-only
+		// (history://) for cold revive in Slice 1.
+		if (peek.init.forkLineage) return undefined;
 		if (!(await relocateMovedHomePath(peek.cwd))) return undefined;
 		// taskDepth drives real capability gating (task-spawn allowance, memory
 		// startup, …); derive it from the persisted parent chain rather than
@@ -323,6 +327,12 @@ async function revivePersistedSubagentUntraced(
 		await reopened.close();
 		throw new Error(
 			`Cannot revive subagent "${ref.id}": session file "${sessionFile}" has no persisted session contract. The agent was not revived.`,
+		);
+	}
+	if (init.forkLineage || reopened.getForkLineage()) {
+		await reopened.close();
+		throw new Error(
+			`Cannot revive forked subagent "${ref.id}": Slice 1 fork journals are transcript-only and cannot be cold-revived without a verified fork scope guard.`,
 		);
 	}
 	if (!hasConversationalHistory(entries)) {

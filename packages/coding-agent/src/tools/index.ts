@@ -45,6 +45,7 @@ import type { PromptCacheEntry } from "../session/cache-warmer";
 import type { AsyncNotifyEntry, AsyncNotifySource } from "../session/async-notify";
 import type { ClientBridge } from "../session/client-bridge";
 import type { CostGateApi } from "../session/cost-gate";
+import type { ForkSourceCapture } from "../session/fork-seed";
 import type { CustomMessage } from "../session/messages";
 import type { UsageStatistics } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
@@ -394,7 +395,20 @@ export interface ToolSession {
 	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs.
 	 */
 	sessionManager?: Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush" | "getBranch" | "getEntries"> &
-		Partial<Pick<SessionManager, "getSessionId" | "getLeafId" | "appendModelUsage" | "getArtifactsDir">>;
+		Partial<
+			Pick<
+				SessionManager,
+				| "getSessionId"
+				| "getLeafId"
+				| "getEntry"
+				| "getHeader"
+				| "getSessionInit"
+				| "getCredentialPins"
+				| "appendModelUsage"
+				| "getArtifactsDir"
+				| "getSessionFile"
+			>
+		>;
 	/**
 	 * Session-owned raw SSE capture, shared with the `/debug` report. Optional:
 	 * helper and standalone contexts without one simply forgo `/debug` capture.
@@ -480,6 +494,12 @@ export interface ToolSession {
 	getActiveModelString?: () => string | undefined;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */
 	getActiveModel?: () => Model | undefined;
+	/** Triggering model-request snapshot for an in-flight `task({ fork: "here" })` call, keyed by toolCallId. */
+	getForkSourceSnapshot?: (toolCallId: string) => ForkSourceCapture | undefined;
+	/** Base system prompt blocks currently active on this session (for fork child framing). */
+	getBaseSystemPrompt?: () => readonly string[];
+	/** Active effective thinking level on this session (for fork same-route inheritance). */
+	getActiveThinkingLevel?: () => string | undefined;
 	/** Prepare an independent model request through this session's extension hooks. */
 	sideRequestMarker?: (purpose: string) => SideRequestMarker;
 	/** Get the session's live per-family service tiers (undefined = none). Source of truth for subagent `tier.subagent: inherit`. */

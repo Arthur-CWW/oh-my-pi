@@ -2345,10 +2345,26 @@ export interface TaskParams {
 	tools?: string[];
 	/** Batch form (`task.batch`): one subagent per item. */
 	tasks?: TaskItem[];
-	/** Batch form: shared background prepended to every assignment; required by the batch schema. */
+	/** Batch form: shared background prepended to every assignment; required by the batch schema (optional in fork mode). */
 	context?: string;
+	/** Fork a read-only child (or batch) from `"here"` or an exact active-branch session entry ID. */
+	fork?: string;
 	/** Run in an isolated worktree (flat form; per-item in batch form). */
 	isolated?: boolean;
+}
+
+/** Provider prefix framing classification established for a forked subagent run. */
+export type ForkFramingLabel = "parent-prefix" | "sibling-prefix" | "context-only" | "unverified";
+
+/** Lineage and framing telemetry recorded for a forked subagent run. */
+export interface ForkRunMetadata {
+	sourceSessionId: string;
+	requestedFork: string;
+	actualEntryId: string | null;
+	seedBoundaryId: string;
+	framing: ForkFramingLabel;
+	framingReason?: string;
+	firstTokenMs?: number;
 }
 
 /**
@@ -2635,6 +2651,10 @@ export interface SingleResult {
 	};
 	/** Output metadata for agent:// URL integration */
 	outputMeta?: { lineCount: number; charCount: number };
+	/** Milliseconds to first streamed token on the child's initial request, when reported or measured. */
+	firstTokenMs?: number;
+	/** Fork lineage and framing metadata for forked subagent runs. */
+	fork?: ForkRunMetadata;
 }
 
 /** Tool details for TUI rendering */

@@ -79,9 +79,11 @@ export class ModelMentionRegistry {
 		this.#inheritedAgents = host.inheritedAgents ?? [];
 	}
 
-	/** Rebuild pseudonyms after resume, rewind, or a session switch. */
+	/** Rebuild pseudonyms after resume, rewind, or a session switch, skipping inherited fork seed entries. */
 	syncFromBranch(): void {
-		this.#mentions = readModelMentions(this.#host.sessionManager.getBranch());
+		this.#mentions = readModelMentions(
+			this.#host.sessionManager.getBranch().filter(entry => !entry.inheritedFromFork),
+		);
 		this.#bySelector.clear();
 		this.#agents.clear();
 		for (const agent of this.#inheritedAgents) {
