@@ -173,6 +173,33 @@ async function readSubtitleFile(tmpBase: string, lang: string): Promise<string |
 	return vttToTranscript(await file.text()) || undefined;
 }
 
+/** Defuddle's own page User-Agent; YouTube serves it a watch page with the player response. */
+const DEFUDDLE_USER_AGENT = "Mozilla/5.0 (compatible; Defuddle/1.0; +https://defuddle.md)";
+
+/**
+ * Transcript from Defuddle's YouTube extractor, which reads caption tracks
+ * through YouTube's InnerTube player API rather than yt-dlp's timedtext
+ * downloads. Returns timestamped Markdown lines (`**0:10** · text`, with
+ * `### Chapter` headings), or undefined when Defuddle found no transcript.
+ */
+async function fetchDefuddleTranscript(videoUrl: string, signal: AbortSignal | undefined): Promise<string | undefined> {
+	const boundFetch = ((input: string | URL | Request, init?: RequestInit) =>
+		fetch(input, {
+			...init,
+			signal: init?.signal && signal ? AbortSignal.any([init.signal, signal]) : (init?.signal ?? signal),
+		})) as typeof fetch;
+	const response = await boundFetch(videoUrl, {
+		headers: { "User-Agent": DEFUDDLE_USER_AGENT, Accept: "text/html", "Accept-Language": "en" },
+	});
+	if (!response.ok) throw new Error(`watch page HTTP ${response.status}`);
+	// Loaded on first use, like the other scrapers' DOM parsers.
+	const [{ parseHTML }, { Defuddle }] = await Promise.all([import("@oh-my-pi/pi-utils/dom"), import("defuddle/node")]);
+	const { document } = parseHTML(await response.text());
+	// Defuddle accepts any DOM implementation; pi-utils' document covers the surface it uses.
+	const result = await Defuddle(document, videoUrl, { language: "en", fetch: boundFetch });
+	return result.variables?.transcript?.trim() || undefined;
+}
+
 /**
  * Handle YouTube URLs - fetch metadata and transcript
  */
@@ -379,6 +406,23 @@ export const handleYouTube: SpecialHandler = async (
 			.then(tmpFiles => Promise.all(tmpFiles.map(f => fs.unlink(f).catch(() => {}))))
 			.catch(() => {});
 	}
+
+	// yt-dlp found no usable track or its transfer failed: Defuddle reads the
+	// caption tracks through YouTube's InnerTube API instead.
+	if (!transcript && !signal?.aborted) {
+		try {
+			const text = await fetchDefuddleTranscript(videoUrl, signal);
+			if (text) {
+				transcript = text;
+				transcriptSource = "via Defuddle";
+				notes.push("Using Defuddle transcript fallback");
+			}
+		} catch (error) {
+			throwIfAborted(userSignal);
+			notes.push(`Defuddle transcript fallback failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
 	// Only a user-initiated abort is fatal; the per-fetch time budget expiring
 	// just means partial metadata/transcript, which we surface as a note.
 	throwIfAborted(userSignal);

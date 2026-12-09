@@ -280,9 +280,12 @@ describe("handleYouTube yt-dlp captions", () => {
 		settingsState = beginSettingsTest();
 		// Keep the suite on the yt-dlp path instead of the Parallel extract branch.
 		await Settings.init({ inMemory: true, overrides: { "providers.fetch": "native" } });
+		// The Defuddle fallback fetches YouTube directly; keep the suite offline.
+		fakeYouTubeHttp({});
 	});
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		restoreSettingsTestState(settingsState);
 	});
 
@@ -471,7 +474,70 @@ describe("handleYouTube yt-dlp captions", () => {
 		expect(calls).toHaveLength(1);
 		expect(result?.notes).toContain("No subtitles/captions available");
 	});
+
+	it("falls back to Defuddle's transcript when yt-dlp's caption transfer fails", async () => {
+		fakeYtDlp(
+			{ ok: true, stdout: metaJson({ automatic_captions: { "en-orig": [{ ext: "vtt", url: timedtext("en") }] } }) },
+			{ subtitles: { "en-orig": null } },
+		);
+		const requests = fakeYouTubeHttp({
+			[VIDEO_URL]: watchPage([{ baseUrl: DEFUDDLE_TRACK_URL, languageCode: "en", kind: "asr" }]),
+			[DEFUDDLE_TRACK_URL]: TIMEDTEXT_XML,
+		});
+
+		const result = await handleYouTube(VIDEO_URL, 30);
+
+		expect(requests).toContain(DEFUDDLE_TRACK_URL);
+		expect(result?.method).toBe("youtube");
+		// yt-dlp metadata stays; only the transcript comes from Defuddle.
+		expect(result?.content).toContain("# Never Gonna Give You Up");
+		expect(result?.content).toContain("## Transcript (via Defuddle)\n\n**0:01** · We're no strangers to love.");
+		expect(result?.notes).toContain("Using Defuddle transcript fallback");
+		expect(result?.notes).not.toContain("No subtitles/captions available");
+	});
+
+	it("reports no transcript when Defuddle finds no caption track either", async () => {
+		fakeYtDlp({ ok: true, stdout: metaJson({}) });
+		fakeYouTubeHttp({ [VIDEO_URL]: watchPage([]) });
+
+		const result = await handleYouTube(VIDEO_URL, 30);
+
+		expect(result?.content).toContain("*No transcript available for this video.*");
+		expect(result?.notes).toContain("No subtitles/captions available");
+	});
 });
+
+const DEFUDDLE_TRACK_URL = "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en&kind=asr";
+
+const TIMEDTEXT_XML = `<?xml version="1.0" encoding="utf-8" ?><timedtext format="3"><body>
+<p t="1000" d="2000">We&#39;re no strangers to love.</p>
+<p t="3500" d="2000">You know the rules and so do I.</p>
+</body></timedtext>`;
+
+/** A watch page whose inline `ytInitialPlayerResponse` lists `captionTracks`. */
+function watchPage(captionTracks: Array<Record<string, string>>): string {
+	const player = {
+		videoDetails: { videoId: "dQw4w9WgXcQ", title: "Never Gonna Give You Up", author: "Rick Astley" },
+		captions: { playerCaptionsTracklistRenderer: { captionTracks } },
+	};
+	return `<!DOCTYPE html><html><head><title>Never Gonna Give You Up - YouTube</title></head><body><script>var ytInitialPlayerResponse = ${JSON.stringify(player)};</script></body></html>`;
+}
+
+/**
+ * Fake YouTube HTTP at the global `fetch` boundary: GETs of a listed URL return its
+ * body, everything else (InnerTube API calls included) returns 404. Returns the
+ * requested URLs in order.
+ */
+function fakeYouTubeHttp(pages: Record<string, string>): string[] {
+	const requests: string[] = [];
+	vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
+		const url = input instanceof Request ? input.url : String(input);
+		requests.push(url);
+		const body = (init?.method ?? "GET") === "GET" ? pages[url] : undefined;
+		return body === undefined ? new Response("not found", { status: 404 }) : new Response(body);
+	}) as typeof fetch);
+	return requests;
+}
 
 /** A timedtext URL as yt-dlp reports it; `tlang` marks a machine translation. */
 function timedtext(lang: string, tlang?: string): string {
