@@ -212,4 +212,102 @@ describe("window guard", () => {
 		expect(compact).toHaveBeenCalled();
 		expect(session.messages.some(message => message.role === "compactionSummary")).toBe(true);
 	});
+
+	it("prefers finite positive usage.contextTokens over summed multi-step usage in the pre-turn window guard and does not refuse or compact", async () => {
+		// Regression for session 01a238cd entry 170b742b: a multi-step turn sums cacheRead across
+		// internal tool steps (totalTokens: 937,498 > 1,048,576 * 0.85 prompt budget) while actual
+		// context occupancy is contextTokens: 236,380 (~22.5% of the 1,048,576 window).
+		const millionWindowModel: Model = { ...codex, contextWindow: 1_048_576 };
+		const { session, requests } = start(millionWindowModel, {
+			"compaction.enabled": true,
+			"compaction.methodOrder": ["soft"],
+			"compaction.asyncEnabled": false,
+		});
+		const multiStepUsage = {
+			input: 13_712,
+			output: 2_390,
+			cacheRead: 921_396,
+			cacheWrite: 0,
+			totalTokens: 937_498,
+			contextTokens: 236_380,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const messages: Message[] = [
+			{ role: "user", content: "investigate multi-step tool run", timestamp: Date.now() - 2_000 },
+			{
+				...createAssistantMessage("completed multi-step investigation"),
+				api: millionWindowModel.api,
+				provider: millionWindowModel.provider,
+				model: millionWindowModel.id,
+				usage: multiStepUsage,
+				timestamp: Date.now() - 1_000,
+			},
+			// Trailing user text (~24k chars ≈ ~6k tokens) plus pending prompt: total ~242k,
+			// well under the 1,048,576 window (891,290 prompt budget), whereas summing totalTokens
+			// (937,498 + trailing) would falsely exceed the budget and trigger compaction/refusal.
+			{ role: "user", content: "follow-up context ".repeat(1_200), timestamp: Date.now() - 500 },
+		];
+		for (const message of messages) {
+			session.agent.appendMessage(message);
+			session.sessionManager.appendMessage(message);
+		}
+		const compact = spyCompact(() => new Error("compaction must not run"));
+
+		expect(session.lastPromptTokens()).toBe(236_380);
+		const usageBefore = session.getContextUsage();
+		expect(usageBefore?.tokens).toBeGreaterThanOrEqual(236_380);
+		expect(usageBefore?.tokens).toBeLessThan(300_000);
+
+		await session.prompt("next prompt after multi-step turn");
+		await session.waitForIdle();
+
+		expect(compact).not.toHaveBeenCalled();
+		expect(requests).toHaveLength(1);
+		expect(session.messages.some(message => message.role === "compactionSummary")).toBe(false);
+	});
+
+	it("ignores a stale summed contextSnapshot.promptTokens when usage.contextTokens is finite and positive", async () => {
+		const millionWindowModel: Model = { ...codex, contextWindow: 1_048_576 };
+		const { session, requests } = start(millionWindowModel, {
+			"compaction.enabled": true,
+			"compaction.methodOrder": ["soft"],
+			"compaction.asyncEnabled": false,
+		});
+		const messages: Message[] = [
+			{ role: "user", content: "earlier turn", timestamp: Date.now() - 2_000 },
+			{
+				...createAssistantMessage("multi-step reply"),
+				api: millionWindowModel.api,
+				provider: millionWindowModel.provider,
+				model: millionWindowModel.id,
+				usage: {
+					input: 13_712,
+					output: 2_390,
+					cacheRead: 921_396,
+					cacheWrite: 0,
+					totalTokens: 937_498,
+					contextTokens: 236_380,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				contextSnapshot: {
+					promptTokens: 935_108,
+					nonMessageTokens: 1_000,
+					compactionEpoch: 0,
+				},
+				timestamp: Date.now() - 1_000,
+			},
+		];
+		for (const message of messages) {
+			session.agent.appendMessage(message);
+			session.sessionManager.appendMessage(message);
+		}
+		const compact = spyCompact(() => new Error("compaction must not run"));
+
+		expect(session.getContextUsage()?.tokens).toBeLessThan(300_000);
+		await session.prompt("continue without false compaction");
+		await session.waitForIdle();
+
+		expect(compact).not.toHaveBeenCalled();
+		expect(requests).toHaveLength(1);
+	});
 });

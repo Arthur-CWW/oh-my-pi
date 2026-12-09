@@ -53,7 +53,11 @@ export interface SessionStatsTrackerHost {
 }
 
 function correctedPromptTokens(assistant: AssistantMessage): number {
-	const providerPromptTokens = assistant.contextSnapshot?.promptTokens ?? calculatePromptTokens(assistant.usage);
+	const contextTokens = assistant.usage.contextTokens;
+	const providerPromptTokens =
+		typeof contextTokens === "number" && Number.isFinite(contextTokens) && contextTokens > 0
+			? contextTokens
+			: (assistant.contextSnapshot?.promptTokens ?? calculatePromptTokens(assistant.usage));
 	return Math.max(0, providerPromptTokens - (assistant.contextSnapshot?.historyRewriteTokensRemoved ?? 0));
 }
 

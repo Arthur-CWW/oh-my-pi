@@ -34,4 +34,28 @@ describe("calculateContextTokens", () => {
 		const u = usage({ input: 10, output: 5, cacheRead: 100, cacheWrite: 0, totalTokens: 115 });
 		expect(calculateContextTokens(u)).toBe(115);
 	});
+
+	it("prefers finite positive usage.contextTokens over summed multi-step totalTokens and input+cacheRead", () => {
+		// Regression for session 01a238cd entry 170b742b: a multi-step native Neon turn sums
+		// cacheRead across internal tool steps (~937k) while actual context occupancy is 236,380.
+		const u = usage({
+			input: 13_712,
+			output: 2_390,
+			cacheRead: 921_396,
+			cacheWrite: 0,
+			totalTokens: 937_498,
+			contextTokens: 236_380,
+		});
+		expect(calculateContextTokens(u)).toBe(236_380);
+		expect(calculatePromptTokens(u)).toBe(236_380);
+	});
+
+	it("falls back when usage.contextTokens is zero, negative, or non-finite", () => {
+		const base = { input: 1_000, output: 200, cacheRead: 5_000, cacheWrite: 0, totalTokens: 6_200 };
+		for (const invalid of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+			const u = usage({ ...base, contextTokens: invalid });
+			expect(calculateContextTokens(u)).toBe(6_200);
+			expect(calculatePromptTokens(u)).toBe(6_000);
+		}
+	});
 });

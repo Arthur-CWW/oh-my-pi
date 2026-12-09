@@ -214,8 +214,11 @@ export function observedPromptCacheTier(usage: Usage): PromptCacheTier | undefin
 	return undefined;
 }
 
-/** Prompt size of a response: what its request sent, cached or not. */
+/** Prompt size of a response: reported context occupancy when finite positive, else cached + uncached input. */
 export function promptTokensOf(usage: Usage): number {
+	if (typeof usage.contextTokens === "number" && Number.isFinite(usage.contextTokens) && usage.contextTokens > 0) {
+		return usage.contextTokens;
+	}
 	return usage.input + usage.cacheRead + usage.cacheWrite;
 }
 

@@ -23,6 +23,7 @@ import {
 	type CompactionSourceRange,
 	type CompactionSummaryMessage,
 	calculateContextTokens,
+	calculatePromptTokens,
 	canReplayRemoteCompaction,
 	canReplayRemoteCompactionFrom,
 	collectShakeRegions,
@@ -3973,8 +3974,7 @@ export class SessionMaintenance {
 		const ambiguousPayloadRejection =
 			payloadRejection && AIError.is(assistantMessage.errorId, AIError.Flag.ContextOverflow);
 		const storedTokens = payloadRejection && contextWindow > 0 ? this.#estimateStoredContextTokens() : 0;
-		const reportedInputTokens =
-			assistantMessage.usage.input + assistantMessage.usage.cacheRead + assistantMessage.usage.cacheWrite;
+		const reportedInputTokens = calculatePromptTokens(assistantMessage.usage);
 		const trustedPayloadRejection =
 			payloadRejection &&
 			contextWindow > 0 &&

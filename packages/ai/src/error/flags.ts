@@ -1148,7 +1148,10 @@ export interface ContextOverflowMessage extends Pick<
 export function isUsageBackedContextOverflow(message: ContextOverflowMessage, contextWindow?: number): boolean {
 	const usage = message.usage;
 	if (!contextWindow || !usage) return false;
-	const inputTokens = usage.contextTokens ?? usage.input + usage.cacheRead + usage.cacheWrite;
+	const inputTokens =
+		typeof usage.contextTokens === "number" && Number.isFinite(usage.contextTokens) && usage.contextTokens > 0
+			? usage.contextTokens
+			: usage.input + usage.cacheRead + usage.cacheWrite;
 	return inputTokens > contextWindow;
 }
 

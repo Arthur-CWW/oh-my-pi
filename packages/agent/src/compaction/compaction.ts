@@ -274,12 +274,19 @@ export function shouldUseProviderNativeCompaction(
 // Token calculation
 // ============================================================================
 
+function positiveFiniteContextTokens(contextTokens: number | undefined): number | undefined {
+	return typeof contextTokens === "number" && Number.isFinite(contextTokens) && contextTokens > 0
+		? contextTokens
+		: undefined;
+}
+
 /**
  * Calculate total context tokens from usage.
- * Prefers an explicit provider-reported context occupancy when available.
- * Otherwise uses totalTokens and falls back to computing from billable
- * components. Provider-side orchestration tokens are billable but never replay
- * into the conversation prefix, so they are excluded from context sizing.
+ * Prefers an explicit positive finite provider-reported context occupancy when
+ * available. Otherwise uses totalTokens and falls back to computing from
+ * billable components. Provider-side orchestration tokens are billable but
+ * never replay into the conversation prefix, so they are excluded from context
+ * sizing.
  */
 export function calculateContextTokens(
 	usage: Pick<
@@ -287,8 +294,9 @@ export function calculateContextTokens(
 		"input" | "output" | "cacheRead" | "cacheWrite" | "totalTokens" | "contextTokens" | "orchestration"
 	>,
 ): number {
-	if (usage.contextTokens !== undefined) {
-		return Math.max(0, usage.contextTokens);
+	const contextTokens = positiveFiniteContextTokens(usage.contextTokens);
+	if (contextTokens !== undefined) {
+		return contextTokens;
 	}
 	const orchestration = usage.orchestration;
 	const orchestrationTotal = orchestration
@@ -299,8 +307,9 @@ export function calculateContextTokens(
 }
 
 export function calculatePromptTokens(usage: Usage): number {
-	if (usage.contextTokens !== undefined) {
-		return Math.max(0, usage.contextTokens);
+	const contextTokens = positiveFiniteContextTokens(usage.contextTokens);
+	if (contextTokens !== undefined) {
+		return contextTokens;
 	}
 	const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
 	if (promptTokens > 0) {
@@ -311,7 +320,7 @@ export function calculatePromptTokens(usage: Usage): number {
 
 export function hasContextTokenUsage(usage: Usage): boolean {
 	return (
-		(usage.contextTokens ?? 0) > 0 ||
+		positiveFiniteContextTokens(usage.contextTokens) !== undefined ||
 		usage.input + usage.cacheRead + usage.cacheWrite > 0 ||
 		calculateContextTokens(usage) > usage.output
 	);
