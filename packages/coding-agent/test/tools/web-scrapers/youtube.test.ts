@@ -208,8 +208,13 @@ interface FakeSpawn {
 	ok?: boolean;
 	stdout?: string;
 	stderr?: string;
-	/** Written next to the `-o` template, like a real yt-dlp subtitle download. */
+	/** Written for the first requested `--sub-lang` as `<-o>.<lang>.vtt`, like a real yt-dlp download. */
 	subtitle?: string;
+	/**
+	 * Per-language transfers: a string is written as `<-o>.<lang>.vtt`, `null` is a
+	 * failed transfer (e.g. HTTP 429) that writes nothing and fails the process.
+	 */
+	subtitles?: Record<string, string | null>;
 }
 
 /**
@@ -221,11 +226,20 @@ function fakeYtDlp(metadata: FakeSpawn, autoCaptions?: FakeSpawn): string[][] {
 	const calls: string[][] = [];
 	const finish = async (spawn: FakeSpawn, args: string[]) => {
 		const template = args[args.indexOf("-o") + 1];
+		const requested = args[args.indexOf("--sub-lang") + 1]?.split(",") ?? [];
 		// --dump-json implies --simulate, which returns before yt-dlp writes subtitle files.
 		const writesSubs = args.includes("--write-sub") || args.includes("--write-auto-sub");
 		const simulates = args.includes("--dump-json") && !args.includes("--no-simulate");
-		if (spawn.subtitle && writesSubs && !simulates) await Bun.write(`${template}.en.vtt`, spawn.subtitle);
-		const ok = spawn.ok ?? false;
+		const transfers = spawn.subtitles ?? (spawn.subtitle ? { [requested[0]]: spawn.subtitle } : {});
+		let failed = false;
+		if (writesSubs && !simulates) {
+			for (const lang of requested) {
+				const content = transfers[lang];
+				if (content === null) failed = true;
+				else if (content !== undefined) await Bun.write(`${template}.${lang}.vtt`, content);
+			}
+		}
+		const ok = spawn.ok ?? !failed;
 		return { ok, stdout: spawn.stdout ?? "", stderr: spawn.stderr ?? "", exitCode: ok ? 0 : 1 };
 	};
 	vi.spyOn(toolsManager, "ensureTool").mockResolvedValue("/usr/bin/yt-dlp");
@@ -335,4 +349,104 @@ describe("handleYouTube yt-dlp captions", () => {
 		// No caption maps parsed, so the automatic-caption fallback never spawns.
 		expect(calls).toHaveLength(1);
 	});
+
+	it("reads manual English subtitles of a normally captioned video in one process", async () => {
+		const calls = fakeYtDlp({
+			ok: true,
+			stdout: metaJson({
+				language: "en",
+				subtitles: { en: [{ ext: "vtt", url: timedtext("en") }] },
+				automatic_captions: {
+					"en-orig": [{ ext: "vtt", url: timedtext("en") }],
+					en: [{ ext: "vtt", url: timedtext("en") }],
+				},
+			}),
+			subtitle: MANUAL_VTT,
+		});
+
+		const result = await handleYouTube(VIDEO_URL, 30);
+
+		expect(result?.content).toContain("## Transcript (manual)");
+		expect(result?.content).toContain("Never gonna let you down");
+		expect(result?.notes).toContain("Using manual subtitles");
+		expect(calls).toHaveLength(1);
+		expect(subLangOf(calls[0])).toBe("en,en-US,en-GB");
+	});
+
+	it("downloads only the original en-orig track when the translated en track is rate-limited", async () => {
+		// Dubbed-audio videos list YouTube's machine translations (tlang=en) of the
+		// Hindi/Spanish dubs under `en`; those return HTTP 429, `en-orig` does not.
+		const calls = fakeYtDlp(
+			{
+				ok: true,
+				stdout: metaJson({
+					language: "en-US",
+					automatic_captions: {
+						en: [
+							{ ext: "vtt", url: timedtext("en") },
+							{ ext: "vtt", url: timedtext("hi", "en") },
+							{ ext: "vtt", url: timedtext("es-US", "en") },
+						],
+						"en-orig": [{ ext: "vtt", url: timedtext("en") }],
+						"hi-orig": [{ ext: "vtt", url: timedtext("hi") }],
+					},
+				}),
+			},
+			{ subtitles: { en: null, "en-orig": AUTO_VTT } },
+		);
+
+		const result = await handleYouTube(VIDEO_URL, 30);
+
+		expect(calls).toHaveLength(2);
+		expect(subLangOf(calls[1])).toBe("en-orig");
+		expect(result?.content).toContain("## Transcript (auto-generated)");
+		expect(result?.content).toContain("automatically generated caption");
+		expect(result?.notes).toContain("Using auto-generated captions");
+	});
+
+	it("never requests translated captions and falls back to the video's original-language ASR", async () => {
+		const calls = fakeYtDlp(
+			{
+				ok: true,
+				stdout: metaJson({
+					language: "ja",
+					automatic_captions: {
+						en: [{ ext: "vtt", url: timedtext("ja", "en") }],
+						"ja-orig": [{ ext: "vtt", url: timedtext("ja") }],
+					},
+				}),
+			},
+			{ subtitles: { en: null, "ja-orig": AUTO_VTT } },
+		);
+
+		const result = await handleYouTube(VIDEO_URL, 30);
+
+		expect(subLangOf(calls[1])).toBe("ja-orig");
+		expect(result?.content).toContain("## Transcript (auto-generated, ja)");
+		expect(result?.content).toContain("second generated caption");
+	});
+
+	it("skips the automatic-caption spawn when only translated tracks exist", async () => {
+		const calls = fakeYtDlp({
+			ok: true,
+			stdout: metaJson({ automatic_captions: { en: [{ ext: "vtt", url: timedtext("de", "en") }] } }),
+		});
+
+		const result = await handleYouTube(VIDEO_URL, 30);
+
+		expect(calls).toHaveLength(1);
+		expect(result?.notes).toContain("No subtitles/captions available");
+	});
 });
+
+/** A timedtext URL as yt-dlp reports it; `tlang` marks a machine translation. */
+function timedtext(lang: string, tlang?: string): string {
+	const url = new URL("https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&caps=asr&kind=asr&fmt=vtt");
+	url.searchParams.set("lang", lang);
+	if (tlang) url.searchParams.set("tlang", tlang);
+	return url.href;
+}
+
+function subLangOf(args: string[]): string | undefined {
+	return args[args.indexOf("--sub-lang") + 1];
+}

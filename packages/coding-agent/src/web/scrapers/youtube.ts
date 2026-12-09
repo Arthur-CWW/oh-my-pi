@@ -97,6 +97,65 @@ function cleanVttToText(vtt: string): string {
 	return textLines.join(" ").replace(/\s+/g, " ").trim();
 }
 
+/** Manual subtitle languages requested from yt-dlp, in preference order. */
+const MANUAL_SUB_LANGS = ["en", "en-US", "en-GB"];
+
+/** One entry of a yt-dlp `subtitles`/`automatic_captions` language list. */
+interface CaptionFormat {
+	ext?: string;
+	url?: string;
+}
+
+type CaptionMap = Record<string, CaptionFormat[]>;
+
+const ENGLISH_KEY = /^en(-[A-Za-z0-9]+)*$/;
+
+/**
+ * True when no format of the track is a machine translation. yt-dlp lists
+ * YouTube's translated captions (`tlang=` on the timedtext URL) under the target
+ * language key, so on videos with dubbed audio tracks `en` aggregates Hindi,
+ * Spanish, … ASR translated to English; YouTube rate-limits those (HTTP 429)
+ * while the untranslated `en-orig` track downloads fine.
+ */
+function isUntranslated(formats: CaptionFormat[] | undefined): boolean {
+	if (!Array.isArray(formats) || formats.length === 0) return false;
+	return formats.every(format => {
+		if (!format.url) return true;
+		try {
+			return !new URL(format.url).searchParams.has("tlang");
+		} catch {
+			return false;
+		}
+	});
+}
+
+/**
+ * Pick the single automatic-caption track to download: English original ASR
+ * (`en-orig`, …) first, then untranslated English keys, then the original ASR of
+ * the video's own language. Translated tracks are never chosen.
+ */
+function pickAutoCaptionLanguage(captions: CaptionMap, videoLanguage: string): string | undefined {
+	const keys = Object.keys(captions).filter(key => isUntranslated(captions[key]));
+	const english = keys.filter(key => ENGLISH_KEY.test(key.replace(/-orig$/, "")));
+	const englishOrig = english.filter(key => key.endsWith("-orig")).sort((a, b) => a.length - b.length);
+	const englishPlain = english.filter(key => !key.endsWith("-orig"));
+	const first = englishOrig[0] ?? MANUAL_SUB_LANGS.find(key => englishPlain.includes(key)) ?? englishPlain[0];
+	if (first) return first;
+	if (!videoLanguage) return undefined;
+	const base = videoLanguage.split("-")[0];
+	return (
+		keys.find(key => key === `${videoLanguage}-orig`) ??
+		keys.find(key => key.endsWith("-orig") && key.split("-")[0] === base)
+	);
+}
+
+/** Read the subtitle file yt-dlp wrote for exactly `lang` next to `tmpBase`. */
+async function readSubtitleFile(tmpBase: string, lang: string): Promise<string | undefined> {
+	const file = Bun.file(`${tmpBase}.${lang}.vtt`);
+	if (!(await file.exists())) return undefined;
+	return cleanVttToText(await file.text()) || undefined;
+}
+
 /**
  * Handle YouTube URLs - fetch metadata and transcript
  */
@@ -185,7 +244,7 @@ export const handleYouTube: SpecialHandler = async (
 			"--dump-json",
 			"--write-sub",
 			"--sub-lang",
-			"en,en-US,en-GB",
+			MANUAL_SUB_LANGS.join(","),
 			"--sub-format",
 			"vtt",
 			"--skip-download",
@@ -205,13 +264,14 @@ export const handleYouTube: SpecialHandler = async (
 	let duration = 0;
 	let uploadDate = "";
 	let viewCount = 0;
-	let hasManualSubs = false;
-	let hasAutoSubs = false;
+	let videoLanguage = "";
+	let manualSubs: CaptionMap = {};
+	let autoCaptions: CaptionMap = {};
 
 	// The combined spawn exits nonzero when only the subtitle transfer fails
 	// (yt-dlp prints --dump-json before it writes subtitle files), so the JSON
 	// is parsed independently of the exit code. Unusable stdout keeps the
-	// defaults, which also keeps both caption-availability flags false.
+	// defaults, which also leaves both caption maps empty.
 	if (metaResult.stdout.trim()) {
 		try {
 			const meta = JSON.parse(metaResult.stdout) as {
@@ -222,8 +282,9 @@ export const handleYouTube: SpecialHandler = async (
 				duration?: number;
 				upload_date?: string;
 				view_count?: number;
-				subtitles?: Record<string, unknown>;
-				automatic_captions?: Record<string, unknown>;
+				language?: string;
+				subtitles?: CaptionMap;
+				automatic_captions?: CaptionMap;
 			};
 			title = meta.title || title;
 			channel = meta.channel || meta.uploader || "";
@@ -231,8 +292,9 @@ export const handleYouTube: SpecialHandler = async (
 			duration = meta.duration || 0;
 			uploadDate = meta.upload_date || "";
 			viewCount = meta.view_count || 0;
-			hasManualSubs = Boolean(meta.subtitles && Object.keys(meta.subtitles).length > 0);
-			hasAutoSubs = Boolean(meta.automatic_captions && Object.keys(meta.automatic_captions).length > 0);
+			videoLanguage = meta.language || "";
+			manualSubs = meta.subtitles ?? {};
+			autoCaptions = meta.automatic_captions ?? {};
 		} catch {}
 	}
 
@@ -247,29 +309,32 @@ export const handleYouTube: SpecialHandler = async (
 	let transcriptSource = "";
 
 	try {
-		// The metadata spawn already wrote English manual subtitles next to tmpBase
-		if (hasManualSubs) {
-			// Find the downloaded subtitle file using glob
-			const subFiles = await Array.fromAsync(new Bun.Glob(`${tmpBase}*.vtt`).scan({ absolute: true }));
-			if (subFiles.length > 0) {
-				const vttContent = await Bun.file(subFiles[0]).text();
-				transcript = cleanVttToText(vttContent);
+		// The metadata spawn already wrote the English manual subtitles next to
+		// tmpBase; read the preferred language's own file.
+		for (const lang of MANUAL_SUB_LANGS) {
+			if (!manualSubs[lang]) continue;
+			const text = await readSubtitleFile(tmpBase, lang);
+			if (text) {
+				transcript = text;
 				transcriptSource = "manual";
 				notes.push("Using manual subtitles");
+				break;
 			}
 		}
 
 		// Fall back to auto-generated captions in a second process: with both
 		// --write-sub and --write-auto-sub yt-dlp prefers manual per language, so a
 		// failed manual transfer would not fall back to auto, and the written file
-		// would no longer say which source it came from.
-		if (!transcript && hasAutoSubs) {
+		// would no longer say which source it came from. Exactly one untranslated
+		// track is requested so a failing translated track cannot fail the run.
+		const autoLang = transcript ? undefined : pickAutoCaptionLanguage(autoCaptions, videoLanguage);
+		if (autoLang) {
 			const autoResult = await ptree.exec(
 				[
 					ytdlp,
 					"--write-auto-sub",
 					"--sub-lang",
-					"en,en-US,en-GB",
+					autoLang,
 					"--sub-format",
 					"vtt",
 					"--skip-download",
@@ -282,14 +347,13 @@ export const handleYouTube: SpecialHandler = async (
 				execOptions,
 			);
 
-			if (autoResult.ok) {
-				const subFiles = await Array.fromAsync(new Bun.Glob(`${tmpBase}*.vtt`).scan({ absolute: true }));
-				if (subFiles.length > 0) {
-					const vttContent = await Bun.file(subFiles[0]).text();
-					transcript = cleanVttToText(vttContent);
-					transcriptSource = "auto-generated";
-					notes.push("Using auto-generated captions");
-				}
+			const text = autoResult.ok ? await readSubtitleFile(tmpBase, autoLang) : undefined;
+			if (text) {
+				transcript = text;
+				transcriptSource = ENGLISH_KEY.test(autoLang.replace(/-orig$/, ""))
+					? "auto-generated"
+					: `auto-generated, ${autoLang.replace(/-orig$/, "")}`;
+				notes.push("Using auto-generated captions");
 			}
 		}
 	} finally {
