@@ -2279,4 +2279,56 @@ describe("Agent — F3 in-place state mutation", () => {
 		expect(agent.state.messages).not.toBe(messages);
 		expect(agent.state.pendingToolCalls).not.toBe(pendingToolCalls);
 	});
+
+	it("syncs mid-run replaceMessages from beforeModelCallHook and queued steer preparation into the active loop context", async () => {
+		const mock = createMockModel({
+			responses: [{ content: ["after-hook-replace"] }, { content: ["after-steer-replace"] }],
+		});
+		const agent = new Agent({
+			initialState: {
+				model: mock.model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [{ role: "user", content: "RAW-OLD-HISTORY", timestamp: 1 }],
+			},
+			streamFn: mock.stream,
+		});
+
+		let replacedInHook = false;
+		agent.addBeforeModelCallHook(() => {
+			if (replacedInHook) return;
+			replacedInHook = true;
+			agent.replaceMessages([{ role: "user", content: "COMPACTED-SUMMARY-1", timestamp: 2 }]);
+		});
+
+		let steered = false;
+		agent.setOnBeforeYield(() => {
+			if (steered) return;
+			steered = true;
+			agent.steer({ role: "user", content: "MID-RUN-STEER", steering: true, timestamp: 3 });
+		});
+		agent.prepareQueuedMessages = () =>
+			Promise.resolve({
+				commit: () => {
+					agent.replaceMessages([
+						{ role: "user", content: "COMPACTED-SUMMARY-2", timestamp: 4 },
+						...agent.state.messages.slice(-1),
+					]);
+					return [];
+				},
+			});
+
+		await agent.prompt("TRIGGER-INPUT");
+
+		expect(mock.calls).toHaveLength(2);
+		const firstCall = JSON.stringify(mock.calls[0]!.context.messages);
+		expect(firstCall).toContain("COMPACTED-SUMMARY-1");
+		expect(firstCall).toContain("TRIGGER-INPUT");
+		expect(firstCall).not.toContain("RAW-OLD-HISTORY");
+
+		const secondCall = JSON.stringify(mock.calls[1]!.context.messages);
+		expect(secondCall).toContain("COMPACTED-SUMMARY-2");
+		expect(secondCall).toContain("MID-RUN-STEER");
+		expect(secondCall).not.toContain("COMPACTED-SUMMARY-1");
+	});
 });

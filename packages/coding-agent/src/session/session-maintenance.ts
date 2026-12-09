@@ -610,6 +610,8 @@ export interface SessionMaintenanceHost {
 	disconnectFromAgent(): void;
 	reconnectToAgent(): void;
 	drainStrandedQueuedMessages(): void;
+	/** Run `before_model_call` extension handlers before context window measurement or compaction. */
+	prepareBeforeModelCall?: (signal?: AbortSignal) => Promise<void>;
 	/** The stored context as `model` reads it (the active model when omitted). */
 	buildDisplaySessionContext(model?: Model): SessionContext;
 	/** Adopt a {@link buildDisplaySessionContext} result as the live history, persisting any snapshot it appended. */
@@ -3532,6 +3534,9 @@ export class SessionMaintenance {
 		) {
 			return false;
 		}
+		if (!this.isCompacting && !this.isBackgroundCompacting) {
+			await this.#host.prepareBeforeModelCall?.();
+		}
 		const budget = promptBudgetTokens(contextWindow, this.#compactionSettings);
 		let contextTokens = this.#estimateStoredContextTokens(pendingMessages);
 		if (contextTokens <= budget) {
@@ -3614,6 +3619,9 @@ export class SessionMaintenance {
 	async runPrePromptCompactionIfNeeded(messages: AgentMessage[]): Promise<void> {
 		const model = this.#model;
 		if (!model) return;
+		if (!this.isCompacting && !this.isBackgroundCompacting) {
+			await this.#host.prepareBeforeModelCall?.();
+		}
 		if (this.#holdsConversationNatively(model)) {
 			// Never compacted here, but a fresh import into it reads the latest compaction like any other
 			// model, through its portable summary. A native continuation does not read it, so a failure

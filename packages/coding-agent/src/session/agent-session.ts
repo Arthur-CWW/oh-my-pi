@@ -3378,8 +3378,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#models.setModelTemporary(model, thinkingLevel, options, "automatic");
 			},
 			abort: options => this.abort(options),
+			prepareBeforeModelCall: async signal => {
+				await this.#extensionRunner?.emitBeforeModelCall(signal);
+			},
 		};
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook(async signal => {
+				await this.#extensionRunner?.emitBeforeModelCall(signal);
+			}),
+		);
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook((_signal, context) =>
 				this.#maintenance.renderArchiveForModel(context.messages),
@@ -9378,6 +9386,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Commit a compaction a provider made in its own conversation; see `ExtensionContext.recordProviderCompaction`. */
 	async recordProviderCompaction(compaction: ProviderCompaction): Promise<void> {
+		await this.#messageEndPersistenceTail;
 		await this.#maintenance.recordProviderCompaction(compaction);
 	}
 

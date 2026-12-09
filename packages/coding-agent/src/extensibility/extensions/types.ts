@@ -1495,6 +1495,18 @@ export interface BeforeAgentStartEvent {
 }
 
 /**
+ * Fired before each agent-loop model call (and before pre-turn window checks measure the branch),
+ * regardless of what started the turn — interactive prompt, `async-result`, IRC wake, custom
+ * message, queued steer/follow-up, or continuation. Lets native-context providers project their
+ * context on the first actual send without mutating history on model selection.
+ */
+export interface BeforeModelCallEvent {
+	type: "before_model_call";
+	/** Aborted when the turn is cancelled or times out. */
+	signal?: AbortSignal;
+}
+
+/**
  * Fired before each side request a session sends outside its agent loop: a `/btw`
  * question, a handoff document, a compaction or branch summary, a title, or an
  * ephemeral side turn (idle recaps, task completion probes, an extension's
@@ -2124,6 +2136,7 @@ export type ExtensionEvent =
 	| ProviderRequestFinishedEvent
 	| AfterProviderResponseEvent
 	| BeforeAgentStartEvent
+	| BeforeModelCallEvent
 	| BeforeSideRequestEvent
 	| BeforeSubagentSpawnEvent
 	| SubagentSpawnFinishedEvent
@@ -2347,6 +2360,8 @@ export interface ExtensionAPI {
 	readonly supportsPreparedTurnTokens?: true;
 	/** This host accepts displayTool assistant blocks and their display_tool updates. */
 	readonly supportsDisplayTools?: true;
+	/** This host fires `before_model_call` before every agent-loop model call and pre-turn window check. */
+	readonly supportsBeforeModelCall?: true;
 	// =========================================================================
 	// Module Access
 	// =========================================================================
@@ -2420,6 +2435,7 @@ export interface ExtensionAPI {
 	on(event: "provider_request_finished", handler: ExtensionHandler<ProviderRequestFinishedEvent>): void;
 	on(event: "after_provider_response", handler: ExtensionHandler<AfterProviderResponseEvent>): void;
 	on(event: "before_agent_start", handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>): void;
+	on(event: "before_model_call", handler: ExtensionHandler<BeforeModelCallEvent>): void;
 	on(
 		event: "before_side_request",
 		handler: ExtensionHandler<BeforeSideRequestEvent, BeforeSideRequestEventResult>,

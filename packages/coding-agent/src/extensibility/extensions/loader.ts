@@ -216,6 +216,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	readonly supportsPreparedWake = true as const;
 	readonly supportsPreparedTurnTokens = true as const;
 	readonly supportsDisplayTools = true as const;
+	readonly supportsBeforeModelCall = true as const;
 	readonly logger = logger;
 	readonly typebox = TypeBox;
 	readonly arktype = type;

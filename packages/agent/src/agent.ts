@@ -537,6 +537,7 @@ export class Agent {
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
 	#beforeModelCallHooks = new Set<(signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void>();
+	#messagesVersion = 0;
 
 	/** Buffered Cursor tool results with text length at time of call (for correct ordering) */
 	#cursorToolResultBuffer: CursorToolResultEntry[] = [];
@@ -1060,8 +1061,15 @@ export class Agent {
 		return () => this.#beforeModelCallHooks.delete(registration);
 	}
 
-	async #runBeforeModelCallHooks(signal: AbortSignal | undefined, context: AgentContext): Promise<void> {
-		for (const hook of this.#beforeModelCallHooks) await hook(signal, context);
+	async #runBeforeModelCallHooks(
+		signal: AbortSignal | undefined,
+		context: AgentContext,
+		afterHook?: () => void,
+	): Promise<void> {
+		for (const hook of this.#beforeModelCallHooks) {
+			await hook(signal, context);
+			afterHook?.();
+		}
 	}
 
 	async #runBeforeQueuedMessageDequeueHooks(signal?: AbortSignal): Promise<void> {
@@ -1419,6 +1427,7 @@ export class Agent {
 		// New array assignment is intentional: caller-owned `ms` may be mutated
 		// after handoff; snapshot it so external mutations cannot leak in.
 		this.#state.messages = ms.slice();
+		this.#messagesVersion++;
 	}
 
 	/** Signal after a queue transition has settled its pending, claim, and
@@ -1741,6 +1750,7 @@ export class Agent {
 
 	clearMessages() {
 		this.#state.messages.length = 0;
+		this.#messagesVersion++;
 	}
 
 	abort(reason?: unknown) {
@@ -1783,6 +1793,7 @@ export class Agent {
 			this.#resolveRunningPrompt = undefined;
 		}
 		this.#state.messages.length = 0;
+		this.#messagesVersion++;
 		this.#state.isStreaming = false;
 		this.#state.streamMessage = null;
 		this.#state.pendingToolCalls.clear();
@@ -1980,6 +1991,19 @@ export class Agent {
 
 		const reasoning = this.#state.thinkingLevel;
 
+		let syncedMessagesVersion = this.#messagesVersion;
+		const syncReplacedMessages = (
+			target: AgentContext,
+			uncommittedMessages: readonly AgentMessage[] | undefined,
+		): void => {
+			if (this.#messagesVersion === syncedMessagesVersion) return;
+			syncedMessagesVersion = this.#messagesVersion;
+			const replaced = this.#state.messages;
+			const tail = uncommittedMessages?.length
+				? uncommittedMessages.filter(message => !replaced.includes(message))
+				: [];
+			target.messages = tail.length > 0 ? [...replaced, ...tail] : replaced.slice();
+		};
 		const context: AgentContext = {
 			systemPrompt: this.#state.systemPrompt,
 			messages: this.#state.messages.slice(),
@@ -2113,11 +2137,18 @@ export class Agent {
 			onSseEvent: this.#onSseEvent,
 			getApiKey: this.getApiKey,
 			getToolContext: this.#getToolContext,
-			syncContextBeforeModelCall: async (context, signal) => {
-				await this.#runBeforeModelCallHooks(signal, context);
+			syncContextBeforeModelCall: async (context, signal, uncommittedMessages) => {
 				if (this.#listeners.size > 0) {
 					await Bun.sleep(0);
 				}
+				syncReplacedMessages(context, uncommittedMessages);
+				await this.#runBeforeModelCallHooks(signal, context, () =>
+					syncReplacedMessages(context, uncommittedMessages),
+				);
+				if (this.#listeners.size > 0) {
+					await Bun.sleep(0);
+				}
+				syncReplacedMessages(context, uncommittedMessages);
 				context.systemPrompt = this.#state.systemPrompt;
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
 				context.tools = this.#toolsForModel(this.#state.model ?? model);

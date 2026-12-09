@@ -69,6 +69,7 @@ import type {
 	AssistantThinkingRenderer,
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
+	BeforeModelCallEvent,
 	BeforeProviderRequestEvent,
 	BeforeProviderRequestEventResult,
 	BeforeSideRequestEvent,
@@ -2482,7 +2483,9 @@ export class ExtensionRunner {
 								);
 								try {
 									return handler(
-										event.type === "before_subagent_spawn" ? { ...event, signal: handlerSignal } : event,
+										event.type === "before_subagent_spawn" || event.type === "before_model_call"
+											? { ...event, signal: handlerSignal }
+											: event,
 										handlerContext,
 									);
 								} finally {
@@ -3346,6 +3349,22 @@ export class ExtensionRunner {
 		}
 
 		return undefined;
+	}
+
+	/** Runs `before_model_call` handlers before a model call or pre-turn window check. */
+	async emitBeforeModelCall(signal?: AbortSignal): Promise<void> {
+		if (!this.hasHandlers("before_model_call")) return;
+		signal?.throwIfAborted();
+		const ctx = this.createContext();
+		for (const ext of this.extensions) {
+			const handlers = ext.handlers.get("before_model_call");
+			if (!handlers || handlers.length === 0) continue;
+			for (const handler of handlers) {
+				const event: BeforeModelCallEvent = { type: "before_model_call", signal };
+				await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs, undefined, signal);
+				signal?.throwIfAborted();
+			}
+		}
 	}
 
 	/** Runs `before_side_request` handlers in order; each sees the system prompt the previous one returned. */
