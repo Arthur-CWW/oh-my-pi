@@ -249,6 +249,8 @@ export interface EffectiveSubagentPolicy {
 	enableIrc: boolean;
 	/** Caller `effort` hint to apply; dropped when the agent's level comes from the user's `^model:level` tag. */
 	effort?: TaskEffort;
+	/** Custom entries contributed by `before_subagent_spawn`, persisted into the child's journal before `session_start`. */
+	spawnJournalEntries?: ReadonlyArray<{ customType: string; data?: unknown }>;
 }
 
 /** Settled child execution plus data needed by the frontends' own rendering. */
@@ -730,15 +732,23 @@ async function applySpawnHook(
 	if (spawnResult?.block) {
 		throw new StructuredSubagentError("preflight", spawnResult.reason ?? "Subagent spawn blocked by extension.");
 	}
-	if (spawnResult?.model === undefined || typeof request.extensionWorker === "object") return policy;
+	const spawnJournalEntries = spawnResult?.journalEntries?.length
+		? [...(policy.spawnJournalEntries ?? []), ...spawnResult.journalEntries]
+		: policy.spawnJournalEntries;
+	if (spawnResult?.model === undefined || typeof request.extensionWorker === "object") {
+		return spawnJournalEntries === policy.spawnJournalEntries ? policy : { ...policy, spawnJournalEntries };
+	}
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
-	if (replacement.length === 0) return policy;
+	if (replacement.length === 0) {
+		return spawnJournalEntries === policy.spawnJournalEntries ? policy : { ...policy, spawnJournalEntries };
+	}
 	return {
 		...policy,
 		modelOverride: replacement,
 		modelSelectionExplicit: true,
 		modelSelection: { kind: "spawn", pattern: replacement },
 		modelRoute: spawnResult.note?.trim() || `extension: ${replacement.join(", ")}`,
+		spawnJournalEntries,
 	};
 }
 
@@ -822,6 +832,7 @@ function buildExecutorOptions(
 		getApiKey: session.getApiKey,
 		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
 		inheritedWorkerRoute: typeof request.extensionWorker === "object" ? request.extensionWorker : undefined,
+		spawnJournalEntries: policy.spawnJournalEntries,
 		agent: policy.effectiveAgent,
 		// A stepped spawn starts on its first step prompt; the executor sends the rest.
 		task: renderSubagentUserPrompt(steps ? steps[0] : request.assignment),

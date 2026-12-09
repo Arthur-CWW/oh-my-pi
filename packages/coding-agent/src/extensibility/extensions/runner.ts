@@ -3420,6 +3420,7 @@ export class ExtensionRunner {
 		signal?.throwIfAborted();
 		const ctx = this.createContext();
 		let chosen: Pick<BeforeSubagentSpawnEventResult, "model" | "note"> | undefined;
+		const journalEntries: Array<{ customType: string; data?: unknown }> = [];
 
 		for (const ext of this.extensions) {
 			const handlers = ext.handlers.get("before_subagent_spawn");
@@ -3443,9 +3444,17 @@ export class ExtensionRunner {
 				const result = handlerResult as BeforeSubagentSpawnEventResult;
 				if (result.block) return result;
 				if (result.model !== undefined) chosen = { model: result.model, note: result.note };
+				if (Array.isArray(result.journalEntries)) {
+					for (const entry of result.journalEntries) {
+						if (entry && typeof entry.customType === "string" && entry.customType.length > 0) {
+							journalEntries.push({ customType: entry.customType, data: entry.data });
+						}
+					}
+				}
 			}
 		}
 
-		return chosen;
+		if (!chosen && journalEntries.length === 0) return undefined;
+		return { ...chosen, ...(journalEntries.length > 0 ? { journalEntries } : {}) };
 	}
 }

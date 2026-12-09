@@ -173,6 +173,13 @@ function toWireProviderConfig(config: ProviderConfigInput, registry: ModelRegist
 		...rest
 	} = config;
 	const wire: WireProviderConfig = rest;
+	if (config.sessionCapabilities?.contextForOtherModels) {
+		const contextForOtherModels = config.sessionCapabilities.contextForOtherModels;
+		wire.sessionCapabilities = {
+			...config.sessionCapabilities,
+			contextForOtherModels: rpcSync(entries => contextForOtherModels(entries)),
+		};
+	}
 	if (oauth) wire.oauth = oauthOnMain(oauth);
 	if (streamSimple) wire.streamOnMain = streamOnMain(streamSimple);
 	if (stream) {

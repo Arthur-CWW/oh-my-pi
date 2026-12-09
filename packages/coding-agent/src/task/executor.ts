@@ -487,6 +487,8 @@ export interface ExecutorOptions {
 	/** Parent session whose stored credential affinities seed the child session. */
 	credentialSourceSessionId?: string;
 	inheritedWorkerRoute?: InheritedWorkerRoute;
+	/** Custom entries contributed by `before_subagent_spawn`, persisted before child `session_start`. */
+	spawnJournalEntries?: ReadonlyArray<{ customType: string; data?: unknown }>;
 	worktree?: string;
 	agent: AgentDefinition;
 	task: string;
@@ -5584,6 +5586,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
 			const inheritedEntry = options.inheritedWorkerRoute?.journalEntry;
 			if (inheritedEntry) sessionManager.appendCustomEntry(inheritedEntry.customType, inheritedEntry.data);
+			if (options.spawnJournalEntries) {
+				for (const entry of options.spawnJournalEntries) {
+					sessionManager.appendCustomEntry(entry.customType, entry.data);
+				}
+			}
 			const context = options.context?.trim();
 			const solutionSpace = options.solutionSpace?.trim();
 			const restrictedTools = agent.tools !== undefined;

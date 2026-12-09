@@ -16,6 +16,9 @@ const PROVIDER = "unit-runtime-mirror";
 const SOURCE = "unit-runtime-mirror-extension";
 const DYNAMIC_PROVIDER = "unit-dynamic-mirror";
 const DYNAMIC_SOURCE = "unit-dynamic-mirror-extension";
+const PREPARED_PROVIDER = "unit-prepared-mirror";
+const PREPARED_API = "unit-prepared-mirror-api";
+const PREPARED_SOURCE = "unit-prepared-mirror-extension";
 
 type ModelDefinition = NonNullable<ProviderConfigInput["models"]>[number];
 
@@ -153,6 +156,58 @@ function runtimeConfig(calls: StreamCalls): ProviderConfigInput {
 	};
 }
 
+function preparedConfig(calls: StreamCalls, expectedToken = "main-only-token"): ProviderConfigInput {
+	return {
+		baseUrl: "https://unit-prepared-mirror.example.invalid/v1",
+		api: PREPARED_API,
+		apiKey: "prepared-literal-key",
+		sessionCapabilities: {
+			contextOwner: "native",
+			invocation: "prepared",
+			contextForOtherModels: () => ({ tokens: 101, throughEntryId: "main-context" }),
+		},
+		streamSimple: (model, _context, options?: SimpleStreamOptions) => {
+			calls.apiKeys.push(typeof options?.apiKey === "string" ? options.apiKey : undefined);
+			const stream = new AssistantMessageEventStream();
+			const message = (text: string, stopReason: "stop" | "error", errorMessage?: string) => ({
+				role: "assistant" as const,
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				timestamp: 0,
+				content: [{ type: "text" as const, text }],
+				stopReason,
+				errorMessage,
+			});
+			const matched = options?.extensionTurnTokens?.includes(expectedToken) === true;
+			queueMicrotask(() => {
+				if (!matched) {
+					stream.push({
+						type: "error",
+						reason: "error",
+						error: message("", "error", "no OMP session marked this request"),
+					});
+					return;
+				}
+				const reply = `main-prepared:${expectedToken}`;
+				stream.push({ type: "start", partial: message("", "stop") });
+				stream.push({ type: "text_delta", contentIndex: 0, delta: reply, partial: message(reply, "stop") });
+				stream.push({ type: "done", reason: "stop", message: message(reply, "stop") });
+			});
+			return stream;
+		},
+		models: [modelDefinition("prepared-model")],
+	};
+}
+
 describe("worker model registry mirror", () => {
 	let dir = "";
 	let authStorage: AuthStorage;
@@ -176,7 +231,7 @@ describe("worker model registry mirror", () => {
 
 	afterEach(async () => {
 		await fixture.stop();
-		registry.clearSourceRegistrations([SOURCE, DYNAMIC_SOURCE]);
+		registry.clearSourceRegistrations([SOURCE, DYNAMIC_SOURCE, PREPARED_SOURCE]);
 		authStorage.close();
 		removeSyncWithRetries(dir);
 	});
@@ -423,5 +478,129 @@ describe("worker model registry mirror", () => {
 		registry.registerProvider(PROVIDER, runtimeConfig({ apiKeys: [], aborted: false }), SOURCE);
 		await flushToMirrors();
 		expect(await probe.providerModels(registry, PROVIDER)).toBe(mainProviderModels(PROVIDER));
+	});
+
+	it("binds a worker-local prepared stream for an owner-mirrored prepared provider and keeps contextForOtherModels synchronous", async () => {
+		expect(await probe.providerModels(registry, PREPARED_PROVIDER)).toBe("[]");
+		const mainCalls: StreamCalls = { apiKeys: [], aborted: false };
+		registry.registerProvider(PREPARED_PROVIDER, preparedConfig(mainCalls), PREPARED_SOURCE);
+		await flushToMirrors();
+
+		// Before local binding, the mirror sees main's prepared capabilities synchronously (via rpcSync).
+		expect(await probe.sessionCapabilitiesSummary(registry, PREPARED_PROVIDER, "prepared-model")).toEqual({
+			invocation: "prepared",
+			contextOwner: "native",
+			contextResult: { tokens: 101, throughEntryId: "main-context" },
+		});
+
+		// Re-binding the extension inside the worker attaches the worker-local prepared stream.
+		expect(
+			await probe.bindPreparedLocally(
+				registry,
+				PREPARED_PROVIDER,
+				PREPARED_API,
+				PREPARED_SOURCE,
+				"worker-token-1",
+				"worker-prepared",
+			),
+		).toBe(true);
+		expect(await probe.sessionCapabilitiesSummary(registry, PREPARED_PROVIDER, "prepared-model")).toEqual({
+			invocation: "prepared",
+			contextOwner: "native",
+			contextResult: { tokens: 202, throughEntryId: "worker-local-context" },
+		});
+
+		// Marked requests stay inside the worker's own realm; main's stream is never called.
+		const admitted = await probe.streamWithTokens(registry, PREPARED_PROVIDER, "prepared-model", ["worker-token-1"]);
+		expect(admitted).toMatchObject({ stopReason: "stop", text: "worker-prepared:worker-token-1" });
+		expect(mainCalls.apiKeys).toEqual([]);
+
+		// Absent and foreign tokens remain strictly refused (fail closed).
+		expect(await probe.streamWithTokens(registry, PREPARED_PROVIDER, "prepared-model")).toMatchObject({
+			stopReason: "error",
+			errorMessage: "no OMP session marked this request",
+		});
+		expect(
+			await probe.streamWithTokens(registry, PREPARED_PROVIDER, "prepared-model", ["foreign-token"]),
+		).toMatchObject({
+			stopReason: "error",
+			errorMessage: "no OMP session marked this request",
+		});
+		expect(mainCalls.apiKeys).toEqual([]);
+	});
+
+	it("preserves a mirror's local prepared binding across owner clearSourceRegistrations + re-register batches and prunes on unregister", async () => {
+		expect(await probe.providerModels(registry, PREPARED_PROVIDER)).toBe("[]");
+		const mainCalls: StreamCalls = { apiKeys: [], aborted: false };
+		registry.registerProvider(PREPARED_PROVIDER, preparedConfig(mainCalls), PREPARED_SOURCE);
+		await flushToMirrors();
+		expect(
+			await probe.bindPreparedLocally(
+				registry,
+				PREPARED_PROVIDER,
+				PREPARED_API,
+				PREPARED_SOURCE,
+				"worker-token-2",
+				"worker-prepared",
+			),
+		).toBe(true);
+
+		// A sibling session on main clears and re-registers the same extension source in one microtask.
+		registry.clearSourceRegistrations([PREPARED_SOURCE]);
+		registry.registerProvider(PREPARED_PROVIDER, preparedConfig(mainCalls), PREPARED_SOURCE);
+		await flushToMirrors();
+
+		expect(
+			await probe.streamWithTokens(registry, PREPARED_PROVIDER, "prepared-model", ["worker-token-2"]),
+		).toMatchObject({
+			stopReason: "stop",
+			text: "worker-prepared:worker-token-2",
+		});
+		expect(mainCalls.apiKeys).toEqual([]);
+
+		// Genuinely unregistering the provider on main prunes the mirror's local prepared binding.
+		registry.unregisterProvider(PREPARED_PROVIDER);
+		await flushToMirrors();
+		expect(await probe.find(registry, PREPARED_PROVIDER, "prepared-model")).toBeUndefined();
+
+		// Re-registering later on main does not resurrect the pruned local binding; streaming reaches main.
+		registry.registerProvider(PREPARED_PROVIDER, preparedConfig(mainCalls, "main-rebound-token"), PREPARED_SOURCE);
+		await flushToMirrors();
+		expect(
+			await probe.streamWithTokens(registry, PREPARED_PROVIDER, "prepared-model", ["main-rebound-token"]),
+		).toMatchObject({
+			stopReason: "stop",
+			text: "main-prepared:main-rebound-token",
+		});
+		expect(mainCalls.apiKeys).toEqual(["worker-request-key"]);
+	});
+
+	it("refuses worker-local prepared bindings for unowned or non-prepared providers", async () => {
+		const mainCalls: StreamCalls = { apiKeys: [], aborted: false };
+		registry.registerProvider(PROVIDER, runtimeConfig(mainCalls), SOURCE);
+		await flushToMirrors();
+
+		// Unknown provider: mirror cannot invent a provider.
+		expect(
+			await probe.bindPreparedLocally(
+				registry,
+				"unowned-prepared",
+				"unowned-prepared-api",
+				"unowned-source",
+				"tok",
+				"hijack",
+			),
+		).toBe(false);
+		expect(await probe.find(registry, "unowned-prepared", "prepared-model")).toBeUndefined();
+
+		// Existing non-prepared provider: mirror cannot hijack its stream as prepared.
+		expect(
+			await probe.bindPreparedLocally(registry, PROVIDER, "unit-runtime-mirror-api", SOURCE, "tok", "hijack"),
+		).toBe(false);
+		expect(await probe.stream(registry, PROVIDER, "runtime-model")).toMatchObject({
+			stopReason: "stop",
+			text: "hello",
+		});
+		expect(mainCalls.apiKeys).toEqual(["worker-request-key"]);
 	});
 });

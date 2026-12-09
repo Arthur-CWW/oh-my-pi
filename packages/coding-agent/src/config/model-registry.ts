@@ -590,6 +590,20 @@ export class ModelRegistry {
 	#mirrorChangeDepth = 0;
 	// Discovery layer as last sent to mirrors; a flush resends it only when it moved.
 	#mirroredDiscovery: ModelRegistryDiscoveryLayer | undefined;
+	// Mirror only: worker-local `streamSimple` + `sessionCapabilities` bound by a
+	// prepared-invocation extension loaded in this worker thread, keyed by custom API id.
+	// Prepared adapters mark turns in `before_agent_start` / `before_side_request` inside
+	// the worker's JS realm and must dispatch through that same realm's `streamSimple`,
+	// never across the mirror back to main.
+	#mirrorLocalPreparedApis = new Map<
+		string,
+		{
+			readonly providerName: string;
+			readonly sourceId: string | undefined;
+			readonly streamSimple: NonNullable<ProviderConfigInput["streamSimple"]>;
+			readonly sessionCapabilities: ProviderSessionCapabilities;
+		}
+	>();
 
 	#captureCatalogMetrics(models: readonly Model<Api>[], replace: boolean): void {
 		const scored = models.filter(model => catalogMetricsOf(model) !== undefined);
@@ -863,16 +877,19 @@ export class ModelRegistry {
 				});
 			}
 		}
+		this.#pruneMirrorLocalPreparedApis();
 		this.#mirrorSeq = Math.max(this.#mirrorSeq, batch.seq);
 		if (batch.discovery) this.#installDiscoveryLayer(batch.discovery);
 	}
 
 	#applyMirrorChange(change: ModelRegistryMirrorChange): void {
 		switch (change.kind) {
-			case "register":
-				this.#registerProvider(change.name, change.config, change.sourceId);
-				this.#runtimeRegistrations.push(change);
+			case "register": {
+				const effective = this.#withMirrorLocalPreparedApi(change);
+				this.#registerProvider(effective.name, effective.config, effective.sourceId);
+				this.#runtimeRegistrations.push(effective);
 				return;
+			}
 			case "unregister":
 				this.#unregisterProvider(change.name);
 				return;
@@ -4517,10 +4534,120 @@ export class ModelRegistry {
 	 * If provider has oauth: registers OAuth provider for /login support.
 	 */
 	registerProvider(providerName: string, config: ProviderConfigInput, sourceId?: string): void {
-		if (this.#ignoreMirrorLocalChange("registerProvider")) return;
+		if (this.#owner) {
+			if (this.#bindMirrorLocalPreparedApi(providerName, config, sourceId)) return;
+			this.#ignoreMirrorLocalChange("registerProvider");
+			return;
+		}
 		this.#runtimeChange({ kind: "register", name: providerName, config, sourceId }, () =>
 			this.#registerProvider(providerName, config, sourceId),
 		);
+	}
+
+	/**
+	 * Mirror only: bind a worker-loaded extension's local `streamSimple` and
+	 * `sessionCapabilities` for an owner-mirrored `invocation: "prepared"` custom API.
+	 * The owner still controls which providers exist and their catalogs; only the
+	 * session-prepared dispatch endpoint stays thread-local so `before_agent_start` /
+	 * `before_side_request` markers stay in the same JS realm as `streamSimple`.
+	 */
+	#bindMirrorLocalPreparedApi(
+		providerName: string,
+		config: ProviderConfigInput,
+		sourceId: string | undefined,
+	): boolean {
+		const api = config.api;
+		const streamSimple = config.streamSimple;
+		const capabilities = config.sessionCapabilities;
+		if (!api || !streamSimple || capabilities?.invocation !== "prepared") return false;
+		let ownerEntry: ModelRegistryRegisterChange | undefined;
+		for (let i = this.#runtimeRegistrations.length - 1; i >= 0; i--) {
+			const registration = this.#runtimeRegistrations[i]!;
+			if (registration.name !== providerName || registration.config.streamSimple === undefined) continue;
+			if (registration.config.api === api) ownerEntry = registration;
+			break;
+		}
+		if (!ownerEntry || ownerEntry.config.sessionCapabilities?.invocation !== "prepared") return false;
+		if (ownerEntry.sourceId !== undefined && sourceId !== undefined && ownerEntry.sourceId !== sourceId) return false;
+		const effectiveSourceId = ownerEntry.sourceId ?? sourceId;
+		this.#mirrorLocalPreparedApis.set(api, {
+			providerName,
+			sourceId: effectiveSourceId,
+			streamSimple,
+			sessionCapabilities: capabilities,
+		});
+		registerCustomApi(api, streamSimple, effectiveSourceId, (model, context, options) =>
+			streamSimple(model, context, options as SimpleStreamOptions),
+		);
+		this.#runtimeRegistrations = this.#runtimeRegistrations.map(registration =>
+			registration.name === providerName &&
+			registration.config.api === api &&
+			registration.config.streamSimple !== undefined &&
+			registration.config.sessionCapabilities?.invocation === "prepared" &&
+			(registration.sourceId === undefined || sourceId === undefined || registration.sourceId === sourceId)
+				? {
+						...registration,
+						config: {
+							...registration.config,
+							streamSimple,
+							sessionCapabilities: capabilities,
+						},
+					}
+				: registration,
+		);
+		return true;
+	}
+
+	/** Mirror only: preserve a worker-local prepared stream across owner catalog updates. */
+	#withMirrorLocalPreparedApi(change: ModelRegistryRegisterChange): ModelRegistryRegisterChange {
+		const api = change.config.api;
+		if (api !== undefined && change.config.streamSimple !== undefined) {
+			for (const [registeredApi, local] of this.#mirrorLocalPreparedApis) {
+				if (local.providerName === change.name && registeredApi !== api) {
+					this.#mirrorLocalPreparedApis.delete(registeredApi);
+				}
+			}
+		}
+		if (!api) return change;
+		const local = this.#mirrorLocalPreparedApis.get(api);
+		if (!local) return change;
+		if (
+			local.providerName === change.name &&
+			change.config.streamSimple !== undefined &&
+			change.config.sessionCapabilities?.invocation === "prepared" &&
+			(local.sourceId === undefined || change.sourceId === undefined || local.sourceId === change.sourceId)
+		) {
+			return {
+				...change,
+				config: {
+					...change.config,
+					streamSimple: local.streamSimple,
+					sessionCapabilities: local.sessionCapabilities,
+				},
+			};
+		}
+		if (change.config.streamSimple !== undefined) {
+			this.#mirrorLocalPreparedApis.delete(api);
+		}
+		return change;
+	}
+
+	/** Mirror only: drop worker-local prepared bindings whose owner registration was removed. */
+	#pruneMirrorLocalPreparedApis(): void {
+		if (this.#mirrorLocalPreparedApis.size === 0) return;
+		for (const [api, local] of this.#mirrorLocalPreparedApis) {
+			const active = this.#runtimeRegistrations.some(
+				registration =>
+					registration.name === local.providerName &&
+					registration.config.api === api &&
+					registration.config.streamSimple !== undefined &&
+					registration.config.sessionCapabilities?.invocation === "prepared" &&
+					(local.sourceId === undefined ||
+						registration.sourceId === undefined ||
+						registration.sourceId === local.sourceId),
+			);
+			if (!active) this.#mirrorLocalPreparedApis.delete(api);
+		}
 	}
 
 	/**

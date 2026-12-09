@@ -2257,6 +2257,8 @@ export interface BeforeSubagentSpawnEventResult {
 	reason?: string;
 	/** Human-readable routing explanation surfaced with the resolved model. */
 	note?: string;
+	/** Custom entries persisted into the child's journal before its `session_start` hooks run. */
+	journalEntries?: ReadonlyArray<{ customType: string; data?: unknown }>;
 }
 
 export type {
@@ -3143,6 +3145,8 @@ export interface PreparedExtension {
 	 */
 	sourcePath: string;
 	factory: ExtensionFactory | null;
+	/** Optional module preloader for lazy worker-bridged extensions so binding imports concurrently. */
+	preload?: () => Promise<unknown>;
 	error: string | null;
 }
 

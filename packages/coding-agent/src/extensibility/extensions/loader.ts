@@ -676,6 +676,11 @@ export async function bindPreparedExtensions(
 	const errors: Array<{ path: string; error: string }> = [];
 	const resolvedEventBus = eventBus ?? new EventBus();
 
+	// Worker-bridged prepared extensions import lazily on first bind; warm their
+	// module graphs concurrently before binding factories sequentially in path order.
+	const preloaders = preparedExtensions.flatMap(prepared => (prepared.preload ? [prepared.preload()] : []));
+	if (preloaders.length > 0) await Promise.allSettled(preloaders);
+
 	for (const prepared of preparedExtensions) {
 		const { extension, error } = await bindExtension(prepared.path, prepared, cwd, resolvedEventBus, runtime);
 

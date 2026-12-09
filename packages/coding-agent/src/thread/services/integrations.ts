@@ -241,16 +241,20 @@ function isPreparedExtension(value: unknown): value is PreparedExtension {
  * New child bindings refresh changed modules; already-bound sessions retain their factory. Imports the
  * sender's pinned `sourcePath`, so worker-thread subagents load the same release as their parent.
  */
+async function loadThreadLocalModule(sourcePath: string): Promise<PreparedExtension> {
+	const info = await stat(sourcePath, { bigint: true });
+	const revision = `${info.mtimeNs}:${info.size}`;
+	let cached = extensionImports.get(sourcePath);
+	if (cached?.revision !== revision) {
+		cached = { revision, pending: importExtensionModule(sourcePath, sourcePath) };
+		extensionImports.set(sourcePath, cached);
+	}
+	return cached.pending;
+}
+
 function threadLocalFactory(sourcePath: string): ExtensionFactory {
 	return async api => {
-		const info = await stat(sourcePath, { bigint: true });
-		const revision = `${info.mtimeNs}:${info.size}`;
-		let cached = extensionImports.get(sourcePath);
-		if (cached?.revision !== revision) {
-			cached = { revision, pending: importExtensionModule(sourcePath, sourcePath) };
-			extensionImports.set(sourcePath, cached);
-		}
-		const prepared = await cached.pending;
+		const prepared = await loadThreadLocalModule(sourcePath);
 		if (!prepared.factory) throw new Error(prepared.error ?? `Extension ${sourcePath} exports no factory`);
 		await prepared.factory(api);
 	};
@@ -307,6 +311,7 @@ const preparedExtensionCodec: RpcCodec<PreparedExtension> = {
 			sourcePath: data.sourcePath,
 			error: data.error,
 			factory: data.loadable ? threadLocalFactory(data.sourcePath) : null,
+			...(data.loadable ? { preload: () => loadThreadLocalModule(data.sourcePath) } : {}),
 		};
 	},
 };

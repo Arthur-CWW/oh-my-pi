@@ -1,7 +1,8 @@
 import { type MessagePort, parentPort } from "node:worker_threads";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { type AgentTool, normalizeTools } from "@oh-my-pi/pi-agent-core";
-import { type Api, type Context, type Model, streamSimple } from "@oh-my-pi/pi-ai";
+import { type Api, type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ModelRegistry } from "../../src/config/model-registry";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
@@ -50,6 +51,32 @@ export interface MirrorProbe {
 	refreshRuntimeProviders(registry: ModelRegistry): Promise<void>;
 	/** Register a provider on the mirror itself; returns whether the mirror then serves it. */
 	registerLocally(registry: ModelRegistry, provider: string): Promise<boolean>;
+	/** Summary of `getSessionCapabilities(model)` on the mirror, including a sync `contextForOtherModels` call. */
+	sessionCapabilitiesSummary(
+		registry: ModelRegistry,
+		provider: string,
+		id: string,
+	): Promise<{
+		invocation: string;
+		contextOwner: string;
+		contextResult: { readonly tokens: number; readonly throughEntryId: string } | undefined;
+	}>;
+	/** Bind a worker-local prepared stream on the mirror; returns whether local capabilities took effect. */
+	bindPreparedLocally(
+		registry: ModelRegistry,
+		provider: string,
+		api: string,
+		sourceId: string | undefined,
+		expectedToken: string,
+		replyPrefix: string,
+	): Promise<boolean>;
+	/** Stream `provider/id` with explicit `extensionTurnTokens`. */
+	streamWithTokens(
+		registry: ModelRegistry,
+		provider: string,
+		id: string,
+		extensionTurnTokens?: readonly string[],
+	): Promise<StreamRecord>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: MirrorProbe): void } {
@@ -81,6 +108,7 @@ async function recordStream(
 	context: Context,
 	abortAfterDeltas?: number,
 	withFetch?: boolean,
+	extensionTurnTokens?: readonly string[],
 ): Promise<StreamRecord> {
 	const controller = new AbortController();
 	const fetched: FetchSeen[] = [];
@@ -88,6 +116,7 @@ async function recordStream(
 		apiKey: "worker-request-key",
 		signal: controller.signal,
 		fetch: withFetch ? scriptedFetch(fetched) : undefined,
+		...(extensionTurnTokens ? { extensionTurnTokens: [...extensionTurnTokens] } : {}),
 	});
 	const events: string[] = [];
 	let deltas = 0;
@@ -98,6 +127,46 @@ async function recordStream(
 	const result = await stream.result();
 	const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
 	return { events, stopReason: result.stopReason, text, errorMessage: result.errorMessage, fetched };
+}
+
+function workerPreparedStream(expectedToken: string, replyPrefix: string) {
+	return (model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+		const stream = new AssistantMessageEventStream();
+		const message = (text: string, stopReason: "stop" | "error", errorMessage?: string) => ({
+			role: "assistant" as const,
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			timestamp: 0,
+			content: [{ type: "text" as const, text }],
+			stopReason,
+			errorMessage,
+		});
+		const matched = options?.extensionTurnTokens?.includes(expectedToken) === true;
+		queueMicrotask(() => {
+			if (!matched) {
+				stream.push({
+					type: "error",
+					reason: "error",
+					error: message("", "error", "no OMP session marked this request"),
+				});
+				return;
+			}
+			const reply = `${replyPrefix}:${expectedToken}`;
+			stream.push({ type: "start", partial: message("", "stop") });
+			stream.push({ type: "text_delta", contentIndex: 0, delta: reply, partial: message(reply, "stop") });
+			stream.push({ type: "done", reason: "stop", message: message(reply, "stop") });
+		});
+		return stream;
+	};
 }
 
 const USER_HI: Context["messages"] = [{ role: "user", content: "hi", timestamp: 0 }];
@@ -156,6 +225,54 @@ const probe: MirrorProbe = {
 			"worker-local-extension",
 		);
 		return registry.find(provider, "worker-local-model") !== undefined;
+	},
+	sessionCapabilitiesSummary: async (registry, provider, id) => {
+		const model = registry.find(provider, id);
+		if (!model) throw new Error(`mirror has no ${provider}/${id}`);
+		const caps = registry.getSessionCapabilities(model);
+		return {
+			invocation: caps.invocation,
+			contextOwner: caps.contextOwner,
+			contextResult: caps.contextForOtherModels?.([]),
+		};
+	},
+	bindPreparedLocally: async (registry, provider, api, sourceId, expectedToken, replyPrefix) => {
+		registry.registerProvider(
+			provider,
+			{
+				baseUrl: "https://worker-prepared.example.invalid/v1",
+				api,
+				apiKey: "worker-prepared-key",
+				sessionCapabilities: {
+					contextOwner: "native",
+					invocation: "prepared",
+					contextForOtherModels: () => ({ tokens: 202, throughEntryId: "worker-local-context" }),
+				},
+				streamSimple: workerPreparedStream(expectedToken, replyPrefix),
+				models: [
+					{
+						id: "prepared-model",
+						name: "Worker Prepared",
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 4096,
+						maxTokens: 1024,
+					},
+				],
+			},
+			sourceId,
+		);
+		const model = registry.find(provider, "prepared-model") ?? registry.find(provider, "runtime-model");
+		if (!model) return false;
+		return (
+			registry.getSessionCapabilities(model).contextForOtherModels?.([])?.throughEntryId === "worker-local-context"
+		);
+	},
+	streamWithTokens: async (registry, provider, id, extensionTurnTokens) => {
+		const model = registry.find(provider, id);
+		if (!model) throw new Error(`mirror has no ${provider}/${id}`);
+		return recordStream(model, { messages: USER_HI }, undefined, undefined, extensionTurnTokens);
 	},
 };
 

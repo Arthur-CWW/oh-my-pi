@@ -272,6 +272,41 @@ describe("integrations thread service", () => {
 		const reports = warn.mock.calls.filter(([, context]) => context?.extension === inline.path);
 		expect(reports.map(([, context]) => context)).toEqual([{ extension: "<inline-0>", factory: "sdkInlineFactory" }]);
 	}, 20_000);
+
+	it("preloads worker-bridged prepared extensions concurrently while preserving sequential bind order", async () => {
+		const timingLog = path.join(dir, "preload-order.log");
+		const entries: PreparedExtension[] = [];
+		for (let i = 0; i < 3; i++) {
+			const entry = path.join(dir, `slow-ext-${i}.ts`);
+			fs.writeFileSync(
+				entry,
+				[
+					`import * as fs from "node:fs";`,
+					`if (!Bun.isMainThread) {`,
+					`  fs.appendFileSync(${JSON.stringify(timingLog)}, "start:${i}\\n");`,
+					`  await Bun.sleep(120);`,
+					`  fs.appendFileSync(${JSON.stringify(timingLog)}, "end:${i}\\n");`,
+					`}`,
+					`export default function ext${i}(pi: { registerCommand: (name: string, opts: { handler: () => Promise<void> }) => void }) {`,
+					`  pi.registerCommand("preloaded-${i}", { handler: async () => {} });`,
+					`}`,
+				].join("\n"),
+			);
+			const prepared = await importExtensionModule(entry, dir);
+			expect(prepared.error).toBeNull();
+			entries.push(prepared);
+		}
+
+		expect(await probe.bindExtensions(entries, dir)).toEqual({
+			commands: ["preloaded-0", "preloaded-1", "preloaded-2"],
+			errors: [],
+		});
+		const lines = fs.readFileSync(timingLog, "utf8").trim().split("\n");
+		// All three worker imports started before the first one finished (concurrent preload, not serial).
+		const firstEnd = lines.findIndex(line => line.startsWith("end:"));
+		expect(firstEnd).toBe(3);
+		expect(lines.slice(0, 3).sort()).toEqual(["start:0", "start:1", "start:2"]);
+	}, 20_000);
 });
 
 it("boots the integration worker when global settings own agent storage", async () => {
