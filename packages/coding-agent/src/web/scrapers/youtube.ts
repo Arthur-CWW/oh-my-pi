@@ -10,7 +10,7 @@ import { throwIfAborted } from "../../tools/tool-errors";
 import { ensureTool } from "../../utils/tools-manager";
 import { extractWithParallel, findParallelApiKey, getParallelExtractContent } from "../parallel";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatMediaDuration, formatNumber, handlerSettings } from "./types";
+import { buildResult, decodeHtmlEntities, formatMediaDuration, formatNumber, handlerSettings } from "./types";
 
 interface YouTubeUrl {
 	videoId: string;
@@ -58,43 +58,60 @@ function parseYouTubeUrl(url: string): YouTubeUrl | null {
 	return null;
 }
 
-/**
- * Clean VTT subtitle content to plain text
- */
-function cleanVttToText(vtt: string): string {
-	const lines = vtt.split("\n");
-	const textLines: string[] = [];
-	let lastLine = "";
+/** Seconds of captions gathered under one timestamp before the next paragraph starts. */
+const TRANSCRIPT_PARAGRAPH_SECONDS = 30;
 
-	for (const line of lines) {
-		// Skip WEBVTT header, timestamps, and metadata
+/** Cue timing line: `00:01:05.120 --> 00:01:08.000` (hours optional). */
+const VTT_CUE_TIMING = /^(?:(\d+):)?(\d{2}):(\d{2})\.\d{3}\s+-->/;
+
+/**
+ * Convert VTT subtitles to Markdown paragraphs that each open with their start
+ * time (`**1:05** · text`), so a long transcript pages by line and can be cited
+ * by time. Auto-generated captions repeat each line in the next rolling cue, so
+ * consecutive duplicate lines are dropped.
+ */
+function vttToTranscript(vtt: string): string {
+	const paragraphs: string[] = [];
+	let paragraph: string[] = [];
+	let paragraphStart = 0;
+	let cueStart = 0;
+	let lastLine = "";
+	const flush = () => {
+		if (paragraph.length === 0) return;
+		const text = paragraph.join(" ").replace(/\s+/g, " ").trim();
+		paragraphs.push(`**${formatMediaDuration(paragraphStart)}** · ${text}`);
+		paragraph = [];
+	};
+
+	for (const line of vtt.split("\n")) {
+		const timing = VTT_CUE_TIMING.exec(line);
+		if (timing) {
+			cueStart = Number(timing[1] ?? 0) * 3600 + Number(timing[2]) * 60 + Number(timing[3]);
+			continue;
+		}
+		// Skip the WEBVTT header, metadata and cue identifiers
 		if (
 			line.startsWith("WEBVTT") ||
 			line.startsWith("Kind:") ||
 			line.startsWith("Language:") ||
-			line.match(/^\d{2}:\d{2}/) || // Timestamp lines
-			line.match(/^[a-f0-9-]{36}$/) || // UUID cue identifiers
-			line.match(/^\d+$/) || // Numeric cue identifiers
-			line.includes("-->") ||
-			line.trim() === ""
+			/^[a-f0-9-]{36}$/.test(line) ||
+			/^\d+$/.test(line)
 		) {
 			continue;
 		}
 
-		// Remove inline timestamp tags like <00:00:01.520>
-		let cleaned = line.replace(/<\d{2}:\d{2}:\d{2}\.\d{3}>/g, "");
-		// Remove other VTT tags like <c> </c>
-		cleaned = cleaned.replace(/<\/?[^>]+>/g, "");
-		cleaned = cleaned.trim();
+		// Drop inline timestamp tags like <00:00:01.520> and other VTT tags like <c>
+		const cleaned = decodeHtmlEntities(line.replace(/<[^>]+>/g, "")).trim();
+		if (!cleaned || cleaned === lastLine) continue;
+		lastLine = cleaned;
 
-		// Skip duplicates (auto-generated captions often repeat)
-		if (cleaned && cleaned !== lastLine) {
-			textLines.push(cleaned);
-			lastLine = cleaned;
-		}
+		if (paragraph.length > 0 && cueStart - paragraphStart >= TRANSCRIPT_PARAGRAPH_SECONDS) flush();
+		if (paragraph.length === 0) paragraphStart = cueStart;
+		paragraph.push(cleaned);
 	}
+	flush();
 
-	return textLines.join(" ").replace(/\s+/g, " ").trim();
+	return paragraphs.join("\n\n");
 }
 
 /** Manual subtitle languages requested from yt-dlp, in preference order. */
@@ -153,7 +170,7 @@ function pickAutoCaptionLanguage(captions: CaptionMap, videoLanguage: string): s
 async function readSubtitleFile(tmpBase: string, lang: string): Promise<string | undefined> {
 	const file = Bun.file(`${tmpBase}.${lang}.vtt`);
 	if (!(await file.exists())) return undefined;
-	return cleanVttToText(await file.text()) || undefined;
+	return vttToTranscript(await file.text()) || undefined;
 }
 
 /**

@@ -4,6 +4,7 @@
 
 ### Changed
 
+- `read` splits YouTube transcripts into timestamped paragraphs (`**1:05** · …`) instead of one unbroken line, so long transcripts page by line and can be cited by time.
 - Compaction summaries, portable summaries, Anthropic native compaction instructions and `/handoff` documents are written as a working-state record that any model can continue from: every live decision with its rationale, live hypotheses with their evidence, rejected options and why, open questions, the exact next action, and exact paths, IDs and error strings. They drop repetition, not rationale, and are no longer asked to be concise.
 - The portable summary of a Codex remote compaction is written by the session's compaction model or its own model instead of `smol`. A provider extension that keeps its own native conversation (Antigravity) also waits for it before its prompt, so a fresh import can start from it; a failure there no longer refuses the prompt.
 

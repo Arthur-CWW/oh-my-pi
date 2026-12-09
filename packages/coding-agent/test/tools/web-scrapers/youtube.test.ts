@@ -191,6 +191,26 @@ automatically generated caption
 second generated caption
 `;
 
+/** YouTube ASR VTT: each cue repeats the previous line above the new, word-timed one. */
+const ROLLING_VTT = `WEBVTT
+Kind: captions
+Language: en
+
+00:00:00.080 --> 00:00:02.000 align:start position:0%
+so<00:00:00.400><c> we</c><00:00:00.720><c> started</c>
+
+00:00:02.000 --> 00:00:02.010 align:start position:0%
+so we started
+
+00:00:02.010 --> 00:00:04.500 align:start position:0%
+so we started
+&gt;&gt;<00:00:02.300><c> the</c><00:00:02.600><c> company</c><00:00:03.000><c> in</c><00:00:03.200><c> a</c><00:00:03.400><c> garage</c>
+
+01:02:05.000 --> 01:02:07.000 align:start position:0%
+&gt;&gt; the company in a garage
+and<00:00:05.300><c> it</c><00:00:05.600><c> grew</c>
+`;
+
 /** yt-dlp `--dump-json` record with the caption maps the scraper branches on. */
 function metaJson(overrides: Record<string, unknown>): string {
 	return JSON.stringify({
@@ -366,11 +386,25 @@ describe("handleYouTube yt-dlp captions", () => {
 
 		const result = await handleYouTube(VIDEO_URL, 30);
 
-		expect(result?.content).toContain("## Transcript (manual)");
-		expect(result?.content).toContain("Never gonna let you down");
+		expect(result?.content).toEndWith(
+			"## Transcript (manual)\n\n**0:01** · Never gonna give you up Never gonna let you down",
+		);
 		expect(result?.notes).toContain("Using manual subtitles");
 		expect(calls).toHaveLength(1);
 		expect(subLangOf(calls[0])).toBe("en,en-US,en-GB");
+	});
+
+	it("renders rolling auto-captions as deduplicated timestamped paragraphs", async () => {
+		fakeYtDlp(
+			{ ok: true, stdout: metaJson({ automatic_captions: { "en-orig": [{ ext: "vtt", url: timedtext("en") }] } }) },
+			{ subtitle: ROLLING_VTT },
+		);
+
+		const result = await handleYouTube(VIDEO_URL, 30);
+
+		expect(result?.content).toEndWith(
+			"## Transcript (auto-generated)\n\n**0:00** · so we started >> the company in a garage\n\n**1:02:05** · and it grew",
+		);
 	});
 
 	it("downloads only the original en-orig track when the translated en track is rate-limited", async () => {
