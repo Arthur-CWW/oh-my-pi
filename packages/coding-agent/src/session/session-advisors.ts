@@ -1158,6 +1158,17 @@ export class SessionAdvisors {
 		this.#host.dropPendingAdvisorCards();
 	}
 
+	/**
+	 * Models declaring `sessionCapabilities.invocation === "prepared"` (such as
+	 * extension-owned native agents like `omp-agy`) require an owning OMP session's
+	 * `before_agent_start` / `before_side_request` marker before dispatch. The
+	 * advisor subsystem runs a direct `Agent` loop with its own `advise` tool and
+	 * never prepares session turns, so prepared-only models cannot serve advisors.
+	 */
+	#isPreparedInvocationModel(model: Pick<Model, "provider" | "api">): boolean {
+		return this.#host.modelRegistry.getSessionCapabilities?.(model)?.invocation === "prepared";
+	}
+
 	#resolveAdvisorRuntimeDescriptors(emitWarnings: boolean): AdvisorRuntimeDescriptor[] {
 		const legacy = !this.#advisorConfigs?.length;
 		const roster: AdvisorConfig[] = legacy ? [{ name: "default" }] : this.#advisorConfigs!;
@@ -1234,8 +1245,21 @@ export class SessionAdvisors {
 					}
 					continue;
 				}
+				if (this.#isPreparedInvocationModel(model)) {
+					this.#advisorStatuses.set(slug, { name: config.name, status: "no_model" });
+					if (emitWarnings) {
+						logger.debug(
+							"advisor model requires prepared session invocation and cannot run in the direct advisor loop; advisor inactive",
+							{ advisor: config.name, model: formatModelString(model) },
+						);
+					}
+					continue;
+				}
 			} else {
-				const sel = resolveAdvisorRoleSelection(this.#host.settings, this.#host.modelRegistry.getAvailable());
+				const directModels = this.#host.modelRegistry
+					.getAvailable()
+					.filter(candidate => !this.#isPreparedInvocationModel(candidate));
+				const sel = resolveAdvisorRoleSelection(this.#host.settings, directModels);
 				if (!sel) {
 					this.#advisorStatuses.set(slug, { name: config.name, status: "no_model" });
 					if (emitWarnings) {
@@ -2310,6 +2334,7 @@ export class SessionAdvisors {
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
+				if (this.#isPreparedInvocationModel(candidate)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.agent.state.model?.provider)
 					continue;
 				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
@@ -2439,7 +2464,12 @@ export class SessionAdvisors {
 		const contextWindow = currentModel.contextWindow ?? 0;
 		if (contextWindow <= 0) return false;
 		const targetModel = await this.#host.resolveContextPromotionTarget(currentModel, contextWindow, signal);
-		if (!targetModel || !this.#canReplayAdvisorHistory(advisor, targetModel)) return false;
+		if (
+			!targetModel ||
+			this.#isPreparedInvocationModel(targetModel) ||
+			!this.#canReplayAdvisorHistory(advisor, targetModel)
+		)
+			return false;
 		signal.throwIfAborted();
 
 		// Preserve this advisor's own thinking level (a configured `model:...:high`
@@ -2653,6 +2683,7 @@ export class SessionAdvisors {
 		});
 
 		for (const candidate of candidates) {
+			if (this.#isPreparedInvocationModel(candidate)) continue;
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisorProviderSessionId, { signal });
 			if (!apiKey) continue;
 			if (

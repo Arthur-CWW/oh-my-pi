@@ -323,6 +323,31 @@ function rejectNoUiWithoutRpc(args: Pick<Args, "noUi" | "mode">): void {
 	process.exit(1);
 }
 
+/**
+ * Apply CLI advisor overrides to `settingsInstance`.
+ *
+ * - `--advisor` enables advisors for the run.
+ * - Ephemeral single-shot print runs (`--no-session`) do not inherit an interactive
+ *   global `advisor.enabled: true` unless opted in via `--advisor`, a `--config`
+ *   overlay, project settings, or the environment.
+ */
+export function applyCliAdvisorPolicy(
+	parsedArgs: Pick<Args, "advisor" | "noSession">,
+	settingsInstance: Settings,
+	options: { isInteractive: boolean; isProtocolMode: boolean },
+): void {
+	if (parsedArgs.advisor) {
+		cfgAdvisorEnabled.override(settingsInstance, true);
+	} else if (
+		parsedArgs.noSession &&
+		!options.isInteractive &&
+		!options.isProtocolMode &&
+		cfgAdvisorEnabled.provenance(settingsInstance) === "global"
+	) {
+		cfgAdvisorEnabled.override(settingsInstance, false);
+	}
+}
+
 /** Fail an interactive launch whose stdin is not a terminal: the TUI cannot run there. */
 function exitWithoutTerminal(): never {
 	process.stderr.write(
@@ -2181,10 +2206,8 @@ export async function runRootCommand(
 		if (parsedArgs.hideThinking) {
 			cfgHideThinkingBlock.override(settingsInstance, true);
 		}
-		// Apply --advisor CLI flag (ephemeral, not persisted)
-		if (parsedArgs.advisor) {
-			cfgAdvisorEnabled.override(settingsInstance, true);
-		}
+		// Apply --advisor CLI flag and ephemeral print-mode suppression (not persisted)
+		applyCliAdvisorPolicy(parsedArgs, settingsInstance, { isInteractive, isProtocolMode });
 		// Apply --wait-async CLI flag (ephemeral, not persisted); only print mode reads it
 		if (parsedArgs.waitAsync) {
 			cfgAsyncPrintWake.override(settingsInstance, true);
