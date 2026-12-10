@@ -3273,6 +3273,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					}
 					if (
 						decision !== "daybreak" ||
+						options?.disableModelSubstitution === true ||
 						output.cyberRouting ||
 						options?.signal?.aborted ||
 						output.content.length > 0

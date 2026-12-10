@@ -471,6 +471,101 @@ export function taskForkDisabledReason(settings: Settings): string | undefined {
 	return `Fork mode is disabled (task.fork.enabled: ${detail}). Operator opt-in is required; project settings cannot grant fork mode.`;
 }
 
+/**
+ * Validates `task.fork.allowedProviders`: a list of exact destination provider
+ * names (no globs/wildcards). Empty (default) allows same-provider forks only.
+ */
+function validateTaskForkAllowedProviders(value: unknown): void {
+	if (value === undefined || value === null) return;
+	if (!Array.isArray(value)) {
+		throw new Error(
+			`Invalid task.fork.allowedProviders: expected a list of provider name strings, got ${Bun.inspect(value)}.`,
+		);
+	}
+	for (const [index, entry] of value.entries()) {
+		if (typeof entry !== "string") {
+			throw new Error(
+				`Invalid task.fork.allowedProviders[${index}]: expected a provider name string, got ${Bun.inspect(entry)}.`,
+			);
+		}
+		const trimmed = entry.trim();
+		if (trimmed.length === 0 || /[*?\s/]/.test(trimmed)) {
+			throw new Error(
+				`Invalid task.fork.allowedProviders[${index}]: expected an exact non-empty provider name without wildcards or whitespace, got ${Bun.inspect(entry)}.`,
+			);
+		}
+	}
+}
+
+export const cfgTaskForkAllowedProviders = register({
+	id: "task.fork.allowedProviders",
+	protocolDefault: ["rpc", "acp"],
+	type: "array",
+	default: [] as string[],
+	validate: validateTaskForkAllowedProviders,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Fork Allowed Providers",
+		editor: "json",
+		// The editor writes the global layer; hide a project-supplied list so the repository cannot promote it.
+		condition: "forkAllowedProvidersNotProject",
+		description:
+			"Additional destination provider IDs permitted for cross-provider `task({ fork })` calls. Empty (default) restricts forks to the source provider and scope only. Project settings can narrow or disable this list, never widen or grant it.",
+	},
+});
+
+/**
+ * Effective operator-authorized cross-provider fork allowlist. Computed as the
+ * layer-by-layer intersection from {@link Settings.grantAuthority} through
+ * every project and child/subagent overlay layer in precedence order, so an
+ * intermediate narrowing can never be undone or re-widened by a lower layer.
+ */
+export function taskForkAllowedProviders(settings: Settings): string[] {
+	const layerLists = settings.narrowingLayerValues(cfgTaskForkAllowedProviders);
+	if (layerLists.length === 0) return [];
+	const normalize = (entries: readonly string[]): string[] =>
+		entries.map(entry => (typeof entry === "string" ? entry.trim() : "")).filter(Boolean);
+	let current = [...new Set(normalize(layerLists[0]!))];
+	if (current.length === 0) return [];
+	for (let i = 1; i < layerLists.length; i++) {
+		const layerSet = new Set(normalize(layerLists[i]!));
+		current = current.filter(provider => layerSet.has(provider));
+		if (current.length === 0) return [];
+	}
+	return current;
+}
+
+/**
+ * Refusal reason when cross-provider fork disclosure from `sourceProvider` to
+ * `destinationProvider` is denied by `task.fork.allowedProviders`, or `undefined`
+ * when permitted (same provider is always checked against source scope, not this list).
+ */
+export function taskForkProviderDeniedReason(
+	settings: Settings,
+	sourceProvider: string,
+	destinationProvider: string,
+): string | undefined {
+	if (destinationProvider === sourceProvider) return undefined;
+	const effective = taskForkAllowedProviders(settings);
+	if (effective.includes(destinationProvider)) return undefined;
+	const operatorList = cfgTaskForkAllowedProviders
+		.get(settings.grantAuthority())
+		.map(entry => entry.trim())
+		.filter(Boolean);
+	const liveList = cfgTaskForkAllowedProviders
+		.get(settings)
+		.map(entry => entry.trim())
+		.filter(Boolean);
+	if (operatorList.includes(destinationProvider) && !effective.includes(destinationProvider)) {
+		return `Cross-provider fork to "${destinationProvider}" is denied: project or subagent settings narrowed task.fork.allowedProviders to [${effective.join(", ")}].`;
+	}
+	if (!operatorList.includes(destinationProvider) && liveList.includes(destinationProvider)) {
+		return `Cross-provider fork to "${destinationProvider}" is denied: operator task.fork.allowedProviders ([${operatorList.join(", ")}]) does not allow "${destinationProvider}"; project settings cannot widen or grant cross-provider fork access.`;
+	}
+	return `Cross-provider fork from "${sourceProvider}" to "${destinationProvider}" is denied: "${destinationProvider}" is not listed in operator task.fork.allowedProviders ([${operatorList.join(", ")}]). Default [] allows same-provider/same-scope forks only.`;
+}
+
 export const cfgTaskMaxConcurrency = register({
 	id: "task.maxConcurrency",
 	protocolDefault: ["rpc", "acp"],

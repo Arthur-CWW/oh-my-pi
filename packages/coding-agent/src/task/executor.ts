@@ -75,7 +75,7 @@ import type { PreparedExtension } from "../extensibility/extensions/types";
 import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { ForkLineageMetadata } from "../session/session-entries";
-import type { ForkExecutionSeed } from "./fork";
+import { type ForkExecutionSeed } from "./fork";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
 import type { MCPManagerApi, MCPToolScope } from "../mcp/manager";
@@ -5109,11 +5109,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	) {
 		toolNames = [...toolNames, "wait"];
 	}
-	// Inbound steering works without messaging; outbound peer coordination requires write.
+	// Inbound steering works without messaging; outbound peer coordination requires `write` (or read-only `irc` in fork mode).
 	const ircEnabled =
 		options.enableIrc !== false &&
 		isIrcEnabled(subagentSettings, childDepth) &&
-		(toolNames === undefined || toolNames.includes("write"));
+		(toolNames === undefined || toolNames.includes("write") || toolNames.includes("irc"));
 
 	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
 	const sessionFile = subtaskSessionFile ?? null;
@@ -5323,7 +5323,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			// Prepared requests require the extension hook in the child session.
 			const sessionCapabilities = model && modelRegistry.getSessionCapabilities(model);
-			if (model && sessionCapabilities?.invocation === "prepared" && restrictToolNames) {
+			const forkUsesPreparedExtensions =
+				forkSeed !== undefined &&
+				sessionCapabilities?.invocation === "prepared" &&
+				(options.preloadedPreparedExtensions?.length ?? 0) > 0;
+			if (
+				model &&
+				sessionCapabilities?.invocation === "prepared" &&
+				restrictToolNames &&
+				!forkUsesPreparedExtensions
+			) {
 				throw new Error(
 					`Agent type "${agent.name}" runs without extensions, but ${model.provider}/${model.id} requires extension request preparation. Choose a model that can run without extensions.`,
 				);
@@ -5576,6 +5585,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 									preservedPromptSnapshot: forkSeed.preservedPromptSnapshot,
 									dateCwdReminders: forkSeed.dateCwdReminders,
 									reminderEnvironment: forkSeed.reminderEnvironment,
+									...(forkSeed.siblingPeers?.length
+										? { siblingIds: forkSeed.siblingPeers.map(peer => peer.id) }
+										: {}),
+									...(forkSeed.siblingLifecycle ? { siblingLifecycle: forkSeed.siblingLifecycle } : {}),
 									assertDispatchScope: forkSeed.assertDispatchScope,
 								},
 								...(forkSeed.promptCacheKey
@@ -5629,7 +5642,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					rules: forkSeed ? [] : options.rules,
 					extensionRoots: forkSeed ? undefined : options.extensionRoots,
 					preloadedExtensionPaths: forkSeed || restrictToolNames ? [] : options.preloadedExtensionPaths,
-					preloadedPreparedExtensions: forkSeed ? [] : options.preloadedPreparedExtensions,
+					preloadedPreparedExtensions: forkUsesPreparedExtensions
+						? options.preloadedPreparedExtensions
+						: forkSeed
+							? []
+							: options.preloadedPreparedExtensions,
 					preloadedCustomToolPaths: forkSeed || restrictToolNames ? [] : options.preloadedCustomToolPaths,
 					hasUI: false,
 					prewalk: forkSeed ? undefined : prewalk,
@@ -5648,7 +5665,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					agentDisplayName: agent.name,
 					agentName: agent.name,
 					enableLsp: forkSeed ? false : lspEnabled,
-					enableIrc: forkSeed ? false : options.enableIrc,
+					enableIrc: forkSeed ? ircEnabled : options.enableIrc,
 					skipPythonPreflight: forkSeed ? true : skipPythonPreflight,
 					enableMCP: forkSeed ? false : enableMCP,
 					mcpManager: forkSeed ? undefined : mcpManager,
@@ -5668,7 +5685,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					structured,
 					outputSchema: normalizedOutputSchema,
 					outputSchemaOverridesAgent: options.outputSchemaOverridesAgent === true,
-					ircEnabled: forkSeed ? false : ircEnabled,
+					ircEnabled,
 					ircRoot: {},
 					ircRenders: new Map(),
 					reviving: false,
@@ -5679,14 +5696,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
 			if (forkSeed) {
 				forkLineage = sessionManager.seedFromFork({
-					items: forkSeed.seed.items,
+					items: forkSeed.items,
 					lineage: {
 						sourceSessionId: forkSeed.seed.sourceSessionId,
 						requestedFork: forkSeed.seed.requestedFork,
 						actualEntryId: forkSeed.seed.actualEntryId,
 						framing: forkSeed.framing,
 						framingReason: forkSeed.framingReason,
-						seedMessageCount: forkSeed.seed.items.length,
+						seedMessageCount: forkSeed.items.length,
 						...(forkSeed.seed.pinnedArtifactIds.length > 0
 							? { pinnedArtifactIds: [...forkSeed.seed.pinnedArtifactIds] }
 							: {}),
@@ -5828,6 +5845,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// so adopted keep-alive lifecycle cannot get stuck during prompt unwind.
 			const registry = AgentRegistry.global();
 			registry.syncSessionStatus(id, session);
+			forkSeed?.siblingLifecycle?.markAttached(id);
 			// Messages parked while this agent waited for a spawn slot or was starting.
 			const bus = IrcBus.existing();
 			for (let parked = bus?.take(id); parked; parked = bus?.take(id)) await session.deliverIrcMessage(parked);
@@ -6020,9 +6038,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					if (!session.autoCompactionEnabled) session.setAutoCompactionEnabled(true);
 				};
 			}
+			const initialTaskPrompt = forkSeed ? forkSeed.dispatchedSuffixPrompt : task;
 			let outcome: DriveOutcome;
 			try {
-				outcome = await driveSessionToResult(session, monitor, task, {
+				outcome = await driveSessionToResult(session, monitor, initialTaskPrompt, {
 					solutionSpace: options.solutionSpace,
 					structured,
 					steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
@@ -6166,6 +6185,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				trackLateCleanup(completion, { id, resource: "subagent" });
 				options.onCleanupDeferred?.(completion);
 			}
+			forkSeed?.siblingLifecycle?.markSettled(id);
 		}
 
 		// Launch-latency breakdown (subagent invocation → first chat dispatch).

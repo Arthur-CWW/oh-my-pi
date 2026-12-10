@@ -985,6 +985,39 @@ export class Settings {
 	}
 
 	/**
+	 * Explicitly configured values for `setting` along the narrowing chain in
+	 * precedence order: operator authority (`grantAuthority()`) first, followed
+	 * by each node's project layer and any child/derived overlay layers from
+	 * root to `this`. Used by monotonic allowlists so a lower layer can never
+	 * re-enable an entry removed by an intermediate layer.
+	 */
+	narrowingLayerValues<T>(setting: { readonly segments: readonly string[]; get(settings: Settings): T }): T[] {
+		const values: T[] = [setting.get(this.grantAuthority())];
+		const chain: Settings[] = [];
+		for (let cur: Settings | undefined = this; cur !== undefined; cur = cur.#parent) {
+			chain.push(cur);
+		}
+		chain.reverse();
+		const pushIfPresent = (raw: RawSettings): void => {
+			const value = getByPath(raw, setting.segments);
+			if (value !== undefined) values.push(value as T);
+		};
+		for (let i = 0; i < chain.length; i++) {
+			const node = chain[i]!;
+			const isRoot = i === 0;
+			if (!isRoot || node.#derived) {
+				pushIfPresent(node.#global);
+			}
+			pushIfPresent(projectLayerForMerge(node.#project));
+			if (!isRoot || node.#derived) {
+				pushIfPresent(node.#configOverlay);
+				pushIfPresent(node.#overrides);
+			}
+		}
+		return values;
+	}
+
+	/**
 	 * Child view: reads fall through to this instance live (a later edit here reaches the
 	 * child and its listeners), while overrides and later writes stay local and non-persistent.
 	 * Use `derived: true` for subagent-injected settings, which must not grant models.

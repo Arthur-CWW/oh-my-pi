@@ -13,7 +13,7 @@ import {
 	OUTPUT_FIT_HEADWAY_TOKENS,
 	Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
-import { getAnthropicCompactionPayload } from "@oh-my-pi/pi-agent-core/compaction";
+import { findPortableCompactionSummary, getAnthropicCompactionPayload } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	Api,
 	AssistantMessage,
@@ -30,6 +30,7 @@ import type {
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import type { ModelRegistry } from "../config/model-registry";
 import type { CompactionMethod } from "./compaction-methods";
 import { DateCwdReminderInjector } from "./date-cwd-reminder";
 import { convertToLlm, isEmptyErrorTurn, sanitizeRehydratedOpenAIResponsesAssistantMessage } from "./messages";
@@ -135,6 +136,14 @@ export interface ProjectedForkSeed {
 	readonly requestedFork: string;
 	readonly actualEntryId: string;
 	readonly usedTriggerCapture: boolean;
+	/** True when projected through a portable text compaction summary or native provider projection. */
+	readonly usedPortableProjection: boolean;
+	/** Source native provider's cross-model token projection (`contextForOtherModels`), when provided. */
+	readonly portableContextProjection?: {
+		readonly tokens: number;
+		readonly throughEntryId: string;
+		readonly trailingMessages: readonly AgentMessage[];
+	};
 	readonly items: readonly ForkSeedItem[];
 	readonly messages: readonly AgentMessage[];
 	readonly pinnedArtifactIds: readonly string[];
@@ -481,6 +490,26 @@ function validateAndCollectContentRefs(content: unknown, artifacts: Set<string>,
 			if (typeof block.thinking === "string") scanTextForRefs(block.thinking, artifacts, blobs);
 			continue;
 		}
+		if (blockType === "redactedThinking") {
+			// Opaque provider-bound thinking; never replayed across models and stripped on cross-model forks.
+			continue;
+		}
+		if (blockType === "displayTool") {
+			if (isRecord(block.replay)) {
+				if (typeof block.replay.output === "string") scanTextForRefs(block.replay.output, artifacts, blobs);
+				if (block.replay.arguments !== undefined) {
+					try {
+						scanTextForRefs(JSON.stringify(block.replay.arguments), artifacts, blobs);
+					} catch {
+						// Ignore non-serializable displayTool arguments during ref scan.
+					}
+				}
+			}
+			if (isRecord(block.result) && block.result.content !== undefined) {
+				validateAndCollectContentRefs(block.result.content, artifacts, blobs);
+			}
+			continue;
+		}
 		if (blockType === "toolCall") {
 			if (block.arguments !== undefined) {
 				try {
@@ -517,6 +546,7 @@ function sanitizeMessageForChild(message: AgentMessage): ForkSeedItem {
 			...sanitized,
 			usage: zeroUsage(),
 			responseId: undefined,
+			providerPayload: undefined,
 		};
 		return { kind: "message", message: cleaned };
 	}
@@ -569,7 +599,141 @@ function sanitizeMessageForChild(message: AgentMessage): ForkSeedItem {
 			timestamp: new Date(cloned.timestamp).toISOString(),
 		};
 	}
+	if (cloned.role === "user" || cloned.role === "developer") {
+		if ("providerPayload" in cloned) {
+			delete (cloned as { providerPayload?: unknown }).providerPayload;
+		}
+		if (Array.isArray(cloned.content)) {
+			cloned.content = cloned.content.map(block => {
+				if (block.type === "text" && "textSignature" in block && block.textSignature !== undefined) {
+					const { textSignature: _sig, ...rest } = block;
+					return rest;
+				}
+				return block;
+			});
+		}
+		return { kind: "message", message: cloned };
+	}
 	return { kind: "message", message: cloned };
+}
+
+/**
+ * Materialize {@link ForkSeedItem}s back into {@link AgentMessage}s so per-arm
+ * preflight tokenizes the exact final sanitized projection.
+ */
+export function forkSeedItemsToMessages(items: readonly ForkSeedItem[]): AgentMessage[] {
+	const messages: AgentMessage[] = [];
+	for (const item of items) {
+		if (item.kind === "message") {
+			messages.push(item.message);
+			continue;
+		}
+		if (item.kind === "compaction") {
+			messages.push({
+				role: "compactionSummary",
+				summary: item.summary,
+				shortSummary: item.shortSummary,
+				tokensBefore: item.tokensBefore,
+				tokensAfter: item.tokensAfter,
+				method: item.method,
+				timestamp: Date.parse(item.timestamp) || 0,
+			});
+			continue;
+		}
+		if (item.kind === "branch_summary") {
+			messages.push({
+				role: "branchSummary",
+				fromId: item.fromId,
+				summary: item.summary,
+				timestamp: Date.parse(item.timestamp) || 0,
+			});
+			continue;
+		}
+		messages.push({
+			role: "custom",
+			customType: item.customType,
+			content: item.content,
+			display: item.display,
+			attribution: item.attribution,
+			timestamp: Date.parse(item.timestamp) || 0,
+		});
+	}
+	return messages;
+}
+
+/**
+ * Strip provider-bound payloads, signatures, and opaque reasoning blocks from
+ * seed items unless per-turn serving-scope provenance is explicitly proven for
+ * that specific assistant turn (`isTurnServingScopeProven(assistant) === true`)
+ * AND the turn's provider/api/model matches `targetModel`. Never copies opaque
+ * provider-native handles or mutates the shared seed.
+ */
+export function sanitizeForkItemsForTargetModel(
+	items: readonly ForkSeedItem[],
+	targetModel: Model,
+	options?: { isTurnServingScopeProven?: (assistant: AssistantMessage) => boolean },
+): readonly ForkSeedItem[] {
+	return items.map(item => {
+		if (item.kind !== "message") return item;
+		if (item.message.role === "user" || item.message.role === "developer") {
+			const hasPayload = "providerPayload" in item.message && item.message.providerPayload !== undefined;
+			const hasTextSig =
+				Array.isArray(item.message.content) &&
+				item.message.content.some(
+					block => block.type === "text" && "textSignature" in block && block.textSignature !== undefined,
+				);
+			if (!hasPayload && !hasTextSig) return item;
+			const cloned = structuredClone(item.message);
+			delete (cloned as { providerPayload?: unknown }).providerPayload;
+			if (Array.isArray(cloned.content)) {
+				cloned.content = cloned.content.map(block => {
+					if (block.type === "text" && "textSignature" in block && block.textSignature !== undefined) {
+						const { textSignature: _sig, ...rest } = block;
+						return rest;
+					}
+					return block;
+				});
+			}
+			return { kind: "message", message: cloned };
+		}
+		if (item.message.role !== "assistant") return item;
+		const assistant = item.message;
+		const sameModel =
+			assistant.provider === targetModel.provider &&
+			assistant.api === targetModel.api &&
+			assistant.model === targetModel.id;
+		const turnScopeProven = sameModel && options?.isTurnServingScopeProven?.(assistant) === true;
+		if (turnScopeProven) return item;
+		const cleanedContent: AssistantMessage["content"] = [];
+		for (const block of assistant.content) {
+			if (block.type === "redactedThinking") continue;
+			if (block.type === "thinking") {
+				const { thinkingSignature: _sig, ...rest } = block;
+				if (!rest.thinking || rest.thinking.trim().length === 0) continue;
+				cleanedContent.push(rest);
+				continue;
+			}
+			if (block.type === "text" && "textSignature" in block && block.textSignature !== undefined) {
+				const { textSignature: _sig, ...rest } = block;
+				cleanedContent.push(rest);
+				continue;
+			}
+			if (block.type === "toolCall" && "thoughtSignature" in block && block.thoughtSignature !== undefined) {
+				const { thoughtSignature: _sig, ...rest } = block;
+				cleanedContent.push(rest);
+				continue;
+			}
+			cleanedContent.push(structuredClone(block));
+		}
+		const cleanedMessage: AssistantMessage = {
+			...assistant,
+			content: cleanedContent,
+			usage: zeroUsage(),
+			responseId: undefined,
+			providerPayload: undefined,
+		};
+		return { kind: "message", message: cleanedMessage };
+	});
 }
 
 export interface SelectAndProjectForkSeedInput {
@@ -579,6 +743,7 @@ export interface SelectAndProjectForkSeedInput {
 	sourceEntries: readonly SessionEntry[];
 	activeBranch: readonly SessionEntry[];
 	model: Model;
+	modelRegistry?: Pick<ModelRegistry, "getSessionCapabilities">;
 	triggerCapture?: ForkSourceCapture;
 	/** Read spill payload for `local://<id>.log` so it can be pinned into independent child storage. */
 	readArtifact?: (id: string) => Promise<string | null>;
@@ -803,27 +968,37 @@ export async function selectAndProjectForkSeed(input: SelectAndProjectForkSeedIn
 		);
 	}
 
-	// Reject opaque provider-native compaction or image-backed snapcompact archives on the cut path.
+	// Reject opaque provider-native compaction unless a persisted portable text summary
+	// exists on the cut path; always reject image-backed snapcompact archives.
 	const cutResetIdx = findLatestIndex(cutPath, entry => entry.type === "reset_boundary");
 	const cutCompactionIdx = findLatestIndex(cutPath, entry => entry.type === "compaction");
+	let usedPortableCompaction = false;
 	if (cutCompactionIdx > cutResetIdx) {
 		const cutCompaction = cutPath[cutCompactionIdx] as CompactionEntry;
 		if (isCompactionOpaque(cutCompaction)) {
-			throw new ForkSeedValidationError(
-				`Cannot fork across opaque provider-native compaction "${cutCompaction.id}"; Slice 1 requires a portable text projection.`,
-			);
+			const portableSummary = findPortableCompactionSummary(cutPath, cutCompaction.id);
+			if (portableSummary === undefined) {
+				throw new ForkSeedValidationError(
+					`Cannot fork across opaque provider-native compaction "${cutCompaction.id}"; no persisted portable text projection is available.`,
+				);
+			}
+			usedPortableCompaction = true;
 		}
 		const archive = snapcompact.getPreservedArchive(cutCompaction.preserveData);
 		if (archive && archive.frames.length > 0) {
 			throw new ForkSeedValidationError(
-				`Cannot fork across image-backed compaction "${cutCompaction.id}"; Slice 1 supports text projections only.`,
+				`Cannot fork across image-backed compaction "${cutCompaction.id}"; fork supports text projections only.`,
 			);
 		}
 	}
 
 	// Canonical projection through `buildSessionContext` (strictly non-mutating).
-	const projected = buildSessionContext(entriesSnapshot, actualEntryId, byId, { model: input.model });
-	if (projected.messages.length === 0) {
+	// Verify delivered-projection equivalence for triggering `"here"` captures
+	// against the ORIGINAL model projection FIRST (catching context-hook drift),
+	// then apply the persisted portable summary rerender when an opaque
+	// compaction is present so a valid portable summary is never false-rejected.
+	const originalProjected = buildSessionContext(entriesSnapshot, actualEntryId, byId, { model: input.model });
+	if (originalProjected.messages.length === 0) {
 		throw new ForkSeedValidationError(`Cannot fork at "${actualEntryId}": projected model context is empty.`);
 	}
 
@@ -847,7 +1022,7 @@ export async function selectAndProjectForkSeed(input: SelectAndProjectForkSeedIn
 			);
 		}
 		if (input.triggerCapture.deliveredMessagesDigest !== undefined) {
-			const projectedDigest = computeDeliveredMessagesDigest(convertToLlm([...projected.messages]));
+			const projectedDigest = computeDeliveredMessagesDigest(convertToLlm([...originalProjected.messages]));
 			if (projectedDigest !== input.triggerCapture.deliveredMessagesDigest) {
 				throw new ForkSeedValidationError(
 					'Cannot fork from "here": delivered model input diverged from the session journal projection (for example due to a context hook); refusing to reintroduce filtered or modified content.',
@@ -856,14 +1031,23 @@ export async function selectAndProjectForkSeed(input: SelectAndProjectForkSeedIn
 		}
 	}
 
+	const projected = usedPortableCompaction
+		? buildSessionContext(entriesSnapshot, actualEntryId, byId, {
+				model: { ...input.model, api: "__fork-portable__" as Api, provider: "__fork-portable__" },
+			})
+		: originalProjected;
+	if (projected.messages.length === 0) {
+		throw new ForkSeedValidationError(`Cannot fork at "${actualEntryId}": projected model context is empty.`);
+	}
+
 	// Validate media and collect immutable artifact/blob references.
 	const artifactIds = new Set<string>();
 	const blobRefs = new Set<string>();
 	for (const message of projected.messages) {
 		if (message.role === "compactionSummary") {
-			if (message.providerPayload !== undefined) {
+			if (message.providerPayload !== undefined && !usedPortableCompaction) {
 				throw new ForkSeedValidationError(
-					"Cannot fork across opaque provider-native compaction payload; Slice 1 requires a portable text projection.",
+					"Cannot fork across opaque provider-native compaction payload without a persisted portable text projection.",
 				);
 			}
 			if (message.blocks && message.blocks.length > 0) {
@@ -925,12 +1109,43 @@ export async function selectAndProjectForkSeed(input: SelectAndProjectForkSeedIn
 	const sanitizedMessages: AgentMessage[] = projected.messages.map(message => {
 		const item = sanitizeMessageForChild(message);
 		if (item.kind === "message") return item.message;
+		if (message.role === "compactionSummary" && message.providerPayload !== undefined) {
+			const { providerPayload: _payload, ...rest } = structuredClone(message);
+			return rest;
+		}
 		return structuredClone(message);
 	});
 
+	// Inspect native-context provider's cross-model portable projection (`contextForOtherModels`), if any.
+	const sourceCapabilities = input.modelRegistry?.getSessionCapabilities(input.model);
+	let portableContextProjection: ProjectedForkSeed["portableContextProjection"];
+	if (sourceCapabilities?.contextOwner === "native" && sourceCapabilities.contextForOtherModels) {
+		const nativeProjection = sourceCapabilities.contextForOtherModels(cutPath);
+		if (nativeProjection && Number.isFinite(nativeProjection.tokens) && nativeProjection.tokens >= 0) {
+			const throughIdx = cutPath.findIndex(entry => entry.id === nativeProjection.throughEntryId);
+			const throughEntry = throughIdx >= 0 ? cutPath[throughIdx] : undefined;
+			if (throughIdx > cutCompactionIdx && throughEntry?.type === "message") {
+				const msgPos = projected.messages.indexOf(throughEntry.message);
+				if (msgPos >= 0) {
+					portableContextProjection = Object.freeze({
+						tokens: nativeProjection.tokens,
+						throughEntryId: nativeProjection.throughEntryId,
+						trailingMessages: Object.freeze(sanitizedMessages.slice(msgPos + 1)),
+					});
+				}
+			}
+		}
+	}
+	const usedPortableProjection = usedPortableCompaction || sourceCapabilities?.contextOwner === "native";
+
 	// Verify full post-hook wire `input` equivalence on OpenAI Responses triggering `"here"` captures
 	// before admitting the seed (catches any earlier-message omission or transform divergence).
-	if (usedTriggerCapture && input.triggerCapture && input.model.api === "openai-responses") {
+	if (
+		usedTriggerCapture &&
+		input.triggerCapture &&
+		input.model.api === "openai-responses" &&
+		!usedPortableCompaction
+	) {
 		if (
 			input.triggerCapture.deliveredWireInputHistoryDigest === undefined &&
 			input.triggerCapture.deliveredWireInputDigest === undefined
@@ -977,6 +1192,8 @@ export async function selectAndProjectForkSeed(input: SelectAndProjectForkSeedIn
 		requestedFork: selector,
 		actualEntryId,
 		usedTriggerCapture,
+		usedPortableProjection,
+		...(portableContextProjection ? { portableContextProjection } : {}),
 		items: Object.freeze(items),
 		messages: Object.freeze(sanitizedMessages),
 		pinnedArtifactIds: Object.freeze(pinnedArtifactIds),
@@ -1013,6 +1230,11 @@ export function estimateForkPreflightBudget(input: {
 	suffixText: string;
 	contextWindow: number;
 	maxOutputTokens?: number;
+	/** Optional provider-supplied cross-model projection size (`contextForOtherModels`) + trailing messages. */
+	portableContextProjection?: {
+		readonly tokens: number;
+		readonly trailingMessages: readonly AgentMessage[];
+	};
 }): {
 	framingTokens: number;
 	seedTokens: number;
@@ -1036,7 +1258,19 @@ export function estimateForkPreflightBudget(input: {
 	let seedTokens = 0;
 	let suffixTokens = 0;
 
-	if (input.model?.api === "openai-responses") {
+	if (input.portableContextProjection) {
+		const toolFragments: string[] = [];
+		for (const tool of input.tools) {
+			toolFragments.push(tool.name, tool.description ?? "", stringifyJson(tool.parameters) ?? "");
+		}
+		framingTokens = strictCount([...input.systemPrompt, ...toolFragments]);
+		const trailingLlm = convertToLlm([...input.portableContextProjection.trailingMessages]);
+		seedTokens =
+			input.portableContextProjection.tokens +
+			(trailingLlm.length > 0 ? strictCount(stringifyJson(trailingLlm) ?? "") : 0) +
+			trailingLlm.length * MESSAGE_FRAMING_TOKENS;
+		suffixTokens = strictCount(input.suffixText) + MESSAGE_FRAMING_TOKENS;
+	} else if (input.model?.api === "openai-responses") {
 		const rendered = buildParams(
 			input.model as Model<"openai-responses">,
 			{

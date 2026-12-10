@@ -2245,6 +2245,7 @@ function mapOptionsForApi<TApi extends Api>(
 				preferWebsockets: options?.preferWebsockets,
 				codexCompaction: options?.codexCompaction,
 				codexAccessPrograms: options?.codexAccessPrograms,
+				disableModelSubstitution: options?.disableModelSubstitution,
 				reasoningSummary: options?.hideThinkingSummary ? null : undefined,
 				textVerbosity: options?.textVerbosity,
 				disableReasoning: options?.disableReasoning,
@@ -2540,6 +2541,7 @@ function mapOptionsForApi<TApi extends Api>(
 				cwd: options?.cwd,
 				reasoning,
 				providerOptions: options?.providerOptions,
+				onNativeServingScope: options?.onNativeServingScope,
 				onAntigravityCliCancelledPrompt: options?.onAntigravityCliCancelledPrompt,
 			});
 		}

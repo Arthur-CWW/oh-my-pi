@@ -94,6 +94,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 	): Promise<AgentToolResult<FindToolDetails>> {
 		const query = params.query.trim();
 		if (query.length === 0) throw new ToolError("`query` must be a non-empty description");
+		if (this.session.isForkChild) {
+			throw new ToolError(
+				"find is disabled in forked subagents because its auxiliary LLM judge bypasses the fork data-scope guard. Use grep or glob instead.",
+			);
+		}
 		const cwd = this.session.cwd;
 		const rawScopeInput = params.path === undefined ? "" : normalizePathLikeInput(params.path);
 		// Host paths stay native; internal URLs (`local://`, `omp://`, …) are

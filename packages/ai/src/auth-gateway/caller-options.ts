@@ -44,6 +44,7 @@ const OPTION_TIERS = {
 	// A session that learned to leave other models' reasoning out of Claude
 	// requests must keep doing so through the gateway.
 	omitDemotedReasoning: "client",
+	disableModelSubstitution: "client",
 
 	// Attribution.
 	headers: "gateway",
@@ -89,6 +90,7 @@ const OPTION_TIERS = {
 	beforeDispatch: "server",
 	waitForTerminalDrain: "server",
 	onPayload: "server",
+	onNativeServingScope: "server",
 	cacheWarmOnPayload: "server",
 	onResponse: "server",
 	requestPurpose: "server",

@@ -111,6 +111,36 @@ export class AgentOutputManager {
 	}
 
 	/**
+	 * Atomically allocate a batch of unique IDs in a single synchronous turn
+	 * after disk seeding completes, so concurrent spawns cannot interleave
+	 * between sibling reservations.
+	 */
+	async allocateMany(ids: readonly string[]): Promise<string[]> {
+		await this.#ensureInitialized();
+		const useCrossInstance = Boolean(this.#settings && cfgTaskCrossInstance.get(this.#settings));
+		return ids.map(raw => this.#allocateUnique(/^\d+$/.test(raw) && useCrossInstance ? `Agent${raw}` : raw));
+	}
+
+	/**
+	 * Release previously allocated IDs that were never launched (for example a
+	 * fork batch whose admission or preflight failed before any child started).
+	 */
+	release(ids: Iterable<string>): void {
+		const prefix = this.#parentPrefix ? `${this.#parentPrefix}.` : "";
+		for (const id of ids) {
+			let rest = id;
+			if (prefix) {
+				if (!rest.startsWith(prefix)) continue;
+				rest = rest.slice(prefix.length);
+			}
+			const dot = rest.indexOf(".");
+			const segment = dot === -1 ? rest : rest.slice(0, dot);
+			if (!segment || segment === ADVISOR_TRANSCRIPT_STEM || segment === PINNED_HUD_TOGGLE_ID) continue;
+			this.#taken.delete(segment);
+		}
+	}
+
+	/**
 	 * Allocate a unique ID.
 	 *
 	 * @param id Requested ID (e.g., "Anna")

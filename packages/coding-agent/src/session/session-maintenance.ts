@@ -95,6 +95,7 @@ import type { MemoryBackendOperationContext } from "../memory-backend/types";
 import { customMessageEntryMessage } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import { computeNonMessageTokens, type NonMessageTokenSource } from "@oh-my-pi/pi-tui/status-line/context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
+import type { ForkDispatchScopeGuard } from "../task/fork";
 import { isCompleteReadResult } from "../tools/read-supersede";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { AgentSessionEvent } from "./agent-session-events";
@@ -561,6 +562,8 @@ export interface SessionMaintenanceHost {
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
+	/** Per-request fork data-scope guard: locks compaction to the active model and guarded sideStreamFn. */
+	assertForkDispatchScope?: ForkDispatchScopeGuard;
 	providerSessionState: Map<string, ProviderSessionState>;
 	/** Codex-only request preference from the live session setting. */
 	preferWebsockets(model: Model): boolean | undefined;
@@ -4602,6 +4605,7 @@ export class SessionMaintenance {
 	async resolveSummaryModel(operatorInvoked: boolean): Promise<Model> {
 		const active = this.#model;
 		if (!active) throw new Error("No model selected for summary");
+		if (this.#host.assertForkDispatchScope) return active;
 		if (operatorInvoked || !this.#usesPreparedNativeConversation(active)) return active;
 		for (const candidate of this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable())) {
 			if (await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId())) return candidate;
@@ -4622,6 +4626,13 @@ export class SessionMaintenance {
 		// and compact with the window this session's settings select.
 		const registry = this.#host.modelRegistry;
 		const settings = this.#host.settings;
+		if (this.#host.assertForkDispatchScope) {
+			const active = this.#model;
+			if (!active) return [];
+			const fittedActive = registry.fitContextWindow(active, settings);
+			if (filter && !filter(fittedActive)) return [];
+			return [fittedActive];
+		}
 		availableModels = availableModels.map(model => registry.fitContextWindow(model, settings));
 		const candidates: Model[] = [];
 		// A prepared native adapter receives the summary in a fresh conversation;
@@ -4717,8 +4728,11 @@ export class SessionMaintenance {
 					};
 
 		for (const candidate of candidates) {
-			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-			if (!apiKey) continue;
+			const forkScopeGuard = this.#host.assertForkDispatchScope;
+			const apiKey = forkScopeGuard
+				? undefined
+				: await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+			if (!forkScopeGuard && !apiKey) continue;
 			if (
 				nativeCompactionFailure &&
 				(candidate.provider !== nativeCompactionFailure.provider ||
@@ -4728,15 +4742,33 @@ export class SessionMaintenance {
 			}
 
 			try {
+				const pinnedFork = forkScopeGuard
+					? await forkScopeGuard(candidate, {
+							apiKey: this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
+							sessionId: this.#host.sessionId(),
+						})
+					: undefined;
+				const effectiveCandidate: Model = pinnedFork
+					? { ...pinnedFork.model, remoteCompaction: undefined }
+					: candidate;
+				const effectivePreparation: CompactionPreparation = pinnedFork
+					? {
+							...preparation,
+							settings: { ...preparation.settings, remoteEnabled: false, remoteEndpoint: undefined },
+						}
+					: preparation;
+				const effectiveResolver = pinnedFork
+					? (pinnedFork.apiKey ?? (async () => undefined))
+					: this.#host.modelRegistry.resolver(candidate, this.#host.sessionId());
 				return await compact(
-					this.#host.obfuscatePreparationForProvider(preparation),
-					candidate,
-					this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
+					this.#host.obfuscatePreparationForProvider(effectivePreparation),
+					effectiveCandidate,
+					effectiveResolver,
 					this.#host.obfuscateTextForProvider(customInstructions),
 					signal,
 					{
 						...options,
-						metadata: this.#host.agent.metadataForProvider(candidate.provider),
+						metadata: this.#host.agent.metadataForProvider(effectiveCandidate.provider),
 						convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
 						buildProviderContext: (summarized, retained, signal, model) =>
 							this.#host.buildLiveProviderContext(summarized, retained, signal, model),
@@ -4763,10 +4795,12 @@ export class SessionMaintenance {
 						// treats any truthy key as provenance for x-opencode-session.
 						// Conventional summaries run on `candidate`; remote compaction
 						// may send a different api/model, so it is gated separately.
-						promptCacheKey: this.#host.getPromptCacheKeyForModel(candidate),
-						remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(remoteCompactionPolicyModel(candidate)),
+						promptCacheKey: this.#host.getPromptCacheKeyForModel(effectiveCandidate),
+						remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(
+							remoteCompactionPolicyModel(effectiveCandidate),
+						),
 						providerSessionState: this.#host.providerSessionState,
-						preferWebsockets: this.#host.preferWebsockets(candidate),
+						preferWebsockets: pinnedFork ? false : this.#host.preferWebsockets(effectiveCandidate),
 						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 						// Route every summarization HTTP request through the
 						// session's side-stream transport so the provider
@@ -4782,7 +4816,16 @@ export class SessionMaintenance {
 									{ purpose: `compaction:${method}`, model: requestModel },
 									requestContext,
 								)) ?? requestContext;
-							const stream = await this.#host.sideStreamFn(requestModel, marked, requestOptions);
+							const stream = await this.#host.sideStreamFn(
+								requestModel,
+								marked,
+								pinnedFork
+									? {
+											...requestOptions,
+											headers: pinnedFork.headers ?? requestOptions?.headers,
+										}
+									: requestOptions,
+							);
 							const message = await stream.result();
 							// One call per provider attempt, so a retried or failed one is billed too.
 							journal?.(message);
@@ -4792,6 +4835,7 @@ export class SessionMaintenance {
 					},
 				);
 			} catch (error) {
+				if (error instanceof Error && error.name === "ForkAdmissionError") throw error;
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
 				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
 				if (error instanceof NativeCompactionError) {
@@ -7374,11 +7418,14 @@ export class SessionMaintenance {
 						(reason === "threshold" ? "pre_turn" : reason === "idle" ? "standalone_turn" : "mid_turn"),
 				});
 
+				const forkScopeGuard = this.#host.assertForkDispatchScope;
 				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
 					const candidate = candidates[candidateIndex];
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
-					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-					if (!apiKey) continue;
+					const apiKey = forkScopeGuard
+						? undefined
+						: await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+					if (!forkScopeGuard && !apiKey) continue;
 					if (
 						nativeCompactionFailure &&
 						(candidate.provider !== nativeCompactionFailure.provider ||
@@ -7390,10 +7437,28 @@ export class SessionMaintenance {
 					let attempt = 0;
 					while (true) {
 						try {
+							const pinnedFork = forkScopeGuard
+								? await forkScopeGuard(candidate, {
+										apiKey: this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
+										sessionId: this.#host.sessionId(),
+									})
+								: undefined;
+							const effectiveCandidate: Model = pinnedFork
+								? { ...pinnedFork.model, remoteCompaction: undefined }
+								: candidate;
+							const effectivePreparation: CompactionPreparation = pinnedFork
+								? {
+										...preparation,
+										settings: { ...preparation.settings, remoteEnabled: false, remoteEndpoint: undefined },
+									}
+								: preparation;
+							const effectiveResolver = pinnedFork
+								? (pinnedFork.apiKey ?? (async () => undefined))
+								: this.#host.modelRegistry.resolver(candidate, this.#host.sessionId());
 							compactResult = await compact(
-								this.#host.obfuscatePreparationForProvider(preparation),
-								candidate,
-								this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
+								this.#host.obfuscatePreparationForProvider(effectivePreparation),
+								effectiveCandidate,
+								effectiveResolver,
 								undefined,
 								autoCompactionSignal,
 								{
@@ -7401,7 +7466,7 @@ export class SessionMaintenance {
 									extraContext: compactionPrep.hookContext,
 									loadExtraContext: compactionPrep.loadMemoryContext,
 									remoteSystemPrompt: this.#host.agent.state.systemPrompt,
-									metadata: this.#host.agent.metadataForProvider(candidate.provider),
+									metadata: this.#host.agent.metadataForProvider(effectiveCandidate.provider),
 									initiatorOverride: "agent",
 									convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
 									buildProviderContext: (summarized, retained, signal, model) =>
@@ -7417,12 +7482,12 @@ export class SessionMaintenance {
 									sessionId: this.#host.sessionId(),
 									// Same key split as the manual callsite in
 									// #compactWithFallbackModel.
-									promptCacheKey: this.#host.getPromptCacheKeyForModel(candidate),
+									promptCacheKey: this.#host.getPromptCacheKeyForModel(effectiveCandidate),
 									remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(
-										remoteCompactionPolicyModel(candidate),
+										remoteCompactionPolicyModel(effectiveCandidate),
 									),
 									providerSessionState: this.#host.providerSessionState,
-									preferWebsockets: this.#host.preferWebsockets(candidate),
+									preferWebsockets: pinnedFork ? false : this.#host.preferWebsockets(effectiveCandidate),
 									codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 									codexCompaction,
 									// This loop already retries the whole compaction attempt on
@@ -7430,8 +7495,24 @@ export class SessionMaintenance {
 									// retry too — the budgets would multiply and each outer
 									// wait would stack on top of an inner backoff.
 									oneshotRetry: false,
-									// The default transport, wrapped so every provider attempt is journaled.
+									// Forked sessions MUST route auto-compaction through `sideStreamFn`
+									// (which enforces the per-arm fork dispatch scope guard) rather than
+									// bypassing it via raw `completeSimple`.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
+										if (pinnedFork) {
+											const marked =
+												(await this.#host.extensionRunner?.markSideRequest(
+													{ purpose: `compaction:${method}`, model: requestModel },
+													requestContext,
+												)) ?? requestContext;
+											const stream = await this.#host.sideStreamFn(requestModel, marked, {
+												...requestOptions,
+												headers: pinnedFork.headers ?? requestOptions?.headers,
+											});
+											const message = await stream.result();
+											journal?.(message);
+											return message;
+										}
 										const message = await completeSimple(requestModel, requestContext, requestOptions);
 										journal?.(message);
 										return message;
@@ -7441,6 +7522,9 @@ export class SessionMaintenance {
 							);
 							break;
 						} catch (error) {
+							if (error instanceof Error && error.name === "ForkAdmissionError") {
+								throw error;
+							}
 							if (autoCompactionSignal.aborted) {
 								throw error;
 							}

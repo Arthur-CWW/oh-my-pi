@@ -53,7 +53,15 @@ import { agentRunOf } from "../async/job-control";
 import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { type DiscoveryResult, discoverAgents } from "./discovery";
-import { buildForkExecutionSeed, ForkAdmissionError, type ForkExecutionSeed, prepareForkBatch } from "./fork";
+import {
+	buildForkExecutionSeed,
+	createForkSiblingLifecycle,
+	ForkAdmissionError,
+	type ForkExecutionSeed,
+	type ForkSiblingLifecycle,
+	type ForkSiblingPeer,
+	prepareForkBatch,
+} from "./fork";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
@@ -1430,7 +1438,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			...(!fork && "isolated" in params ? { isolation: { requested: params.isolated } } : {}),
 			blockedAgent: this.#blockedAgent,
 			enableLsp: fork ? false : (this.session.enableLsp ?? true),
-			enableIrc: fork ? false : isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
+			enableIrc: fork
+				? fork.seed.allowedToolNames.includes("irc") &&
+					this.session.enableIrc !== false &&
+					isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0)
+				: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
 			maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
 		});
 	}
@@ -1493,24 +1505,56 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const { params } = plan;
 		const spawnItems = plan.items;
 		const isFork = Object.hasOwn(params, "fork") && params.fork !== undefined;
-		let forkByIndex: Map<number, { seed: ForkExecutionSeed; agent: AgentDefinition }> | undefined;
+		let forkByIndex:
+			| Map<number, { seed: ForkExecutionSeed; agent: AgentDefinition; preAllocatedId?: string }>
+			| undefined;
+		let forkSiblingLifecycle: ForkSiblingLifecycle | undefined;
+		let forkAllocatedIds: string[] | undefined;
 		if (isFork) {
 			launchSession?.discard("fork batches disable speculative dispatch");
+			const outputManager = this.#outputManager();
 			try {
+				const plannedNames =
+					spawnItems.length > 1 ? spawnItems.map(item => item.name?.trim() || generateTaskName()) : undefined;
+				// Atomically reserve exact sibling IDs BEFORE `prepareForkBatch` preflights and
+				// renders `# IRC Peers`, so concurrent spawns cannot steal `"Alpha"` and shift
+				// the batch to `"Alpha-2"` after preflight. Released on any admission/preflight failure.
+				forkAllocatedIds = plannedNames ? await outputManager.allocateMany(plannedNames) : undefined;
 				const preparedFork = await prepareForkBatch({
 					session: this.session,
 					toolCallId,
 					params,
 					items: spawnItems,
 					blockedAgent: this.#blockedAgent,
+					siblingIds: forkAllocatedIds,
 				});
+				if (preparedFork.arms.length > 1 && forkAllocatedIds) {
+					forkSiblingLifecycle = createForkSiblingLifecycle(forkAllocatedIds);
+				}
 				forkByIndex = new Map(
-					preparedFork.arms.map(arm => [
-						arm.index,
-						{ seed: buildForkExecutionSeed(preparedFork, arm), agent: arm.agent },
-					]),
+					preparedFork.arms.map((arm, armIdx) => {
+						const siblingPeers: ForkSiblingPeer[] | undefined = forkAllocatedIds
+							? preparedFork.arms.flatMap((peerArm, peerIdx) =>
+									peerIdx === armIdx
+										? []
+										: [{ id: forkAllocatedIds![peerIdx]!, displayName: peerArm.agent.name }],
+								)
+							: undefined;
+						return [
+							arm.index,
+							{
+								seed: buildForkExecutionSeed(preparedFork, arm, siblingPeers, forkSiblingLifecycle),
+								agent: arm.agent,
+								...(forkAllocatedIds ? { preAllocatedId: forkAllocatedIds[armIdx] } : {}),
+							},
+						];
+					}),
 				);
 			} catch (error) {
+				if (forkAllocatedIds) {
+					outputManager.release(forkAllocatedIds);
+					forkAllocatedIds = undefined;
+				}
 				const message =
 					error instanceof ForkAdmissionError
 						? error.message
@@ -1561,6 +1605,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			.map((preflight, index) => ("error" in preflight ? { index, error: preflight.error } : undefined))
 			.filter((failure): failure is { index: number; error: string } => failure !== undefined);
 		if (preflightFailures.length > 0) {
+			if (forkSiblingLifecycle && forkAllocatedIds) {
+				for (const id of forkAllocatedIds) forkSiblingLifecycle.markSettled(id);
+			}
+			if (forkAllocatedIds) {
+				this.#outputManager().release(forkAllocatedIds);
+				forkAllocatedIds = undefined;
+			}
 			if (!batchEnabled) {
 				return createTaskModeError(`Task execution failed: ${preflightFailures[0]!.error}`);
 			}
@@ -1622,7 +1673,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const result = await this.#executeSyncFanout(
 				toolCallId,
 				params,
-				spawnItems.map((item, index) => ({ item, index, run: adopted.get(index), fork: forkByIndex?.get(index) })),
+				spawnItems.map((item, index) => {
+					const forkArm = forkByIndex?.get(index);
+					return {
+						item,
+						index,
+						run: adopted.get(index),
+						...(forkArm?.preAllocatedId ? { preAllocatedId: forkArm.preAllocatedId } : {}),
+						fork: forkArm,
+					};
+				}),
 				defaultAgent,
 				signal,
 				onUpdate,
@@ -1690,7 +1750,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const run = adopted.get(index);
 			const fork = forkByIndex?.get(index);
 			const agentId =
-				run?.identity.agentId ?? (await outputManager.allocate(item.name?.trim() || generateTaskName()));
+				run?.identity.agentId ??
+				fork?.preAllocatedId ??
+				(await outputManager.allocate(item.name?.trim() || generateTaskName()));
 			const assignment = spawnAssignment(item);
 			spawns.push({
 				agentId,
@@ -2159,6 +2221,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// queued, or failed before its session opened) never takes the messages
 		// held for it; drop them so none reach a later agent of the same id.
 		const dropHeld = () => {
+			if (fork?.seed.siblingLifecycle) {
+				fork.seed.siblingLifecycle.markSettled(agentId);
+				return;
+			}
 			if (AgentRegistry.global().get(agentId)) return;
 			const bus = IrcBus.existing();
 			let held = bus?.take(agentId);
@@ -2196,7 +2262,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					fork: spawn.fork,
 				});
 			run.attach({ signal, onUpdate });
-			return await run.result;
+			try {
+				return await run.result;
+			} finally {
+				if (spawn.preAllocatedId) {
+					spawn.fork?.seed.siblingLifecycle?.markSettled(spawn.preAllocatedId);
+				}
+			}
 		}
 
 		const startTime = Date.now();
@@ -2284,18 +2356,30 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						: undefined,
 				});
 				try {
-					await run.started;
-				} catch (error) {
-					if (workerSignal.aborted) return undefined;
-					throw error;
+					try {
+						await run.started;
+					} catch (error) {
+						if (workerSignal.aborted) return undefined;
+						throw error;
+					}
+					return await run.result;
+				} finally {
+					if (spawn.preAllocatedId) {
+						spawn.fork?.seed.siblingLifecycle?.markSettled(spawn.preAllocatedId);
+					}
 				}
-				return await run.result;
 			},
 			signal,
 		);
-		// A worker never invoked (call aborted first) never attached its adopted run.
+		// A worker never invoked (call aborted first) never attached its adopted run
+		// and must settle its startup lifecycle + drop any parked startup mail.
 		spawns.forEach((spawn, position) => {
-			if (!results[position]) spawn.run?.discard("task call aborted before the spawn started");
+			if (!results[position]) {
+				spawn.run?.discard("task call aborted before the spawn started");
+				if (spawn.preAllocatedId) {
+					spawn.fork?.seed.siblingLifecycle?.markSettled(spawn.preAllocatedId);
+				}
+			}
 		});
 		return results.map((settled, position) => {
 			if (!settled) return undefined;
@@ -2377,7 +2461,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				...(!fork && "isolated" in params ? { isolation: { requested: params.isolated } } : {}),
 				blockedAgent: this.#blockedAgent,
 				enableLsp: fork ? false : (this.session.enableLsp ?? true),
-				enableIrc: fork ? false : isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
+				enableIrc: fork
+					? fork.seed.allowedToolNames.includes("irc") &&
+						this.session.enableIrc !== false &&
+						isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0)
+					: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
 				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
 				signal,
 				...(tools ? { onToolResult: (result: SubagentToolResult) => appendToolResult(tools, result) } : {}),

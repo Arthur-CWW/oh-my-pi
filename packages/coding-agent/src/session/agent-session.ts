@@ -1478,6 +1478,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lazyContextRefreshed = new Set<string>();
 	#onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	#sideStreamFn: StreamFn;
+	#assertForkDispatchScope: AgentSessionConfig["assertForkDispatchScope"];
 	#convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
 	#reloadOwnedMcpServers: (() => Promise<MCPLoadResult | undefined>) | undefined;
@@ -2759,6 +2760,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				context,
 				this.#recovery.omitsDemotedReasoning(model) ? { ...options, omitDemotedReasoning: true } : options,
 			);
+		this.#assertForkDispatchScope = config.assertForkDispatchScope;
 		this.#onPayload = config.onPayload;
 		this.#onRequestSnapshot = config.onRequestSnapshot;
 		this.#onRequestFinished = config.onRequestFinished;
@@ -3257,6 +3259,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
+			assertForkDispatchScope: this.#assertForkDispatchScope,
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			model: () => this.model,

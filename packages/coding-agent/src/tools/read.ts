@@ -1764,6 +1764,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throw new ToolError(`Image file too large: ${sizeStr} exceeds ${maxStr} limit.`);
 		}
 		try {
+			if (question && this.session.isForkChild) {
+				throw new ToolError(
+					"Image question answering is disabled in forked subagents because its auxiliary LLM request bypasses the fork data-scope guard.",
+				);
+			}
 			const resolved = question ? resolveImageQuestionModel(this.session) : undefined;
 			const imageLoadOptions = {
 				path: readPath,

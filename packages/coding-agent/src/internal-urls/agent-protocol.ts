@@ -195,7 +195,7 @@ function lastAssistantText(messages: readonly AgentMessage[]): string | undefine
  * whose id matches ignoring case. Anything else stays as named, and delivery
  * reports it unknown.
  */
-function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: string): string {
+export function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: string): string {
 	if (named === "all" || registry.get(named)) return named;
 	if (named.toLowerCase() === "parent") {
 		const parentId = registry.get(senderId)?.parentId;

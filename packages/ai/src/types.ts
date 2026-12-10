@@ -533,6 +533,16 @@ export interface ProviderRequestFinished {
 	readonly usage?: Readonly<AssistantMessage["usage"]>;
 }
 
+/** Concrete serving-scope attestation emitted by a native/prepared adapter immediately before send. */
+export interface NativeServingScopeAttestation {
+	readonly endpoint: string;
+	readonly credentialKind: "api_key" | "config" | "custom" | "env" | "oauth" | "runtime";
+	readonly credentialFingerprint: string;
+	readonly accountHash?: string;
+	readonly orgId?: string;
+	readonly projectId?: string;
+}
+
 export interface StreamOptions {
 	temperature?: number;
 	topP?: number;
@@ -667,6 +677,17 @@ export interface StreamOptions {
 	 * the program explicitly per request, without silent downgrade on rejection.
 	 */
 	codexAccessPrograms?: boolean | "standard" | "daybreak_blue";
+	/**
+	 * Optional attestation hook invoked by native/prepared adapters immediately before dispatching
+	 * a native request, reporting the concrete serving route/scope verified with the daemon.
+	 */
+	onNativeServingScope?: (attestation: NativeServingScopeAttestation) => Promise<void> | void;
+	/**
+	 * Forbid adapter-side model substitution on retry (such as Codex cyber_policy
+	 * rewriting the model to Daybreak Blue `gpt-6-sol`) when the caller pinned an
+	 * exact destination model/scope (for example read-only forked subagents).
+	 */
+	disableModelSubstitution?: boolean;
 	/**
 	 * Disable native reasoning when the caller supplies an external scratchpad.
 	 * OpenAI Responses emits `reasoning: { effort: "none" }`; Anthropic and

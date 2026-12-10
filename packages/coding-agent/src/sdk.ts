@@ -40,6 +40,7 @@ import {
 	type ApiKeyResolver,
 	isApiKeyResolver,
 	resolveApiKeyOnce,
+	resolvedApiKeyBearer,
 } from "@oh-my-pi/pi-ai/auth-retry";
 import type { DiscoverAuthStorageOptions } from "@oh-my-pi/pi-ai/auth-broker/discover";
 import { type Dialect, encodeInbandToolHistory } from "@oh-my-pi/pi-ai/dialect";
@@ -255,7 +256,13 @@ import {
 	type ForkSourceCapture,
 	stripLeadingDeveloperItems,
 } from "./session/fork-seed";
-import { type ForkDispatchScopeGuard, resolveForkDataScope } from "./task/fork";
+import {
+	type ForkDispatchScopeGuard,
+	type ForkSiblingLifecycle,
+	isSupportedForkRoute,
+	resolveForkDataScope,
+	validateNativeServingScopeAttestation,
+} from "./task/fork";
 import type { ForkFramingLabel } from "@oh-my-pi/pi-tui/tools/task";
 import { recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
 import {
@@ -690,12 +697,14 @@ export interface CreateAgentSessionOptions {
 	preservePrompt?: boolean;
 	/** Live-captured source PromptSnapshot JSON, appended to the transcript when preserving a session that has none. */
 	promptSnapshotFile?: string;
-	/** Frozen fork framing, reminder state, and per-request dispatch scope guard for a forked child session. */
+	/** Frozen fork framing, reminder state, sibling IDs, and per-request dispatch scope guard for a forked child session. */
 	forkSeed?: {
 		readonly framing: ForkFramingLabel;
 		readonly preservedPromptSnapshot?: PromptSnapshot;
 		readonly dateCwdReminders?: DateCwdReminderSnapshot;
 		readonly reminderEnvironment?: { cwd: string; date: string };
+		readonly siblingIds?: readonly string[];
+		readonly siblingLifecycle?: ForkSiblingLifecycle;
 		readonly assertDispatchScope?: ForkDispatchScopeGuard;
 	};
 	/** Working directory for project-local discovery. Default: getProjectDir() */
@@ -2955,7 +2964,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			enableLsp,
 			lspReadOnly,
-			enableIrc: restrictToolNames ? false : options.enableIrc,
+			enableIrc: restrictToolNames && !options.forkSeed ? false : options.enableIrc,
+			...(options.forkSeed ? { isForkChild: true } : {}),
+			...(options.forkSeed?.siblingIds?.length ? { forkSiblingIds: new Set(options.forkSeed.siblingIds) } : {}),
+			...(options.forkSeed?.siblingLifecycle ? { forkSiblingLifecycle: options.forkSeed.siblingLifecycle } : {}),
+			...(options.forkSeed
+				? {
+						forkAllowedIrcRecipients: new Set<string>([
+							...(options.forkSeed.siblingIds ?? []).filter(siblingId => siblingId !== resolvedAgentId),
+							...(options.parentAgentId ? [options.parentAgentId] : []),
+						]),
+					}
+				: {}),
 			/**
 			 * Frozen at the last system-prompt rebuild: a mid-session `/skillful`
 			 * toggle rides the next turn's notice, never the tool prefix. The
@@ -5222,15 +5242,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// unless the effective registry winner is hidden / defaultInactive. Restricted
 		// callers own the list except for the admitted local complaint tool. An SDK
 		// replacement with the same name must not inherit that automatic inclusion.
-		const alwaysInclude: string[] = restrictToolNames
-			? registeredTools
-					.map(t => t.definition.name)
-					.filter(name => !sdkCustomToolNames.has(name) && !defaultInactiveToolNames.has(name))
-			: [
-					...sdkCustomTools.map(t => t.name),
-					...registeredTools.map(t => t.definition.name),
-					...settingsGatedCustomEntries.keys(),
-				].filter(name => !defaultInactiveToolNames.has(name));
+		// Forked read-only children never widen their explicit tool allowlist with
+		// extension-registered tools (even when prepared extensions are bound for hooks).
+		const alwaysInclude: string[] = options.forkSeed
+			? []
+			: restrictToolNames
+				? registeredTools
+						.map(t => t.definition.name)
+						.filter(name => !sdkCustomToolNames.has(name) && !defaultInactiveToolNames.has(name))
+				: [
+						...sdkCustomTools.map(t => t.name),
+						...registeredTools.map(t => t.definition.name),
+						...settingsGatedCustomEntries.keys(),
+					].filter(name => !defaultInactiveToolNames.has(name));
 		for (const name of alwaysInclude) {
 			if (toolRegistry.has(name) && !initialToolNames.includes(name)) {
 				initialToolNames.push(name);
@@ -5586,9 +5610,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				withCredentialRedaction(cfgSecretsEnabled.get(settings), () =>
 					settingsBoundStreamFn(effectiveModel, context, {
 						...effectiveOptions,
-						// Fork Slice 1 strictly enforces full-history stateless replay on every child
-						// request (never `previous_response_id` chaining or WebSocket delta anchors).
-						...(forkSeedOptions ? { statefulResponses: false, preferWebsockets: false } : {}),
+						// Fork mode strictly enforces full-history stateless replay on every child
+						// request (never `previous_response_id` chaining, WebSocket delta anchors,
+						// or adapter-side retry model substitution).
+						...(forkSeedOptions
+							? { statefulResponses: false, preferWebsockets: false, disableModelSubstitution: true }
+							: {}),
 						thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
 					}),
 				);
@@ -5598,11 +5625,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					apiKey: streamOptions?.apiKey,
 					headers: streamOptions?.headers,
 					sessionId: streamOptions?.sessionId ?? providerSessionId,
+					providerOptions: streamOptions?.providerOptions,
 				}).then(pinned =>
 					invoke(pinned.model, {
 						...streamOptions,
 						apiKey: pinned.apiKey,
 						headers: pinned.headers,
+						...(pinned.providerOptions
+							? {
+									providerOptions: {
+										...streamOptions?.providerOptions,
+										...pinned.providerOptions,
+									},
+								}
+							: {}),
 					}),
 				);
 			}
@@ -5838,9 +5874,39 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					let parentCredentialObserved = typeof rawParentApiKey === "string";
 					let observedParentModelHeaders: Record<string, string> | undefined = streamModel.headers;
 					let parentModelHeadersObserved = streamModel.resolveHeaders === undefined;
+					const isSupportedForkSource = isSupportedForkRoute(streamModel, modelRegistry);
+					const bindObservedParentScope = async (baseServingModel: Model): Promise<void> => {
+						captureObj.dataScope = undefined;
+						if (
+							parentCredentialObserved &&
+							parentModelHeadersObserved &&
+							observedParentCredential !== undefined
+						) {
+							try {
+								const servingModel: Model = {
+									...baseServingModel,
+									headers: observedParentModelHeaders ?? baseServingModel.headers,
+									resolveHeaders: undefined,
+								};
+								captureObj.dataScope = await resolveForkDataScope({
+									model: servingModel,
+									sessionId: streamOptions?.sessionId ?? providerSessionId,
+									authStorage: modelRegistry.authStorage,
+									modelRegistry,
+									getApiKey: options.getApiKey,
+									recordedCredentialPinHash: sessionManager.getCredentialPins().get(streamModel.provider)
+										?.hash,
+									resolvedRequestCredential: observedParentCredential,
+									requestHeaders: streamOptions?.headers,
+								});
+							} catch {
+								captureObj.dataScope = undefined;
+							}
+						}
+					};
 					let observedParentStreamModel: Model = streamModel;
 					let wrappedParentApiKey: ApiKeyResolver | undefined;
-					if (streamModel.api === "openai-responses") {
+					if (isSupportedForkSource) {
 						if (isApiKeyResolver(rawParentApiKey)) {
 							wrappedParentApiKey = async ctx => {
 								captureObj.dataScope = undefined;
@@ -5883,14 +5949,34 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						requestPurpose: streamOptions?.requestPurpose ?? "agent",
 						onRequestSnapshot: streamOptions?.onRequestSnapshot ?? onRequestSnapshot,
 						onRequestFinished: streamOptions?.onRequestFinished ?? onRequestFinished,
+						onNativeServingScope: async attestation => {
+							await streamOptions?.onNativeServingScope?.(attestation);
+							if (!isSupportedForkSource) return;
+							try {
+								const observedBearer =
+									observedParentCredential !== undefined
+										? resolvedApiKeyBearer(observedParentCredential)
+										: undefined;
+								captureObj.dataScope = validateNativeServingScopeAttestation(streamModel, attestation, {
+									...(observedBearer !== undefined ? { requestBearer: observedBearer } : {}),
+									requestHeaders: streamOptions?.headers,
+								});
+							} catch {
+								captureObj.dataScope = undefined;
+							}
+						},
 						onPayload: async (payload, payloadModel, signal, metadata) => {
 							captureObj.providerHookMutatedInput = false;
 							captureObj.deliveredWireInputDigest = undefined;
 							captureObj.deliveredWireInputHistoryDigest = undefined;
-							const preHookInputJson =
+							const preHookPayloadArray =
 								isRecord(payload) && Array.isArray(payload.input)
-									? canonicalJsonForWire(payload.input)
-									: undefined;
+									? payload.input
+									: isRecord(payload) && Array.isArray(payload.messages)
+										? payload.messages
+										: undefined;
+							const preHookInputJson =
+								preHookPayloadArray !== undefined ? canonicalJsonForWire(preHookPayloadArray) : undefined;
 							const replaced = await (streamOptions?.onPayload ?? onPayload)(
 								payload,
 								payloadModel,
@@ -5901,10 +5987,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							if (wirePrefix && replaySnapshot) {
 								effective = applyProviderPromptPrefix(effective, wirePrefix, streamModel.api);
 							}
-							const postHookInputJson =
+							const postHookPayloadArray =
 								isRecord(effective) && Array.isArray(effective.input)
-									? canonicalJsonForWire(effective.input)
-									: undefined;
+									? effective.input
+									: isRecord(effective) && Array.isArray(effective.messages)
+										? effective.messages
+										: undefined;
+							const postHookInputJson =
+								postHookPayloadArray !== undefined ? canonicalJsonForWire(postHookPayloadArray) : undefined;
 							if (
 								(preHookInputJson !== undefined) !== (postHookInputJson !== undefined) ||
 								(preHookInputJson !== undefined &&
@@ -5913,45 +6003,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							) {
 								captureObj.providerHookMutatedInput = true;
 							}
-							if (isRecord(effective) && Array.isArray(effective.input)) {
-								captureObj.deliveredWireInputDigest = computeWireInputDigest(effective.input);
+							if (postHookPayloadArray !== undefined) {
+								captureObj.deliveredWireInputDigest = computeWireInputDigest(postHookPayloadArray);
 								captureObj.deliveredWireInputHistoryDigest = computeWireInputDigest(
-									stripLeadingDeveloperItems(effective.input),
+									stripLeadingDeveloperItems(postHookPayloadArray),
 								);
 							}
-							if (streamModel.api === "openai-responses") {
+							if (isSupportedForkSource) {
 								// Bind parent serving scope from THIS EXACT transport attempt (after
 								// apiKeyResolver initial/retry resolution and dynamic model.resolveHeaders).
 								// If serving provenance was not observed or cannot be verified, leave
 								// `dataScope` unset so fork admission fails closed.
-								captureObj.dataScope = undefined;
-								if (
-									parentCredentialObserved &&
-									parentModelHeadersObserved &&
-									observedParentCredential !== undefined
-								) {
-									try {
-										const baseServingModel = payloadModel ?? streamModel;
-										const servingModel: Model = {
-											...baseServingModel,
-											headers: observedParentModelHeaders ?? baseServingModel.headers,
-											resolveHeaders: undefined,
-										};
-										captureObj.dataScope = await resolveForkDataScope({
-											model: servingModel,
-											sessionId: streamOptions?.sessionId ?? providerSessionId,
-											authStorage: modelRegistry.authStorage,
-											modelRegistry,
-											getApiKey: options.getApiKey,
-											recordedCredentialPinHash: sessionManager.getCredentialPins().get(streamModel.provider)
-												?.hash,
-											resolvedRequestCredential: observedParentCredential,
-											requestHeaders: streamOptions?.headers,
-										});
-									} catch {
-										captureObj.dataScope = undefined;
-									}
-								}
+								await bindObservedParentScope(payloadModel ?? streamModel);
 							}
 							wirePrefix = captureProviderPromptPrefix(effective, streamModel.api);
 							if (requestSnapshot && wirePrefix && dispatchedSessionId === sessionManager.getSessionId()) {
@@ -6429,6 +6492,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			onRequestFinished,
 			onResponse,
 			sideStreamFn: settingsAwareStreamFn,
+			assertForkDispatchScope: forkSeedOptions?.assertDispatchScope,
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,

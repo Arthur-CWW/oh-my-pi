@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { PORTABLE_COMPACTION_SUMMARY_TYPE } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -8,6 +9,7 @@ import {
 	estimateForkPreflightBudget,
 	findNearestCompleteCut,
 	ForkSeedValidationError,
+	sanitizeForkItemsForTargetModel,
 	selectAndProjectForkSeed,
 	stripLeadingDeveloperItems,
 	validateForkSelectorSyntax,
@@ -735,5 +737,341 @@ describe("selectAndProjectForkSeed", () => {
 			}),
 		).rejects.toThrow(/actual post-hook wire `input` diverged/i);
 		expect(u1).toBeTruthy();
+	});
+
+	it("projects opaque compaction via persisted portable summary without copying provider payloads or raw history", async () => {
+		const sm = SessionManager.inMemory();
+		sm.appendMessage(userMsg("HIDDEN_PRE_COMPACTION_SECRET"));
+		sm.appendMessage(assistantMsg([{ type: "text", text: "Pre-compaction reply." }]));
+		const uKept = sm.appendMessage(userMsg("Retained turn after compaction"));
+		const compactionId = sm.appendCompaction("placeholder", "Remote", uKept, 4000, {
+			method: "remote",
+			preserveData: {
+				openaiRemoteCompaction: {
+					provider: "openai",
+					replacementHistory: [{ type: "compaction", encrypted_content: "opaque-blob" }],
+				},
+			},
+		});
+		sm.appendCustomEntry(PORTABLE_COMPACTION_SUMMARY_TYPE, {
+			compactionId,
+			summary: "Portable summary: agreed to evaluate two designs.",
+		});
+		const uAfter = sm.appendMessage(userMsg("Now split into POVs."));
+
+		const seed = await selectAndProjectForkSeed({
+			requestedFork: uAfter,
+			toolCallId: "tc-portable-compaction",
+			sourceSessionId: sm.getSessionId(),
+			sourceEntries: sm.getEntries(),
+			activeBranch: sm.getBranch(),
+			model: openaiResponsesModel,
+		});
+
+		expect(seed.usedPortableProjection).toBe(true);
+		const serialized = JSON.stringify(seed.items);
+		expect(serialized).toContain("Portable summary: agreed to evaluate two designs.");
+		expect(serialized).toContain("Retained turn after compaction");
+		expect(serialized).toContain("Now split into POVs.");
+		expect(serialized).not.toContain("HIDDEN_PRE_COMPACTION_SECRET");
+		expect(serialized).not.toContain("opaque-blob");
+		expect(serialized).not.toContain("providerPayload");
+	});
+
+	it("supports native contextForOtherModels projection and displayTool replay while sanitizing foreign signatures across models", async () => {
+		const neonModel: Model = {
+			...openaiResponsesModel,
+			provider: "antigravity-cli",
+			api: "antigravity-acp",
+			id: "gemini-4-neon",
+			baseUrl: "https://antigravity.google",
+			contextWindow: 1_000_000,
+		};
+		const codexModel: Model = {
+			...openaiResponsesModel,
+			provider: "openai-codex",
+			api: "openai-codex-responses",
+			id: "gpt-5.4",
+			baseUrl: "https://chatgpt.com/backend-api",
+			contextWindow: 128_000,
+		};
+
+		const sm = SessionManager.inMemory();
+		sm.appendMessage(userMsg("Inspect architecture"));
+		const nativeAnswerId = sm.appendMessage({
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "Internal reasoning", thinkingSignature: "sig-opaque-native" },
+				{ type: "redactedThinking", data: "redacted-opaque" },
+				{
+					type: "displayTool",
+					id: "agy-read-1",
+					name: "read",
+					status: "completed",
+					replay: { source: "Antigravity", arguments: { path: "arch.md" }, output: "ARCH_DECISION_V1" },
+				},
+				{ type: "text", text: "Architecture summary ready.", textSignature: "txt-sig-1" },
+			],
+			api: neonModel.api,
+			provider: neonModel.provider,
+			model: neonModel.id,
+			usage: {
+				input: 1000,
+				output: 100,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 1100,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			responseId: "resp_native_opaque",
+			timestamp: 2000,
+		} as AssistantMessage);
+		const uFollow = sm.appendMessage(userMsg("Compare options"));
+
+		const seed = await selectAndProjectForkSeed({
+			requestedFork: uFollow,
+			toolCallId: "tc-native-proj",
+			sourceSessionId: sm.getSessionId(),
+			sourceEntries: sm.getEntries(),
+			activeBranch: sm.getBranch(),
+			model: neonModel,
+			modelRegistry: {
+				getSessionCapabilities: model =>
+					model?.provider === neonModel.provider
+						? {
+								contextOwner: "native",
+								invocation: "prepared",
+								contextForOtherModels: () => ({ tokens: 24_000, throughEntryId: nativeAnswerId }),
+							}
+						: { contextOwner: "host", invocation: "direct" },
+			},
+		});
+
+		expect(seed.usedPortableProjection).toBe(true);
+		expect(seed.portableContextProjection?.tokens).toBe(24_000);
+		expect(seed.portableContextProjection?.throughEntryId).toBe(nativeAnswerId);
+		expect(seed.portableContextProjection?.trailingMessages).toHaveLength(1);
+
+		// Smaller-window destination fails preflight using the provider's portable contextForOtherModels count!
+		const smallBudget = estimateForkPreflightBudget({
+			model: { ...codexModel, contextWindow: 16_000, maxTokens: 2048 },
+			systemPrompt: ["Base prompt"],
+			tools: [],
+			seedMessages: seed.messages,
+			suffixText: "Critique option A.",
+			contextWindow: 16_000,
+			maxOutputTokens: 2048,
+			portableContextProjection: seed.portableContextProjection,
+		});
+		expect(smallBudget.fits).toBe(false);
+		expect(smallBudget.seedTokens).toBeGreaterThanOrEqual(24_000);
+
+		// Cross-model sanitization strips foreign signatures, redactedThinking, responseId, and providerPayload.
+		const crossItems = sanitizeForkItemsForTargetModel(seed.items, codexModel);
+		const assistantItem = crossItems.find(item => item.kind === "message" && item.message.role === "assistant");
+		expect(assistantItem?.kind).toBe("message");
+		if (assistantItem?.kind === "message" && assistantItem.message.role === "assistant") {
+			expect(assistantItem.message.responseId).toBeUndefined();
+			expect(assistantItem.message.providerPayload).toBeUndefined();
+			expect(assistantItem.message.content.some(b => b.type === "redactedThinking")).toBe(false);
+			const thinkingBlock = assistantItem.message.content.find(b => b.type === "thinking");
+			expect(thinkingBlock?.type === "thinking" && thinkingBlock.thinkingSignature).toBeUndefined();
+			const textBlock = assistantItem.message.content.find(b => b.type === "text");
+			expect(textBlock?.type === "text" && textBlock.textSignature).toBeUndefined();
+			expect(assistantItem.message.content.some(b => b.type === "displayTool")).toBe(true);
+		}
+	});
+
+	it("strips providerPayload from user, developer, and assistant messages during projection and cross-model sanitization", async () => {
+		const sm = SessionManager.inMemory();
+		const userWithPayload = {
+			role: "user" as const,
+			content: [{ type: "text" as const, text: "Carry user question only." }],
+			providerPayload: {
+				type: "openaiResponsesHistory" as const,
+				provider: "openai",
+				items: [{ type: "message", role: "user", content: [{ type: "input_text", text: "opaque" }] }],
+			},
+			timestamp: 100,
+		};
+		const devWithPayload = {
+			role: "developer" as const,
+			content: [{ type: "text" as const, text: "Carry developer note only." }],
+			providerPayload: {
+				type: "openaiResponsesHistory" as const,
+				provider: "openai",
+				items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: "opaque-dev" }] }],
+			},
+			timestamp: 101,
+		};
+		sm.appendMessage(userWithPayload as never);
+		sm.appendMessage(devWithPayload as never);
+		const cutId = sm.appendMessage(userMsg("Final selectable user cut", 102));
+
+		const seed = await selectAndProjectForkSeed({
+			requestedFork: cutId,
+			toolCallId: "tc-strip-user-payload",
+			sourceSessionId: sm.getSessionId(),
+			sourceEntries: sm.getEntries(),
+			activeBranch: sm.getBranch(),
+			model: openaiResponsesModel,
+		});
+
+		for (const item of seed.items) {
+			if (item.kind === "message") {
+				expect((item.message as { providerPayload?: unknown }).providerPayload).toBeUndefined();
+			}
+		}
+
+		// Also verify sanitizeForkItemsForTargetModel strips user/developer providerPayload directly
+		// (including Anthropic developer message controls and textSignature) and strips assistant
+		// signatures unless `provenSameServingScope: true` is established!
+		const codexTarget: Model<"openai-codex-responses"> = {
+			...getBundledModel("openai-codex", "gpt-5.6-sol"),
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+		};
+		const anthropicDevWithControls = {
+			role: "developer" as const,
+			content: [{ type: "text" as const, text: "Developer guidance", textSignature: "sig-dev-text" }],
+			providerPayload: {
+				type: "anthropicMessage" as const,
+				toolChanges: { added: ["bash"] },
+			},
+			timestamp: 103,
+		};
+		const assistantWithSigs = assistantMsg([
+			{ type: "redactedThinking", data: "opaque-redacted" } as unknown as AssistantMessage["content"][number],
+			{ type: "thinking", thinking: "Step 1", thinkingSignature: "sig-think-1" },
+			{ type: "text", text: "Answer", textSignature: "sig-text-1" },
+			{
+				type: "toolCall",
+				id: "call-1",
+				name: "read",
+				arguments: { path: "a.ts" },
+				thoughtSignature: "sig-call-1",
+			},
+		]);
+		const rawItems = [
+			{ kind: "message" as const, message: userWithPayload as never },
+			{ kind: "message" as const, message: devWithPayload as never },
+			{ kind: "message" as const, message: anthropicDevWithControls as never },
+			{ kind: "message" as const, message: assistantWithSigs },
+		];
+		const sanitizedCross = sanitizeForkItemsForTargetModel(rawItems, codexTarget);
+		for (const item of sanitizedCross) {
+			if (item.kind === "message") {
+				expect((item.message as { providerPayload?: unknown }).providerPayload).toBeUndefined();
+			}
+		}
+		// Same provider/api/model WITHOUT `provenSameServingScope: true` MUST STILL strip assistant signatures!
+		const sanitizedUnprovenSameModel = sanitizeForkItemsForTargetModel(rawItems, openaiResponsesModel);
+		const unprovenAssistant = sanitizedUnprovenSameModel.find(
+			item => item.kind === "message" && item.message.role === "assistant",
+		);
+		expect(unprovenAssistant?.kind === "message").toBe(true);
+		if (unprovenAssistant?.kind === "message" && unprovenAssistant.message.role === "assistant") {
+			expect(unprovenAssistant.message.content.some(b => b.type === "redactedThinking")).toBe(false);
+			const tBlock = unprovenAssistant.message.content.find(b => b.type === "thinking");
+			expect(tBlock?.type === "thinking" && tBlock.thinkingSignature).toBeUndefined();
+			const txtBlock = unprovenAssistant.message.content.find(b => b.type === "text");
+			expect(txtBlock?.type === "text" && txtBlock.textSignature).toBeUndefined();
+			const tcBlock = unprovenAssistant.message.content.find(b => b.type === "toolCall");
+			expect(tcBlock?.type === "toolCall" && tcBlock.thoughtSignature).toBeUndefined();
+		}
+		// Only when per-turn serving-scope provenance is explicitly proven for a specific assistant turn
+		// AND the turn matches the target model are that turn's signatures preserved; other turns stay stripped.
+		const sanitizedPerTurnProven = sanitizeForkItemsForTargetModel(rawItems, openaiResponsesModel, {
+			isTurnServingScopeProven: turn => turn.timestamp === assistantWithSigs.timestamp,
+		});
+		const provenAssistant = sanitizedPerTurnProven.find(
+			item => item.kind === "message" && item.message.role === "assistant",
+		);
+		if (provenAssistant?.kind === "message" && provenAssistant.message.role === "assistant") {
+			expect(provenAssistant.message.content.some(b => b.type === "redactedThinking")).toBe(true);
+		}
+		const provenDev = sanitizedPerTurnProven[2];
+		if (provenDev?.kind === "message" && provenDev.message.role === "developer") {
+			expect(provenDev.message.providerPayload).toBeUndefined();
+			const block = Array.isArray(provenDev.message.content) ? provenDev.message.content[0] : undefined;
+			expect(block?.type === "text" && block.textSignature).toBeUndefined();
+		}
+	});
+
+	it("verifies original compacted 'here' projection against trigger digest BEFORE applying portable summary rerender", async () => {
+		const sm = SessionManager.inMemory();
+		const u1 = sm.appendMessage(userMsg("Initial question", 1));
+		sm.appendMessage(assistantMsg([{ type: "text", text: "Long original response" }], { ts: 2 }));
+		const keptId = sm.appendMessage(userMsg("Retained follow-up", 3));
+		const compactionId = sm.appendCompaction("Native placeholder", "Remote", keptId, 4000, {
+			method: "remote",
+			preserveData: {
+				openaiRemoteCompaction: {
+					provider: "openai",
+					replacementHistory: [{ type: "compaction", encrypted_content: "opaque-blob" }],
+				},
+			},
+		});
+		sm.appendCustomEntry(PORTABLE_COMPACTION_SUMMARY_TYPE, {
+			compactionId,
+			summary: "Portable text summary for cross-model fork.",
+			model: "openai/gpt-5.4",
+		});
+		const leafId = sm.appendMessage(userMsg("Now fork here", 4));
+		expect(u1).toBeDefined();
+
+		// Triggering request sent the ORIGINAL (native) projection on `openaiResponsesModel`!
+		const { buildSessionContext } = await import("@oh-my-pi/pi-coding-agent/session/session-context");
+		const { convertToLlm } = await import("@oh-my-pi/pi-coding-agent/session/messages");
+		const originalNativeMessages = buildSessionContext(sm.getEntries(), leafId, undefined, {
+			model: openaiResponsesModel,
+		}).messages;
+		const originalDigest = computeDeliveredMessagesDigest(convertToLlm([...originalNativeMessages]));
+
+		const seed = await selectAndProjectForkSeed({
+			requestedFork: "here",
+			toolCallId: "tc-compacted-here-portable",
+			sourceSessionId: sm.getSessionId(),
+			sourceEntries: sm.getEntries(),
+			activeBranch: sm.getBranch(),
+			model: openaiResponsesModel,
+			triggerCapture: {
+				sourceSessionId: sm.getSessionId(),
+				requestToken: "req-compacted-here",
+				cutLeafId: leafId,
+				branchEntryIds: sm.getBranch().map(e => e.id),
+				deliveredMessagesDigest: originalDigest,
+				model: openaiResponsesModel,
+			},
+		});
+
+		expect(seed.usedPortableProjection).toBe(true);
+		expect(
+			seed.items.some(
+				item => item.kind === "compaction" && item.summary.includes("Portable text summary for cross-model fork."),
+			),
+		).toBe(true);
+
+		// A mutated trigger digest (e.g. context hook drift) MUST STILL fail closed!
+		await expect(
+			selectAndProjectForkSeed({
+				requestedFork: "here",
+				toolCallId: "tc-compacted-here-drift",
+				sourceSessionId: sm.getSessionId(),
+				sourceEntries: sm.getEntries(),
+				activeBranch: sm.getBranch(),
+				model: openaiResponsesModel,
+				triggerCapture: {
+					sourceSessionId: sm.getSessionId(),
+					requestToken: "req-compacted-here-drift",
+					cutLeafId: leafId,
+					branchEntryIds: sm.getBranch().map(e => e.id),
+					deliveredMessagesDigest: "0".repeat(64),
+					model: openaiResponsesModel,
+				},
+			}),
+		).rejects.toThrow(/delivered model input diverged/i);
 	});
 });

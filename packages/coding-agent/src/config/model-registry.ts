@@ -5099,6 +5099,61 @@ export interface ProviderDiscoveryContext {
 	fetch: FetchImpl;
 }
 
+/** Concrete serving scope proven by a native/prepared/custom adapter for fork dispatch. */
+export interface ForkAdapterServingScope {
+	/** Explicit HTTP(S) serving endpoint URL. */
+	readonly endpoint: string;
+	/** Verifiable credential kind (never keyless `"N/A"`). */
+	readonly credentialKind: "api_key" | "config" | "custom" | "env" | "oauth" | "runtime";
+	/** Verifiable non-sentinel credential fingerprint (hashed or opaque secret digest; never `"N/A"`). */
+	readonly credentialFingerprint: string;
+	readonly accountHash?: string;
+	readonly orgId?: string;
+	readonly projectId?: string;
+	/**
+	 * Optional concrete outgoing bearer pinned by the adapter for bearer-authenticated routes.
+	 * Profile/daemon-authenticated native adapters (such as `omp-agy`) omit this (or pin their
+	 * concrete account selector) and carry their pinned account/profile + read-only tool policy
+	 * in {@link pinnedProviderOptions}. Never set this to a fingerprint.
+	 */
+	readonly pinnedBearer?: string;
+	/**
+	 * Adapter-specific pinned transport/runtime options (for example pinned profile/account and
+	 * enforced read-only native tool allowlist) merged directly onto outgoing `streamOptions.providerOptions`
+	 * on every request and retry.
+	 */
+	readonly pinnedProviderOptions?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Verified fork-destination contract for native/prepared/custom adapters
+ * (`contextOwner: "native"`, `invocation: "prepared"`, or custom APIs).
+ * Adapters that do not implement this contract fail closed as fork destinations.
+ */
+export interface ForkAdapterContract {
+	/**
+	 * Resolve and prove the adapter's concrete serving scope for `model`/`sessionId` and the
+	 * actual materialized request inputs. Called at fork admission and on every dispatch/retry
+	 * attempt so the adapter cannot silently switch accounts, orgs, projects, endpoints, or
+	 * read-only tool policy after admission.
+	 */
+	readonly resolveServingScope: (context: {
+		readonly model: Model;
+		readonly sessionId?: string;
+		/** Concrete non-sentinel request bearer presented for this admission/dispatch/retry, if any. */
+		readonly requestBearer?: string;
+		/** Concrete per-request headers presented for this admission/dispatch/retry, if any. */
+		readonly requestHeaders?: Readonly<Record<string, string>>;
+		/** Exact read-only fork tool allowlist enforced for this arm. */
+		readonly allowedToolNames?: readonly string[];
+	}) => Promise<ForkAdapterServingScope | undefined> | ForkAdapterServingScope | undefined;
+	/**
+	 * Must be `true` to prove the adapter enforces OMP's read-only fork tool allowlist
+	 * natively inside its own execution boundary (never exposing mutating native tools).
+	 */
+	readonly enforcesReadOnlyTools: boolean;
+}
+
 /** Session mechanisms of a provider request adapter. */
 export interface ProviderSessionCapabilities {
 	/** Whether OMP or the adapter owns the main conversation's live context. */
@@ -5113,6 +5168,12 @@ export interface ProviderSessionCapabilities {
 	readonly contextForOtherModels?: (
 		branch: readonly SessionEntry[],
 	) => { readonly tokens: number; readonly throughEntryId: string } | undefined;
+	/**
+	 * Optional verified fork-destination contract for native/prepared/custom adapters.
+	 * Absent (default): the adapter may still act as a portable-context fork source,
+	 * but fails closed as a fork destination.
+	 */
+	readonly forkContract?: ForkAdapterContract;
 }
 
 const HOST_SESSION_CAPABILITIES: ProviderSessionCapabilities = { contextOwner: "host", invocation: "direct" };

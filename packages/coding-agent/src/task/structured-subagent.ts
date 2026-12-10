@@ -565,6 +565,11 @@ export async function resolveEffectiveSubagentPolicy(
 		const oauthAccountPools = Object.hasOwn(agentAccountPools, forkAgent.name)
 			? agentAccountPools[forkAgent.name]
 			: undefined;
+		const forkIrcEnabled =
+			request.forkSeed.allowedToolNames.includes("irc") &&
+			request.enableIrc !== false &&
+			request.session.enableIrc !== false &&
+			isIrcEnabled(request.session.settings, (request.session.taskDepth ?? 0) + 1);
 		return {
 			discovery: { agents: [forkAgent], projectAgentsDir: null },
 			agentName: forkAgent.name,
@@ -579,7 +584,7 @@ export async function resolveEffectiveSubagentPolicy(
 			compactionThresholdOverride: undefined,
 			oauthAccountPools,
 			parentActiveModelPattern: undefined,
-			perCallModelGrants: undefined,
+			perCallModelGrants: request.forkSeed.perCallModelGrants,
 			structured,
 			schema,
 			planMode: request.session.getPlanModeState?.()?.enabled === true,
@@ -587,8 +592,8 @@ export async function resolveEffectiveSubagentPolicy(
 			mergeMode: "patch",
 			applyChanges: false,
 			enableLsp: false,
-			enableIrc: false,
-			effort: undefined,
+			enableIrc: forkIrcEnabled,
+			effort: request.forkSeed.effort,
 		};
 	}
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;

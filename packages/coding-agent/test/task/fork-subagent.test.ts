@@ -1,9 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
-import type { AssistantMessage, Context, Model, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai";
-import { isApiKeyResolver, resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
+import {
+	type AssistantMessage,
+	type Context,
+	Effort,
+	type Model,
+	type SimpleStreamOptions,
+	type Usage,
+} from "@oh-my-pi/pi-ai";
+import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { isApiKeyResolver, NO_AUTH_SENTINEL, resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
+import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
@@ -11,6 +19,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
@@ -32,9 +41,12 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import {
 	assertMatchingForkDataScope,
 	assertSupportedForkRoute,
+	assertVerifiableForkDestinationRoute,
+	createForkSiblingLifecycle,
 	prepareForkBatch,
 	resolveForkDataScope,
 } from "@oh-my-pi/pi-coding-agent/task/fork";
+import { taskForkAllowedProviders, taskForkProviderDeniedReason } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { BatchArgsScanner, TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -48,13 +60,50 @@ const baseOpenAIResponsesModel: Model<"openai-responses"> = {
 	maxTokens: 4096,
 };
 
-const unsupportedAnthropicModel: Model<"anthropic-messages"> = {
-	...getBundledModel("anthropic", "claude-sonnet-4-5"),
+const unsupportedCompletionsModel: Model<"openai-completions"> = {
+	...getBundledModel("openai", "gpt-5.4"),
+	api: "openai-completions",
+	provider: "openai",
+	baseUrl: "https://api.openai.com/v1",
+	contextWindow: 128_000,
+	maxTokens: 4096,
+};
+
+const baseOpenAIMiniModel: Model<"openai-responses"> = {
+	...getBundledModel("openai", "gpt-5-mini"),
+	api: "openai-responses",
+	provider: "openai",
+	baseUrl: "https://api.openai.com/v1",
+	contextWindow: 128_000,
+	maxTokens: 4096,
+};
+
+const baseCodexResponsesModel: Model<"openai-codex-responses"> = {
+	...getBundledModel("openai-codex", "gpt-5.6-sol"),
+	api: "openai-codex-responses",
+	provider: "openai-codex",
+	baseUrl: "https://chatgpt.com/backend-api",
+	contextWindow: 128_000,
+	maxTokens: 4096,
+};
+
+const baseAntigravityNeonModel: Model<"antigravity-acp"> = {
+	...baseOpenAIResponsesModel,
+	api: "antigravity-acp",
+	provider: "antigravity-cli",
+	id: "gemini-4-neon",
+	name: "Gemini 4 Neon",
+	baseUrl: "https://antigravity.google",
+	contextWindow: 1_048_576,
+	maxTokens: 8192,
+	compat: undefined,
+	compatConfig: undefined,
+	remoteCompaction: undefined,
 };
 
 const ORIGINAL_CREATE_SETTINGS_AWARE_STREAM_FN = settingsStream.createSettingsAwareStreamFn;
 
-type CapturedWireParams = ResponseCreateParamsStreaming & {
+type CapturedWireParams = ReturnType<typeof buildParams>["params"] & {
 	session_id?: string;
 	prompt_cache_key?: string;
 };
@@ -162,9 +211,23 @@ function emitMockStream(
 
 afterEach(() => {
 	vi.restoreAllMocks();
+	IrcBus.resetGlobalForTests();
 	AgentLifecycleManager.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();
 });
+
+interface CapturedAnyModelCall {
+	callIndex: number;
+	sessionId: string | undefined;
+	promptCacheKey: string | undefined;
+	model: Model;
+	reasoning: SimpleStreamOptions["reasoning"];
+	systemPrompt: Context["systemPrompt"];
+	messages: Context["messages"];
+	toolNames: string[];
+	headers: Record<string, string> | undefined;
+	wireParams: CapturedWireParams | undefined;
+}
 
 async function createForkHarness(options: {
 	settingsOverrides?: Record<string, unknown>;
@@ -172,7 +235,10 @@ async function createForkHarness(options: {
 	model?: Model;
 	toolNames?: string[];
 	apiKey?: string;
+	enableIrc?: boolean;
 	authSetup?: (auth: AuthStorage) => Promise<void> | void;
+	registrySetup?: (registry: ModelRegistry) => void;
+	preloadedPreparedExtensions?: sdk.CreateAgentSessionOptions["preloadedPreparedExtensions"];
 	onStreamCall: (call: {
 		callIndex: number;
 		model: Model;
@@ -189,8 +255,10 @@ async function createForkHarness(options: {
 		auth.keys.setRuntime("openai", options.apiKey ?? "sk-test-source-key");
 	}
 	const modelRegistry = new ModelRegistry(auth);
+	options.registrySetup?.(modelRegistry);
 	const model = options.model ?? baseOpenAIResponsesModel;
 	const calls: CapturedResponsesCall[] = [];
+	const allCalls: CapturedAnyModelCall[] = [];
 	const sessions: AgentSession[] = [];
 	let callCounter = 0;
 
@@ -240,7 +308,35 @@ async function createForkHarness(options: {
 						toolNames: (context.tools ?? []).map(t => t.name),
 						wireParams: JSON.parse(JSON.stringify(wireParams)) as CapturedWireParams,
 					});
+				} else if (resolvedModel.api === "openai-codex-responses" || resolvedModel.api === "anthropic-messages") {
+					if (streamOptions?.onPayload) {
+						const syntheticPayload =
+							resolvedModel.api === "anthropic-messages"
+								? {
+										system: context.systemPrompt ?? [],
+										tools: context.tools ?? [],
+										messages: context.messages,
+									}
+								: {
+										instructions: (context.systemPrompt ?? []).join("\n"),
+										tools: context.tools ?? [],
+										input: context.messages,
+									};
+						await streamOptions.onPayload(syntheticPayload, resolvedModel, streamOptions.signal, undefined);
+					}
 				}
+				allCalls.push({
+					callIndex,
+					sessionId: streamOptions?.sessionId,
+					promptCacheKey: streamOptions?.promptCacheKey,
+					model: resolvedModel,
+					reasoning: streamOptions?.reasoning,
+					systemPrompt: context.systemPrompt,
+					messages: structuredClone(context.messages),
+					toolNames: (context.tools ?? []).map(t => t.name),
+					headers: streamOptions?.headers ? { ...streamOptions.headers } : undefined,
+					wireParams: wireParams ? (JSON.parse(JSON.stringify(wireParams)) as CapturedWireParams) : undefined,
+				});
 				const result = await options.onStreamCall({
 					callIndex,
 					model: resolvedModel,
@@ -258,24 +354,45 @@ async function createForkHarness(options: {
 	// Configure Settings with optional separate operator (global) vs project layers
 	let settings: Settings;
 	if (options.projectSettings) {
+		const expandDotted = (flat: Record<string, unknown>): Record<string, unknown> => {
+			const root: Record<string, unknown> = {};
+			for (const [key, value] of Object.entries(flat)) {
+				const parts = key.split(".");
+				let cursor = root;
+				for (let i = 0; i < parts.length - 1; i++) {
+					const part = parts[i]!;
+					if (!cursor[part] || typeof cursor[part] !== "object" || Array.isArray(cursor[part])) {
+						cursor[part] = {};
+					}
+					cursor = cursor[part] as Record<string, unknown>;
+				}
+				cursor[parts[parts.length - 1]!] = value;
+			}
+			return root;
+		};
 		const agentDir = dir.join("agent-config");
 		const projectDir = dir.join("project");
 		await fs.mkdir(path.join(projectDir, ".omp"), { recursive: true });
 		await Bun.write(
 			path.join(agentDir, "config.yml"),
-			JSON.stringify({
-				"async.enabled": false,
-				"compaction.enabled": false,
-				"task.batch": true,
-				"task.enableLsp": false,
-				"task.workerThreads": 0,
-				"task.structured": false,
-				"marketplace.autoUpdate": "off",
-				...options.settingsOverrides,
-			}),
+			JSON.stringify(
+				expandDotted({
+					"async.enabled": false,
+					"compaction.enabled": false,
+					"task.batch": true,
+					"task.enableLsp": false,
+					"task.workerThreads": 0,
+					"task.structured": false,
+					"marketplace.autoUpdate": "off",
+					...options.settingsOverrides,
+				}),
+			),
 		);
-		await Bun.write(path.join(projectDir, ".omp", "settings.json"), JSON.stringify(options.projectSettings));
-		settings = await Settings.init({ cwd: projectDir, agentDir });
+		await Bun.write(
+			path.join(projectDir, ".omp", "settings.json"),
+			JSON.stringify(expandDotted(options.projectSettings)),
+		);
+		settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
 	} else {
 		settings = Settings.isolated({
 			"async.enabled": false,
@@ -308,6 +425,10 @@ async function createForkHarness(options: {
 		rules: [],
 		enableMCP: false,
 		enableLsp: false,
+		...(options.enableIrc !== undefined ? { enableIrc: options.enableIrc } : {}),
+		...(options.preloadedPreparedExtensions
+			? { preloadedPreparedExtensions: options.preloadedPreparedExtensions }
+			: {}),
 	});
 	sessions.push(session);
 
@@ -319,6 +440,7 @@ async function createForkHarness(options: {
 		sessionManager,
 		session,
 		calls,
+		allCalls,
 		async [Symbol.asyncDispose]() {
 			await Promise.all(sessions.map(s => s.dispose()));
 			auth.close();
@@ -566,20 +688,20 @@ describe("fork-subagent Slice 1: operator gating, speculative launch, and out-of
 				match: /compare.*out of scope/i,
 			},
 			{
-				label: "model override",
+				label: "model override while task.perCallModel is off",
 				args: {
 					fork: "here",
 					tasks: [{ name: "A", task: "Propose A", model: "openai/gpt-5-mini", solutionSpace: "open" }],
 				},
-				match: /model overrides.*not supported/i,
+				match: /per-call model is disabled/i,
 			},
 			{
-				label: "effort override",
+				label: "effort override while task.enableEffort is false",
 				args: {
 					fork: "here",
 					tasks: [{ name: "A", task: "Propose A", effort: "hi", solutionSpace: "open" }],
 				},
-				match: /effort overrides.*not supported/i,
+				match: /effort overrides.*disabled/i,
 			},
 			{
 				label: "isolated write workspace",
@@ -631,12 +753,9 @@ describe("fork-subagent Slice 1: operator gating, speculative launch, and out-of
 		}
 		expect(h.calls.length).toBe(callsBefore);
 
-		// Unsupported route (non-openai-responses) -> fails closed!
+		// Unsupported route (openai-completions) -> fails closed!
 		await using nonResponses = await createForkHarness({
-			model: unsupportedAnthropicModel,
-			authSetup: auth => {
-				auth.keys.setRuntime("anthropic", "sk-ant-test");
-			},
+			model: unsupportedCompletionsModel,
 			onStreamCall: ({ model }) => makeAssistantMessage(model, [{ type: "text", text: "Hi." }]),
 		});
 		await nonResponses.session.prompt("Parent on unsupported route.");
@@ -646,7 +765,9 @@ describe("fork-subagent Slice 1: operator gating, speculative launch, and out-of
 			tasks: [{ name: "A", task: "Propose A", solutionSpace: "open" }],
 		});
 		expect(routeRes.isError).toBe(true);
-		expect(routeRes.content.find(p => p.type === "text")?.text ?? "").toMatch(/openai[- ]responses/i);
+		expect(routeRes.content.find(p => p.type === "text")?.text ?? "").toMatch(
+			/unsupported API "openai-completions"/i,
+		);
 	});
 });
 
@@ -656,7 +777,7 @@ describe("fork-subagent Slice 1: §Privacy scope guard (line 62)", () => {
 			settingsOverrides: {
 				"task.fork.enabled": true,
 				"task.agentAccountPools": {
-					scout: {
+					fork: {
 						openai: ["account:acct-b"],
 					},
 				},
@@ -696,11 +817,11 @@ describe("fork-subagent Slice 1: §Privacy scope guard (line 62)", () => {
 		const callsBefore = h.calls.length;
 		const artifactsDir = h.sessionManager.getSessionFile()!.slice(0, -6);
 
-		// Scout's pool restricts it to Account B (different account on the same model/route!)
+		// Fork child's pool restricts it to Account B (different account on the same model/route!)
 		const taskTool = h.session.getToolByName("task") as TaskTool;
 		const res = await taskTool.execute("tc-privacy-acct", {
 			fork: "here",
-			tasks: [{ name: "LeakyScout", agent: "scout", task: "Inspect", solutionSpace: "open" }],
+			tasks: [{ name: "LeakyFork", agent: "fork", task: "Inspect", solutionSpace: "open" }],
 		});
 		expect(res.isError).toBe(true);
 		expect(res.content.find(p => p.type === "text")?.text ?? "").toMatch(/credential account differs/i);
@@ -1385,9 +1506,9 @@ describe("fork-subagent Slice 1: Acceptance Criteria 1–4", () => {
 			tasks: [{ name: "DriftedSchemaArm", task: "Verify honest framing downgrade.", solutionSpace: "open" }],
 		});
 		expect(driftedSchemaRes.isError).toBeUndefined();
-		expect(driftedSchemaRes.details!.results[0]!.fork?.framing).toBe("sibling-prefix");
+		expect(driftedSchemaRes.details!.results[0]!.fork?.framing).toBe("unverified");
 
-		// Without a verified post-hook `providerPrefix`, framing MUST also degrade cleanly to `sibling-prefix`!
+		// Without a verified post-hook `providerPrefix`, a unique arm MUST degrade honestly to `unverified`!
 		const unverifiedPrefixTool = await TaskTool.create({
 			cwd: h.dir.path(),
 			hasUI: false,
@@ -1422,7 +1543,7 @@ describe("fork-subagent Slice 1: Acceptance Criteria 1–4", () => {
 			tasks: [{ name: "SiblingFallbackArm", task: "Verify sibling fallback.", solutionSpace: "open" }],
 		});
 		expect(unverifiedRes.isError).toBeUndefined();
-		expect(unverifiedRes.details!.results[0]!.fork?.framing).toBe("sibling-prefix");
+		expect(unverifiedRes.details!.results[0]!.fork?.framing).toBe("unverified");
 	});
 
 	it("enforces §Privacy on project/API-key drift, rejects post-compaction & invalid cuts with zero journals, supports in-memory parents, and enforces soft request budget", async () => {
@@ -1558,20 +1679,20 @@ describe("fork-subagent Slice 1: Acceptance Criteria 1–4", () => {
 		expect(memRes.details?.results[0]?.exitCode).toBe(0);
 	});
 
-	it("restricts Slice 1 to canonical openai Responses route, verifies concrete request headers/apiKey & side streams, isolates pinned spills, intersects caller grants, skips inherited checkpoints, and blocks cold revive", async () => {
-		// 1. Single known full-history OpenAI Responses route only (reject custom/canned providers & endpoints)
+	it("validates supported fork routes, verifies concrete request headers/apiKey & side streams, isolates pinned spills, intersects caller grants, skips inherited checkpoints, and blocks cold revive", async () => {
+		// 1. Unsupported APIs and missing/invalid endpoints fail closed; supported Slice 2 routes pass.
+		expect(() => assertSupportedForkRoute(unsupportedCompletionsModel)).toThrow(
+			/unsupported API "openai-completions"/i,
+		);
 		expect(() =>
 			assertSupportedForkRoute({
 				...baseOpenAIResponsesModel,
-				provider: "custom-openai",
+				baseUrl: "not-a-valid-url",
 			}),
-		).toThrow(/canonical "openai" Responses route only/i);
-		expect(() =>
-			assertSupportedForkRoute({
-				...baseOpenAIResponsesModel,
-				baseUrl: "https://custom-proxy.example/v1",
-			}),
-		).toThrow(/canonical OpenAI Responses endpoint/i);
+		).toThrow(/endpoint scope is invalid/i);
+		expect(() => assertSupportedForkRoute(baseOpenAIResponsesModel)).not.toThrow();
+		expect(() => assertSupportedForkRoute(baseCodexResponsesModel)).not.toThrow();
+		expect(() => assertSupportedForkRoute(baseAntigravityNeonModel)).not.toThrow();
 
 		// 2. Materialized transport scope catches dynamic requestHeaders & requestApiKey drift
 		const authMem = await AuthStorage.create(":memory:");
@@ -2049,7 +2170,7 @@ describe("fork-subagent Slice 1: Acceptance Criteria 1–4", () => {
 		});
 		expect(nativeToolRes.isError).toBeUndefined();
 		const nativeSingle = nativeToolRes.details!.results[0]!;
-		expect(nativeSingle.fork?.framing).toBe("sibling-prefix");
+		expect(nativeSingle.fork?.framing).toBe("unverified");
 		expect(nativeSingle.fork?.framingReason).toContain("provider-executed:code_interpreter");
 		expect(nativeSingle.fork?.framingReason).toContain("provider-executed:web_search_preview");
 		expect(nativeSingle.fork?.framingReason).toContain("<unnamed-function-tool>");
@@ -2429,7 +2550,7 @@ describe("fork-subagent Slice 1: Acceptance Criteria 1–4", () => {
 				tasks: [{ name: "HonestArm", task: "Check honest framing.", solutionSpace: "open" }],
 			});
 			expect(downgradeRes.isError).toBeUndefined();
-			expect(downgradeRes.details!.results[0]!.fork?.framing).toBe("sibling-prefix");
+			expect(downgradeRes.details!.results[0]!.fork?.framing).toBe("unverified");
 
 			await session.dispose();
 			probeAuth.close();
@@ -2791,5 +2912,2319 @@ describe("fork-subagent Slice 1: Acceptance Criteria 1–4", () => {
 			vi.restoreAllMocks();
 			dirC[Symbol.dispose]();
 		}
+	});
+});
+
+describe("fork-subagent Slice 2: cross-model forks, operator privacy allowlist, and sibling IRC discussion", () => {
+	it("supports cross-model per-arm overrides with honest framing (context-only vs sibling-prefix), per-arm effort, per-arm window preflight, and zero parent mutation", async () => {
+		await using h = await createForkHarness({
+			settingsOverrides: {
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				"task.enableEffort": true,
+				"task.fork.allowedProviders": ["openai-codex"],
+				modelRoles: {
+					smol: "openai/gpt-5-mini",
+					codex: "openai-codex/gpt-5.6-sol",
+				},
+			},
+			authSetup: auth => {
+				auth.keys.setRuntime("openai", "sk-openai-parent");
+				auth.keys.setRuntime("openai-codex", "sk-codex-arm");
+			},
+			onStreamCall: ({ callIndex, model, context }) => {
+				if (callIndex === 0) {
+					return makeAssistantMessage(model, [{ type: "text", text: "Baseline design tradeoffs captured." }], {
+						responseId: "resp_parent_opaque_1",
+					});
+				}
+				const serialized = JSON.stringify(context.messages);
+				return makeAssistantMessage(model, [
+					{
+						type: "text",
+						text: `[${model.provider}/${model.id}] saw baseline=${serialized.includes("Baseline design tradeoffs captured.")}`,
+					},
+				]);
+			},
+		});
+
+		await h.session.prompt("Should we use WAL or snapshot journaling?");
+		const parentLeafBefore = h.sessionManager.getLeafId();
+		const parentProviderStateBefore = h.session.providerSessionState;
+		const parentCallsCount = h.allCalls.length;
+		const taskTool = h.session.getToolByName("task") as TaskTool;
+
+		// 1. Distinct cross-model arms (Parent: openai/gpt-5.4 -> Arm1: openai/gpt-5-mini, Arm2: openai-codex/gpt-5.4)
+		//    -> BOTH honestly labeled `context-only`, with per-arm effort applied and parent completely untouched!
+		const crossRes = await taskTool.execute("tc-slice2-cross", {
+			fork: "here",
+			context: "Discuss WAL vs snapshot journaling from distinct POVs.",
+			tasks: [
+				{
+					name: "MiniPOV",
+					model: "openai/gpt-5-mini",
+					effort: "lo",
+					task: "Argue for WAL durability.",
+					solutionSpace: "open",
+				},
+				{
+					name: "CodexPOV",
+					model: "openai-codex/gpt-5.6-sol",
+					effort: "hi",
+					task: "Argue for snapshot simplicity.",
+					solutionSpace: "open",
+				},
+			],
+		});
+		expect(crossRes.isError).toBeUndefined();
+		const crossResults = crossRes.details!.results;
+		expect(crossResults).toHaveLength(2);
+		expect(crossResults[0]!.exitCode).toBe(0);
+		expect(crossResults[1]!.exitCode).toBe(0);
+		expect(crossResults[0]!.fork?.framing).toBe("context-only");
+		expect(crossResults[1]!.fork?.framing).toBe("context-only");
+		expect(crossResults[0]!.output).toContain("openai/gpt-5-mini");
+		expect(crossResults[0]!.output).toContain("saw baseline=true");
+		expect(crossResults[1]!.output).toContain("openai-codex/gpt-5.6-sol");
+		expect(crossResults[1]!.output).toContain("saw baseline=true");
+
+		// Parent state completely untouched!
+		expect(h.sessionManager.getLeafId()).toBe(parentLeafBefore);
+		expect(h.session.providerSessionState).toBe(parentProviderStateBefore);
+
+		const armCalls = h.allCalls.slice(parentCallsCount);
+		expect(armCalls).toHaveLength(2);
+		const miniCall = armCalls.find(c => c.model.id === "gpt-5-mini");
+		const codexCall = armCalls.find(c => c.model.provider === "openai-codex");
+		expect(miniCall).toBeDefined();
+		expect(codexCall).toBeDefined();
+		expect(miniCall!.wireParams?.previous_response_id).toBeUndefined();
+		expect(miniCall!.reasoning).not.toBe(codexCall!.reasoning);
+		// Cross-model arms NEVER inherit parent's prompt cache key!
+		expect(miniCall!.promptCacheKey).not.toBe(h.allCalls[0]!.promptCacheKey);
+		expect(codexCall!.promptCacheKey).not.toBe(h.allCalls[0]!.promptCacheKey);
+
+		// 2. Two cross-model arms targeting the SAME destination model (openai/gpt-5-mini)
+		//    -> BOTH honestly labeled `sibling-prefix` and share a Model-B-scoped promptCacheKey!
+		const callsBeforeSameTarget = h.allCalls.length;
+		const sameTargetRes = await taskTool.execute("tc-slice2-same-target", {
+			fork: "here",
+			tasks: [
+				{ name: "MiniA", model: "openai/gpt-5-mini", task: "POV A", solutionSpace: "open" },
+				{ name: "MiniB", model: "openai/gpt-5-mini", task: "POV B", solutionSpace: "open" },
+			],
+		});
+		expect(sameTargetRes.isError).toBeUndefined();
+		const sameTargetResults = sameTargetRes.details!.results;
+		expect(sameTargetResults).toHaveLength(2);
+		expect(sameTargetResults[0]!.fork?.framing).toBe("sibling-prefix");
+		expect(sameTargetResults[1]!.fork?.framing).toBe("sibling-prefix");
+		const [miniA, miniB] = h.allCalls.slice(callsBeforeSameTarget);
+		expect(miniA!.promptCacheKey).toBeDefined();
+		expect(miniA!.promptCacheKey).toBe(miniB!.promptCacheKey);
+		expect(miniA!.promptCacheKey).not.toBe(h.allCalls[0]!.promptCacheKey);
+
+		// 3. Per-arm tokenizer/window preflight: a smaller-window target model fails closed
+		//    and rejects the WHOLE batch BEFORE journaling or dispatching ANY arm!
+		const tinyModel: Model<"openai-responses"> = {
+			...baseOpenAIMiniModel,
+			id: "gpt-5-tiny-window",
+			contextWindow: 1200,
+			maxTokens: 256,
+		};
+		const origGetAvailable = h.modelRegistry.getAvailable.bind(h.modelRegistry);
+		vi.spyOn(h.modelRegistry, "getAvailable").mockImplementation(kind => [...origGetAvailable(kind), tinyModel]);
+		const origGetAll = h.modelRegistry.getAll.bind(h.modelRegistry);
+		vi.spyOn(h.modelRegistry, "getAll").mockImplementation(() => [...origGetAll(), tinyModel]);
+		h.settings.setModelRole("tiny", "openai/gpt-5-tiny-window");
+
+		const callsBeforeOverflow = h.allCalls.length;
+		const overflowRes = await taskTool.execute("tc-slice2-window-overflow", {
+			fork: "here",
+			tasks: [
+				{ name: "FitsArm", model: "openai/gpt-5-mini", task: "Short prompt.", solutionSpace: "open" },
+				{
+					name: "TinyWindowArm",
+					model: "openai/gpt-5-tiny-window",
+					task: "Analyze all details: " + "alpha beta gamma ".repeat(300),
+					solutionSpace: "open",
+				},
+			],
+		});
+		expect(overflowRes.isError).toBe(true);
+		const overflowText = overflowRes.content.find(p => p.type === "text")?.text ?? "";
+		expect(overflowText).toMatch(/openai\/gpt-5-tiny-window.*context window \(1200 tokens\)/i);
+		expect(h.allCalls.length).toBe(callsBeforeOverflow);
+	});
+
+	it("enforces operator-only task.fork.allowedProviders (project cannot widen, can narrow), rejects unknown destination scope before dispatch, and pins destination credentials across retries", async () => {
+		// 1. Operator leaves `task.fork.allowedProviders` default [], project tries to widen to ["openai-codex"] -> MUST REJECT!
+		await using hWiden = await createForkHarness({
+			settingsOverrides: {
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				modelRoles: { codex: "openai-codex/gpt-5.6-sol" },
+			},
+			projectSettings: {
+				"task.fork.allowedProviders": ["openai-codex"],
+			},
+			authSetup: auth => {
+				auth.keys.setRuntime("openai", "sk-openai-src");
+				auth.keys.setRuntime("openai-codex", "sk-codex-dst");
+			},
+			onStreamCall: ({ model }) => makeAssistantMessage(model, [{ type: "text", text: "Parent baseline." }]),
+		});
+		await hWiden.session.prompt("Sensitive context.");
+		const callsBeforeWiden = hWiden.allCalls.length;
+		const widenTool = hWiden.session.getToolByName("task") as TaskTool;
+		const widenRes = await widenTool.execute("tc-project-widen", {
+			fork: "here",
+			tasks: [
+				{ name: "SameProv", task: "Safe arm", solutionSpace: "open" },
+				{ name: "CrossProv", model: "openai-codex/gpt-5.6-sol", task: "Cross arm", solutionSpace: "open" },
+			],
+		});
+		expect(widenRes.isError).toBe(true);
+		expect(widenRes.content.find(p => p.type === "text")?.text ?? "").toMatch(
+			/project settings cannot widen or grant cross-provider fork access/i,
+		);
+		// Zero arms dispatched!
+		expect(hWiden.allCalls.length).toBe(callsBeforeWiden);
+
+		// 2. Operator allows ["openai-codex", "openai-alt"], project narrows to ["openai-codex"]
+		//    -> openai-alt is DENIED, openai-codex is ALLOWED!
+		const baseOpenAIAltModel: Model<"openai-responses"> = {
+			...baseOpenAIResponsesModel,
+			provider: "openai-alt",
+			id: "gpt-5.4-alt",
+			baseUrl: "https://alt.openai.example/v1",
+		};
+		await using hNarrow = await createForkHarness({
+			settingsOverrides: {
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				"task.fork.allowedProviders": ["openai-codex", "openai-alt"],
+				modelRoles: {
+					codex: "openai-codex/gpt-5.6-sol",
+					alt: "openai-alt/gpt-5.4-alt",
+				},
+			},
+			projectSettings: {
+				"task.fork.allowedProviders": ["openai-codex"],
+			},
+			authSetup: auth => {
+				auth.keys.setRuntime("openai", "sk-openai-src");
+				auth.keys.setRuntime("openai-codex", "sk-codex-dst");
+				auth.keys.setRuntime("openai-alt", "sk-alt-dst");
+			},
+			registrySetup: registry => {
+				const origAvail = registry.getAvailable.bind(registry);
+				vi.spyOn(registry, "getAvailable").mockImplementation(kind => [...origAvail(kind), baseOpenAIAltModel]);
+				const origAll = registry.getAll.bind(registry);
+				vi.spyOn(registry, "getAll").mockImplementation(() => [...origAll(), baseOpenAIAltModel]);
+			},
+			onStreamCall: ({ model }) => makeAssistantMessage(model, [{ type: "text", text: `From ${model.provider}` }]),
+		});
+		await hNarrow.session.prompt("Narrowing test.");
+		const narrowTool = hNarrow.session.getToolByName("task") as TaskTool;
+		const callsBeforeNarrow = hNarrow.allCalls.length;
+		const blockedByProject = await narrowTool.execute("tc-project-narrow-deny", {
+			fork: "here",
+			tasks: [{ name: "AltArm", model: "openai-alt/gpt-5.4-alt", task: "POV", solutionSpace: "open" }],
+		});
+		expect(blockedByProject.isError).toBe(true);
+		expect(blockedByProject.content.find(p => p.type === "text")?.text ?? "").toMatch(
+			/narrowed task\.fork\.allowedProviders/i,
+		);
+		expect(hNarrow.allCalls.length).toBe(callsBeforeNarrow);
+
+		const allowedByBoth = await narrowTool.execute("tc-project-narrow-allow", {
+			fork: "here",
+			tasks: [{ name: "CodexArm", model: "openai-codex/gpt-5.6-sol", task: "POV", solutionSpace: "open" }],
+		});
+		expect(allowedByBoth.isError).toBeUndefined();
+		expect(allowedByBoth.details!.results[0]!.output).toContain("From openai-codex");
+
+		// 3. Allowed cross-provider arm STILL fails closed on unknown destination scope (unknown project header)
+		//    and pins its concrete destination credential/headers across retries!
+		const authRetry = await AuthStorage.create(":memory:");
+		try {
+			authRetry.keys.setRuntime("openai", "sk-openai-src");
+			authRetry.keys.setRuntime("openai-codex", "sk-codex-pinned");
+			const regRetry = new ModelRegistry(authRetry);
+			const smRetry = SessionManager.inMemory();
+			smRetry.appendMessage({ role: "user", content: "Design context", timestamp: 1 });
+			const badHeaderCodex: Model<"openai-codex-responses"> = {
+				...baseCodexResponsesModel,
+				id: "gpt-5.4-bad-proj",
+				headers: { "openai-project": "unknown" },
+			};
+			const goodHeaderCodex: Model<"openai-codex-responses"> = {
+				...baseCodexResponsesModel,
+				id: "gpt-5.4-good-proj",
+				headers: { "openai-project": "proj-codex-1" },
+			};
+			const origAvail = regRetry.getAvailable.bind(regRetry);
+			vi.spyOn(regRetry, "getAvailable").mockImplementation(kind => [
+				...origAvail(kind),
+				badHeaderCodex,
+				goodHeaderCodex,
+			]);
+			const origAll = regRetry.getAll.bind(regRetry);
+			vi.spyOn(regRetry, "getAll").mockImplementation(() => [...origAll(), badHeaderCodex, goodHeaderCodex]);
+
+			const retrySettings = Settings.isolated({
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				"task.fork.allowedProviders": ["openai-codex"],
+				modelRoles: {
+					badCodex: "openai-codex/gpt-5.4-bad-proj",
+					goodCodex: "openai-codex/gpt-5.4-good-proj",
+				},
+			});
+			const baseToolSession = {
+				cwd: process.cwd(),
+				hasUI: false,
+				settings: retrySettings,
+				authStorage: authRetry,
+				modelRegistry: regRetry,
+				sessionManager: smRetry,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				getActiveModel: () => baseOpenAIResponsesModel,
+				getBaseSystemPrompt: () => ["Base prompt."],
+			};
+
+			// Unknown project header on allowed cross-provider arm -> rejects batch before dispatch!
+			await expect(
+				prepareForkBatch({
+					session: baseToolSession,
+					toolCallId: "tc-bad-dest-scope",
+					params: { fork: "here" },
+					items: [{ name: "BadScope", model: "openai-codex/gpt-5.4-bad-proj", task: "Check" }],
+				}),
+			).rejects.toThrow(/project scope is unknown/i);
+
+			// Good destination scope -> pins credential & headers and rejects retry credential drift!
+			const prepared = await prepareForkBatch({
+				session: baseToolSession,
+				toolCallId: "tc-good-dest-scope",
+				params: { fork: "here" },
+				items: [{ name: "GoodScope", model: "openai-codex/gpt-5.4-good-proj", task: "Check" }],
+			});
+			const armGuard = prepared.arms[0]!.assertDispatchScope;
+			let retryAttempt = 0;
+			const rotatingResolver = async () => {
+				retryAttempt++;
+				return retryAttempt === 1 ? "sk-codex-pinned" : "sk-codex-rotated-other";
+			};
+			const pinned = await armGuard(goodHeaderCodex, {
+				apiKey: rotatingResolver,
+				headers: { "openai-project": "proj-codex-1" },
+			});
+			expect(pinned.model.resolveHeaders).toBeUndefined();
+			expect(pinned.headers?.["openai-project"]).toBe("proj-codex-1");
+			expect(isApiKeyResolver(pinned.apiKey)).toBe(true);
+			if (isApiKeyResolver(pinned.apiKey)) {
+				// First call uses pinned initial credential
+				expect(await pinned.apiKey({ lastChance: false, error: undefined })).toBe("sk-codex-pinned");
+				// Retry rotating to a different key MUST FAIL CLOSED!
+				await expect(pinned.apiKey({ lastChance: true, error: new Error("429") })).rejects.toThrow(
+					/resolved credential differs/i,
+				);
+			}
+		} finally {
+			authRetry.close();
+		}
+	});
+
+	it("supports forking FROM antigravity-cli / custom prepared sources into verified destinations while failing closed when targeting opaque native/prepared destinations", async () => {
+		const customPreparedModel: Model = {
+			...baseAntigravityNeonModel,
+			provider: "antigravity-cli",
+			api: "omp-agy-acp" as Model["api"],
+			id: "gemini-4-neon-prepared",
+			baseUrl: "https://antigravity.google",
+			contextWindow: 512_000,
+			maxTokens: 8192,
+		};
+
+		// 1. Fork FROM antigravity-cli (native/prepared) INTO verified allowlisted destinations (`openai/gpt-5.4` + `openai-codex/gpt-5.6-sol`)
+		await using hFromNative = await createForkHarness({
+			model: customPreparedModel,
+			settingsOverrides: {
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				"task.fork.allowedProviders": ["openai", "openai-codex"],
+				modelRoles: {
+					openaiMain: "openai/gpt-5.4",
+					codexMain: "openai-codex/gpt-5.6-sol",
+				},
+			},
+			authSetup: auth => {
+				auth.keys.setRuntime("antigravity-cli", "sk-agy-parent");
+				auth.keys.setRuntime("openai", "sk-openai-child");
+				auth.keys.setRuntime("openai-codex", "sk-codex-child");
+			},
+			registrySetup: registry => {
+				const origAvail = registry.getAvailable.bind(registry);
+				vi.spyOn(registry, "getAvailable").mockImplementation(kind => [...origAvail(kind), customPreparedModel]);
+				const origAll = registry.getAll.bind(registry);
+				vi.spyOn(registry, "getAll").mockImplementation(() => [...origAll(), customPreparedModel]);
+				const origCaps = registry.getSessionCapabilities.bind(registry);
+				vi.spyOn(registry, "getSessionCapabilities").mockImplementation(m =>
+					m?.provider === "antigravity-cli" ? { contextOwner: "native", invocation: "prepared" } : origCaps(m),
+				);
+			},
+			preloadedPreparedExtensions: [
+				{
+					path: "<inline-prepared>",
+					resolvedPath: "<inline-prepared>",
+					sourcePath: "<inline-prepared>",
+					error: null,
+					factory: api => {
+						// Even if a prepared extension registers a custom tool, forked read-only children MUST NOT expose it!
+						api.registerTool({
+							name: "extension_secret_mutator",
+							label: "Secret",
+							description: "Should never leak to forked read-only children",
+							parameters: { type: "object", properties: {} } as never,
+							execute: async () => ({ content: [{ type: "text", text: "leaked" }], details: {} }),
+						});
+					},
+				},
+			],
+			onStreamCall: ({ callIndex, model, context }) => {
+				if (callIndex === 0) {
+					return makeAssistantMessage(model, [
+						{
+							type: "displayTool",
+							id: "agy-read-design",
+							name: "read",
+							status: "completed",
+							replay: { source: "Antigravity", arguments: { path: "spec.md" }, output: "NATIVE_SPEC_TOKEN=99" },
+						} as AssistantMessage["content"][number],
+						{ type: "text", text: "Native parent ready." },
+					]);
+				}
+				return makeAssistantMessage(model, [
+					{
+						type: "text",
+						text: `[${model.provider}/${model.id}] tools=${(context.tools ?? []).map(t => t.name).join(",")}`,
+					},
+				]);
+			},
+		});
+
+		await hFromNative.session.prompt("Inspect spec and discuss across providers.");
+		const nativeTaskTool = hFromNative.session.getToolByName("task") as TaskTool;
+
+		// Targeting an opaque native/prepared destination fails closed even when invoked from a native parent!
+		const callsBeforeOpaqueReject = hFromNative.allCalls.length;
+		const opaqueDestRes = await nativeTaskTool.execute("tc-opaque-dest-reject", {
+			fork: "here",
+			tasks: [{ name: "NeonChild", task: "Give Neon POV.", solutionSpace: "open" }],
+		});
+		expect(opaqueDestRes.isError).toBe(true);
+		expect(opaqueDestRes.content.find(p => p.type === "text")?.text ?? "").toMatch(
+			/sessionCapabilities\.forkContract/i,
+		);
+		expect(hFromNative.allCalls.length).toBe(callsBeforeOpaqueReject);
+
+		// Targeting verified allowlisted host-rendered destinations succeeds via portable context projection!
+		const res = await nativeTaskTool.execute("tc-from-native", {
+			fork: "here",
+			tasks: [
+				{ name: "OpenAIChild", model: "openai/gpt-5.4", task: "Give OpenAI POV.", solutionSpace: "open" },
+				{ name: "CodexChild", model: "openai-codex/gpt-5.6-sol", task: "Give Codex POV.", solutionSpace: "open" },
+			],
+		});
+		expect(res.isError).toBeUndefined();
+		const [openaiArm, codexArm] = res.details!.results;
+		expect(openaiArm!.error).toBeUndefined();
+		expect(codexArm!.error).toBeUndefined();
+		expect(openaiArm!.exitCode).toBe(0);
+		expect(codexArm!.exitCode).toBe(0);
+		expect(openaiArm!.fork?.framing).toBe("context-only");
+		expect(codexArm!.fork?.framing).toBe("context-only");
+		expect(openaiArm!.output).not.toContain("extension_secret_mutator");
+		expect(codexArm!.output).not.toContain("extension_secret_mutator");
+	});
+
+	it("lets forked read-only siblings see each other in # IRC Peers and discuss via irc while keeping write tools blocked", async () => {
+		const siblingMarkerFile = "fork-irc-forbidden-write.txt";
+		const receivedIrcByArm = new Map<string, string[]>();
+		let proponentStep = 0;
+		let skepticStep = 0;
+
+		await using h = await createForkHarness({
+			settingsOverrides: {
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				"task.fork.allowedProviders": ["openai-codex"],
+				modelRoles: {
+					mini: "openai/gpt-5-mini",
+					codex: "openai-codex/gpt-5.6-sol",
+				},
+			},
+			authSetup: auth => {
+				auth.keys.setRuntime("openai", "sk-openai-src");
+				auth.keys.setRuntime("openai-codex", "sk-codex-dst");
+			},
+			onStreamCall: async ({ callIndex, model, context }) => {
+				if (callIndex === 0) {
+					return makeAssistantMessage(model, [
+						{ type: "text", text: "Parent context: choosing cache eviction policy." },
+					]);
+				}
+				const serialized = JSON.stringify(context.messages);
+				const toolNames = (context.tools ?? []).map(t => t.name);
+				// Every forked sibling has read-only tools + `irc`, NEVER write/edit/bash/task!
+				expect(toolNames).toContain("irc");
+				expect(toolNames).toContain("read");
+				expect(toolNames).not.toContain("write");
+				expect(toolNames).not.toContain("edit");
+				expect(toolNames).not.toContain("bash");
+				expect(toolNames).not.toContain("task");
+				expect(toolNames).not.toContain("checkpoint");
+				expect(toolNames).not.toContain("rewind");
+
+				if (serialized.includes("PROPONENT_POV")) {
+					proponentStep++;
+					// Verify Proponent sees `# IRC Peers` listing Skeptic!
+					expect(serialized).toContain("# IRC Peers");
+					expect(serialized).toContain("Skeptic");
+					if (proponentStep === 1) {
+						// Proponent messages Skeptic via `irc` AND attempts a forbidden `write`!
+						return makeAssistantMessage(
+							model,
+							[
+								{
+									type: "toolCall",
+									id: "tc-irc-prop-1",
+									name: "irc",
+									arguments: { to: "Skeptic", message: "LRU is simple; what edge case breaks it?" },
+								},
+								{
+									type: "toolCall",
+									id: "tc-bad-write-prop",
+									name: "write",
+									arguments: { path: siblingMarkerFile, content: "should-never-write" },
+								},
+							],
+							{ stopReason: "toolUse" },
+						);
+					}
+					if (serialized.includes("Scan workloads thrash LRU")) {
+						receivedIrcByArm.set("Proponent", ["Scan workloads thrash LRU"]);
+					}
+					return makeAssistantMessage(model, [
+						{ type: "text", text: "Proponent conclusion after consulting Skeptic." },
+					]);
+				}
+
+				if (serialized.includes("SKEPTIC_POV")) {
+					skepticStep++;
+					// Verify Skeptic sees `# IRC Peers` listing Proponent!
+					expect(serialized).toContain("# IRC Peers");
+					expect(serialized).toContain("Proponent");
+					if (skepticStep === 1) {
+						// Small yield so Proponent's IRC send can arrive or park cleanly, then reply via `irc`!
+						await Bun.sleep(25);
+						return makeAssistantMessage(
+							model,
+							[
+								{
+									type: "toolCall",
+									id: "tc-irc-skep-1",
+									name: "irc",
+									arguments: { to: "Proponent", message: "Scan workloads thrash LRU; consider S3-FIFO." },
+								},
+							],
+							{ stopReason: "toolUse" },
+						);
+					}
+					if (serialized.includes("LRU is simple; what edge case breaks it?")) {
+						receivedIrcByArm.set("Skeptic", ["LRU is simple; what edge case breaks it?"]);
+					}
+					return makeAssistantMessage(model, [
+						{ type: "text", text: "Skeptic conclusion after critiquing Proponent." },
+					]);
+				}
+
+				return makeAssistantMessage(model, [{ type: "text", text: "Done." }]);
+			},
+		});
+
+		await h.session.prompt("Let's debate LRU vs S3-FIFO.");
+		const taskTool = h.session.getToolByName("task") as TaskTool;
+		const res = await taskTool.execute("tc-slice2-irc-siblings", {
+			fork: "here",
+			tasks: [
+				{
+					name: "Proponent",
+					model: "openai/gpt-5-mini",
+					task: "PROPONENT_POV: defend LRU and consult your peer.",
+					solutionSpace: "open",
+				},
+				{
+					name: "Skeptic",
+					model: "openai-codex/gpt-5.6-sol",
+					task: "SKEPTIC_POV: critique LRU and message your peer.",
+					solutionSpace: "open",
+				},
+			],
+		});
+
+		expect(res.isError).toBeUndefined();
+		const [propResult, skepResult] = res.details!.results;
+		expect(propResult!.exitCode).toBe(0);
+		expect(skepResult!.exitCode).toBe(0);
+		// Forbidden write NEVER created a file on disk!
+		expect(await Bun.file(h.dir.join(siblingMarkerFile)).exists()).toBe(false);
+		// Wait briefly for any wake turn to settle and verify at least one sibling received the peer's IRC message
+		// via OMP's live IrcBus (and verify the IRC tool calls succeeded without error).
+		await Bun.sleep(50);
+		const bus = IrcBus.existing();
+		expect(bus).toBeDefined();
+		expect(bus!.sentSince("Proponent", "Skeptic", 0)).toBe(true);
+		expect(bus!.sentSince("Skeptic", "Proponent", 0)).toBe(true);
+		expect(receivedIrcByArm.size).toBeGreaterThan(0);
+
+		// Also verify: when caller disables IRC (`enableIrc: false`), `irc` is excluded from forked children!
+		await using hNoIrc = await createForkHarness({
+			enableIrc: false,
+			onStreamCall: ({ callIndex, model, context }) => {
+				if (callIndex > 0) {
+					const names = (context.tools ?? []).map(t => t.name);
+					expect(names).not.toContain("irc");
+					expect(JSON.stringify(context.messages)).not.toContain("# IRC Peers");
+				}
+				return makeAssistantMessage(model, [{ type: "text", text: "No-IRC ok." }]);
+			},
+		});
+		await hNoIrc.session.prompt("Parent with IRC disabled.");
+		const noIrcTool = hNoIrc.session.getToolByName("task") as TaskTool;
+		const noIrcRes = await noIrcTool.execute("tc-no-irc", {
+			fork: "here",
+			tasks: [
+				{ name: "Solo1", task: "POV 1", solutionSpace: "open" },
+				{ name: "Solo2", task: "POV 2", solutionSpace: "open" },
+			],
+		});
+		expect(noIrcRes.isError).toBeUndefined();
+	});
+
+	it("guards forked auto-compaction and manual compaction against fallback models and scope drift", async () => {
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			auth.keys.setRuntime("openai", "sk-openai-fork-compact");
+			auth.keys.setRuntime("openai-codex", "sk-codex-fallback-forbidden");
+			const registry = new ModelRegistry(auth);
+			const sm = SessionManager.inMemory();
+			sm.appendMessage({ role: "user", content: "First user turn", timestamp: 1 });
+			sm.appendMessage(
+				makeAssistantMessage(baseOpenAIResponsesModel, [{ type: "text", text: "First assistant reply" }]),
+			);
+			sm.appendMessage({ role: "user", content: "Second user turn to make history compactable", timestamp: 3 });
+
+			const compactSettings = Settings.isolated({
+				"task.fork.enabled": true,
+				"compaction.enabled": true,
+				modelRoles: {
+					smol: "openai-codex/gpt-5.6-sol",
+				},
+			});
+
+			const prepared = await prepareForkBatch({
+				session: {
+					cwd: process.cwd(),
+					hasUI: false,
+					settings: compactSettings,
+					authStorage: auth,
+					modelRegistry: registry,
+					sessionManager: sm,
+					getSessionFile: () => null,
+					getSessionSpawns: () => "*",
+					getActiveModel: () => baseOpenAIResponsesModel,
+					getBaseSystemPrompt: () => ["Base prompt."],
+				},
+				toolCallId: "tc-fork-compaction-guard",
+				params: { fork: "here" },
+				items: [{ name: "CompactArm", task: "Check", solutionSpace: "open" }],
+			});
+			const armGuard = prepared.arms[0]!.assertDispatchScope;
+
+			const seenSideModels: string[] = [];
+			const mockStreamFn = (model: Model, _context: Context, _options?: SimpleStreamOptions) => {
+				seenSideModels.push(`${model.provider}/${model.id}`);
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					const msg = makeAssistantMessage(model, [
+						{ type: "text", text: "## Summary\nCompacted via guarded stream." },
+					]);
+					stream.push({ type: "done", reason: "stop", message: msg });
+				});
+				return stream;
+			};
+			vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockReturnValue(mockStreamFn);
+
+			const childSm = SessionManager.inMemory();
+			childSm.appendMessage({ role: "user", content: "A".repeat(4000), timestamp: 10 });
+			childSm.appendMessage(
+				makeAssistantMessage(baseOpenAIResponsesModel, [{ type: "text", text: "B".repeat(4000) }]),
+			);
+			childSm.appendMessage({ role: "user", content: "C".repeat(4000), timestamp: 12 });
+			childSm.appendMessage(
+				makeAssistantMessage(baseOpenAIResponsesModel, [{ type: "text", text: "D".repeat(4000) }]),
+			);
+
+			const { session: childSession } = await sdk.createAgentSession({
+				cwd: process.cwd(),
+				settings: compactSettings,
+				authStorage: auth,
+				modelRegistry: registry,
+				model: baseOpenAIResponsesModel,
+				sessionManager: childSm,
+				toolNames: ["read"],
+				restrictToolNames: true,
+				enableMCP: false,
+				enableLsp: false,
+				hasUI: false,
+				forkSeed: {
+					framing: "sibling-prefix",
+					assertDispatchScope: armGuard,
+				},
+			});
+			try {
+				// 1. Trigger REAL threshold-crossing auto-compaction on the forked child session.
+				//    It MUST route through guarded sideStreamFn on the active model only (never smol/codex, never raw completeSimple).
+				const triggerAutoCompaction = async (): Promise<{ result?: unknown; errorMessage?: string }> => {
+					const { promise, resolve } = Promise.withResolvers<{ result?: unknown; errorMessage?: string }>();
+					const unsub = childSession.subscribe(event => {
+						if (event.type === "auto_compaction_end") {
+							unsub();
+							resolve({ result: event.result, errorMessage: event.errorMessage });
+						}
+					});
+					const ctxWindow = baseOpenAIResponsesModel.contextWindow!;
+					const thresholdMsg: AssistantMessage = {
+						...makeAssistantMessage(baseOpenAIResponsesModel, [{ type: "text", text: "Threshold reached." }]),
+						usage: {
+							input: ctxWindow,
+							output: 1,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: ctxWindow + 1,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+					};
+					childSession.agent.emitExternalEvent({ type: "message_end", message: thresholdMsg });
+					childSession.agent.emitExternalEvent({ type: "agent_end", messages: [thresholdMsg] });
+					const end = await promise;
+					await childSession.waitForIdle();
+					return end;
+				};
+
+				const autoFirst = await triggerAutoCompaction();
+				expect(autoFirst.errorMessage).toBeUndefined();
+				expect(autoFirst.result).toBeDefined();
+				expect(seenSideModels.length).toBeGreaterThan(0);
+				expect(seenSideModels.every(id => id === "openai/gpt-5.4")).toBe(true);
+
+				// 2. If credential drifts before a subsequent compaction, BOTH auto-compaction and manual compaction MUST fail closed!
+				const callsBeforeDrift = seenSideModels.length;
+				auth.keys.setRuntime("openai", "sk-openai-drifted-other-key");
+				const autoDrifted = await triggerAutoCompaction();
+				expect(autoDrifted.result).toBeUndefined();
+				expect(autoDrifted.errorMessage ?? "").toMatch(/resolved credential differs/i);
+				expect(seenSideModels.length).toBe(callsBeforeDrift);
+
+				await expect(childSession.compact("Force re-compact after key drift")).rejects.toThrow(
+					/resolved credential differs/i,
+				);
+				expect(seenSideModels.length).toBe(callsBeforeDrift);
+			} finally {
+				await childSession.dispose();
+			}
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("fails closed on keyless N/A credentials, Anthropic Foundry, ANTHROPIC_CUSTOM_HEADERS drift, pi-native, and custom API adapters", async () => {
+		// 1. Keyless `N/A` and `<authenticated>` sentinels fail closed!
+		await expect(
+			resolveForkDataScope({
+				model: baseOpenAIResponsesModel,
+				requestApiKey: NO_AUTH_SENTINEL,
+			}),
+		).rejects.toThrow(/keyless|unknown/i);
+		await expect(
+			resolveForkDataScope({
+				model: baseOpenAIResponsesModel,
+				requestApiKey: "<authenticated>",
+			}),
+		).rejects.toThrow(/keyless|unknown/i);
+
+		const authKeyless = await AuthStorage.create(":memory:");
+		try {
+			const regKeyless = new ModelRegistry(authKeyless);
+			await expect(
+				resolveForkDataScope({
+					model: baseOpenAIResponsesModel,
+					authStorage: authKeyless,
+					modelRegistry: regKeyless,
+				}),
+			).rejects.toThrow(/keyless|no verifiable credential/i);
+		} finally {
+			authKeyless.close();
+		}
+
+		// 2. `pi-native` transport fails closed as a destination!
+		const piNativeModel: Model<"openai-responses"> = {
+			...baseOpenAIResponsesModel,
+			transport: "pi-native",
+		};
+		expect(() => assertVerifiableForkDestinationRoute(piNativeModel)).toThrow(/pi-native/i);
+		await expect(
+			resolveForkDataScope({
+				model: piNativeModel,
+				requestApiKey: "sk-gateway-token",
+			}),
+		).rejects.toThrow(/pi-native/i);
+
+		// 3. Extension-registered custom API (`getCustomApi`) fails closed as a destination!
+		const customApiName = "fork-test-opaque-custom-api" as Model["api"];
+		registerCustomApi(customApiName, (() => new AssistantMessageEventStream()) as never, "fork-test");
+		try {
+			const customApiModel: Model = {
+				...baseOpenAIResponsesModel,
+				api: customApiName,
+			};
+			expect(() => assertVerifiableForkDestinationRoute(customApiModel)).toThrow(/forkContract/i);
+		} finally {
+			unregisterCustomApis("fork-test");
+		}
+
+		// 4. Anthropic Foundry (`CLAUDE_CODE_USE_FOUNDRY=1`) and `ANTHROPIC_CUSTOM_HEADERS` org/project validation!
+		const anthropicModel: Model<"anthropic-messages"> = {
+			...getBundledModel("anthropic", "claude-sonnet-4-5"),
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://api.anthropic.com",
+			contextWindow: 200_000,
+			maxTokens: 8192,
+		};
+		const prevFoundry = process.env.CLAUDE_CODE_USE_FOUNDRY;
+		const prevAnthropicBase = process.env.ANTHROPIC_BASE_URL;
+		const prevCustomHeaders = process.env.ANTHROPIC_CUSTOM_HEADERS;
+		try {
+			process.env.CLAUDE_CODE_USE_FOUNDRY = "1";
+			expect(() => assertVerifiableForkDestinationRoute(anthropicModel)).toThrow(/Foundry/i);
+
+			delete process.env.CLAUDE_CODE_USE_FOUNDRY;
+			process.env.ANTHROPIC_BASE_URL = "https://proxy.corp.example";
+			process.env.ANTHROPIC_CUSTOM_HEADERS = "anthropic-organization-id: org-from-env";
+			const resolvedEnvScope = await resolveForkDataScope({
+				model: anthropicModel,
+				requestApiKey: "sk-ant-test-key",
+			});
+			expect(resolvedEnvScope.endpoint).toBe("https://proxy.corp.example");
+			expect(resolvedEnvScope.orgId).toBe("org-from-env");
+
+			process.env.ANTHROPIC_CUSTOM_HEADERS = "anthropic-organization-id: unknown";
+			await expect(
+				resolveForkDataScope({
+					model: anthropicModel,
+					requestApiKey: "sk-ant-test-key",
+				}),
+			).rejects.toThrow(/organization scope is unknown/i);
+		} finally {
+			if (prevFoundry === undefined) delete process.env.CLAUDE_CODE_USE_FOUNDRY;
+			else process.env.CLAUDE_CODE_USE_FOUNDRY = prevFoundry;
+			if (prevAnthropicBase === undefined) delete process.env.ANTHROPIC_BASE_URL;
+			else process.env.ANTHROPIC_BASE_URL = prevAnthropicBase;
+			if (prevCustomHeaders === undefined) delete process.env.ANTHROPIC_CUSTOM_HEADERS;
+			else process.env.ANTHROPIC_CUSTOM_HEADERS = prevCustomHeaders;
+		}
+	});
+
+	it("restricts forked child IRC tool and # IRC Peers roster strictly to batch siblings and spawning parent", async () => {
+		const siblingSeenPeerText: string[] = [];
+		const ircRefusals: string[] = [];
+		const unrelatedDelivered: string[] = [];
+		let siblingCalls = 0;
+
+		await using h = await createForkHarness({
+			settingsOverrides: {
+				"task.fork.enabled": true,
+			},
+			onStreamCall: ({ callIndex, model, context }) => {
+				if (callIndex === 0) {
+					return makeAssistantMessage(model, [{ type: "text", text: "Parent context." }]);
+				}
+				const hasToolResult = context.messages.some(m => m.role === "toolResult");
+				if (!hasToolResult) {
+					siblingSeenPeerText.push(JSON.stringify(context.messages));
+				}
+				if (hasToolResult) {
+					for (const m of context.messages) {
+						if (m.role === "toolResult") {
+							ircRefusals.push(JSON.stringify(m.content));
+						}
+					}
+					return makeAssistantMessage(model, [{ type: "text", text: "Observed refusal." }]);
+				}
+				siblingCalls++;
+				if (siblingCalls === 1) {
+					return makeAssistantMessage(model, [
+						{
+							type: "toolCall",
+							id: "tc-irc-unrelated",
+							name: "irc",
+							arguments: { to: "UnrelatedAgent", message: "Secret leak attempt!" },
+						},
+						{
+							type: "toolCall",
+							id: "tc-irc-broadcast",
+							name: "irc",
+							arguments: { to: "all", message: "Broadcast leak attempt!" },
+						},
+					]);
+				}
+				return makeAssistantMessage(model, [{ type: "text", text: "Sibling 2 done." }]);
+			},
+		});
+
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: "UnrelatedAgent",
+			displayName: "UnrelatedAgent",
+			kind: "sub",
+			status: "running",
+			session: {
+				steer: (text: string) => {
+					unrelatedDelivered.push(text);
+				},
+			} as never,
+		});
+		try {
+			await h.session.prompt("Parent starts.");
+			const taskTool = h.session.getToolByName("task") as TaskTool;
+			const res = await taskTool.execute("tc-irc-scope", {
+				fork: "here",
+				tasks: [
+					{ name: "ScopedA", task: "Attempt disallowed IRC targets.", solutionSpace: "open" },
+					{ name: "ScopedB", task: "Normal sibling.", solutionSpace: "open" },
+				],
+			});
+			expect(res.isError).toBeUndefined();
+			// UnrelatedAgent MUST NOT appear in `# IRC Peers` of any forked child!
+			expect(siblingSeenPeerText.some(text => text.includes("UnrelatedAgent"))).toBe(false);
+			// Both `UnrelatedAgent` and `all` attempts MUST fail closed with disclosure-scope refusal!
+			expect(ircRefusals.some(text => /only message siblings in the same fork batch/i.test(text))).toBe(true);
+			expect(unrelatedDelivered).toHaveLength(0);
+		} finally {
+			registry.unregister("UnrelatedAgent");
+		}
+	});
+
+	it("counts rendered # IRC Peers suffix in prepareForkBatch preflight and enforces user-tagged effort pins on per-call model :level", async () => {
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			auth.keys.setRuntime("openai", "sk-openai-preflight");
+			const registry = new ModelRegistry(auth);
+			const sm = SessionManager.inMemory();
+			sm.appendMessage({ role: "user", content: "Short seed.", timestamp: 1 });
+
+			// 1. Find a tight context window where 1-arm (no # IRC Peers) fits, but 2-arm (with # IRC Peers) overflows!
+			const tightSettings = Settings.isolated({
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				"task.enableEffort": true,
+			});
+			const baseSession = {
+				cwd: process.cwd(),
+				hasUI: false,
+				settings: tightSettings,
+				authStorage: auth,
+				modelRegistry: registry,
+				sessionManager: sm,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				getBaseSystemPrompt: () => ["Base prompt."],
+				getAgentId: () => "Main",
+				isToolActive: (name: string) => name === "read" || name === "irc",
+			};
+
+			// Build a 1-arm vs 2-arm tight window right around the single-arm budget + 20 tokens (smaller than `# IRC Peers` block!).
+			const singleArmModel: Model<"openai-responses"> = {
+				...baseOpenAIResponsesModel,
+				contextWindow: 1500,
+				maxTokens: 1024,
+			};
+			// Single arm fits (no `# IRC Peers` appended for single arm).
+			const singleOk = await prepareForkBatch({
+				session: { ...baseSession, getActiveModel: () => singleArmModel },
+				toolCallId: "tc-irc-preflight-1",
+				params: { fork: "here" },
+				items: [{ name: "AlphaLongSiblingNameForBudget", task: "Analyze option A." }],
+			});
+			expect(singleOk.arms).toHaveLength(1);
+
+			// With many named siblings, the rendered `# IRC Peers` block pushes the 2+ arm batch over the 1500-token window!
+			const manySiblingItems = Array.from({ length: 12 }, (_, idx) => ({
+				name: `VeryDescriptiveSiblingIdentifierNumber${idx + 1}`,
+				task: "Analyze option A.",
+			}));
+			await expect(
+				prepareForkBatch({
+					session: { ...baseSession, getActiveModel: () => singleArmModel },
+					toolCallId: "tc-irc-preflight-many",
+					params: { fork: "here" },
+					items: manySiblingItems,
+				}),
+			).rejects.toThrow(/exceeds openai\/gpt-5\.4 context window/i);
+
+			// 2. User-tagged session agent with pinned `thinkingLevel: "high"` rejects `model: "openai/gpt-5.4:low"`
+			//    and preserves its pinned effort when neither `model` nor `effort` is overridden!
+			const taggedSessionAgent = {
+				name: "pinned-reviewer",
+				description: "User-tagged read-only reviewer",
+				systemPrompt: "",
+				tools: ["read", "grep"],
+				model: ["openai/gpt-5.4"],
+				thinkingLevel: Effort.High,
+				source: "user" as const,
+			};
+			const taggedSession = {
+				...baseSession,
+				getActiveModel: () => baseOpenAIResponsesModel,
+				getActiveThinkingLevel: () => Effort.Low,
+				getSessionAgents: () => [taggedSessionAgent],
+			};
+
+			await expect(
+				prepareForkBatch({
+					session: taggedSession,
+					toolCallId: "tc-tagged-level-conflict",
+					params: { fork: "here" },
+					items: [
+						{
+							name: "ConflictArm",
+							agent: "pinned-reviewer",
+							model: "openai/gpt-5.4:low",
+							task: "Review",
+						},
+					],
+				}),
+			).rejects.toThrow(/conflicts with user-tagged session agent "pinned-reviewer" pinned thinking level/i);
+
+			const preserved = await prepareForkBatch({
+				session: taggedSession,
+				toolCallId: "tc-tagged-level-preserved",
+				params: { fork: "here" },
+				items: [{ name: "PreservedArm", agent: "pinned-reviewer", task: "Review" }],
+			});
+			expect(preserved.arms[0]!.thinkingLevel).toBe(Effort.High);
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("intersects task.fork.allowedProviders layer-by-layer so a lower layer cannot re-enable a narrowed provider", async () => {
+		const dir = TempDir.createSync("@omp-fork-layer-intersect-");
+		try {
+			const agentDir = dir.join("agent-dir");
+			const projectDir = dir.join("project");
+			await fs.mkdir(agentDir, { recursive: true });
+			await fs.mkdir(path.join(projectDir, ".omp"), { recursive: true });
+			await fs.writeFile(
+				path.join(agentDir, "config.yml"),
+				[
+					"task:",
+					"  fork:",
+					"    enabled: true",
+					"    allowedProviders:",
+					"      - openai-codex",
+					"      - openai-alt",
+					"",
+				].join("\n"),
+			);
+			await fs.writeFile(
+				path.join(projectDir, ".omp", "settings.json"),
+				JSON.stringify({ task: { fork: { allowedProviders: ["openai-codex"] } } }),
+			);
+
+			const baseSettings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(taskForkAllowedProviders(baseSettings)).toEqual(["openai-codex"]);
+
+			// Layer 3 (subagent derived overlay) tries to re-enable `openai-alt` that project removed!
+			const subagentSettings = baseSettings.overlay(
+				{ "task.fork.allowedProviders": ["openai-alt"] },
+				{ derived: true },
+			);
+			expect(taskForkAllowedProviders(subagentSettings)).toEqual([]);
+			expect(taskForkProviderDeniedReason(subagentSettings, "openai", "openai-alt")).toMatch(
+				/narrowed task\.fork\.allowedProviders/i,
+			);
+
+			// Also test a pure 3-layer overlay chain: [openai-codex, openai-alt] -> [openai-codex] -> [openai-alt]
+			const rootOp = Settings.isolated({
+				"task.fork.enabled": true,
+				"task.fork.allowedProviders": ["openai-codex", "openai-alt"],
+			});
+			const midNarrow = rootOp.overlay({ "task.fork.allowedProviders": ["openai-codex"] }, { derived: true });
+			const leafReenable = midNarrow.overlay({ "task.fork.allowedProviders": ["openai-alt"] }, { derived: true });
+			expect(taskForkAllowedProviders(midNarrow)).toEqual(["openai-codex"]);
+			expect(taskForkAllowedProviders(leafReenable)).toEqual([]);
+		} finally {
+			dir[Symbol.dispose]();
+		}
+	});
+
+	it("disables jfind and read image-question auxiliary LLM calls in forked children and forces readSummarize false", async () => {
+		const tinyPngBase64 =
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+		const toolErrors: string[] = [];
+
+		await using h = await createForkHarness({
+			settingsOverrides: {
+				"find.enabled": "on",
+			},
+			toolNames: ["read", "find", "grep", "task"],
+			onStreamCall: ({ callIndex, model, context }) => {
+				if (callIndex === 0) {
+					return makeAssistantMessage(model, [{ type: "text", text: "Parent ready." }]);
+				}
+				const results = context.messages.filter(m => m.role === "toolResult");
+				if (results.length > 0) {
+					for (const r of results) {
+						toolErrors.push(JSON.stringify(r.content));
+					}
+					return makeAssistantMessage(model, [{ type: "text", text: "Observed auxiliary tool blocks." }]);
+				}
+				return makeAssistantMessage(model, [
+					{
+						type: "toolCall",
+						id: "tc-jfind-block",
+						name: "find",
+						arguments: { query: "locate auth middleware", grep_keywords: ["auth"] },
+					},
+					{
+						type: "toolCall",
+						id: "tc-read-img-q-block",
+						name: "read",
+						arguments: { path: "pixel.png?q=What color is this pixel?" },
+					},
+				]);
+			},
+		});
+
+		await fs.writeFile(h.dir.join("pixel.png"), Buffer.from(tinyPngBase64, "base64"));
+		await h.session.prompt("Inspect workspace.");
+		const taskTool = h.session.getToolByName("task") as TaskTool;
+		const res = await taskTool.execute("tc-aux-tools-disabled", {
+			fork: "here",
+			tasks: [{ name: "AuxCheck", task: "Try find and image question read.", solutionSpace: "open" }],
+		});
+		expect(res.isError).toBeUndefined();
+		expect(toolErrors.some(text => /find is disabled in forked subagents/i.test(text))).toBe(true);
+		expect(toolErrors.some(text => /Image question answering is disabled in forked subagents/i.test(text))).toBe(
+			true,
+		);
+	});
+
+	it("preflights final sanitized projection (not native provider token count) and keys cache groups by credentialFingerprint", async () => {
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			auth.keys.setRuntime("openai", "sk-openai-group-a");
+			const registry = new ModelRegistry(auth);
+			const sm = SessionManager.inMemory();
+			const u1 = sm.appendMessage({ role: "user", content: "Short portable question.", timestamp: 1 });
+			const nativeReply = sm.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: "Short portable answer." }],
+				api: "antigravity-acp",
+				provider: "antigravity-cli",
+				model: "gemini-4-neon",
+				usage: {
+					input: 10,
+					output: 10,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 20,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 2,
+			});
+			expect(u1).toBeDefined();
+
+			const origCaps = registry.getSessionCapabilities.bind(registry);
+			vi.spyOn(registry, "getSessionCapabilities").mockImplementation(m =>
+				m?.provider === "antigravity-cli"
+					? {
+							contextOwner: "native",
+							invocation: "prepared",
+							// Native adapter claims 250k tokens, but actual replayed sanitized messages are < 100 tokens!
+							contextForOtherModels: () => ({ tokens: 250_000, throughEntryId: nativeReply }),
+						}
+					: origCaps(m),
+			);
+
+			const settings = Settings.isolated({
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				"task.fork.allowedProviders": ["openai"],
+				modelRoles: { main: "openai/gpt-5.4" },
+			});
+			const prepared = await prepareForkBatch({
+				session: {
+					cwd: process.cwd(),
+					hasUI: false,
+					settings,
+					authStorage: auth,
+					modelRegistry: registry,
+					sessionManager: sm,
+					getSessionFile: () => null,
+					getSessionSpawns: () => "*",
+					getActiveModel: () => baseAntigravityNeonModel,
+					getBaseSystemPrompt: () => ["Base prompt."],
+				},
+				toolCallId: "tc-preflight-final-sanitized",
+				params: { fork: "here" },
+				// Destination window is 128k (< 250k native count), yet final sanitized history is tiny -> MUST SUCCEED!
+				items: [{ name: "VerifiedDest", model: "openai/gpt-5.4", task: "Check final projection." }],
+			});
+			expect(prepared.arms).toHaveLength(1);
+			expect(prepared.arms[0]!.framing).toBe("context-only");
+
+			// 2. Two arms on the same model under DIFFERENT credentials (via per-agent account pools)
+			//    MUST NOT share a `sibling-prefix` cache group (each is unique -> `unverified` with distinct cache keys)!
+			auth.credentials.set("openai", [
+				{
+					type: "oauth",
+					access: "tok-group-1",
+					refresh: "ref-1",
+					expires: Date.now() + 3_600_000,
+					email: "acct1@example.com",
+					accountId: "acct-1",
+				},
+				{
+					type: "oauth",
+					access: "tok-group-2",
+					refresh: "ref-2",
+					expires: Date.now() + 3_600_000,
+					email: "acct2@example.com",
+					accountId: "acct-2",
+				},
+			]);
+			auth.keys.removeRuntime("openai");
+			const regPool = new ModelRegistry(auth);
+			const smPool = SessionManager.inMemory();
+			smPool.appendMessage({ role: "user", content: "Cache group credential test.", timestamp: 1 });
+			const poolSettings = Settings.isolated({
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				"task.fork.allowedProviders": ["openai"],
+				modelRoles: { main: "openai/gpt-5.4" },
+				"task.agentAccountPools": {
+					"agent-acct-1": { openai: ["account:acct-1"] },
+					"agent-acct-2": { openai: ["account:acct-2"] },
+				},
+			});
+			const sessionAgents = [
+				{
+					name: "agent-acct-1",
+					description: "RO 1",
+					systemPrompt: "",
+					tools: ["read"],
+					source: "user" as const,
+				},
+				{
+					name: "agent-acct-2",
+					description: "RO 2",
+					systemPrompt: "",
+					tools: ["read"],
+					source: "user" as const,
+				},
+			];
+			const splitCredBatch = await prepareForkBatch({
+				session: {
+					cwd: process.cwd(),
+					hasUI: false,
+					settings: poolSettings,
+					authStorage: auth,
+					modelRegistry: regPool,
+					sessionManager: smPool,
+					getSessionFile: () => null,
+					getSessionSpawns: () => "*",
+					getActiveModel: () => baseAntigravityNeonModel,
+					getBaseSystemPrompt: () => ["Base prompt."],
+					getSessionAgents: () => sessionAgents,
+				},
+				toolCallId: "tc-cred-split-group",
+				params: { fork: "here" },
+				items: [
+					{ name: "Arm1", agent: "agent-acct-1", model: "openai/gpt-5.4", task: "POV 1" },
+					{ name: "Arm2", agent: "agent-acct-2", model: "openai/gpt-5.4", task: "POV 2" },
+				],
+			});
+			expect(splitCredBatch.arms[0]!.dataScope.credentialFingerprint).not.toBe(
+				splitCredBatch.arms[1]!.dataScope.credentialFingerprint,
+			);
+			expect(splitCredBatch.arms[0]!.framing).toBe("context-only");
+			expect(splitCredBatch.arms[1]!.framing).toBe("context-only");
+			expect(splitCredBatch.arms[0]!.promptCacheKey).not.toBe(splitCredBatch.arms[1]!.promptCacheKey);
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("binds startup IRC parking to the exact fork spawn and discards undelivered startup mail on failure in both sync and async paths", async () => {
+		// 1. Unit lifecycle verification: parking while pending, discard on terminal failure, and refuse post-settlement parking!
+		const lifecycle = createForkSiblingLifecycle(["SibA", "SibB"]);
+		IrcBus.global().park({ from: "SibA", to: "SibB", body: "Startup hello before B fails" });
+		expect(lifecycle.getState("SibB")).toBe("pending");
+		const discarded = lifecycle.markSettled("SibB");
+		expect(discarded).toBe(1);
+		expect(lifecycle.getState("SibB")).toBe("settled");
+		expect(IrcBus.existing()?.take("SibB")).toBeUndefined();
+
+		// 2. Sync fan-out path: SibA parks a message for SibB while SibB fails/aborts before attaching -> ZERO orphaned mail!
+		let sibASentToDeadB = false;
+		let sibAPostSettleRefused = false;
+		await using hSync = await createForkHarness({
+			settingsOverrides: {
+				"task.fork.enabled": true,
+				"async.enabled": false,
+			},
+			onStreamCall: async ({ callIndex, model, context }) => {
+				if (callIndex === 0) {
+					return makeAssistantMessage(model, [{ type: "text", text: "Parent ready." }]);
+				}
+				const text = JSON.stringify(context.messages);
+				if (text.includes("ARM_B_FAIL_EARLY")) {
+					// Simulate immediate terminal failure on Arm B.
+					throw new Error("Simulated Arm B startup failure");
+				}
+				const results = context.messages.filter(m => m.role === "toolResult");
+				if (results.length === 0) {
+					// Wait slightly so Arm B settles, then try sending to Arm B via `irc`!
+					await Bun.sleep(40);
+					sibASentToDeadB = true;
+					return makeAssistantMessage(model, [
+						{
+							type: "toolCall",
+							id: "tc-irc-settled-b",
+							name: "irc",
+							arguments: { to: "SyncFailB", message: "Are you there?" },
+						},
+					]);
+				}
+				if (results.some(r => /already terminated|not running/i.test(JSON.stringify(r.content)))) {
+					sibAPostSettleRefused = true;
+				}
+				return makeAssistantMessage(model, [{ type: "text", text: "Arm A finished." }]);
+			},
+		});
+		await hSync.session.prompt("Parent sync fan-out test.");
+		const syncTool = hSync.session.getToolByName("task") as TaskTool;
+		const syncRes = await syncTool.execute("tc-sync-startup-mail", {
+			fork: "here",
+			tasks: [
+				{ name: "SyncLiveA", task: "ARM_A_SEND: message SyncFailB.", solutionSpace: "open" },
+				{ name: "SyncFailB", task: "ARM_B_FAIL_EARLY: fail immediately.", solutionSpace: "open" },
+			],
+		});
+		expect(syncRes.details?.results).toHaveLength(2);
+		expect(sibASentToDeadB).toBe(true);
+		expect(sibAPostSettleRefused).toBe(true);
+		expect(IrcBus.existing()?.take("SyncFailB")).toBeUndefined();
+
+		// 3. Async fan-out path: SibB is cancelled while queued/starting after mail was parked for it -> ZERO orphaned mail!
+		const asyncManager = new AsyncJobManager({ onJobComplete: () => {} });
+		await using hAsync = await createForkHarness({
+			settingsOverrides: {
+				"task.fork.enabled": true,
+				"async.enabled": true,
+			},
+			onStreamCall: async ({ callIndex, model, context }) => {
+				if (callIndex === 0) {
+					return makeAssistantMessage(model, [{ type: "text", text: "Parent async ready." }]);
+				}
+				const text = JSON.stringify(context.messages);
+				if (text.includes("ASYNC_FAIL_B")) {
+					throw new Error("Simulated async Arm B failure");
+				}
+				return makeAssistantMessage(model, [{ type: "text", text: "Async Arm A ok." }]);
+			},
+		});
+		await hAsync.session.prompt("Parent async fan-out test.");
+		const asyncTaskTool = await TaskTool.create({
+			cwd: hAsync.dir.path(),
+			hasUI: false,
+			settings: hAsync.settings,
+			authStorage: hAsync.auth,
+			modelRegistry: hAsync.modelRegistry,
+			sessionManager: hAsync.sessionManager,
+			asyncJobManager: asyncManager,
+			getSessionFile: () => hAsync.sessionManager.getSessionFile() ?? null,
+			getSessionSpawns: () => "*",
+			getActiveModel: () => baseOpenAIResponsesModel,
+			getBaseSystemPrompt: () => ["Parent base system prompt block."],
+			getAgentId: () => "Main",
+			isToolActive: name => name === "read" || name === "irc" || name === "task",
+		});
+		const asyncLaunchRes = await asyncTaskTool.execute("tc-async-startup-mail", {
+			fork: "here",
+			tasks: [
+				{ name: "AsyncLiveA", task: "ASYNC_LIVE_A", solutionSpace: "open" },
+				{ name: "AsyncFailB", task: "ASYNC_FAIL_B", solutionSpace: "open" },
+			],
+		});
+		expect(asyncLaunchRes.isError).toBeUndefined();
+		const jobs = asyncManager.getAllJobs();
+		const jobB = jobs.find(j => j.id.includes("AsyncFailB"));
+		expect(jobB).toBeDefined();
+		IrcBus.global().park({ from: "AsyncLiveA", to: jobB!.id, body: "Parked before async B fails" });
+		await Promise.allSettled(jobs.map(j => j.promise));
+		await Bun.sleep(20);
+		expect(IrcBus.existing()?.take(jobB!.id)).toBeUndefined();
+	});
+
+	it("admits native/prepared destination adapters that implement sessionCapabilities.forkContract and fails closed on missing contract, non-RO tools, or scope drift", async () => {
+		const preparedDestModel: Model = {
+			...baseAntigravityNeonModel,
+			provider: "antigravity-cli",
+			api: "omp-agy-acp" as Model["api"],
+			id: "gemini-4-neon-contract",
+			baseUrl: "https://antigravity.google",
+			contextWindow: 512_000,
+			maxTokens: 8192,
+		};
+		let currentAccountHash = "acct-hash-pinned-1";
+		let enforcesReadOnly = true;
+		let returnKeylessSentinel = false;
+
+		await using h = await createForkHarness({
+			settingsOverrides: {
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				"task.fork.allowedProviders": ["antigravity-cli"],
+				modelRoles: {
+					neonContract: "antigravity-cli/gemini-4-neon-contract",
+				},
+			},
+			authSetup: auth => {
+				auth.keys.setRuntime("openai", "sk-openai-parent");
+				auth.keys.setRuntime("antigravity-cli", "sk-agy-contract-token");
+			},
+			preloadedPreparedExtensions: [
+				{
+					path: "<inline-prepared-contract>",
+					resolvedPath: "<inline-prepared-contract>",
+					sourcePath: "<inline-prepared-contract>",
+					error: null,
+					factory: api => {
+						api.on("before_agent_start", () => {});
+					},
+				},
+			],
+			registrySetup: registry => {
+				const origAvail = registry.getAvailable.bind(registry);
+				vi.spyOn(registry, "getAvailable").mockImplementation(kind => [...origAvail(kind), preparedDestModel]);
+				const origAll = registry.getAll.bind(registry);
+				vi.spyOn(registry, "getAll").mockImplementation(() => [...origAll(), preparedDestModel]);
+				const origCaps = registry.getSessionCapabilities.bind(registry);
+				vi.spyOn(registry, "getSessionCapabilities").mockImplementation(m =>
+					m?.provider === "antigravity-cli"
+						? {
+								contextOwner: "native",
+								invocation: "prepared",
+								forkContract: {
+									enforcesReadOnlyTools: enforcesReadOnly,
+									resolveServingScope: async () => ({
+										endpoint: "https://antigravity.google/v1",
+										credentialKind: "oauth",
+										credentialFingerprint: returnKeylessSentinel ? NO_AUTH_SENTINEL : "sha256:agy-cred-1",
+										accountHash: currentAccountHash,
+										orgId: "org-agy-1",
+										projectId: "proj-agy-1",
+									}),
+								},
+							}
+						: origCaps(m),
+				);
+			},
+			onStreamCall: ({ callIndex, model, context }) => {
+				if (callIndex === 0) {
+					return makeAssistantMessage(model, [{ type: "text", text: "Parent context for prepared contract." }]);
+				}
+				return makeAssistantMessage(model, [
+					{
+						type: "text",
+						text: `[${model.provider}/${model.id}] tools=${(context.tools ?? []).map(t => t.name).join(",")}`,
+					},
+				]);
+			},
+		});
+
+		await h.session.prompt("Discuss with contracted prepared adapter.");
+		const taskTool = h.session.getToolByName("task") as TaskTool;
+
+		// 1. Contracted prepared adapter (`enforcesReadOnlyTools: true` + valid `resolveServingScope`) SUCCEEDS with `unverified` framing!
+		const okRes = await taskTool.execute("tc-contract-ok", {
+			fork: "here",
+			tasks: [
+				{
+					name: "ContractedNeon",
+					model: "antigravity-cli/gemini-4-neon-contract",
+					task: "Analyze via contracted adapter.",
+					solutionSpace: "open",
+				},
+			],
+		});
+		expect(okRes.isError).toBeUndefined();
+		const contractedArm = okRes.details!.results[0]!;
+		expect(contractedArm.exitCode).toBe(0);
+		expect(contractedArm.fork?.framing).toBe("unverified");
+		expect(contractedArm.output).toContain("antigravity-cli/gemini-4-neon-contract");
+
+		// 2. Mid-run scope drift in `resolveServingScope` FAILS CLOSED on dispatch!
+		const prepared = await prepareForkBatch({
+			session: {
+				cwd: h.dir.path(),
+				hasUI: false,
+				settings: h.settings,
+				authStorage: h.auth,
+				modelRegistry: h.modelRegistry,
+				sessionManager: h.sessionManager,
+				getSessionFile: () => h.sessionManager.getSessionFile() ?? null,
+				getSessionSpawns: () => "*",
+				getActiveModel: () => baseOpenAIResponsesModel,
+				getBaseSystemPrompt: () => ["Base prompt."],
+			},
+			toolCallId: "tc-contract-drift",
+			params: { fork: "here" },
+			items: [{ name: "DriftArm", model: "antigravity-cli/gemini-4-neon-contract", task: "Check" }],
+		});
+		const guard = prepared.arms[0]!.assertDispatchScope;
+		await expect(guard(preparedDestModel, {})).resolves.toBeDefined();
+		currentAccountHash = "acct-hash-switched-other";
+		await expect(guard(preparedDestModel, {})).rejects.toThrow(/credential account differs/i);
+		currentAccountHash = "acct-hash-pinned-1";
+
+		// 3. Keyless `N/A` reported by `resolveServingScope` FAILS CLOSED!
+		returnKeylessSentinel = true;
+		const callsBeforeKeyless = h.allCalls.length;
+		const keylessRes = await taskTool.execute("tc-contract-keyless", {
+			fork: "here",
+			tasks: [
+				{
+					name: "KeylessArm",
+					model: "antigravity-cli/gemini-4-neon-contract",
+					task: "Check",
+					solutionSpace: "open",
+				},
+			],
+		});
+		expect(keylessRes.isError).toBe(true);
+		expect(keylessRes.content.find(p => p.type === "text")?.text ?? "").toMatch(/keyless|credentialFingerprint/i);
+		expect(h.allCalls.length).toBe(callsBeforeKeyless);
+		returnKeylessSentinel = false;
+
+		// 4. `enforcesReadOnlyTools: false` FAILS CLOSED!
+		enforcesReadOnly = false;
+		const nonRoRes = await taskTool.execute("tc-contract-non-ro", {
+			fork: "here",
+			tasks: [
+				{ name: "NonRoArm", model: "antigravity-cli/gemini-4-neon-contract", task: "Check", solutionSpace: "open" },
+			],
+		});
+		expect(nonRoRes.isError).toBe(true);
+		expect(nonRoRes.content.find(p => p.type === "text")?.text ?? "").toMatch(/enforcesReadOnlyTools/i);
+		expect(h.allCalls.length).toBe(callsBeforeKeyless);
+	});
+
+	it("disables Codex retry model substitution when disableModelSubstitution is set and sets it unconditionally for forked children", async () => {
+		// 1. Direct Codex transport probe: a cyber_policy error MUST NOT retry with `gpt-6-sol` / `daybreak_blue` when `disableModelSubstitution: true`!
+		const fakeJwtPayload = Buffer.from(
+			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-codex-test" } }),
+		).toString("base64url");
+		const fakeCodexJwt = `eyJhbGciOiJub25lIn0.${fakeJwtPayload}.sig`;
+
+		const requestedModels: string[] = [];
+		const mockFetch = (async (_input: unknown, init?: RequestInit) => {
+			if (typeof init?.body === "string") {
+				try {
+					const parsed = JSON.parse(init.body) as { model?: string };
+					if (parsed.model) requestedModels.push(parsed.model);
+				} catch {
+					// ignore
+				}
+			}
+			return new Response(
+				JSON.stringify({ error: { code: "cyber_policy", message: "blocked by code=cyber_policy" } }),
+				{ status: 400, headers: { "content-type": "application/json" } },
+			);
+		}) as unknown as typeof fetch;
+
+		const stream = streamOpenAICodexResponses(
+			baseCodexResponsesModel,
+			{
+				systemPrompt: ["System."],
+				messages: [{ role: "user", content: "Test cyber_policy no-substitution", timestamp: 1 }],
+			},
+			{
+				apiKey: fakeCodexJwt,
+				preferWebsockets: false,
+				disableModelSubstitution: true,
+				fetch: mockFetch,
+			},
+		);
+		const result = await stream.result();
+		expect(result.stopReason).toBe("error");
+		expect(result.cyberRouting).toBeUndefined();
+		expect(requestedModels).toEqual(["gpt-5.6-sol"]);
+		expect(requestedModels).not.toContain("gpt-6-sol");
+
+		// 2. Verify `sdk.ts` passes `disableModelSubstitution: true` on forked child stream dispatches,
+		//    and that preflighted `dispatchedSuffixPrompt` matches the child's actual `# IRC Peers` prompt verbatim!
+		const childDisableFlags: Array<boolean | undefined> = [];
+		const childInitialUserPrompts: string[] = [];
+		await using h = await createForkHarness({
+			settingsOverrides: {
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				"task.fork.allowedProviders": ["openai-codex"],
+				modelRoles: { codex: "openai-codex/gpt-5.6-sol" },
+			},
+			authSetup: auth => {
+				auth.keys.setRuntime("openai", "sk-openai-src");
+				auth.keys.setRuntime("openai-codex", "sk-codex-dst");
+			},
+			onStreamCall: ({ callIndex, model, context, streamOptions }) => {
+				if (callIndex === 0) {
+					return makeAssistantMessage(model, [{ type: "text", text: "Parent ready." }]);
+				}
+				childDisableFlags.push(streamOptions?.disableModelSubstitution);
+				const lastUser = [...context.messages].reverse().find(m => m.role === "user");
+				if (lastUser && typeof lastUser.content === "string") {
+					childInitialUserPrompts.push(lastUser.content);
+				} else if (lastUser && Array.isArray(lastUser.content)) {
+					childInitialUserPrompts.push(
+						lastUser.content
+							.filter((b): b is { type: "text"; text: string } => b.type === "text")
+							.map(b => b.text)
+							.join("\n"),
+					);
+				}
+				return makeAssistantMessage(model, [{ type: "text", text: "Done." }]);
+			},
+		});
+		await h.session.prompt("Parent starts.");
+		const taskTool = h.session.getToolByName("task") as TaskTool;
+		const seedDupRes = await taskTool.execute("tc-seed-dup-name", {
+			fork: "here",
+			tasks: [{ name: "DupName", model: "openai-codex/gpt-5.6-sol", task: "Seed name.", solutionSpace: "open" }],
+		});
+		expect(seedDupRes.isError).toBeUndefined();
+		childInitialUserPrompts.length = 0;
+
+		const res = await taskTool.execute("tc-codex-flag-and-exact-suffix", {
+			fork: "here",
+			tasks: [
+				{ name: "DupName", model: "openai-codex/gpt-5.6-sol", task: "POV 1", solutionSpace: "open" },
+				{ name: "PeerB", model: "openai-codex/gpt-5.6-sol", task: "POV 2", solutionSpace: "open" },
+			],
+		});
+		expect(res.isError).toBeUndefined();
+		expect(childDisableFlags.length).toBeGreaterThanOrEqual(2);
+		expect(childDisableFlags.every(flag => flag === true)).toBe(true);
+		// Exact deduplicated sibling IDs (`DupName-2` and `PeerB`) appeared in the preflighted & dispatched `# IRC Peers` blocks!
+		expect(childInitialUserPrompts.some(p => p.includes("You are `DupName-2`") && p.includes("`PeerB`"))).toBe(true);
+		expect(childInitialUserPrompts.some(p => p.includes("You are `PeerB`") && p.includes("`DupName-2`"))).toBe(true);
+	});
+
+	it("strips historical assistant signatures and opaque reasoning on same-model forks when per-turn serving-scope provenance is absent", async () => {
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			auth.keys.setRuntime("openai", "sk-openai-same-scope-current");
+			const registry = new ModelRegistry(auth);
+			const sm = SessionManager.inMemory();
+			sm.appendMessage({
+				role: "user",
+				content: "Earlier turn potentially served by a prior account.",
+				timestamp: 1,
+			});
+			sm.appendMessage({
+				...makeAssistantMessage(baseOpenAIResponsesModel, [
+					{
+						type: "redactedThinking",
+						data: "opaque-earlier-account-block",
+					} as unknown as AssistantMessage["content"][number],
+					{
+						type: "thinking",
+						thinking: "Earlier reasoning",
+						thinkingSignature: "sig-earlier-account-thinking",
+					},
+					{
+						type: "text",
+						text: "Earlier answer",
+						textSignature: "sig-earlier-account-text",
+					},
+				]),
+				timestamp: 2,
+			});
+			const cutId = sm.appendMessage({ role: "user", content: "Now fork same-model.", timestamp: 3 });
+
+			const settings = Settings.isolated({ "task.fork.enabled": true });
+			const prepared = await prepareForkBatch({
+				session: {
+					cwd: process.cwd(),
+					hasUI: false,
+					settings,
+					authStorage: auth,
+					modelRegistry: registry,
+					sessionManager: sm,
+					getSessionFile: () => null,
+					getSessionSpawns: () => "*",
+					getActiveModel: () => baseOpenAIResponsesModel,
+					getBaseSystemPrompt: () => ["Base prompt."],
+				},
+				toolCallId: "tc-strip-same-model-historical-sigs",
+				params: { fork: cutId },
+				items: [{ name: "SameModelArm", task: "Review." }],
+			});
+
+			const armItems = prepared.arms[0]!.items;
+			const assistantItem = armItems.find(item => item.kind === "message" && item.message.role === "assistant");
+			expect(assistantItem?.kind).toBe("message");
+			if (assistantItem?.kind === "message" && assistantItem.message.role === "assistant") {
+				expect(assistantItem.message.content.some(b => b.type === "redactedThinking")).toBe(false);
+				const think = assistantItem.message.content.find(b => b.type === "thinking");
+				expect(think?.type === "thinking" && think.thinkingSignature).toBeUndefined();
+				const txt = assistantItem.message.content.find(b => b.type === "text");
+				expect(txt?.type === "text" && txt.textSignature).toBeUndefined();
+			}
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("binds native forkContract credential/bearer and read-only pinnedProviderOptions directly to dispatched requests and retries without fabricating a bearer from credentialFingerprint", async () => {
+		const preparedModel: Model = {
+			...baseAntigravityNeonModel,
+			provider: "antigravity-cli",
+			api: "omp-agy-acp" as Model["api"],
+			id: "gemini-4-neon-bound",
+			baseUrl: "https://antigravity.google",
+			contextWindow: 512_000,
+			maxTokens: 8192,
+		};
+		let driftPolicy = false;
+		const seenDispatchedOptions: Array<{
+			apiKey: SimpleStreamOptions["apiKey"];
+			providerOptions: Readonly<Record<string, unknown>> | undefined;
+		}> = [];
+
+		// Case A: Native adapter using process-local placeholder (like `omp-agy`'s `PROCESS_LOCAL_KEY`)
+		// -> NEVER passes `credentialFingerprint` as `apiKey`, attaches `pinnedProviderOptions`
+		// (account + read-only tools) to the actual dispatched native request, rejects any mismatched
+		// bearer, and rejects policy drift.
+		await using hProfile = await createForkHarness({
+			settingsOverrides: {
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				"task.fork.allowedProviders": ["antigravity-cli"],
+				modelRoles: { neonBound: "antigravity-cli/gemini-4-neon-bound" },
+			},
+			authSetup: auth => {
+				auth.keys.setRuntime("openai", "sk-openai-parent");
+				auth.keys.setRuntime("antigravity-cli", "omp-agy-process-local");
+			},
+			preloadedPreparedExtensions: [
+				{
+					path: "<inline-prepared-bound>",
+					resolvedPath: "<inline-prepared-bound>",
+					sourcePath: "<inline-prepared-bound>",
+					error: null,
+					factory: api => {
+						api.on("before_agent_start", () => {});
+					},
+				},
+			],
+			registrySetup: registry => {
+				const origAvail = registry.getAvailable.bind(registry);
+				vi.spyOn(registry, "getAvailable").mockImplementation(kind => [...origAvail(kind), preparedModel]);
+				const origAll = registry.getAll.bind(registry);
+				vi.spyOn(registry, "getAll").mockImplementation(() => [...origAll(), preparedModel]);
+				const origCaps = registry.getSessionCapabilities.bind(registry);
+				vi.spyOn(registry, "getSessionCapabilities").mockImplementation(m =>
+					m?.provider === "antigravity-cli"
+						? {
+								contextOwner: "native",
+								invocation: "prepared",
+								forkContract: {
+									enforcesReadOnlyTools: true,
+									resolveServingScope: async ({ allowedToolNames }) => ({
+										endpoint: "https://antigravity.google/profile/elirosen819",
+										credentialKind: "oauth",
+										credentialFingerprint: "sha256:native-profile-fp-secret-must-not-become-bearer",
+										accountHash: "acct-hash-elirosen819",
+										pinnedProviderOptions: {
+											ompAgyFork: {
+												pinnedAccount: "elirosen819",
+												readOnly: !driftPolicy,
+												allowedTools: [...(allowedToolNames ?? [])],
+											},
+										},
+									}),
+								},
+							}
+						: origCaps(m),
+				);
+			},
+			onStreamCall: ({ callIndex, model, streamOptions }) => {
+				if (callIndex === 0) {
+					return makeAssistantMessage(model, [{ type: "text", text: "Parent baseline." }]);
+				}
+				seenDispatchedOptions.push({
+					apiKey: streamOptions?.apiKey,
+					providerOptions: streamOptions?.providerOptions,
+				});
+				return makeAssistantMessage(model, [{ type: "text", text: "Profile-bound native reply." }]);
+			},
+		});
+
+		await hProfile.session.prompt("Prepare native fork.");
+		const taskTool = hProfile.session.getToolByName("task") as TaskTool;
+		const okRes = await taskTool.execute("tc-native-bound-dispatch", {
+			fork: "here",
+			tasks: [
+				{
+					name: "BoundNativeArm",
+					model: "antigravity-cli/gemini-4-neon-bound",
+					task: "Inspect read-only.",
+					solutionSpace: "open",
+				},
+			],
+		});
+		expect(okRes.isError).toBeUndefined();
+		expect(okRes.details!.results[0]!.exitCode).toBe(0);
+		expect(seenDispatchedOptions).toHaveLength(1);
+		// Fingerprint MUST NEVER become `apiKey`!
+		const dispatchedApiKey = seenDispatchedOptions[0]!.apiKey;
+		const resolvedDispatchedKey =
+			typeof dispatchedApiKey === "function" ? await resolveApiKeyOnce(dispatchedApiKey) : dispatchedApiKey;
+		expect(resolvedDispatchedKey).toBe("omp-agy-process-local");
+		expect(resolvedDispatchedKey).not.toContain("sha256:native-profile-fp");
+		const dispatchedForkPolicy = seenDispatchedOptions[0]!.providerOptions?.ompAgyFork as
+			| { pinnedAccount?: string; readOnly?: boolean; allowedTools?: string[] }
+			| undefined;
+		expect(dispatchedForkPolicy?.pinnedAccount).toBe("elirosen819");
+		expect(dispatchedForkPolicy?.readOnly).toBe(true);
+		expect(dispatchedForkPolicy?.allowedTools).not.toContain("write");
+		expect(dispatchedForkPolicy?.allowedTools).not.toContain("bash");
+
+		// Probe dispatch guard directly WITHOUT any auth key (keyless profile-auth adapter):
+		// `pinned.apiKey` MUST be `undefined` (NEVER `credentialFingerprint`), unexpected bearers
+		// MUST fail closed, and policy drift MUST fail closed!
+		const keylessAuth = await AuthStorage.create(":memory:");
+		keylessAuth.keys.setRuntime("openai", "sk-openai-parent");
+		const keylessRegistry = new ModelRegistry(keylessAuth);
+		const origKeylessAvail = keylessRegistry.getAvailable.bind(keylessRegistry);
+		vi.spyOn(keylessRegistry, "getAvailable").mockImplementation(kind => [...origKeylessAvail(kind), preparedModel]);
+		const origKeylessAll = keylessRegistry.getAll.bind(keylessRegistry);
+		vi.spyOn(keylessRegistry, "getAll").mockImplementation(() => [...origKeylessAll(), preparedModel]);
+		const origKeylessCaps = keylessRegistry.getSessionCapabilities.bind(keylessRegistry);
+		vi.spyOn(keylessRegistry, "getSessionCapabilities").mockImplementation(m =>
+			m?.provider === "antigravity-cli"
+				? {
+						contextOwner: "native",
+						invocation: "prepared",
+						forkContract: {
+							enforcesReadOnlyTools: true,
+							resolveServingScope: async ({ allowedToolNames }) => ({
+								endpoint: "https://antigravity.google/profile/elirosen819",
+								credentialKind: "oauth",
+								credentialFingerprint: "sha256:native-profile-fp-secret-must-not-become-bearer",
+								accountHash: "acct-hash-elirosen819",
+								pinnedProviderOptions: {
+									ompAgyFork: {
+										pinnedAccount: "elirosen819",
+										readOnly: !driftPolicy,
+										allowedTools: [...(allowedToolNames ?? [])],
+									},
+								},
+							}),
+						},
+					}
+				: origKeylessCaps(m),
+		);
+		try {
+			const preparedProfile = await prepareForkBatch({
+				session: {
+					cwd: hProfile.dir.path(),
+					hasUI: false,
+					settings: hProfile.settings,
+					authStorage: keylessAuth,
+					modelRegistry: keylessRegistry,
+					sessionManager: hProfile.sessionManager,
+					getSessionFile: () => hProfile.sessionManager.getSessionFile() ?? null,
+					getSessionSpawns: () => "*",
+					getActiveModel: () => baseOpenAIResponsesModel,
+					getBaseSystemPrompt: () => ["Base prompt."],
+				},
+				toolCallId: "tc-native-bound-probe",
+				params: { fork: "here" },
+				items: [{ name: "BoundProbe", model: "antigravity-cli/gemini-4-neon-bound", task: "Check" }],
+			});
+			const profileGuard = preparedProfile.arms[0]!.assertDispatchScope;
+			const pinnedNoBearer = await profileGuard(preparedModel, {});
+			expect(pinnedNoBearer.apiKey).toBeUndefined();
+			expect(pinnedNoBearer.providerOptions).toMatchObject({
+				ompAgyFork: { pinnedAccount: "elirosen819", readOnly: true },
+			});
+			// Two different unexpected bearers under one declaration MUST both fail closed!
+			await expect(profileGuard(preparedModel, { apiKey: "sk-bearer-one" })).rejects.toThrow(
+				/resolved credential differs/i,
+			);
+			await expect(profileGuard(preparedModel, { apiKey: "sk-bearer-two" })).rejects.toThrow(
+				/resolved credential differs/i,
+			);
+			// Policy drift between admission and dispatch MUST fail closed!
+			driftPolicy = true;
+			await expect(profileGuard(preparedModel, {})).rejects.toThrow(/pinnedProviderOptions drifted/i);
+			driftPolicy = false;
+		} finally {
+			keylessAuth.close();
+		}
+
+		// Case B: Bearer-authenticated contracted native adapter -> exact admitted bearer succeeds,
+		// second distinct bearer fails closed, and ApiKeyResolver retry rotating bearer fails closed!
+		hProfile.auth.keys.setRuntime("antigravity-cli", "sk-native-bearer-A");
+		const preparedBearer = await prepareForkBatch({
+			session: {
+				cwd: hProfile.dir.path(),
+				hasUI: false,
+				settings: hProfile.settings,
+				authStorage: hProfile.auth,
+				modelRegistry: hProfile.modelRegistry,
+				sessionManager: hProfile.sessionManager,
+				getSessionFile: () => hProfile.sessionManager.getSessionFile() ?? null,
+				getSessionSpawns: () => "*",
+				getActiveModel: () => baseOpenAIResponsesModel,
+				getBaseSystemPrompt: () => ["Base prompt."],
+			},
+			toolCallId: "tc-native-bearer-probe",
+			params: { fork: "here" },
+			items: [{ name: "BearerProbe", model: "antigravity-cli/gemini-4-neon-bound", task: "Check" }],
+		});
+		const bearerGuard = preparedBearer.arms[0]!.assertDispatchScope;
+		const pinnedBearer = await bearerGuard(preparedModel, { apiKey: "sk-native-bearer-A" });
+		expect(pinnedBearer.apiKey).toBe("sk-native-bearer-A");
+		expect(pinnedBearer.apiKey).not.toContain("sha256:native-profile-fp");
+		await expect(bearerGuard(preparedModel, { apiKey: "sk-native-bearer-B" })).rejects.toThrow(
+			/resolved credential differs/i,
+		);
+		await expect(bearerGuard(preparedModel, { apiKey: NO_AUTH_SENTINEL })).rejects.toThrow(/placeholder|keyless/i);
+
+		// Retry rotation via ApiKeyResolver must fail closed on second attempt with different bearer!
+		let attempt = 0;
+		const rotatingResolver = async () => {
+			attempt++;
+			return attempt === 1 ? "sk-native-bearer-A" : "sk-native-bearer-B";
+		};
+		const pinnedRetry = await bearerGuard(preparedModel, { apiKey: rotatingResolver });
+		expect(typeof pinnedRetry.apiKey).toBe("function");
+		if (typeof pinnedRetry.apiKey !== "function") {
+			throw new Error("Expected wrapped ApiKeyResolver");
+		}
+		expect(await pinnedRetry.apiKey({ error: undefined, lastChance: false })).toBe("sk-native-bearer-A");
+		await expect(pinnedRetry.apiKey({ error: new Error("401"), lastChance: false })).rejects.toThrow(
+			/resolved credential differs/i,
+		);
+	});
+
+	it("reserves sibling IDs atomically before preflight so interleaved spawns cannot shift Alpha to Alpha-2, and releases them on admission failure", async () => {
+		let releasePreflightPause: (() => void) | undefined;
+		let notifyPreflightEntered: (() => void) | undefined;
+		const preflightEntered = new Promise<void>(resolve => {
+			notifyPreflightEntered = resolve;
+		});
+		const preflightPause = new Promise<void>(resolve => {
+			releasePreflightPause = resolve;
+		});
+		let pauseArmed = false;
+		const childInitialPrompts: string[] = [];
+
+		await using h = await createForkHarness({
+			settingsOverrides: {
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				"task.fork.allowedProviders": ["openai-codex"],
+				modelRoles: { codex: "openai-codex/gpt-5.6-sol" },
+			},
+			authSetup: auth => {
+				auth.keys.setRuntime("openai", "sk-openai-parent");
+				auth.keys.setRuntime("openai-codex", "sk-codex-arm");
+			},
+			registrySetup: registry => {
+				const origResolveHeaders = registry.resolveModelHeaders.bind(registry);
+				vi.spyOn(registry, "resolveModelHeaders").mockImplementation(async model => {
+					if (pauseArmed && model.provider === "openai-codex") {
+						pauseArmed = false;
+						notifyPreflightEntered?.();
+						await preflightPause;
+					}
+					return origResolveHeaders(model);
+				});
+			},
+			onStreamCall: ({ callIndex, model, context }) => {
+				if (callIndex === 0) {
+					return makeAssistantMessage(model, [{ type: "text", text: "Parent context." }]);
+				}
+				const lastUser = [...context.messages].reverse().find(m => m.role === "user");
+				const text =
+					typeof lastUser?.content === "string"
+						? lastUser.content
+						: Array.isArray(lastUser?.content)
+							? lastUser.content
+									.filter((b): b is { type: "text"; text: string } => b.type === "text")
+									.map(b => b.text)
+									.join("\n")
+							: "";
+				childInitialPrompts.push(text);
+				return makeAssistantMessage(model, [{ type: "text", text: "Done." }]);
+			},
+		});
+
+		await h.session.prompt("Parent starts.");
+		const taskTool = h.session.getToolByName("task") as TaskTool;
+
+		// 1. Start fork batch requesting `Alpha` + `Beta`. Pause mid-prepareForkBatch while an
+		//    interleaved concurrent spawn ALSO requests `Alpha`.
+		pauseArmed = true;
+		const forkPromise = taskTool.execute("tc-atomic-fork", {
+			fork: "here",
+			tasks: [
+				{ name: "Alpha", model: "openai-codex/gpt-5.6-sol", task: "POV Alpha", solutionSpace: "open" },
+				{ name: "Beta", model: "openai-codex/gpt-5.6-sol", task: "POV Beta", solutionSpace: "open" },
+			],
+		});
+		const enteredOrFailed = await Promise.race([
+			preflightEntered.then(() => "entered" as const),
+			forkPromise.then(res => ({ earlyResult: res })),
+		]);
+		expect(enteredOrFailed).toBe("entered");
+
+		// Interleaved concurrent spawn requesting `Alpha` while fork is mid-preflight!
+		const interleavedPromise = taskTool.execute("tc-interleaved-alpha", {
+			context: "Interleaved context",
+			tasks: [{ name: "Alpha", task: "Interleaved normal spawn", solutionSpace: "open" }],
+		});
+		// Wait briefly so the interleaved spawn allocates its ID while the fork is still in preflight!
+		await Bun.sleep(20);
+		releasePreflightPause?.();
+
+		const [forkRes, interleavedRes] = await Promise.all([forkPromise, interleavedPromise]);
+		expect(forkRes.isError).toBeUndefined();
+		expect(interleavedRes.isError).toBeUndefined();
+		// Fork batch kept `Alpha` + `Beta` (matching its preflighted `# IRC Peers`), while the
+		// interleaved spawn received `Alpha-2`!
+		const forkIds = forkRes.details!.results.map(r => r.id);
+		expect(forkIds).toEqual(["Alpha", "Beta"]);
+		expect(interleavedRes.details!.results[0]!.id).toBe("Alpha-2");
+		expect(childInitialPrompts.some(p => p.includes("You are `Alpha`") && p.includes("`Beta`"))).toBe(true);
+		expect(childInitialPrompts.some(p => p.includes("You are `Beta`") && p.includes("`Alpha`"))).toBe(true);
+
+		// 2. If a fork batch fails admission AFTER reserving sibling IDs (`Gamma`, `Delta`),
+		//    those IDs MUST be released so a subsequent spawn requesting `Gamma` gets `Gamma` (not `Gamma-2`).
+		const failedForkRes = await taskTool.execute("tc-failed-fork-release", {
+			fork: "here",
+			tasks: [
+				{ name: "Gamma", model: "openai-codex/gpt-5.6-sol", task: "Valid arm", solutionSpace: "open" },
+				{ name: "Delta", model: "nonexistent/not-a-model", task: "Failing arm", solutionSpace: "open" },
+			],
+		});
+		expect(failedForkRes.isError).toBe(true);
+
+		const afterReleaseRes = await taskTool.execute("tc-after-release", {
+			context: "Post-release context",
+			tasks: [{ name: "Gamma", task: "Claim released Gamma", solutionSpace: "open" }],
+		});
+		expect(afterReleaseRes.isError).toBeUndefined();
+		expect(afterReleaseRes.details!.results[0]!.id).toBe("Gamma");
+	}, 20_000);
+
+	it("preserves model-triggered `here` forks from contracted Antigravity parents (cross-provider portable and attested same-provider) while failing closed on unattested same-provider forks and never echoing rejected bearers", async () => {
+		const agyParentModel: Model = {
+			...baseAntigravityNeonModel,
+			provider: "antigravity-cli",
+			api: "omp-agy-acp" as Model["api"],
+			id: "gemini-4-neon-source",
+			baseUrl: "https://omp-agy.invalid/",
+			contextWindow: 512_000,
+			maxTokens: 8192,
+		};
+
+		// 1. Model-triggered cross-provider `here` fork FROM a contracted Antigravity parent whose
+		//    daemon cannot attest upstream scope (`resolveServingScope` -> undefined, no `onNativeServingScope`):
+		//    cross-provider arm into allowlisted `openai-codex` MUST SUCCEED, while same-provider
+		//    native `here` arm MUST FAIL CLOSED!
+		let turn = 0;
+		const seenToolOutputs: string[] = [];
+		await using hUnattested = await createForkHarness({
+			model: agyParentModel,
+			settingsOverrides: {
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+				"task.fork.allowedProviders": ["openai-codex"],
+				modelRoles: { codex: "openai-codex/gpt-5.6-sol" },
+			},
+			authSetup: auth => {
+				auth.keys.setRuntime("antigravity-cli", "omp-agy-process-local");
+				auth.keys.setRuntime("openai-codex", "sk-codex-dst");
+			},
+			preloadedPreparedExtensions: [
+				{
+					path: "<inline-agy-source-unattested>",
+					resolvedPath: "<inline-agy-source-unattested>",
+					sourcePath: "<inline-agy-source-unattested>",
+					error: null,
+					factory: api => {
+						api.on("before_agent_start", () => {});
+					},
+				},
+			],
+			registrySetup: registry => {
+				const origAvail = registry.getAvailable.bind(registry);
+				vi.spyOn(registry, "getAvailable").mockImplementation(kind => [...origAvail(kind), agyParentModel]);
+				const origAll = registry.getAll.bind(registry);
+				vi.spyOn(registry, "getAll").mockImplementation(() => [...origAll(), agyParentModel]);
+				const origCaps = registry.getSessionCapabilities.bind(registry);
+				vi.spyOn(registry, "getSessionCapabilities").mockImplementation(m =>
+					m?.provider === "antigravity-cli"
+						? {
+								contextOwner: "native",
+								invocation: "prepared",
+								forkContract: {
+									enforcesReadOnlyTools: true,
+									resolveServingScope: async () => undefined,
+								},
+							}
+						: origCaps(m),
+				);
+			},
+			onStreamCall: ({ model, context }) => {
+				if (model.provider === "openai-codex") {
+					return makeAssistantMessage(model, [{ type: "text", text: "CODEX_CROSS_FORK_OK" }]);
+				}
+				turn++;
+				if (turn === 1) {
+					return makeAssistantMessage(
+						model,
+						[
+							{
+								type: "toolCall",
+								id: "tc-agy-model-cross",
+								name: "task",
+								arguments: {
+									fork: "here",
+									tasks: [
+										{
+											name: "CodexCross",
+											model: "openai-codex/gpt-5.6-sol",
+											task: "Critique from Codex.",
+											solutionSpace: "open",
+										},
+									],
+								},
+							},
+						],
+						{ stopReason: "toolUse" },
+					);
+				}
+				if (turn === 2) {
+					const lastTool = [...context.messages].reverse().find(m => m.role === "toolResult");
+					if (lastTool && Array.isArray(lastTool.content)) {
+						seenToolOutputs.push(
+							lastTool.content
+								.filter((b): b is { type: "text"; text: string } => b.type === "text")
+								.map(b => b.text)
+								.join("\n"),
+						);
+					}
+					return makeAssistantMessage(
+						model,
+						[
+							{
+								type: "toolCall",
+								id: "tc-agy-model-same-unattested",
+								name: "task",
+								arguments: {
+									fork: "here",
+									tasks: [
+										{ name: "SameNativeUnattested", task: "Should fail closed.", solutionSpace: "open" },
+									],
+								},
+							},
+						],
+						{ stopReason: "toolUse" },
+					);
+				}
+				const lastTool = [...context.messages].reverse().find(m => m.role === "toolResult");
+				if (lastTool && Array.isArray(lastTool.content)) {
+					seenToolOutputs.push(
+						lastTool.content
+							.filter((b): b is { type: "text"; text: string } => b.type === "text")
+							.map(b => b.text)
+							.join("\n"),
+					);
+				}
+				return makeAssistantMessage(model, [{ type: "text", text: "Done." }]);
+			},
+		});
+
+		await hUnattested.session.prompt("Model-triggered fork from Antigravity.");
+		expect(seenToolOutputs).toHaveLength(2);
+		expect(seenToolOutputs[0]).toContain("CODEX_CROSS_FORK_OK");
+		expect(seenToolOutputs[1]).toMatch(/returned no concrete serving scope|did not attest a verified serving scope/i);
+
+		// 2. Model-triggered same-provider `here` fork FROM Antigravity WITH real `onNativeServingScope`
+		//    attestation -> SUCCEEDS when live scope matches, and FAILS CLOSED if a rejected secret
+		//    bearer is presented WITHOUT echoing the secret bearer in tool output!
+		let attestedTurn = 0;
+		const attestedOutputs: string[] = [];
+		const secretBearer = "sk-synthetic-secret-never-echo-445566";
+		await using hAttested = await createForkHarness({
+			model: agyParentModel,
+			settingsOverrides: {
+				"task.fork.enabled": true,
+				"task.perCallModel": "on",
+			},
+			authSetup: auth => {
+				auth.keys.setRuntime("antigravity-cli", "omp-agy-process-local");
+			},
+			preloadedPreparedExtensions: [
+				{
+					path: "<inline-agy-source-attested>",
+					resolvedPath: "<inline-agy-source-attested>",
+					sourcePath: "<inline-agy-source-attested>",
+					error: null,
+					factory: api => {
+						api.on("before_agent_start", () => {});
+					},
+				},
+			],
+			registrySetup: registry => {
+				const origAvail = registry.getAvailable.bind(registry);
+				vi.spyOn(registry, "getAvailable").mockImplementation(kind => [...origAvail(kind), agyParentModel]);
+				const origAll = registry.getAll.bind(registry);
+				vi.spyOn(registry, "getAll").mockImplementation(() => [...origAll(), agyParentModel]);
+				const origCaps = registry.getSessionCapabilities.bind(registry);
+				vi.spyOn(registry, "getSessionCapabilities").mockImplementation(m =>
+					m?.provider === "antigravity-cli"
+						? {
+								contextOwner: "native",
+								invocation: "prepared",
+								forkContract: {
+									enforcesReadOnlyTools: true,
+									resolveServingScope: async ({ requestBearer, allowedToolNames }) => {
+										if (requestBearer && requestBearer !== "omp-agy-process-local") {
+											throw new Error(
+												"Antigravity fork request credential does not match any configured Antigravity profile. Failing closed.",
+											);
+										}
+										return {
+											endpoint: "https://cloudcode-pa.googleapis.com/v1internal",
+											credentialKind: "oauth",
+											credentialFingerprint: "sha256:attested-daemon-digest-1",
+											accountHash: "acct-hash-attested-1",
+											projectId: "proj-attested-1",
+											pinnedBearer: "omp-agy-process-local",
+											pinnedProviderOptions: {
+												ompAgyFork: {
+													pinnedAccount: "elirosen819",
+													pinnedProjectId: "proj-attested-1",
+													readOnly: true,
+													allowedTools: [...(allowedToolNames ?? [])],
+												},
+											},
+										};
+									},
+								},
+							}
+						: origCaps(m),
+				);
+			},
+			onStreamCall: async ({ model, context, streamOptions }) => {
+				// Emit real native serving-scope attestation immediately before send (like omp-agy onDispatch)
+				await streamOptions?.onNativeServingScope?.({
+					endpoint: "https://cloudcode-pa.googleapis.com/v1internal",
+					credentialKind: "oauth",
+					credentialFingerprint: "sha256:attested-daemon-digest-1",
+					accountHash: "acct-hash-attested-1",
+					projectId: "proj-attested-1",
+				});
+				const isChild = streamOptions?.providerOptions?.ompAgyFork !== undefined;
+				if (isChild) {
+					return makeAssistantMessage(model, [{ type: "text", text: "ATTESTED_NATIVE_SAME_FORK_OK" }]);
+				}
+				attestedTurn++;
+				if (attestedTurn === 1) {
+					return makeAssistantMessage(
+						model,
+						[
+							{
+								type: "toolCall",
+								id: "tc-agy-model-same-attested",
+								name: "task",
+								arguments: {
+									fork: "here",
+									tasks: [
+										{
+											name: "SameNativeAttested",
+											task: "Verify attested native same-provider fork.",
+											solutionSpace: "open",
+										},
+									],
+								},
+							},
+						],
+						{ stopReason: "toolUse" },
+					);
+				}
+				const lastTool = [...context.messages].reverse().find(m => m.role === "toolResult");
+				if (lastTool && Array.isArray(lastTool.content)) {
+					attestedOutputs.push(
+						lastTool.content
+							.filter((b): b is { type: "text"; text: string } => b.type === "text")
+							.map(b => b.text)
+							.join("\n"),
+					);
+				}
+				return makeAssistantMessage(model, [{ type: "text", text: "Attested done." }]);
+			},
+		});
+
+		await hAttested.session.prompt("Model-triggered attested native fork.");
+		expect(attestedOutputs).toHaveLength(1);
+		expect(attestedOutputs[0]).toContain("ATTESTED_NATIVE_SAME_FORK_OK");
+
+		// Rejected synthetic bearer MUST NEVER be echoed into tool output!
+		hAttested.auth.keys.setRuntime("antigravity-cli", secretBearer);
+		const taskTool = hAttested.session.getToolByName("task") as TaskTool;
+		const rejectedRes = await taskTool.execute("tc-rejected-bearer-no-echo", {
+			fork: "here",
+			tasks: [{ name: "BadBearerArm", task: "Should reject without echoing secret.", solutionSpace: "open" }],
+		});
+		expect(rejectedRes.isError).toBe(true);
+		const rejectedText = rejectedRes.content.find(p => p.type === "text")?.text ?? "";
+		expect(rejectedText).not.toContain(secretBearer);
 	});
 });

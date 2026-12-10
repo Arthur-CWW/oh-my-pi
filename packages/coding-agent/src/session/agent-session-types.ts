@@ -24,6 +24,7 @@ import type { postmortem } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import type { AsyncJob, AsyncJobDeliveryState, AsyncJobManager, AsyncJobManagerApi } from "../async";
 import type { EffectiveExtensionRoots } from "../capability/types";
+import type { ForkDispatchScopeGuard } from "../task/fork";
 import type { AgentDefinition } from "../task/types";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { SessionAccountPoolScope } from "../config/account-pools";
@@ -362,6 +363,8 @@ export interface AgentSessionConfig {
 	createAdvisorTransformProviderContext?: () => (context: Context, model: Model) => Context | Promise<Context>;
 	/** Stream wrapper for side-channel requests. */
 	sideStreamFn?: StreamFn;
+	/** Per-request fork data-scope guard enforced on compaction and side requests. */
+	assertForkDispatchScope?: ForkDispatchScopeGuard;
 	/** Stream wrapper for advisor requests. */
 	advisorStreamFn?: StreamFn;
 	/** Shared saved-reset coordinator; defaults process-wide so concurrent Codex/Claude sessions cannot double-spend. Inject a fresh one in tests. */

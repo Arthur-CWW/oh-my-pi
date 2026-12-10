@@ -231,6 +231,8 @@ export class IrcBridge {
 		// steer. `details.message` keeps the raw body for the transcript card and inbox.
 		const envelopeBody = escapeHarnessTags(msg.body);
 		const senderLinks = readIrcSenderLinks(msg.senderLinks) ?? localIrcSenderLinks(msg.from);
+		const tools = this.#host.agent.state.tools;
+		const useIrcTool = tools.some(t => t.name === "irc") && !tools.some(t => t.name === "write");
 		const record: CustomMessage = {
 			role: "custom",
 			customType: "irc:incoming",
@@ -241,6 +243,7 @@ export class IrcBridge {
 				progress: msg.progress === true,
 				interrupting: streaming && !quiet,
 				relayOnStop,
+				useIrcTool,
 			}),
 			// The parent steer becomes the transcript card when consumed; keep this
 			// observation available to listeners without also painting a live card.
