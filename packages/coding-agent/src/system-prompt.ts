@@ -1298,8 +1298,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		cwd: promptCwd,
 		additionalWorkspaceRoots: additionalWorkspaceRoots.filter(d => path.resolve(d) !== path.resolve(resolvedCwd)),
 		model: includeModelInPrompt ? (model ?? "") : "",
-		// An explicit eager-tasks mode lifts balanced/restrained wording to eager; gated has its own eager-tasks text.
-		delegationTier: eagerTasks && delegationBias !== "gated" ? "eager" : delegationBias,
+		// Respect each model's catalog delegation-bias rather than overriding it when task.eager is enabled;
+		// task.eager adds its own guidance block while preserving model-specific delegation calibration.
+		delegationTier: delegationBias,
 		personality: personalityBlock,
 		intentTracing: !!intentField,
 		intentField: intentField ?? "",

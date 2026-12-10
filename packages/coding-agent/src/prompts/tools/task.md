@@ -92,7 +92,7 @@ Run one agent synchronously.
 {{/if}}
 
 Shared edits need one integration owner; give each task its files{{#unless batchEnabled}} and interfaces{{/unless}}.
-Every task MUST skip build/lint/tests/formatters mid-flight; run once afterward.
+In a shared working tree, tasks skip build/lint/tests/formatters and the integration owner runs checks once afterward; isolated worktrees may run their own narrow check.
 
 # Available Agents
 {{#if spawningDisabled}}Agent spawning is currently disabled.

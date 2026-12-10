@@ -58,13 +58,13 @@ export function formatAdvisorBatchContent(notes: readonly AdvisorNote[], opts?: 
 }
 
 /**
- * Whether advice at this severity should interrupt the running agent (delivered
- * via the steering channel, aborting in-flight tools) rather than ride the
- * non-interrupting aside queue that lands at the next step boundary. `concern`
- * and `blocker` interrupt; a plain `nit` queues.
+ * Whether advice at this severity should interrupt the running agent mid-turn
+ * (delivered via the steering channel, aborting in-flight tools) rather than
+ * ride the non-interrupting aside queue or wait for the terminal-boundary batch.
+ * Only `blocker` interrupts mid-turn; `concern` and `nit` do not interrupt live work.
  */
 export function isInterruptingSeverity(severity: AdvisorSeverity | undefined): boolean {
-	return severity === "concern" || severity === "blocker";
+	return severity === "blocker";
 }
 
 /** Whether `severity` is at least `minimum` (an omitted severity is a plain `nit`). */
@@ -89,11 +89,13 @@ export function isAdvisorInterruptImmuneTurnActive(opts: {
  *
  * - A `preserveOnly` caller records every note that arrives while the primary
  *   is idle as a visible card and never starts a new primary turn.
- * - A non-interrupting `nit` rides the non-interrupting aside queue while
- *   streaming, or is preserved as a visible card when idle after a terminal answer.
- * - An interrupting `concern`/`blocker` is normally steered into the agent: into
- *   the live turn while one is streaming, or (when idle) a triggered turn so the
- *   advice is acted on immediately.
+ * - A non-interrupting `nit` or `concern` rides the non-interrupting aside queue
+ *   while streaming (and is held for the terminal-boundary batch during in-progress
+ *   updates), or is preserved as a visible card when idle after a terminal answer
+ *   if below `continueSeverity`.
+ * - An interrupting `blocker` is normally steered into the agent: into the live
+ *   turn while one is streaming, or (when idle) a triggered turn so critical
+ *   correctness or safety issues are acted on immediately.
  * - If the primary is idle on a terminal text answer with no queued work, a note
  *   below `continueSeverity` (`advisor.continueSeverity`) is preserved as a
  *   visible card instead of waking the primary to restate completion (#4840).
@@ -127,11 +129,11 @@ export function resolveAdvisorDeliveryChannel(opts: {
 	preserveOnly?: boolean;
 }): AdvisorDeliveryChannel {
 	if (opts.preserveOnly && !opts.streaming) return "preserve";
+	if (opts.autoResumeSuppressed && (opts.aborting || !opts.streaming)) return "preserve";
 	const terminalIdle = opts.terminalAnswerNoQueuedWork === true && !opts.streaming && !opts.aborting;
 	if (terminalIdle) {
 		if (!meetsAdvisorSeverity(opts.severity, opts.continueSeverity)) return "preserve";
 	} else if (!isInterruptingSeverity(opts.severity)) return "aside";
-	if (opts.autoResumeSuppressed && (opts.aborting || !opts.streaming)) return "preserve";
 	if (opts.interruptImmuneTurnActive && opts.severity !== "blocker") return terminalIdle ? "preserve" : "aside";
 	return "steer";
 }

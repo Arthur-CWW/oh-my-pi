@@ -1335,9 +1335,9 @@ describe("advisor", () => {
 	});
 
 	describe("advice delivery policy", () => {
-		it("interrupts on concern and blocker, queues a plain nit", () => {
+		it("interrupts mid-turn on blocker only; queues concern and nit", () => {
 			expect(isInterruptingSeverity("blocker")).toBe(true);
-			expect(isInterruptingSeverity("concern")).toBe(true);
+			expect(isInterruptingSeverity("concern")).toBe(false);
 			expect(isInterruptingSeverity("nit")).toBe(false);
 			expect(isInterruptingSeverity(undefined)).toBe(false);
 		});
@@ -7096,17 +7096,7 @@ describe("advisor", () => {
 		});
 
 		it("keeps live headless advice on normal delivery channels until the primary finishes", () => {
-			expect(
-				resolveAdvisorDeliveryChannel({
-					severity: "nit",
-					continueSeverity: "concern",
-					autoResumeSuppressed: false,
-					streaming: true,
-					aborting: false,
-					preserveOnly: true,
-				}),
-			).toBe("aside");
-			for (const severity of ["concern", "blocker"] as const) {
+			for (const severity of ["nit", "concern"] as const) {
 				expect(
 					resolveAdvisorDeliveryChannel({
 						severity,
@@ -7116,8 +7106,18 @@ describe("advisor", () => {
 						aborting: false,
 						preserveOnly: true,
 					}),
-				).toBe("steer");
+				).toBe("aside");
 			}
+			expect(
+				resolveAdvisorDeliveryChannel({
+					severity: "blocker",
+					continueSeverity: "concern",
+					autoResumeSuppressed: false,
+					streaming: true,
+					aborting: false,
+					preserveOnly: true,
+				}),
+			).toBe("steer");
 		});
 
 		it("routes a non-interrupting nit to the aside queue unless the primary is idle on a terminal answer", () => {
@@ -7128,7 +7128,7 @@ describe("advisor", () => {
 					continueSeverity: "nit",
 					autoResumeSuppressed: true,
 					streaming: true,
-					aborting: true,
+					aborting: false,
 				}),
 			).toBe("aside");
 			expect(
@@ -7142,19 +7142,26 @@ describe("advisor", () => {
 			).toBe("aside");
 		});
 
-		it("steers concern/blocker when no user interrupt is in effect", () => {
-			for (const severity of ["concern", "blocker"] as const) {
-				for (const streaming of [true, false]) {
-					expect(
-						resolveAdvisorDeliveryChannel({
-							severity,
-							continueSeverity: "blocker",
-							autoResumeSuppressed: false,
-							streaming,
-							aborting: false,
-						}),
-					).toBe("steer");
-				}
+		it("steers only blocker mid-turn when no user interrupt is in effect; routes concern to aside", () => {
+			for (const streaming of [true, false]) {
+				expect(
+					resolveAdvisorDeliveryChannel({
+						severity: "blocker",
+						continueSeverity: "blocker",
+						autoResumeSuppressed: false,
+						streaming,
+						aborting: false,
+					}),
+				).toBe("steer");
+				expect(
+					resolveAdvisorDeliveryChannel({
+						severity: "concern",
+						continueSeverity: "blocker",
+						autoResumeSuppressed: false,
+						streaming,
+						aborting: false,
+					}),
+				).toBe("aside");
 			}
 		});
 
@@ -7231,8 +7238,8 @@ describe("advisor", () => {
 				}),
 			).toBe("preserve");
 		});
-		it("preserves an interrupting note while suppressed AND idle (no auto-resume of a stopped run)", () => {
-			for (const severity of ["concern", "blocker"] as const) {
+		it("preserves advice while suppressed AND idle (no auto-resume or silent drop of a stopped run)", () => {
+			for (const severity of ["nit", "concern", "blocker"] as const) {
 				expect(
 					resolveAdvisorDeliveryChannel({
 						severity,
@@ -7245,32 +7252,42 @@ describe("advisor", () => {
 			}
 		});
 
-		it("preserves an interrupting note while suppressed AND aborting, even though the turn still reports streaming", () => {
+		it("preserves advice while suppressed AND aborting, even though the turn still reports streaming", () => {
 			// Mid-abort teardown: steering would land after #extractQueuedAdvisorCards
-			// and could auto-resume on the stranded steer. Keep parking it.
-			expect(
-				resolveAdvisorDeliveryChannel({
-					severity: "blocker",
-					continueSeverity: "concern",
-					autoResumeSuppressed: true,
-					streaming: true,
-					aborting: true,
-				}),
-			).toBe("preserve");
-		});
-
-		it("steers an interrupting note while suppressed once a turn is streaming again and not aborting (the fix)", () => {
-			for (const severity of ["concern", "blocker"] as const) {
+			// and could auto-resume on the stranded steer, while routing non-blockers to
+			// `aside` drops them because the advisor yield queue skips idle flush.
+			for (const severity of ["nit", "concern", "blocker"] as const) {
 				expect(
 					resolveAdvisorDeliveryChannel({
 						severity,
 						continueSeverity: "concern",
 						autoResumeSuppressed: true,
 						streaming: true,
-						aborting: false,
+						aborting: true,
 					}),
-				).toBe("steer");
+				).toBe("preserve");
 			}
+		});
+
+		it("steers an interrupting blocker while suppressed once a turn is streaming again and not aborting", () => {
+			expect(
+				resolveAdvisorDeliveryChannel({
+					severity: "blocker",
+					continueSeverity: "concern",
+					autoResumeSuppressed: true,
+					streaming: true,
+					aborting: false,
+				}),
+			).toBe("steer");
+			expect(
+				resolveAdvisorDeliveryChannel({
+					severity: "concern",
+					continueSeverity: "concern",
+					autoResumeSuppressed: true,
+					streaming: true,
+					aborting: false,
+				}),
+			).toBe("aside");
 		});
 	});
 	describe("advisor transcript filenames", () => {

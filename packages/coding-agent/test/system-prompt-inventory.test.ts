@@ -519,7 +519,7 @@ describe("system prompt tool inventory", () => {
 		expect(text).toContain("MUST run `lsp` references first");
 	});
 
-	it("renders exactly one of the map-unknown-code, explore and inline-first delegation rules per bias", async () => {
+	it("respects each model's delegation-bias tier without task.eager clobbering balanced or restrained", async () => {
 		const renderDelegation = async (delegationBias: DelegationBias, eagerTasks: boolean) => {
 			const { systemPrompt } = await buildSystemPrompt({
 				cwd: tempDir,
@@ -532,13 +532,17 @@ describe("system prompt tool inventory", () => {
 				eagerTasks,
 			});
 			const count = (needle: string) => systemPrompt[0].split(needle).length - 1;
-			return [count("Map unknown code via `task`"), count("Unfamiliar subsystem?"), count("Inline first.")];
+			return [
+				count("Don't narrow scope to save context; delegate the excess instead."),
+				count("Unfamiliar subsystem?"),
+				count("Inline first."),
+			];
 		};
 		expect(await renderDelegation("eager", false)).toEqual([1, 0, 0]);
 		expect(await renderDelegation("eager", true)).toEqual([1, 0, 0]);
 		expect(await renderDelegation("balanced", false)).toEqual([0, 1, 0]);
-		expect(await renderDelegation("balanced", true)).toEqual([1, 0, 0]);
-		expect(await renderDelegation("restrained", true)).toEqual([1, 0, 0]);
+		expect(await renderDelegation("balanced", true)).toEqual([0, 1, 0]);
+		expect(await renderDelegation("restrained", true)).toEqual([0, 0, 1]);
 		expect(await renderDelegation("restrained", false)).toEqual([0, 0, 1]);
 		expect(await renderDelegation("gated", true)).toEqual([0, 0, 0]);
 	});

@@ -707,16 +707,18 @@ describe("advisor tool-call loop guard", () => {
 			0,
 			{ name: "Final reviewer", reviewMode: "agent-end" },
 			2,
+			"The next operation overwrites the destination file.",
+			"concern",
 		);
 		if (!session) throw new Error("Expected live session");
 		const advise = advisor.state.tools.find(tool => tool.name === "advise");
 		if (!advise) throw new Error("Expected advisor delivery tool");
-		// Simulate delivery into a live primary before its next two steps.
+		// Arm the post-interrupt cooldown with a live steered blocker before its next two steps.
 		session.agent.state.isStreaming = true;
 		try {
 			await advise.execute("first-note", {
 				note: "The first operation loses the selected file.",
-				severity: "concern",
+				severity: "blocker",
 			});
 			await new Promise<void>(resolve => setImmediate(resolve));
 			expect(session.agent.peekSteeringQueue()).toHaveLength(1);
@@ -726,43 +728,12 @@ describe("advisor tool-call loop guard", () => {
 		}
 		await session.prompt("inspect missing file");
 		expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
-		// Hold a real primary run open so agent_start clears terminal-unwind
-		// preservation before the next concern arrives.
-		const liveStarted = Promise.withResolvers<void>();
-		const releaseLiveRun = Promise.withResolvers<void>();
-		session.agent.streamFn = model => {
-			const message: AssistantMessage = {
-				role: "assistant",
-				content: [{ type: "text", text: "primary complete" }],
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				usage: zeroUsage,
-				stopReason: "stop",
-				timestamp: Date.now(),
-			};
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				stream.push({ type: "start", partial: message });
-				liveStarted.resolve();
-				void releaseLiveRun.promise.then(() => stream.push({ type: "done", reason: "stop", message }));
-			});
-			return stream;
-		};
-		const livePrompt = session.prompt("continue inspection");
-		await liveStarted.promise;
-		try {
-			await advise.execute("next-note", {
-				note: "The next operation overwrites the destination file.",
-				severity: "concern",
-			});
-			await new Promise<void>(resolve => setImmediate(resolve));
-			expect(session.agent.peekSteeringQueue()).toHaveLength(1);
-		} finally {
-			session.agent.clearSteeringQueue();
-			releaseLiveRun.resolve();
-			await livePrompt;
-		}
+		// Two tool-loop steps completed, expiring the 1-turn immune window: the
+		// final reviewer's concern steers a continuation instead of preserving as a card.
+		const completions = session.agent.state.messages.filter(
+			message => message.role === "assistant" && JSON.stringify(message.content).includes("primary complete"),
+		);
+		expect(completions).toHaveLength(2);
 	});
 
 	it("holds a final-review continuation during the post-interrupt cooldown", async () => {
@@ -781,12 +752,12 @@ describe("advisor tool-call loop guard", () => {
 		if (!session) throw new Error("Expected live session");
 		const advise = advisor.state.tools.find(tool => tool.name === "advise");
 		if (!advise) throw new Error("Expected advisor delivery tool");
-		// Arm the post-interrupt cooldown with a live steered concern first.
+		// Arm the post-interrupt cooldown with a live steered blocker first.
 		session.agent.state.isStreaming = true;
 		try {
 			await advise.execute("arm-immune", {
 				note: "The running step loses the selected file.",
-				severity: "concern",
+				severity: "blocker",
 			});
 			await new Promise<void>(resolve => setImmediate(resolve));
 			expect(session.agent.peekSteeringQueue()).toHaveLength(1);

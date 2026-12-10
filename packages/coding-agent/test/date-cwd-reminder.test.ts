@@ -1810,4 +1810,74 @@ describe("date-cwd reminder on the provider wire", () => {
 			authStorage.close();
 		}
 	});
+
+	describe("stateful provider reuse on bounded sessions", () => {
+		it("does not emit per-call moving tail messages when createAgentSession({ deadline }) is active", async () => {
+			using tempDir = TempDir.createSync("@pi-date-cwd-budget-");
+			const api = "test-date-cwd-budget";
+			const contexts: Context[] = [];
+			registerCustomApi(api, (_model, context) => {
+				contexts.push(context);
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					const message = createAssistantMessage("ok");
+					stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
+					stream.push({ type: "done", reason: "stop", message });
+				});
+				return stream;
+			});
+			const model = buildModel({
+				id: "date-cwd-budget",
+				name: "Date cwd budget",
+				api,
+				provider: "managed-primary",
+				baseUrl: "https://api.example.com/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 32768,
+				maxTokens: 1024,
+			} as ModelSpec<Api>) as Model<Api>;
+			const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
+			authStorage.keys.setRuntime(model.provider, "test-key");
+			const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+			try {
+				const { session: bounded } = await createAgentSession({
+					cwd: tempDir.path(),
+					agentDir: tempDir.path(),
+					sessionManager: SessionManager.inMemory(tempDir.path()),
+					authStorage,
+					modelRegistry,
+					settings: Settings.isolated({ "compaction.enabled": false }),
+					model,
+					toolNames: ["read"],
+					disableExtensionDiscovery: true,
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMCP: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					deadline: Date.now() + 300_000,
+				});
+				sessions.push(bounded);
+
+				await bounded.sendUserMessage("first bounded turn");
+				await bounded.sendUserMessage("second bounded turn");
+				expect(contexts).toHaveLength(2);
+				// No per-call context messages: preserves Anthropic message threads.
+				for (const ctx of contexts) {
+					expect(ctx.messages.some(message => isPerCallContextMessage(message))).toBe(false);
+					expect(ctx.messages.some(message => isDateCwdReminderControl(message))).toBe(false);
+				}
+				// Strict append-only prefix: preserves Codex previous_response_id chaining.
+				expect(contexts[0]!.messages).toHaveLength(1);
+				expect(contexts[1]!.messages).toHaveLength(3);
+				expect(contexts[1]!.messages[0]).toEqual(contexts[0]!.messages[0]);
+			} finally {
+				authStorage.close();
+			}
+		});
+	});
 });
