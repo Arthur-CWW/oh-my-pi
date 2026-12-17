@@ -15,10 +15,40 @@ guard let executable = executableCandidates.first(where: {
     fputs("OMP Mac Bridge: no executable omp found in the OMP Nix profile, ~/.nix-profile, or /run/current-system/sw/bin\n", stderr)
     exit(1)
 }
-let socketPath = URL(fileURLWithPath: home)
-    .appendingPathComponent(".omp-computer/satellite.sock").path
+let stateDirectory = URL(fileURLWithPath: home).appendingPathComponent(".omp-computer")
+let socketPath = stateDirectory.appendingPathComponent("satellite.sock").path
 
 NSApplication.shared.setActivationPolicy(.prohibited)
+
+// macOS privacy grants belong to this app, not to the (rebuilt) omp child. Ask for whatever is
+// missing once per launch, so the user only has to click Allow or flip the System Settings toggle.
+// Granted access returns without UI. KeepAlive relaunches a failing bridge every 15 s, so a stamp
+// limits prompts to once per 10 minutes rather than repeating them in a crash loop.
+func requestMissingPrivacyAccess() {
+    let missingAccessibility = !AXIsProcessTrusted()
+    let missingScreenRecording = !CGPreflightScreenCaptureAccess()
+    let missingPostEvent = !CGPreflightPostEventAccess()
+    guard missingAccessibility || missingScreenRecording || missingPostEvent else { return }
+    let stamp = stateDirectory.appendingPathComponent("privacy-requested-at").path
+    if let attributes = try? FileManager.default.attributesOfItem(atPath: stamp),
+       let last = attributes[.modificationDate] as? Date,
+       Date().timeIntervalSince(last) < 600 {
+        return
+    }
+    // The satellite requires this directory to be private; create it that way if it is missing.
+    try? FileManager.default.createDirectory(
+        atPath: stateDirectory.path, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+    FileManager.default.createFile(atPath: stamp, contents: Data())
+    fputs("OMP Mac Bridge: requesting missing macOS privacy access (Accessibility: \(missingAccessibility), Screen Recording: \(missingScreenRecording), event posting: \(missingPostEvent))\n", stderr)
+    if missingAccessibility {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+    }
+    if missingScreenRecording { _ = CGRequestScreenCaptureAccess() }
+    if missingPostEvent { _ = CGRequestPostEventAccess() }
+}
+requestMissingPrivacyAccess()
 
 let child = Process()
 child.executableURL = URL(fileURLWithPath: executable)

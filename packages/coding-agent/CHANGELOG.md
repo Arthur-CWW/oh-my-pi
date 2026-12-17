@@ -10,6 +10,7 @@
 
 ### Added
 
+- `computer.remoteSocket` without `computer.remoteHost` connects a Mac-local session directly to the GUI-launched computer satellite (OMP Mac Bridge), so macOS privacy grants belong to the bridge app and survive OMP rebuilds. OMP Mac Bridge asks macOS for any missing Accessibility, Screen Recording or event-posting access when it starts.
 - `/session` shows a Runtime block for the session in view: agent, parent and root, host and pid, model and thinking, the omp release with its profile generation (and a restart hint once the default profile selects a newer one), the release each plugin was imported from, and launch flag names without their values.
 - Extension OAuth providers can validate an account's model access and quota before `/session pin` switches to it. Failed checks keep the previous selection and explain why.
 - While a subagent is focused, `/session`, `/context`, `/tools`, `/todo` (view and copy) and `/trace` act on that subagent, including one running on a worker thread. `/hotkeys`, `/changelog`, `/hub`, `/extensions` and `/stats` also open from its view. Commands that change a session or global state still need Main, and the refusal names the command.

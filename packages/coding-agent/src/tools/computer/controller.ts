@@ -68,7 +68,10 @@ export function createComputerController(
 			const command = [...config.command];
 			const controller = new ComputerSupervisor(
 				session,
-				config.host ? () => spawnRemoteComputerWorker(config.host, command, config.socket) : undefined,
+				// A host-less socket is a same-host satellite; only neither setting runs the worker in-process.
+				config.host || config.socket
+					? () => spawnRemoteComputerWorker(config.host, command, config.socket)
+					: undefined,
 				undefined,
 				callSessionTool,
 			);

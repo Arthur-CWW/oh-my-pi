@@ -1,4 +1,4 @@
-import { register } from "../../config/registry";
+import { register, type ScopeLike } from "../../config/registry";
 
 export const cfgComputerRemoteHost = register({
 	id: "computer.remoteHost",
@@ -35,6 +35,14 @@ export const cfgComputerRemoteSocket = register({
 		group: "Computer",
 		label: "Computer Remote Socket",
 		description:
-			"Mac-local private Unix socket served from the GUI user's lineage; SSH transports bytes only. Empty starts the helper directly under SSH.",
+			"Private Unix socket served by a GUI-launched satellite (OMP Mac Bridge). With a remote host, SSH transports bytes only; without one, this host connects directly so macOS grants belong to the satellite's app. Empty with a remote host starts the helper directly under SSH.",
 	},
 });
+
+/** Human label for the configured backend; empty for the in-process local worker. */
+export function computerBackendLabel(scope: ScopeLike): string {
+	const host = cfgComputerRemoteHost.get(scope).trim();
+	if (host) return `SSH ${host}`;
+	const socket = cfgComputerRemoteSocket.get(scope).trim();
+	return socket ? `satellite ${socket}` : "";
+}

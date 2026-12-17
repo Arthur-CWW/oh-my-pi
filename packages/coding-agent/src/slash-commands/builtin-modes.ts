@@ -40,7 +40,7 @@ import {
 	cfgComputerMaxWidth,
 	cfgRatchetEnabled,
 } from "../tools/settings";
-import { cfgComputerRemoteHost, cfgComputerRemoteSocket } from "../tools/computer/settings";
+import { cfgComputerRemoteHost, cfgComputerRemoteSocket, computerBackendLabel } from "../tools/computer/settings";
 import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
 import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
@@ -180,7 +180,7 @@ function formatComputerUseStatus(session: AgentSession): string {
 	return [
 		`Computer use: ${enabled ? "enabled" : "disabled"}`,
 		`prelude: ${active ? "active" : "inactive"}`,
-		`backend: ${cfgComputerRemoteHost.get(session.settings) ? `SSH ${cfgComputerRemoteHost.get(session.settings)} (Mac-local foreground confirmation)` : "local"}`,
+		`backend: ${computerBackendLabel(session.settings) ? `${computerBackendLabel(session.settings)} (Mac-local foreground confirmation)` : "local"}`,
 		...(cfgComputerRemoteHost.get(session.settings)
 			? [`transport: ${cfgComputerRemoteSocket.get(session.settings) ? "GUI satellite" : "SSH-spawned helper"}`]
 			: []),

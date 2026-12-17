@@ -19,7 +19,7 @@ import {
 	secureInputNotice,
 } from "./computer/protocol";
 import { createComputerController } from "./computer/controller";
-import { cfgComputerRemoteHost } from "./computer/settings";
+import { computerBackendLabel } from "./computer/settings";
 import { type ComputerController, computerTurnInFlight, registerComputerController } from "./computer/supervisor";
 import type { ToolSession } from "./index";
 import { renderFunctionRun, renderStatusCallChain } from "./run-code";
@@ -102,7 +102,8 @@ const getComputerParamsSchema: () => ComputerParamsSchema = once(() =>
 interface ComputerPreludeDetails {
 	code?: string;
 	readOnly?: boolean;
-	remoteHost?: string;
+	/** Out-of-process backend (`SSH <host>` or `satellite <socket>`); absent for the in-process worker. */
+	remoteBackend?: string;
 	screenshots: ComputerScreenshot[];
 	error?: RunErrorPayload;
 	value?: unknown;
@@ -221,16 +222,16 @@ async function invokeComputer(
 		case "call":
 			return await runComputer(session, controller, params, context);
 		case "capabilities": {
-			const remoteHost = cfgComputerRemoteHost.get(session.settings).trim();
+			const remoteBackend = computerBackendLabel(session.settings);
 			const capabilities = await controller.capabilities(buildComputerSnapshot(session, true), context.signal);
 			throwIfAborted(context.signal);
-			if (remoteHost !== cfgComputerRemoteHost.get(session.settings).trim())
+			if (remoteBackend !== computerBackendLabel(session.settings))
 				throw new ToolError("Computer backend changed during capabilities request; retry on the current backend");
 			return {
 				content: [
 					{
 						type: "text",
-						text: `${remoteHost ? `Computer backend: SSH ${remoteHost}\n` : ""}${capabilities ? stringifyReturnValue(capabilities) : "Computer capabilities unavailable"}`,
+						text: `${remoteBackend ? `Computer backend: ${remoteBackend}\n` : ""}${capabilities ? stringifyReturnValue(capabilities) : "Computer capabilities unavailable"}`,
 					},
 				],
 				details: capabilities,
@@ -243,7 +244,7 @@ async function invokeComputer(
 				content: [
 					{
 						type: "text",
-						text: `Closed computer session${cfgComputerRemoteHost.get(session.settings).trim() ? ` (SSH ${cfgComputerRemoteHost.get(session.settings).trim()})` : ""}`,
+						text: `Closed computer session${computerBackendLabel(session.settings) ? ` (${computerBackendLabel(session.settings)})` : ""}`,
 					},
 				],
 			};
@@ -302,15 +303,15 @@ async function runComputer(
 	const readOnly = params.action === "call" ? isReadOnlyComputerCall(params.chain) : (params.read_only ?? false);
 	const timeoutSeconds = clampTimeout("computer", params.timeout, cfgToolsMaxTimeout.get(session.settings));
 	const snapshot = buildComputerSnapshot(session, readOnly);
-	const remoteHost = cfgComputerRemoteHost.get(session.settings).trim();
+	const remoteBackend = computerBackendLabel(session.settings);
 	const run = await controller.run(code, timeoutSeconds * 1000, snapshot, signal, context.context);
 	throwIfAborted(signal);
-	if (remoteHost !== cfgComputerRemoteHost.get(session.settings).trim())
+	if (remoteBackend !== computerBackendLabel(session.settings))
 		throw new ToolError("Computer backend changed during run; retry on the current backend");
 
 	const details: ComputerPreludeDetails = {
 		code,
-		remoteHost: remoteHost || undefined,
+		remoteBackend: remoteBackend || undefined,
 		readOnly: snapshot.readOnly,
 		screenshots: run.screenshots,
 		error: run.error,
@@ -326,8 +327,11 @@ async function runComputer(
 		saveArtifact: full => saveComputerOutputArtifact(session, full),
 	});
 	const content: AgentToolResult<ComputerPreludeDetails>["content"] = [];
-	if (remoteHost)
-		content.push({ type: "text", text: `Computer backend: SSH ${remoteHost} (foreground approval is Mac-local).` });
+	if (remoteBackend)
+		content.push({
+			type: "text",
+			text: `Computer backend: ${remoteBackend} (foreground approval is Mac-local).`,
+		});
 	const notice = screenStateNotice(run.capabilities);
 	if (notice) content.push({ type: "text", text: notice });
 	const secure = secureInputNotice(run.capabilities);

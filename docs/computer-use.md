@@ -90,7 +90,21 @@ Then set `computer.remoteSocket` to that **absolute Mac path**, alongside `compu
 
 Watched changes to `remoteHost`, `remoteSocket`, `remoteCommand`, or `enabled` immediately detach and close the previous controller, cancelling its work and revoking task control before another backend is used. Backend initialization remains lazy. A failed shutdown prevents switching rather than silently retaining a previous foreground grant.
 
-Enable and launch OMP Mac Bridge in the Mac GUI login session; it runs without a window or foreground activation. If macOS requests Screen Recording or Accessibility access, approve each physically in System Settings → Privacy & Security. OMP does not grant permissions or modify TCC. A stable app path and bundle ID keep the intended identity/path consistent, but do not guarantee TCC permission survives signature changes.
+#### Mac-local sessions through the satellite
+
+OMP running on the Mac itself should use the same satellite: set `computer.remoteSocket` **without** `computer.remoteHost`, and OMP connects directly to that same-host Unix socket (no SSH and no `nc`).
+
+```yaml
+computer:
+   enabled: true
+   remoteSocket: /Users/arthur/.omp-computer/satellite.sock
+```
+
+Why: macOS attributes Screen Recording, Accessibility and event-posting grants to the *responsible* process. A terminal that disclaims responsibility for its children (Tern does) leaves the in-process worker attributed to the `omp` binary itself. That binary is ad-hoc signed, and an ad-hoc grant is pinned to the build's code hash, so each OMP rebuild silently drops it (`capturePermission`/`inputPermission`/`axPermission` read `denied` although an older `omp` entry still looks enabled in System Settings). The satellite's helpers run under OMP Mac Bridge, whose app binary does not change with OMP, so its grants survive OMP updates. With the socket set, `computer.capabilities()` reports the bridge's permissions, results are labelled `Computer backend: satellite <socket>`, and foreground control uses the satellite's Mac-local Allow/Deny dialog. If the satellite is not running, the call fails naming the socket; nothing falls back to the in-process worker.
+
+The satellite runs the `omp` it resolved at launch. Restart it after an OMP update that changes the computer worker protocol (`launchctl kickstart -k gui/$(id -u)/<label>` for a launchd-managed bridge).
+
+Enable and launch OMP Mac Bridge in the Mac GUI login session; it runs without a window or foreground activation. At launch the bridge checks its own Accessibility, Screen Recording and event-posting access and, for whatever is missing, asks macOS to show the standard permission prompts (`AXIsProcessTrustedWithOptions` with the prompt option, `CGRequestScreenCaptureAccess`, `CGRequestPostEventAccess`), at most once per launch and once per 10 minutes across relaunches; granted access shows nothing. Approve each physically in System Settings → Privacy & Security. OMP does not grant permissions or modify TCC. The launcher is ad-hoc signed: rebuilding or reinstalling it changes its code hash and needs one new approval, but OMP updates do not touch it.
 
 `computer.remoteCommand` is an executable/argument array, **not shell source**; arguments are shell-quoted individually for SSH. It defaults to `[omp]`. The hidden `__omp_worker_computer_remote` selector is appended automatically; do not include it in the setting. For a source-only smoke route with a matching installed native addon, use an absolute Bun executable and the staged source CLI:
 
