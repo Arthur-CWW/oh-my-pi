@@ -82,7 +82,16 @@ function createPreparedRegistry(tempDir: TempDir): {
 	return { authStorage, modelRegistry, preparedModel, directModel, streamCalls };
 }
 
-describe("advisor prepared-invocation exclusion and --no-session policy", () => {
+function advisorCards(session: AgentSession): string[] {
+	const cards: string[] = [];
+	for (const message of session.agent.state.messages) {
+		if (message.role !== "custom" || message.customType !== "advisor") continue;
+		if (typeof message.content === "string") cards.push(message.content);
+	}
+	return cards;
+}
+
+describe("advisor on prepared-invocation models and --no-session policy", () => {
 	let tempDir: TempDir;
 
 	beforeAll(() => {
@@ -93,9 +102,9 @@ describe("advisor prepared-invocation exclusion and --no-session policy", () => 
 		await tempDir.remove();
 	});
 
-	it("skips a prepared-invocation model assigned to modelRoles.advisor without firing unmarked requests or warnings", async () => {
+	it("runs a prepared-invocation advisor role as a tool-free side request and delivers its ADVISE lines", async () => {
 		const { authStorage, modelRegistry, preparedModel, streamCalls } = createPreparedRegistry(tempDir);
-		const primary = createMockModel({ provider: "openai", handler: { content: ["Direct answer."] } });
+		const primary = createMockModel({ provider: "openai", handler: { content: ["4"] } });
 		const settings = Settings.isolated({
 			"advisor.enabled": true,
 			"advisor.syncBacklog": "strict",
@@ -103,8 +112,7 @@ describe("advisor prepared-invocation exclusion and --no-session policy", () => 
 			"todo.enabled": false,
 		});
 		settings.setModelRole("advisor", "antigravity-cli/gemini-4-neon:auto");
-		const notices: Array<{ level: string; message: string; source?: string }> = [];
-		const advisorStreamCalls: string[] = [];
+		const advisorRequests: Array<{ model: string; tools: number; systemPrompt: string[] }> = [];
 		const session = new AgentSession({
 			agent: new Agent({
 				getApiKey: () => "test-key",
@@ -115,35 +123,42 @@ describe("advisor prepared-invocation exclusion and --no-session policy", () => 
 			settings,
 			modelRegistry,
 			advisorTools: fixedAdvisorTools(),
-			advisorStreamFn: (model, context, opts) => {
-				advisorStreamCalls.push(`${model.provider}/${model.id}`);
-				return model.provider === preparedModel.provider
-					? (modelRegistry.getSessionCapabilities(model), primary.stream(model, context, opts))
-					: primary.stream(model, context, opts);
+			advisorStreamFn: (model, context) => {
+				advisorRequests.push({
+					model: `${model.provider}/${model.id}`,
+					tools: context.tools?.length ?? 0,
+					systemPrompt: context.systemPrompt ?? [],
+				});
+				const stream = new AssistantMessageEventStream();
+				const reply = assistantStop(model, "ADVISE concern: Show the working for 2+2.\nADVISE: Keep it short.");
+				stream.push({ type: "start", partial: reply });
+				stream.push({ type: "done", reason: "stop", message: reply });
+				return stream;
 			},
 		});
-		session.subscribe(event => {
-			if (event.type === "notice") {
-				notices.push({ level: event.level, message: event.message, source: event.source });
-			}
-		});
 		try {
-			expect(session.getAdvisorStats().advisors).toEqual([
-				expect.objectContaining({ name: "default", status: "no_model" }),
-			]);
+			const [entry] = session.getAdvisorStats().advisors;
+			expect(entry?.status).toBe("running");
+			expect(entry?.model?.provider).toBe(preparedModel.provider);
 			await session.prompt("Answer 2+2.");
 			expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
+			// One tool-free request; the advise-only turn stops without a second request.
+			expect(advisorRequests).toHaveLength(1);
+			expect(advisorRequests[0]?.model).toBe("antigravity-cli/gemini-4-neon");
+			expect(advisorRequests[0]?.tools).toBe(0);
+			expect(advisorRequests[0]?.systemPrompt.at(-1)).toContain("ADVISE <nit|concern|blocker>: <note>");
 			expect(streamCalls).toEqual([]);
-			expect(advisorStreamCalls).toEqual([]);
-			expect(notices.filter(n => n.source === "advisor")).toEqual([]);
+			const cards = advisorCards(session).join("\n");
+			expect(cards).toContain("Show the working for 2+2.");
+			expect(cards).toContain("Keep it short.");
 		} finally {
 			await session.dispose();
 			authStorage.close();
 		}
 	});
 
-	it("skips an explicit WATCHDOG.yml advisor configured with a prepared-invocation model", async () => {
-		const { authStorage, modelRegistry, streamCalls } = createPreparedRegistry(tempDir);
+	it("delivers nothing when a prepared-invocation WATCHDOG.yml advisor replies NONE", async () => {
+		const { authStorage, modelRegistry } = createPreparedRegistry(tempDir);
 		const primary = createMockModel({ provider: "openai", handler: { content: ["Done."] } });
 		const settings = Settings.isolated({
 			"advisor.enabled": true,
@@ -151,8 +166,7 @@ describe("advisor prepared-invocation exclusion and --no-session policy", () => 
 			"compaction.enabled": false,
 			"todo.enabled": false,
 		});
-		const notices: Array<{ level: string; message: string; source?: string }> = [];
-		const advisorStreamCalls: string[] = [];
+		let advisorRequests = 0;
 		const session = new AgentSession({
 			agent: new Agent({
 				getApiKey: () => "test-key",
@@ -164,127 +178,23 @@ describe("advisor prepared-invocation exclusion and --no-session policy", () => 
 			modelRegistry,
 			advisorTools: fixedAdvisorTools(),
 			advisorConfigs: [{ name: "agy-reviewer", model: "antigravity-cli/gemini-4-neon" }],
-			advisorStreamFn: (model, context, opts) => {
-				advisorStreamCalls.push(`${model.provider}/${model.id}`);
-				return primary.stream(model, context, opts);
-			},
-		});
-		session.subscribe(event => {
-			if (event.type === "notice") {
-				notices.push({ level: event.level, message: event.message, source: event.source });
-			}
-		});
-		try {
-			expect(session.getAdvisorStats().advisors).toEqual([
-				expect.objectContaining({ name: "agy-reviewer", status: "no_model" }),
-			]);
-			await session.prompt("Hello.");
-			expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
-			expect(streamCalls).toEqual([]);
-			expect(advisorStreamCalls).toEqual([]);
-			expect(notices.filter(n => n.source === "advisor")).toEqual([]);
-		} finally {
-			await session.dispose();
-			authStorage.close();
-		}
-	});
-
-	it("skips a prepared-invocation entry in a multi-model advisor role selector and picks the next direct model", async () => {
-		const { authStorage, modelRegistry, directModel } = createPreparedRegistry(tempDir);
-		const primary = createMockModel({ provider: "openai", handler: { content: ["Done."] } });
-		const advisorMock = createMockModel({ provider: "openai", handler: { content: ["Looks fine."] } });
-		const settings = Settings.isolated({
-			"advisor.enabled": true,
-			"advisor.syncBacklog": "strict",
-			"compaction.enabled": false,
-			"todo.enabled": false,
-		});
-		settings.setModelRole("advisor", `antigravity-cli/gemini-4-neon, ${directModel.provider}/${directModel.id}`);
-		const seenAdvisorModels: string[] = [];
-		const session = new AgentSession({
-			agent: new Agent({
-				getApiKey: () => "test-key",
-				initialState: { model: primary, systemPrompt: [], tools: [] },
-				streamFn: (m, ctx, opts) => primary.stream(m, ctx, opts),
-			}),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			settings,
-			modelRegistry,
-			advisorTools: fixedAdvisorTools(),
-			advisorStreamFn: (model, context, opts) => {
-				seenAdvisorModels.push(`${model.provider}/${model.id}`);
-				return advisorMock.stream(model, context, opts);
-			},
-		});
-		try {
-			const [entry] = session.getAdvisorStats().advisors;
-			expect(entry?.status).toBe("running");
-			expect(entry?.model?.provider).toBe(directModel.provider);
-			expect(entry?.model?.id).toBe(directModel.id);
-			await session.prompt("Hello.");
-			expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
-			expect(seenAdvisorModels).toEqual([`${directModel.provider}/${directModel.id}`]);
-		} finally {
-			await session.dispose();
-			authStorage.close();
-		}
-	});
-
-	it("skips prepared-invocation candidates during advisor retry fallback", async () => {
-		const { authStorage, modelRegistry, directModel } = createPreparedRegistry(tempDir);
-		const primary = createMockModel({ provider: "openai", handler: { content: ["Done."] } });
-		const fallbackTarget = getBundledModel("openai", "gpt-4o");
-		if (!fallbackTarget) throw new Error("Expected bundled openai/gpt-4o model to exist");
-		const settings = Settings.isolated({
-			"advisor.enabled": true,
-			"advisor.syncBacklog": "strict",
-			"retry.enabled": true,
-			"retry.modelFallback": true,
-			"retry.fallbackChains": {
-				advisor: ["antigravity-cli/gemini-4-neon", `${fallbackTarget.provider}/${fallbackTarget.id}`],
-			},
-			"compaction.enabled": false,
-			"todo.enabled": false,
-		});
-		settings.setModelRole("advisor", `${directModel.provider}/${directModel.id}`);
-		const attemptedModels: string[] = [];
-		const session = new AgentSession({
-			agent: new Agent({
-				getApiKey: () => "test-key",
-				initialState: { model: primary, systemPrompt: [], tools: [] },
-				streamFn: (m, ctx, opts) => primary.stream(m, ctx, opts),
-			}),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			settings,
-			modelRegistry,
-			advisorTools: fixedAdvisorTools(),
-			advisorStreamFn: (model, _context, _opts) => {
-				attemptedModels.push(`${model.provider}/${model.id}`);
+			advisorStreamFn: model => {
+				advisorRequests++;
 				const stream = new AssistantMessageEventStream();
-				if (model.id === directModel.id) {
-					const err: AssistantMessage = {
-						...assistantStop(model, ""),
-						stopReason: "error",
-						errorMessage: "503 Service Unavailable",
-						errorStatus: 503,
-					};
-					stream.push({ type: "error", reason: "error", error: err });
-				} else {
-					const ok = assistantStop(model, "No issues.");
-					stream.push({ type: "start", partial: ok });
-					stream.push({ type: "done", reason: "stop", message: ok });
-				}
+				const reply = assistantStop(model, "NONE");
+				stream.push({ type: "start", partial: reply });
+				stream.push({ type: "done", reason: "stop", message: reply });
 				return stream;
 			},
 		});
 		try {
-			await session.prompt("Check this.");
-			expect(await session.waitForAdvisorCatchup(5_000, { waitThroughRecovery: true })).toBe(true);
-			expect(attemptedModels).toEqual([
-				`${directModel.provider}/${directModel.id}`,
-				`${fallbackTarget.provider}/${fallbackTarget.id}`,
+			expect(session.getAdvisorStats().advisors).toEqual([
+				expect.objectContaining({ name: "agy-reviewer", status: "running" }),
 			]);
-			expect(attemptedModels).not.toContain("antigravity-cli/gemini-4-neon");
+			await session.prompt("Hello.");
+			expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
+			expect(advisorRequests).toBe(1);
+			expect(advisorCards(session)).toEqual([]);
 		} finally {
 			await session.dispose();
 			authStorage.close();

@@ -36,6 +36,7 @@ import type {
 	ProviderSessionState,
 	ServiceTier,
 	SimpleStreamOptions,
+	ToolCall,
 } from "@oh-my-pi/pi-ai";
 import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -77,6 +78,7 @@ import {
 import { evictStaleToolResults } from "../advisor/tool-result-eviction";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import type { SideRequestMarker } from "../extensibility/extensions/types";
 import {
 	formatModelString,
 	formatModelStringWithRouting,
@@ -269,6 +271,44 @@ function lastPrimaryUserMessage(messages: readonly AgentMessage[]): AgentMessage
 		if (message.role === "custom" && isUserTurnInitiator(message)) return message;
 	}
 	return undefined;
+}
+
+/**
+ * A prepared-invocation provider (omp-agy) serves an advisor request as a tool-free native side
+ * request: agy reviews in its own loop and cannot call `advise`, so the advice travels in its reply.
+ * Appended to the advisor's system prompt before the session marks the request.
+ */
+const PREPARED_ADVISOR_REPLY_FORMAT = [
+	"This review runs without tools: you cannot call `advise`, read files or run commands.",
+	"Reply with exactly `NONE` when nothing needs flagging.",
+	"Otherwise write one line per note, `ADVISE <nit|concern|blocker>: <note>`, and nothing else.",
+].join("\n");
+
+const PREPARED_ADVISE_LINE = /^\s*ADVISE(?:\s+(nit|concern|blocker))?\s*:\s*(\S.*?)\s*$/i;
+
+/**
+ * Rewrites a prepared provider's `ADVISE …` reply lines into `advise` tool calls, so its notes take
+ * the tool-calling advisor's path: emission guard, delivery and the advise-only stop.
+ */
+function adviseCallsFromReply(message: AssistantMessage, adviseToolName: string): void {
+	const calls: ToolCall[] = [];
+	for (const block of message.content) {
+		if (block.type !== "text") continue;
+		for (const line of block.text.split("\n")) {
+			const match = PREPARED_ADVISE_LINE.exec(line);
+			if (!match) continue;
+			const severity = match[1]?.toLowerCase();
+			calls.push({
+				type: "toolCall",
+				id: `advise-${Bun.randomUUIDv7()}`,
+				name: adviseToolName,
+				arguments: severity ? { note: match[2], severity } : { note: match[2] },
+			});
+		}
+	}
+	if (calls.length === 0) return;
+	message.content = [...message.content.filter(block => block.type !== "text"), ...calls];
+	message.stopReason = "toolUse";
 }
 /** Advisor statistics for the advisor status command. */
 export interface AdvisorStats {
@@ -534,6 +574,8 @@ export interface SessionAdvisorsHost {
 	preserveAdvisorCard(card: CustomMessage): void;
 	hasPendingNextTurnMessages(): boolean;
 	convertToLlmForSideRequest(messages: AgentMessage[]): Message[];
+	/** `before_side_request` for an advisor request: prepared-invocation providers (omp-agy) serve only marked requests. */
+	markSideRequest(purpose: string): SideRequestMarker;
 	effectiveServiceTier(model: Model): ServiceTier | undefined;
 	resolveContextPromotionTarget(
 		currentModel: Model,
@@ -1160,10 +1202,9 @@ export class SessionAdvisors {
 
 	/**
 	 * Models declaring `sessionCapabilities.invocation === "prepared"` (such as
-	 * extension-owned native agents like `omp-agy`) require an owning OMP session's
-	 * `before_agent_start` / `before_side_request` marker before dispatch. The
-	 * advisor subsystem runs a direct `Agent` loop with its own `advise` tool and
-	 * never prepares session turns, so prepared-only models cannot serve advisors.
+	 * extension-owned native agents like `omp-agy`) serve only requests an owning OMP
+	 * session marked through `before_agent_start` / `before_side_request`. Each advisor
+	 * request to one runs as a tool-free native side request (see `PREPARED_ADVISOR_REPLY_FORMAT`).
 	 */
 	#isPreparedInvocationModel(model: Pick<Model, "provider" | "api">): boolean {
 		return this.#host.modelRegistry.getSessionCapabilities?.(model)?.invocation === "prepared";
@@ -1245,21 +1286,8 @@ export class SessionAdvisors {
 					}
 					continue;
 				}
-				if (this.#isPreparedInvocationModel(model)) {
-					this.#advisorStatuses.set(slug, { name: config.name, status: "no_model" });
-					if (emitWarnings) {
-						logger.debug(
-							"advisor model requires prepared session invocation and cannot run in the direct advisor loop; advisor inactive",
-							{ advisor: config.name, model: formatModelString(model) },
-						);
-					}
-					continue;
-				}
 			} else {
-				const directModels = this.#host.modelRegistry
-					.getAvailable()
-					.filter(candidate => !this.#isPreparedInvocationModel(candidate));
-				const sel = resolveAdvisorRoleSelection(this.#host.settings, directModels);
+				const sel = resolveAdvisorRoleSelection(this.#host.settings, this.#host.modelRegistry.getAvailable());
 				if (!sel) {
 					this.#advisorStatuses.set(slug, { name: config.name, status: "no_model" });
 					if (emitWarnings) {
@@ -1527,6 +1555,23 @@ export class SessionAdvisors {
 				) {
 					throw new Error("Advisor model is outside the active provider under --offline.");
 				}
+				if (this.#isPreparedInvocationModel(requestModel)) {
+					const markRequest = this.#host.markSideRequest("advisor");
+					const systemPrompt = [...(context.systemPrompt ?? []), PREPARED_ADVISOR_REPLY_FORMAT];
+					const lastUser = context.messages.findLast(message => message.role === "user");
+					const prompt =
+						typeof lastUser?.content === "string"
+							? lastUser.content
+							: (lastUser?.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n") ??
+								"");
+					return markRequest(requestModel, systemPrompt, prompt).then(marked =>
+						baseAdvisorStreamFn(
+							requestModel,
+							{ ...context, systemPrompt: marked ?? systemPrompt, tools: [] },
+							streamOptions,
+						),
+					);
+				}
 				// Read per request so transport setting changes reach existing advisors.
 				const options = {
 					...streamOptions,
@@ -1587,6 +1632,7 @@ export class SessionAdvisors {
 				transformProviderContext: this.#createTransformProviderContext?.(),
 				intentTracing: false,
 				transformAssistantMessage: message => {
+					if (this.#isPreparedInvocationModel(message)) adviseCallsFromReply(message, adviseTool.name);
 					quarantinedAdvisorOutput = quarantineAdvisorUnsafeOutput(
 						message,
 						buildAdvisorQuarantineSourceText(currentAdvisorInput, advisorAgent.state.messages),
@@ -2334,7 +2380,6 @@ export class SessionAdvisors {
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
-				if (this.#isPreparedInvocationModel(candidate)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.agent.state.model?.provider)
 					continue;
 				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
