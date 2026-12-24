@@ -3,8 +3,8 @@
  *
  * Replaces the old auto-reply model: a `send` never blocks on the recipient
  * generating anything. Delivery resolves the recipient via the global
- * AgentRegistry — parked and killed agents are revived through the
- * AgentLifecycleManager, idle agents are woken with a real turn, and busy
+ * AgentRegistry — parked agents are revived through the AgentLifecycleManager
+ * (killed ones only by a direct message from their supervisor), idle agents are woken with a real turn, and busy
  * agents receive the message as a non-interrupting aside at the next step
  * boundary (see AgentSession.deliverIrcMessage).
  */
@@ -13,7 +13,7 @@ import { readIrcSenderLinks, type IrcDeliveryReceipt, type IrcMessage } from "@o
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { diagnosticEnabled, diagnosticEnter, diagnosticExit } from "@oh-my-pi/pi-utils/diagnostics";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { CustomMessage } from "../session/messages";
 import { agentMesh } from "./mesh";
 import { parsePeerAddress } from "./mesh-protocol";
@@ -288,6 +288,17 @@ export class IrcBus implements IrcBusApi {
 		return this.#lastReply.get(from)?.get(to)?.ts;
 	}
 
+	/** Whether `sender` is the main agent or an ancestor of `ref`. */
+	#supervises(sender: string, ref: AgentRef): boolean {
+		if (sender === MAIN_AGENT_ID) return true;
+		const visited = new Set<string>();
+		for (let id = ref.parentId; id !== undefined && !visited.has(id); id = this.#registry.get(id)?.parentId) {
+			if (id === sender) return true;
+			visited.add(id);
+		}
+		return false;
+	}
+
 	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
 		const diagnosticData = diagnosticEnabled
 			? {
@@ -319,6 +330,19 @@ export class IrcBus implements IrcBusApi {
 					to: message.to,
 					outcome: "failed",
 					error: `Agent "${message.to}" is a read-only advisor transcript and cannot be messaged.`,
+				};
+			}
+
+			// A kill is its supervisor's decision: only a direct message from that chain
+			// undoes it. Sibling mail, broadcasts and automatic wake relays do not.
+			if (
+				ref.status === "aborted" &&
+				(message.broadcast || message.wakeRelay || !this.#supervises(message.from, ref))
+			) {
+				return {
+					to: message.to,
+					outcome: "failed",
+					error: `It was cancelled, and only a direct message from ${ref.parentId ?? MAIN_AGENT_ID} resumes it. Read history://${message.to} for what it did.`,
 				};
 			}
 

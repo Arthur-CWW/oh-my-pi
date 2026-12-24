@@ -67,6 +67,7 @@ import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./
 import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
+import { findRelatedAgents } from "./related-agents";
 import { renderStepsBrief } from "./steps";
 import { renderResult, renderCall as renderTaskCall } from "@oh-my-pi/pi-tui/tools/task";
 import { repairTaskParams } from "@oh-my-pi/pi-tui/tools/task-repair-args";
@@ -1861,6 +1862,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			failedSchedules.length > 0
 				? ` Failed to schedule ${failedSchedules.length} spawn${failedSchedules.length === 1 ? "" : "s"}: ${failedSchedules.join("; ")}.`
 				: "";
+		const related = await findRelatedAgents(
+			(this.session.agentRegistry ?? AgentRegistry.global()).list(),
+			this.session.getAgentId?.() ?? MAIN_AGENT_ID,
+			spawns.map(spawn => spawn.agentId),
+		);
 		// Job lifecycle (proc://, expiry, agent://) rides the first spawn result only: later
 		// calls reuse it, and sessions that never spawn never pay for it.
 		const renderSpawnFeedback = (mixed: boolean): string => {
@@ -1879,6 +1885,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					jobId: started[0]?.jobId,
 					agentLabel,
 					started,
+					related,
 					scheduleFailureSummary,
 				})
 				.trim();

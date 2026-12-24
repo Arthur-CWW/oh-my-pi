@@ -171,13 +171,14 @@ describe("IRC", () => {
 			expect(sub.delivered).toEqual([]);
 		});
 
-		it("send revives a killed recipient from its transcript", async () => {
+		it("only a direct message from a supervisor revives a killed recipient", async () => {
 			const sub = makeFakeSession();
 			sub.setOutcome("woken");
 			registry.register({
 				id: "0-Killed",
 				displayName: "task",
 				kind: "sub",
+				parentId: "0-Main",
 				session: null,
 				sessionFile: "/tmp/0-Killed.jsonl",
 				status: "aborted",
@@ -186,6 +187,14 @@ describe("IRC", () => {
 				async () => async () => sub.session,
 				() => 0,
 			);
+
+			const refused = [
+				await bus.send({ from: "0-Sibling", to: "0-Killed", body: "send me your file" }),
+				await bus.send({ from: "0-Main", to: "0-Killed", body: "news", broadcast: true }),
+				await bus.send({ from: "0-Main", to: "0-Killed", body: "turn result", wakeRelay: true }),
+			];
+			expect(refused.map(receipt => receipt.outcome)).toEqual(["failed", "failed", "failed"]);
+			expect(registry.get("0-Killed")?.status).toBe("aborted");
 
 			const receipt = await bus.send({ from: "0-Main", to: "0-Killed", body: "continue where you stopped" });
 

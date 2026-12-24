@@ -11,6 +11,7 @@
  * Param validation (missing agent / missing task) is covered by
  * test/task/task-schema.test.ts.
  */
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -171,6 +172,42 @@ describe("task spawn routing", () => {
 		expect(job!.resultText).toContain("history://Spawnling");
 		expect(runSpy).toHaveBeenCalledTimes(1);
 		expect(runSpy.mock.calls[0]?.[0].modelOverride).toEqual(["openai/gpt-4.1-mini"]);
+	});
+
+	it("points a respawn at the resumable worker its name repeats", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [taskAgent], projectAgentsDir: null });
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => makeResult(options.id ?? "?"));
+		using tempDir = TempDir.createSync("@omp-related-agents-");
+		const contract = { type: "session_init", id: "si", parentId: null, systemPrompt: "s", task: "t", tools: [] };
+		const header = { type: "session", version: 3, id: "s", timestamp: "2026-08-13T17:14:48.000Z", cwd: "/tmp" };
+		// `Subtitles` was killed while launching: its transcript holds nothing to resume.
+		for (const id of ["FinalCut", "SunoGen", "Subtitles"]) {
+			const entries = id === "Subtitles" ? [header] : [header, { ...contract, timestamp: header.timestamp }];
+			await Bun.write(tempDir.join(`${id}.jsonl`), entries.map(entry => JSON.stringify(entry)).join("\n"));
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId: "Main",
+				session: null,
+				sessionFile: tempDir.join(`${id}.jsonl`),
+				status: "aborted",
+			});
+		}
+		const manager = createManager();
+		const tool = await TaskTool.create(createSession({ manager, settings: {} }));
+
+		const respawn = getFirstText(
+			await tool.execute("tc-respawn", { agent: "task", name: "FinalCut2", task: "Cut again." } as TaskParams),
+		);
+		expect(respawn).toContain("`write agent://FinalCut` redirects");
+		expect(respawn).not.toContain("SunoGen");
+
+		const fresh = getFirstText(
+			await tool.execute("tc-fresh", { agent: "task", name: "Subtitles2", task: "Write subtitles." } as TaskParams),
+		);
+		expect(fresh).not.toContain("redirects");
+		await manager.waitForAll();
 	});
 
 	it("owes the parent no reply once the spawn job of the child it messaged has delivered", async () => {

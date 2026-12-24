@@ -21,6 +21,7 @@ import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension, TaskDetachSource } from "../extensibility/extensions/types";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { peekReviveContract } from "../registry/revive-contract";
 import { createAgentSession, type CreateAgentSessionOptions } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionEntry } from "../session/session-entries";
@@ -221,23 +222,9 @@ export function createPersistedSubagentReviverFactory(
 	return async ref => {
 		const sessionFile = ref.sessionFile && (await relocateMovedHomePath(ref.sessionFile));
 		if (!sessionFile) return undefined;
-		const peek = await SessionManager.peekSessionInit(sessionFile);
-		// No persisted contract (pre-session_init file) or the recorded workspace
-		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
-		// (history://) rather than resurrect a wrong or broken session.
-		if (!peek?.init) return undefined;
-		// Isolated runs are never resumable: their worktree is merged + cleaned,
-		// and the parent was told messaging is impossible. A retained workspace
-		// (capture/persist failure) still exists on disk and would pass the cwd
-		// probe below, so gate on the stamped contract instead — otherwise a
-		// restart + peer message revives the agent outside isolation, in the
-		// parent cwd, contradicting the delivery notice.
-		if (peek.init.isolated) return undefined;
-		// Forked children carry a frozen source seed & transport scope guard that
-		// cannot be reconstructed from a transcript alone; leave them transcript-only
-		// (history://) for cold revive in Slice 1.
-		if (peek.init.forkLineage) return undefined;
-		if (!(await relocateMovedHomePath(peek.cwd))) return undefined;
+		const contract = await peekReviveContract(sessionFile);
+		// A recorded workspace that is gone (merged worktree, moved dir) is transcript-only too.
+		if (!contract || !(await relocateMovedHomePath(contract.cwd))) return undefined;
 		// taskDepth drives real capability gating (task-spawn allowance, memory
 		// startup, …); derive it from the persisted parent chain rather than
 		// assuming a fixed level.

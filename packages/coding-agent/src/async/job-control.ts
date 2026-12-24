@@ -16,6 +16,7 @@ import {
 } from "./job-manager";
 
 import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from "../session/async-job-delivery";
+import { canRedirect } from "../registry/revive-contract";
 import { AGENT_KILL_LABEL, type InterruptReason } from "../session/messages";
 import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
@@ -630,8 +631,8 @@ export async function stopAgentRun(
 /**
  * Kill an agent registration named by `id`: abort any in-flight turn, then
  * release it from the lifecycle as an explicit kill (dispose the session and
- * keep a terminal `aborted` row, so no queued message wakes it, while a message
- * sent to it later reopens its transcript). It is the kill path for a task
+ * keep a terminal `aborted` row, so no queued or sibling message wakes it, while a
+ * later direct message from its supervisor reopens its transcript). It is the kill path for a task
  * job's agent and for a keep-alive subagent that was budget-aborted, went
  * `idle`/`parked`, and outlived its job row. The caller supplies `reason` to
  * control its interrupt label. Scope limits this function to the caller's own
@@ -673,9 +674,12 @@ export async function cancelAgentRegistration(
 			message: `Agent ${id} could not be fully cancelled: ${error instanceof Error ? error.message : String(error)}.`,
 		};
 	}
+	const redirect = (await canRedirect(registry?.get(id)))
+		? ` To redirect it instead of spawning a replacement, \`write agent://${id}\`: it resumes with its context.`
+		: "";
 	return {
 		id,
 		status: "cancelled",
-		message: `Killed agent ${id}; its transcript stays at history://${id}.`,
+		message: `Killed agent ${id}; its transcript stays at history://${id}.${redirect}`,
 	};
 }

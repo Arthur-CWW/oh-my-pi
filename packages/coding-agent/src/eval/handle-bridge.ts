@@ -1,6 +1,8 @@
 import { isRecord, truncate } from "@oh-my-pi/pi-utils";
 import { type AsyncJob, type AsyncJobManagerApi, agentProgress } from "../async";
+import { agentRunOf, cancelAgentRegistration } from "../async/job-control";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AGENT_KILL_LABEL } from "../session/messages";
 import type { ToolSession } from "../tools";
 import { ToolAbortError } from "../tools/tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
@@ -306,7 +308,15 @@ export function runEvalStatus(args: unknown, options: EvalHandleBridgeOptions): 
 }
 
 /** Cancel one running eval handle owned by this session. */
-export function runEvalCancel(args: unknown, options: EvalHandleBridgeOptions): { cancelled: boolean } {
+export async function runEvalCancel(args: unknown, options: EvalHandleBridgeOptions): Promise<{ cancelled: boolean }> {
 	const resolved = resolveHandle(parseSingleRef(args), options);
-	return { cancelled: cancelResolved(resolved, new ToolAbortError("Cancelled by eval handle")) };
+	// As in `executeCancel`: cancelling the job alone leaves its agent idle, and any
+	// peer's message would start it again.
+	const agentId = "job" in resolved && resolved.job.status === "running" ? agentRunOf(resolved.job) : undefined;
+	const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
+	const kill = agentId
+		? await cancelAgentRegistration(options.session, ownerId, agentId, AGENT_KILL_LABEL)
+		: undefined;
+	const cancelled = cancelResolved(resolved, new ToolAbortError("Cancelled by eval handle"));
+	return { cancelled: cancelled || kill?.status === "cancelled" };
 }

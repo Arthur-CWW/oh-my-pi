@@ -1088,7 +1088,7 @@ describe("runEvalCompletion", () => {
 		await started.promise;
 		expect(runEvalStatus({ item }, { session }).attempts?.map(attempt => attempt.outcome)).toEqual(["running"]);
 
-		runEvalCancel({ item }, { session });
+		await runEvalCancel({ item }, { session });
 		await runEvalWait({ items: [item] }, { session });
 		expect(runEvalStatus({ item }, { session }).attempts?.map(attempt => attempt.outcome)).toEqual(["cancelled"]);
 	});

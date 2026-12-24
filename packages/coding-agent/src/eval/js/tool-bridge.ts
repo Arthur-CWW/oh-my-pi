@@ -296,7 +296,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 		return runEvalStatus(args, options);
 	}
 	if (name === EVAL_CANCEL_BRIDGE_NAME) {
-		return runEvalCancel(args, options);
+		return await runEvalCancel(args, options);
 	}
 	if (name === EVAL_WORKPOOL_BRIDGE_NAME) {
 		return await runEvalWorkpool(args, options);

@@ -4,6 +4,8 @@
 
 ### Changed
 
+- A cancelled subagent stays cancelled when a sibling messages it, a broadcast goes out, or an automatic wake relay reaches it. Only a direct message from its parent or an agent above it resumes it. Cancelling through an eval agent handle now stops the agent the same way as `proc://<id>/kill`.
+- Cancelling a subagent, or spawning one whose name repeats an existing child's (`FinalCut2` after `FinalCut`), names the `write agent://<id>` that redirects the existing agent with its context.
 - `read` splits YouTube transcripts into timestamped paragraphs (`**1:05** · …`) instead of one unbroken line, so long transcripts page by line and can be cited by time.
 - Compaction summaries, portable summaries, Anthropic native compaction instructions and `/handoff` documents are written as a working-state record that any model can continue from: every live decision with its rationale, live hypotheses with their evidence, rejected options and why, open questions, the exact next action, and exact paths, IDs and error strings. They drop repetition, not rationale, and are no longer asked to be concise.
 - The portable summary of a Codex remote compaction is written by the session's compaction model or its own model instead of `smol`. A provider extension that keeps its own native conversation (Antigravity) also waits for it before its prompt, so a fresh import can start from it; a failure there no longer refuses the prompt.
