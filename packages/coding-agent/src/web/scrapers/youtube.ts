@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ptree, Snowflake } from "@oh-my-pi/pi-utils";
+import { getDocsRsCacheDir, ptree, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
 import type { AgentStorageApi } from "../../session/agent-storage";
@@ -29,7 +29,7 @@ function parseYouTubeUrl(url: string): YouTubeUrl | null {
 		if ((hostname === "youtube.com" || hostname === "m.youtube.com") && parsed.pathname === "/watch") {
 			const videoId = parsed.searchParams.get("v");
 			const playlistId = parsed.searchParams.get("list") || undefined;
-			if (videoId) return { videoId, playlistId };
+			if (videoId && /^[a-zA-Z0-9_-]{11}$/.test(videoId)) return { videoId, playlistId };
 		}
 
 		// youtube.com/v/VIDEO_ID or youtube.com/embed/VIDEO_ID
@@ -215,6 +215,24 @@ export const handleYouTube: SpecialHandler = async (
 	const yt = parseYouTubeUrl(url);
 	if (!yt) return null;
 
+	// Keep video results alongside the other persistent web cache entries. Only
+	// complete transcripts are cached; transient failures must be retried.
+	const cachePath = path.join(getDocsRsCacheDir(), "youtube", `${yt.videoId}.json`);
+	try {
+		const cached = (await Bun.file(cachePath).json()) as { result: RenderResult; expiresAt: number };
+		throwIfAborted(userSignal);
+		if (
+			cached.expiresAt > Date.now() &&
+			cached.result?.method === "youtube" &&
+			typeof cached.result.content === "string" &&
+			cached.result.content.includes("## Transcript (")
+		) {
+			return { ...cached.result, url };
+		}
+	} catch {
+		throwIfAborted(userSignal);
+	}
+
 	const signal = ptree.combineSignals(userSignal, timeout * 1000);
 	const fetchedAt = new Date().toISOString();
 	const notes: string[] = [];
@@ -366,6 +384,21 @@ export const handleYouTube: SpecialHandler = async (
 			}
 		}
 
+		// Try the direct caption source before starting a second yt-dlp process.
+		if (!transcript && !signal?.aborted) {
+			try {
+				const text = await fetchDefuddleTranscript(videoUrl, signal);
+				if (text) {
+					transcript = text;
+					transcriptSource = "via Defuddle";
+					notes.push("Using Defuddle transcript fallback");
+				}
+			} catch (error) {
+				throwIfAborted(userSignal);
+				notes.push(`Defuddle transcript fallback failed: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+
 		// Fall back to auto-generated captions in a second process: with both
 		// --write-sub and --write-auto-sub yt-dlp prefers manual per language, so a
 		// failed manual transfer would not fall back to auto, and the written file
@@ -407,22 +440,6 @@ export const handleYouTube: SpecialHandler = async (
 			.catch(() => {});
 	}
 
-	// yt-dlp found no usable track or its transfer failed: Defuddle reads the
-	// caption tracks through YouTube's InnerTube API instead.
-	if (!transcript && !signal?.aborted) {
-		try {
-			const text = await fetchDefuddleTranscript(videoUrl, signal);
-			if (text) {
-				transcript = text;
-				transcriptSource = "via Defuddle";
-				notes.push("Using Defuddle transcript fallback");
-			}
-		} catch (error) {
-			throwIfAborted(userSignal);
-			notes.push(`Defuddle transcript fallback failed: ${error instanceof Error ? error.message : String(error)}`);
-		}
-	}
-
 	// Only a user-initiated abort is fatal; the per-fetch time budget expiring
 	// just means partial metadata/transcript, which we surface as a note.
 	throwIfAborted(userSignal);
@@ -451,5 +468,12 @@ export const handleYouTube: SpecialHandler = async (
 		md += `---\n\n*No transcript available for this video.*\n`;
 	}
 
-	return buildResult(md, { url, finalUrl: videoUrl, method: "youtube", fetchedAt, notes });
+	const result = buildResult(md, { url, finalUrl: videoUrl, method: "youtube", fetchedAt, notes });
+	if (transcript && !signal?.aborted) {
+		try {
+			await fs.mkdir(path.dirname(cachePath), { recursive: true });
+			await Bun.write(cachePath, JSON.stringify({ result, expiresAt: Date.now() + 24 * 60 * 60_000 }));
+		} catch {}
+	}
+	return result;
 };

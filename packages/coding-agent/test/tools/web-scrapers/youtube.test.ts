@@ -1,8 +1,10 @@
+import { unlink } from "node:fs/promises";
+import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as toolsManager from "@oh-my-pi/pi-coding-agent/utils/tools-manager";
 import { handleYouTube } from "@oh-my-pi/pi-coding-agent/web/scrapers/youtube";
-import { ptree } from "@oh-my-pi/pi-utils";
+import { getDocsRsCacheDir, ptree } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../../helpers/settings-test-state";
 
 const SKIP = !Bun.env.WEB_FETCH_INTEGRATION;
@@ -167,7 +169,9 @@ describe.skipIf(SKIP)("handleYouTube", () => {
 	}, 30000);
 });
 
-const VIDEO_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+const TEST_VIDEO_ID = crypto.randomUUID().replaceAll("-", "").slice(0, 11);
+const VIDEO_URL = `https://www.youtube.com/watch?v=${TEST_VIDEO_ID}`;
+const CACHE_PATH = path.join(getDocsRsCacheDir(), "youtube", `${TEST_VIDEO_ID}.json`);
 
 const MANUAL_VTT = `WEBVTT
 Kind: captions
@@ -284,9 +288,10 @@ describe("handleYouTube yt-dlp captions", () => {
 		fakeYouTubeHttp({});
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		vi.restoreAllMocks();
 		restoreSettingsTestState(settingsState);
+		await unlink(CACHE_PATH).catch(() => {});
 	});
 
 	it("keeps metadata and manual subtitles when the combined spawn exits nonzero", async () => {
@@ -308,12 +313,30 @@ describe("handleYouTube yt-dlp captions", () => {
 		expect(result?.content).toContain("# Never Gonna Give You Up");
 		expect(result?.content).toContain("**Channel:** Rick Astley");
 		expect(result?.content).toContain("**Duration:** 3:33");
-		expect(result?.content).toContain("**Video ID:** dQw4w9WgXcQ");
+		expect(result?.content).toContain(`**Video ID:** ${TEST_VIDEO_ID}`);
 		expect(result?.content).toContain("## Transcript (manual)");
 		expect(result?.content).toContain("Never gonna give you up");
 		expect(result?.notes).toContain("Using manual subtitles");
 		// Metadata and subtitles share a single process; no fallback spawn.
 		expect(calls).toHaveLength(1);
+	});
+
+	it("reuses a successful transcript across URL forms", async () => {
+		const calls = fakeYtDlp({ stdout: metaJson({ subtitles: { en: [{ ext: "vtt" }] } }), subtitle: MANUAL_VTT });
+		const first = await handleYouTube(VIDEO_URL, 30);
+		const alias = `https://youtu.be/${TEST_VIDEO_ID}`;
+		const second = await handleYouTube(alias, 30);
+		expect(first?.content).toContain("**0:01**");
+		expect(second?.content).toBe(first?.content);
+		expect(second?.url).toBe(alias);
+		expect(calls).toHaveLength(1);
+	});
+
+	it("does not cache failed transcript retrievals", async () => {
+		const calls = fakeYtDlp({ stdout: metaJson({}) });
+		await handleYouTube(VIDEO_URL, 30);
+		await handleYouTube(VIDEO_URL, 30);
+		expect(calls).toHaveLength(2);
 	});
 
 	it("falls back to automatic captions when the manual subtitle transfer failed", async () => {
@@ -475,8 +498,8 @@ describe("handleYouTube yt-dlp captions", () => {
 		expect(result?.notes).toContain("No subtitles/captions available");
 	});
 
-	it("falls back to Defuddle's transcript when yt-dlp's caption transfer fails", async () => {
-		fakeYtDlp(
+	it("uses Defuddle before a second yt-dlp invocation", async () => {
+		const calls = fakeYtDlp(
 			{ ok: true, stdout: metaJson({ automatic_captions: { "en-orig": [{ ext: "vtt", url: timedtext("en") }] } }) },
 			{ subtitles: { "en-orig": null } },
 		);
@@ -488,6 +511,7 @@ describe("handleYouTube yt-dlp captions", () => {
 		const result = await handleYouTube(VIDEO_URL, 30);
 
 		expect(requests).toContain(DEFUDDLE_TRACK_URL);
+		expect(calls).toHaveLength(1);
 		expect(result?.method).toBe("youtube");
 		// yt-dlp metadata stays; only the transcript comes from Defuddle.
 		expect(result?.content).toContain("# Never Gonna Give You Up");
@@ -517,7 +541,7 @@ const TIMEDTEXT_XML = `<?xml version="1.0" encoding="utf-8" ?><timedtext format=
 /** A watch page whose inline `ytInitialPlayerResponse` lists `captionTracks`. */
 function watchPage(captionTracks: Array<Record<string, string>>): string {
 	const player = {
-		videoDetails: { videoId: "dQw4w9WgXcQ", title: "Never Gonna Give You Up", author: "Rick Astley" },
+		videoDetails: { videoId: TEST_VIDEO_ID, title: "Never Gonna Give You Up", author: "Rick Astley" },
 		captions: { playerCaptionsTracklistRenderer: { captionTracks } },
 	};
 	return `<!DOCTYPE html><html><head><title>Never Gonna Give You Up - YouTube</title></head><body><script>var ytInitialPlayerResponse = ${JSON.stringify(player)};</script></body></html>`;
