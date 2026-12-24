@@ -350,20 +350,38 @@ export function assistantHasVisibleContent(message: AssistantAgentMessage): bool
 }
 
 /**
+ * A place in an assistant message where the transcript draws something of its own, such as a
+ * steer the provider accepted mid-reply: content from `contentIndex` on renders after it, as
+ * after a tool call. `id` keys the segment that follows, like a tool-call id.
+ */
+export interface TimelineBreak {
+	contentIndex: number;
+	id: string;
+}
+
+/** An assistant message split into its leading block and the segments after each tool call or break. */
+export interface AssistantToolTimeline {
+	beforeTools: AssistantAgentMessage;
+	/** Segments after each tool call or {@link TimelineBreak}, by its id. */
+	afterToolCalls: ReadonlyMap<string, AssistantAgentMessage>;
+	/** Index in `message.content` of each after-tool segment's first block, by tool-call or break id. */
+	contentOffsets: ReadonlyMap<string, number>;
+	hasToolCalls: boolean;
+	lastToolCallId?: string;
+}
+
+/**
  * Split mixed assistant turns into visible text before tool execution and
- * visible text segments that must render immediately after the preceding tool.
+ * visible text segments that must render immediately after the preceding tool
+ * (or break).
  * Cursor can return intro text, tool calls, progress text, and the final answer
  * in one assistant message; keeping every text block in the leading assistant
  * block buries post-tool text above tool results in the transcript.
  */
-export function splitAssistantMessageToolTimeline(message: AssistantAgentMessage): {
-	beforeTools: AssistantAgentMessage;
-	afterToolCalls: ReadonlyMap<string, AssistantAgentMessage>;
-	/** Index in `message.content` of each after-tool segment's first block, by tool-call id. */
-	contentOffsets: ReadonlyMap<string, number>;
-	hasToolCalls: boolean;
-	lastToolCallId?: string;
-} {
+export function splitAssistantMessageToolTimeline(
+	message: AssistantAgentMessage,
+	breaks: readonly TimelineBreak[] = [],
+): AssistantToolTimeline {
 	const beforeTools: AssistantAgentMessage["content"] = [];
 	const afterToolCalls = new Map<string, AssistantAgentMessage>();
 	const contentOffsets = new Map<string, number>();
@@ -385,13 +403,21 @@ export function splitAssistantMessageToolTimeline(message: AssistantAgentMessage
 		pendingAfterTool = [];
 	};
 
+	const boundary = (id: string, offset: number) => {
+		flushPendingAfterTool();
+		sawToolCall = true;
+		lastToolCallId = id;
+		contentOffsets.set(id, offset);
+	};
+	const pendingBreaks = breaks.toSorted((a, b) => a.contentIndex - b.contentIndex);
+	let nextBreak = 0;
 	for (let index = 0; index < message.content.length; index++) {
+		for (; nextBreak < pendingBreaks.length && pendingBreaks[nextBreak]!.contentIndex <= index; nextBreak++) {
+			boundary(pendingBreaks[nextBreak]!.id, index);
+		}
 		const content = message.content[index]!;
 		if (content.type === "toolCall" || content.type === "displayTool") {
-			flushPendingAfterTool();
-			sawToolCall = true;
-			lastToolCallId = content.id;
-			contentOffsets.set(content.id, index + 1);
+			boundary(content.id, index + 1);
 			continue;
 		}
 		if (sawToolCall) {
@@ -399,6 +425,9 @@ export function splitAssistantMessageToolTimeline(message: AssistantAgentMessage
 		} else {
 			beforeTools.push(content);
 		}
+	}
+	for (; nextBreak < pendingBreaks.length; nextBreak++) {
+		boundary(pendingBreaks[nextBreak]!.id, message.content.length);
 	}
 	flushPendingAfterTool();
 

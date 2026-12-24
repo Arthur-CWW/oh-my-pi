@@ -2206,7 +2206,12 @@ export type { ToolCallEventResult } from "../shared-events";
 /** Outcome of a composer submission held by the transport. */
 export type HeldComposerOutcome =
 	| boolean
-	| { delivered: Pick<InputEvent, "text" | "images"> }
+	| {
+			delivered: Pick<InputEvent, "text" | "images">;
+			/** Content blocks of the streaming reply that preceded the steer when the transport accepted it.
+			 *  When provided, the transcript draws the steer at this offset rather than before the whole reply. */
+			contentIndex?: number;
+	  }
 	| { unconfirmed: string };
 
 /** Result from input event handler */

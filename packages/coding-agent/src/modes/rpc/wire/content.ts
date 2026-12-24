@@ -106,6 +106,13 @@ export const messageDefs = {
 		{ from: doc("string", "Sending parent agent id."), body: doc("string", "Message body as the parent wrote it.") },
 		"Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope.",
 	),
+	ReplyPosition: doc(
+		{
+			timestamp: doc("number", "`timestamp` of the assistant message."),
+			contentIndex: doc("number.integer", "Number of that message's content blocks that came before the point."),
+		},
+		"A point inside an assistant reply that was still streaming, such as where a live steer entered it; the transcript draws the row there.",
+	),
 	UserMessage: {
 		role: "'user'",
 		content: "MessageContent",
@@ -113,6 +120,7 @@ export const messageDefs = {
 		"synthetic?": "boolean",
 		"steering?": "boolean",
 		"liveSteered?": "boolean",
+		"steeredReply?": "ReplyPosition",
 		"historyRewriteAt?": "number",
 		"attribution?": "Attribution",
 		"providerPayload?": JSON_OBJECT,

@@ -130,6 +130,14 @@ export interface ParentIrc {
 	body: string;
 }
 
+/** A point inside an assistant reply that was still streaming, such as where a live steer entered it; the transcript draws the row there. */
+export interface ReplyPosition {
+	/** `timestamp` of the assistant message. */
+	timestamp: number;
+	/** Number of that message's content blocks that came before the point. */
+	contentIndex: number;
+}
+
 export interface UserMessage {
 	role: "user";
 	content: MessageContent;
@@ -138,6 +146,7 @@ export interface UserMessage {
 	synthetic?: boolean;
 	steering?: boolean;
 	liveSteered?: boolean;
+	steeredReply?: ReplyPosition;
 	historyRewriteAt?: number;
 	attribution?: Attribution;
 	providerPayload?: Record<string, unknown>;

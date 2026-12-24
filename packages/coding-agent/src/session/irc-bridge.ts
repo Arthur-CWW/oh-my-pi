@@ -232,6 +232,13 @@ export class IrcBridge {
 		const envelopeBody = escapeHarnessTags(msg.body);
 		const senderLinks = readIrcSenderLinks(msg.senderLinks) ?? localIrcSenderLinks(msg.from);
 		const tools = this.#host.agent.state.tools;
+		// Shown on arrival but reaching the model only at a later boundary, a card observed mid-reply records
+		// where it arrived, so replay draws it there rather than after the whole reply.
+		const reply = streaming ? this.#host.agent.state.streamMessage : undefined;
+		const observedInReply =
+			reply?.role === "assistant" && reply.api === "omp-agy-acp"
+				? { timestamp: reply.timestamp, contentIndex: reply.content.length }
+				: undefined;
 		const useIrcTool = tools.some(t => t.name === "irc") && !tools.some(t => t.name === "write");
 		const record: CustomMessage = {
 			role: "custom",
@@ -258,6 +265,7 @@ export class IrcBridge {
 				...(msg.broadcast ? { broadcast: true } : {}),
 				...(msg.progress ? { progress: true } : {}),
 				...(fromParent ? { fromParent: true } : {}),
+				...(observedInReply ? { observedInReply } : {}),
 			},
 			attribution: "agent",
 			timestamp: msg.ts,

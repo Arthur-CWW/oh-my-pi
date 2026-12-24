@@ -64,6 +64,7 @@ import { vocalizer } from "../../tts/vocalizer";
 import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
 import { type RunFlowStatus, setRunStatus } from "../../utils/run-status";
 import type { UiHelpers } from "../utils/ui-helpers";
+import { type PlacedRow, replyBreakId, replyPlacement } from "../utils/reply-placement";
 import {
 	assistantMessageLinkTargets,
 	createAssistantMessageComponent,
@@ -71,6 +72,7 @@ import {
 } from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
 import {
 	assistantHasVisibleContent,
+	type AssistantToolTimeline,
 	assistantUsageIsBilled,
 	splitAssistantMessageToolTimeline,
 } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
@@ -158,6 +160,12 @@ function exposesRawPartialJson(toolName: string, rawInput: boolean, tool: unknow
 type AgentSessionEventHandlers = {
 	[E in AgentSessionEventKind]: (event: Extract<AgentSessionEvent, { type: E }>) => Promise<void>;
 };
+/** A row (a live steer, an IRC card) drawn inside the reply still streaming; `components` once drawn. */
+interface LiveRow extends PlacedRow {
+	components?: Component[];
+	onMount?: (components: Component[]) => void;
+}
+
 interface ApprovalPreviewGate {
 	promise: Promise<void>;
 	resolve(): void;
@@ -305,6 +313,12 @@ export class EventController {
 	// with the other transcript anchors.
 	#orphanedToolCompletions = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_end" }>>();
 	#postToolAssistantComponents = new Map<string, AssistantMessageComponent>();
+	/**
+	 * Steers the transport delivered into the reply still streaming, at the block each entered
+	 * ({@link liveSteerPlacement}), in arrival order. Each draws once the reply's drawn content
+	 * reaches its block, so earlier work stays above it; the reply's later content draws below.
+	 */
+	#liveRows: LiveRow[] = [];
 	/** Reply blocks drawn per call from its frames' `details.replies`, in order; the count dedupes repeated frames. */
 	#toolReplyBlocks = new Map<string, AssistantMessageComponent[]>();
 	#lastAssistantComponent: AssistantMessageComponent | undefined = undefined;
@@ -693,11 +707,42 @@ export class EventController {
 		if (live?.role !== "assistant") return [];
 		const segments: AssistantMessageComponent[] = [];
 		for (const block of live.content) {
-			if (block.type !== "toolCall") continue;
+			if (block.type !== "toolCall" && block.type !== "displayTool") continue;
 			const segment = this.#postToolAssistantComponents.get(block.id);
 			if (segment) segments.push(segment);
 		}
+		for (const steer of this.#liveRows) {
+			const segment = this.#postToolAssistantComponents.get(steer.id);
+			if (segment) segments.push(segment);
+		}
 		return segments;
+	}
+
+	/**
+	 * Other components of the reply still streaming that only this controller holds: its native
+	 * `displayTool` cards and the steers drawn inside it. A transcript rebuild carries them over,
+	 * like {@link liveAssistantSegments}; tool calls still executing travel in `pendingTools`.
+	 */
+	liveTimelineComponents(): Component[] {
+		const live = this.ctx.viewSession.agent.state.streamMessage;
+		if (live?.role !== "assistant") return [];
+		const components: Component[] = [];
+		for (const block of live.content) {
+			if (block.type !== "displayTool") continue;
+			const card = this.#toolTimelineComponents.get(block.id);
+			if (card) components.push(card);
+		}
+		for (const steer of this.#liveRows) components.push(...(steer.components ?? []));
+		return components;
+	}
+
+	/** Whether `message` is a steer drawn (or waiting to draw) inside the reply still streaming. */
+	ownsLiveRow(message: AgentMessage): boolean {
+		return this.#liveRows.some(
+			steer =>
+				steer.message === message ||
+				(steer.message.role === message.role && steer.message.timestamp === message.timestamp),
+		);
 	}
 
 	/**
@@ -967,6 +1012,39 @@ export class EventController {
 		return true;
 	}
 
+	#mountLiveRow(row: LiveRow): void {
+		if (row.components) return;
+		this.#resetReadGroup();
+		const container = this.ctx.chatContainer;
+		const end = container.children.length;
+		this.ctx.addMessageToChat(row.message);
+		row.components = container.children.slice(end);
+		row.onMount?.(row.components);
+	}
+
+	/** The reply the rows entered is over: draw any its content never reached, so none is lost. */
+	#releaseLiveRows(): void {
+		for (const row of this.#liveRows) this.#mountLiveRow(row);
+		this.#liveRows = [];
+	}
+
+	/** Draw the live rows whose block the drawn reply has reached, each with the prose that follows it. */
+	#mountLiveRowsThrough(contentIndex: number, timeline: AssistantToolTimeline): void {
+		for (const steer of this.#liveRows) {
+			if (steer.components || steer.contentIndex > contentIndex) continue;
+			this.#mountLiveRow(steer);
+			if (!this.#postToolAssistantComponents.has(steer.id)) {
+				this.#upsertPostToolAssistantSegment(
+					steer.id,
+					timeline.afterToolCalls.get(steer.id),
+					timeline.contentOffsets.get(steer.id),
+					undefined,
+					{ transient: true },
+				);
+			}
+		}
+	}
+
 	#upsertPostToolAssistantSegment(
 		toolCallId: string,
 		segment: AssistantMessage | undefined,
@@ -986,7 +1064,10 @@ export class EventController {
 		const component = createAssistantMessageComponent(this.ctx, undefined, linkTargets, contentOffset);
 		component.updateContent(segment, opts);
 		this.#postToolAssistantComponents.set(toolCallId, component);
-		if (!this.#insertAfterTranscriptComponent(this.#toolTimelineComponents.get(toolCallId), component)) {
+		const anchor =
+			this.#toolTimelineComponents.get(toolCallId) ??
+			this.#liveRows.find(steer => steer.id === toolCallId)?.components?.at(-1);
+		if (!this.#insertAfterTranscriptComponent(anchor, component)) {
 			this.ctx.chatContainer.addChild(component);
 		}
 		return component;
@@ -1032,6 +1113,24 @@ export class EventController {
 		if (event.type === "message_update") {
 			this.#enqueueMessageUpdate(event);
 			return;
+		}
+		if (event.type === "queue_update") {
+			// Chips do not change transcript order. In particular the hold's removal can precede its
+			// acknowledged steer row; don't let that queue update paint past the steer boundary.
+			await this.#runSerialized(() => this.handleEvent(event));
+			return;
+		}
+		if (event.type === "message_start" || event.type === "irc_message") {
+			const position = replyPlacement(event.message)?.position;
+			if (position && position.timestamp === this.ctx.streamingMessage?.timestamp) {
+				// The pending cumulative snapshot may include blocks from both sides of this row. Register
+				// the break first so the same paint can draw both sides without moving settled components.
+				await this.#runSerialized(async () => {
+					await this.handleEvent(event);
+					await this.#flushPendingMessageUpdate();
+				});
+				return;
+			}
 		}
 		await this.runSerialized(async () => {
 			await this.handleEvent(event);
@@ -1178,6 +1277,7 @@ export class EventController {
 		this.#lastVisibleBlockCount = 0;
 		this.#renderedCustomMessages = new WeakSet<AgentMessage>();
 		this.#lastIntent = undefined;
+		this.#liveRows = [];
 		this.#toolTimelineComponents.clear();
 		this.#streamedToolCallIdByIndex.clear();
 		this.#pendingStreamPreviews.clear();
@@ -1331,6 +1431,7 @@ export class EventController {
 		// live-only tool card without a persisted result; ordered transcript
 		// retirement then remains pinned behind that invisible stale card.
 		this.#sealAbandonedForegroundTools();
+		this.#releaseLiveRows();
 		this.#toolTimelineComponents.clear();
 		this.#streamedToolCallIdByIndex.clear();
 		this.#pendingStreamPreviews.clear();
@@ -1387,9 +1488,32 @@ export class EventController {
 		}
 	}
 
-	#appendInputMessage(message: AgentMessage, beforeStream: boolean): void {
+	/**
+	 * Draw a row inside the reply still streaming, at the block {@link replyPlacement} recorded, when it names
+	 * that reply. Returns false for any other row.
+	 */
+	#placeInStreamingReply(message: AgentMessage, onMount?: (components: Component[]) => void): boolean {
+		const placement = replyPlacement(message);
+		const reply = this.ctx.streamingMessage;
+		if (!placement || !this.ctx.streamingComponent || reply?.timestamp !== placement.position.timestamp) return false;
+		// Every live row belongs to this reply: a new reply starts the list afresh.
+		const row: LiveRow = {
+			message,
+			contentIndex: placement.position.contentIndex,
+			id: replyBreakId(reply, this.#liveRows.length),
+			onMount,
+		};
+		this.#liveRows.push(row);
+		// Content streamed before the row may not be drawn yet; the next sync draws the row once it reaches the block.
+		if (reply.content.length >= row.contentIndex) this.#mountLiveRow(row);
+		return true;
+	}
+
+	#appendInputMessage(message: AgentMessage, liveSteered: boolean): void {
+		if (liveSteered && this.#placeInStreamingReply(message)) return;
+		// A steer without a recorded place (an older transport) draws before the whole reply.
 		const container = this.ctx.chatContainer;
-		const streaming = beforeStream ? this.ctx.streamingComponent : undefined;
+		const streaming = liveSteered ? this.ctx.streamingComponent : undefined;
 		let index = streaming ? container.children.indexOf(streaming) : -1;
 		const end = container.children.length;
 		this.ctx.addMessageToChat(message);
@@ -1545,6 +1669,7 @@ export class EventController {
 			}
 			this.#lastVisibleBlockCount = 0;
 			this.#streamedToolCallIdByIndex.clear();
+			this.#releaseLiveRows();
 			this.ctx.streamingComponent = createAssistantMessageComponent(this.ctx);
 			this.ctx.streamingMessage = event.message;
 			this.ctx.streamingComponent.pickReactionTarget(this.ctx.chatContainer.children);
@@ -1571,10 +1696,15 @@ export class EventController {
 			return;
 		}
 		this.#renderedCustomMessages.add(message);
-		this.#resetReadGroup();
-		const components = this.ctx.addMessageToChat(event.message);
-		this.#scheduleIrcExpiry(message, components);
-		this.#enforceIrcCardCap(message);
+		const settle = (components: Component[]) => {
+			this.#scheduleIrcExpiry(message, components);
+			this.#enforceIrcCardCap(message);
+		};
+		// Mid-reply, the card splits the reply where it arrived, as its replay does.
+		if (!this.#placeInStreamingReply(message, settle)) {
+			this.#resetReadGroup();
+			settle(this.ctx.addMessageToChat(event.message));
+		}
 		this.ctx.ui.requestRender();
 	}
 
@@ -1818,7 +1948,7 @@ export class EventController {
 				this.#streamingReveal.resyncVisibility();
 			}
 			this.ctx.streamingMessage = message;
-			const timeline = splitAssistantMessageToolTimeline(this.ctx.streamingMessage);
+			const timeline = splitAssistantMessageToolTimeline(this.ctx.streamingMessage, this.#liveRows);
 			this.#streamingReveal.setTarget(timeline.beforeTools, timeline.hasToolCalls);
 
 			const visibleBlockCount = this.ctx.streamingMessage.content.filter(
@@ -1854,6 +1984,7 @@ export class EventController {
 			// spawning a duplicate (#6879).
 			this.#reconcileStreamedToolCallIds(this.ctx.streamingMessage.content);
 			for (let contentIndex = 0; contentIndex < this.ctx.streamingMessage.content.length; contentIndex++) {
+				this.#mountLiveRowsThrough(contentIndex, timeline);
 				const content = this.ctx.streamingMessage.content[contentIndex]!;
 				if (content.type === "displayTool") {
 					this.#syncDisplayTool(content);
@@ -1966,6 +2097,7 @@ export class EventController {
 					}
 				}
 			}
+			this.#mountLiveRowsThrough(this.ctx.streamingMessage.content.length, timeline);
 			for (const [toolCallId, segment] of timeline.afterToolCalls) {
 				if (this.#postToolAssistantComponents.get(toolCallId)?.isTranscriptBlockFinalized()) continue;
 				const closed = toolCallId !== timeline.lastToolCallId;
@@ -2092,7 +2224,7 @@ export class EventController {
 						stopReason: "stop",
 					}
 				: this.ctx.streamingMessage;
-			const displayTimeline = splitAssistantMessageToolTimeline(displayMessage);
+			const displayTimeline = splitAssistantMessageToolTimeline(displayMessage, this.#liveRows);
 			const linkTargets = await refreshAssistantMessageLinkTargets(this.ctx, [displayMessage]);
 			if (generation !== this.#dispatchGeneration || !this.ctx.streamingComponent) return;
 			if (!this.ctx.streamingComponent.isTranscriptBlockFinalized()) {
@@ -2165,21 +2297,36 @@ export class EventController {
 			this.ctx.streamingComponent.setServedModelMismatch(this.ctx.servedModelTracker.check(event.message));
 			this.ctx.streamingComponent.markTranscriptBlockFinalized();
 			let lastPostToolAssistantComponent: AssistantMessageComponent | undefined;
-			for (const block of displayMessage.content) {
-				if (block.type === "displayTool") this.#syncDisplayTool(block, true);
-				if (block.type !== "toolCall" && block.type !== "displayTool") continue;
-				const toolCallId = block.id;
-				const segment = displayTimeline.afterToolCalls.get(toolCallId);
-				if (!segment) continue;
+			const settleSegment = (id: string) => {
+				const segment = displayTimeline.afterToolCalls.get(id);
+				if (!segment) return;
 				const component = this.#upsertPostToolAssistantSegment(
-					toolCallId,
+					id,
 					segment,
-					displayTimeline.contentOffsets.get(toolCallId),
+					displayTimeline.contentOffsets.get(id),
 					assistantMessageLinkTargets(segment, linkTargets),
 				);
 				component?.markTranscriptBlockFinalized();
 				if (component) lastPostToolAssistantComponent = component;
+			};
+			const steers = this.#liveRows.toSorted((a, b) => a.contentIndex - b.contentIndex);
+			let nextSteer = 0;
+			const settleSteersThrough = (contentIndex: number) => {
+				for (; nextSteer < steers.length && steers[nextSteer]!.contentIndex <= contentIndex; nextSteer++) {
+					const steer = steers[nextSteer]!;
+					this.#mountLiveRow(steer);
+					settleSegment(steer.id);
+				}
+			};
+			for (let contentIndex = 0; contentIndex < displayMessage.content.length; contentIndex++) {
+				settleSteersThrough(contentIndex);
+				const block = displayMessage.content[contentIndex]!;
+				if (block.type === "displayTool") this.#syncDisplayTool(block, true);
+				if (block.type !== "toolCall" && block.type !== "displayTool") continue;
+				settleSegment(block.id);
 			}
+			settleSteersThrough(Number.POSITIVE_INFINITY);
+			this.#releaseLiveRows();
 			this.#lastAssistantComponent = lastPostToolAssistantComponent ?? this.ctx.streamingComponent;
 			const turnUsage = this.#turnUsage.add(event.message, this.#turnStartedAt);
 			if (turnUsage) this.#lastAssistantComponent.setTurnUsage(turnUsage);
@@ -2697,6 +2844,7 @@ export class EventController {
 		this.#sealAbandonedForegroundTools();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
+		this.#releaseLiveRows();
 		this.#priorTurnToolComponents = new Map(this.#toolTimelineComponents);
 		this.#toolTimelineComponents.clear();
 		this.#streamedToolCallIdByIndex.clear();

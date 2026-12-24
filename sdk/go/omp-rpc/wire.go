@@ -732,6 +732,39 @@ func (v ParentIrc) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), "", v.Extra)
 }
 
+// A point inside an assistant reply that was still streaming, such as where a live steer entered it; the transcript draws the row there.
+type ReplyPosition struct {
+	// `timestamp` of the assistant message.
+	Timestamp float64 `json:"timestamp"`
+	// Number of that message's content blocks that came before the point.
+	ContentIndex int64 `json:"contentIndex"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *ReplyPosition) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ReplyPosition", v.decodeFrom)
+}
+
+func (v *ReplyPosition) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ReplyPosition
+	d := fieldDecoder{raw: raw, owner: "ReplyPosition", open: true}
+	d.required("timestamp", &out.Timestamp)
+	d.required("contentIndex", &out.ContentIndex)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v ReplyPosition) MarshalJSON() ([]byte, error) {
+	type plain ReplyPosition
+	return encodeObject(plain(v), "", v.Extra)
+}
+
 type UserMessage struct {
 	Content          MessageContent             `json:"content"`
 	Timestamp        float64                    `json:"timestamp"`
@@ -739,6 +772,7 @@ type UserMessage struct {
 	Synthetic        *bool                      `json:"synthetic,omitempty"`
 	Steering         *bool                      `json:"steering,omitempty"`
 	LiveSteered      *bool                      `json:"liveSteered,omitempty"`
+	SteeredReply     *ReplyPosition             `json:"steeredReply,omitempty"`
 	HistoryRewriteAt *float64                   `json:"historyRewriteAt,omitempty"`
 	Attribution      *Attribution               `json:"attribution,omitempty"`
 	ProviderPayload  map[string]json.RawMessage `json:"providerPayload,omitempty"`
@@ -761,6 +795,7 @@ func (v *UserMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("synthetic", &out.Synthetic)
 	d.optional("steering", &out.Steering)
 	d.optional("liveSteered", &out.LiveSteered)
+	d.optional("steeredReply", &out.SteeredReply)
 	d.optional("historyRewriteAt", &out.HistoryRewriteAt)
 	d.optional("attribution", &out.Attribution)
 	d.optional("providerPayload", &out.ProviderPayload)

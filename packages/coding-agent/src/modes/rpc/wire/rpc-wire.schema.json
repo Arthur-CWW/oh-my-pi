@@ -1330,6 +1330,25 @@
 			"description": "Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope.",
 			"x-open": true
 		},
+		"ReplyPosition": {
+			"type": "object",
+			"properties": {
+				"timestamp": {
+					"type": "number",
+					"description": "`timestamp` of the assistant message."
+				},
+				"contentIndex": {
+					"type": "integer",
+					"description": "Number of that message's content blocks that came before the point."
+				}
+			},
+			"required": [
+				"timestamp",
+				"contentIndex"
+			],
+			"description": "A point inside an assistant reply that was still streaming, such as where a live steer entered it; the transcript draws the row there.",
+			"x-open": true
+		},
 		"UserMessage": {
 			"type": "object",
 			"properties": {
@@ -1353,6 +1372,9 @@
 				},
 				"liveSteered": {
 					"type": "boolean"
+				},
+				"steeredReply": {
+					"$ref": "#/$defs/ReplyPosition"
 				},
 				"historyRewriteAt": {
 					"type": "number"

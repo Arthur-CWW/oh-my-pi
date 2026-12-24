@@ -12459,10 +12459,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return { role: "user", content, timestamp, attribution: "user" };
 	}
 
-	#appendAcknowledgedSteer(snapshot: ComposerSnapshot): void {
+	#appendAcknowledgedSteer(snapshot: ComposerSnapshot, contentIndex?: number): void {
 		const message = this.#composerMessage(snapshot);
-		if (message.role === "user") message.liveSteered = true;
-		else message.details = { ...(isRecord(message.details) ? message.details : {}), liveSteered: true };
+		// The reply keeps streaming after the steer; record where the steer entered it so the transcript
+		// draws earlier work above the steer, live and on reload.
+		const reply = this.agent.state.streamMessage;
+		const steeredReply =
+			reply?.role === "assistant" &&
+			contentIndex !== undefined &&
+			Number.isSafeInteger(contentIndex) &&
+			contentIndex >= 0
+				? { timestamp: reply.timestamp, contentIndex }
+				: undefined;
+		if (message.role === "user") {
+			message.liveSteered = true;
+			if (steeredReply) message.steeredReply = steeredReply;
+		} else {
+			message.details = {
+				...(isRecord(message.details) ? message.details : {}),
+				liveSteered: true,
+				...(steeredReply ? { steeredReply } : {}),
+			};
+		}
 		this.agent.appendDeliveredInput(message);
 	}
 
@@ -12562,7 +12580,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				"followUp",
 				this.agent.peekFollowUpQueue().filter(candidate => candidate !== message),
 			);
-			this.#appendAcknowledgedSteer({ text, images, customPrompt: held.snapshot.customPrompt });
+			this.#appendAcknowledgedSteer(
+				{ text, images, customPrompt: held.snapshot.customPrompt },
+				outcome.contentIndex,
+			);
 		} else {
 			if (outcome && typeof outcome === "object" && typeof outcome.unconfirmed === "string") {
 				this.emitNotice("warning", outcome.unconfirmed, "composer-delivery");

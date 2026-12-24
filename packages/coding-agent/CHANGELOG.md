@@ -35,6 +35,7 @@
 
 ### Fixed
 
+- Antigravity steers and IRC cards appear where they landed in the streaming reply, including after reopening the session. Display settings no longer drop that reply’s native tool cards or the prose between them.
 - `read` on a YouTube video with dubbed audio tracks returns its original auto-generated transcript instead of "No transcript available". Machine-translated caption tracks are never requested.
 - When yt-dlp finds or downloads no YouTube captions, `read` falls back to [Defuddle](https://github.com/kepano/defuddle)'s transcript extraction, which reads the caption tracks through YouTube's player API.
 - Goal mode recognizes completed Antigravity tool calls as progress, so an active goal keeps working across native turn boundaries.

@@ -118,7 +118,9 @@ import {
 	normalizeToolArgs,
 	resolveAssistantErrorPresentation,
 	splitAssistantMessageToolTimeline,
+	type TimelineBreak,
 } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
+import { pairPlacedRows, replyPlacement } from "./reply-placement";
 
 import {
 	cfgComposerRecallClearedDrafts,
@@ -159,6 +161,8 @@ type QueuedMessages = {
 type AddMessageOptions = {
 	imageLinks?: readonly (string | undefined)[];
 	reuseSettledComponent?: boolean;
+	/** Assistant only: rows drawn inside this reply; its leading block ends at the first. */
+	timelineBreaks?: readonly TimelineBreak[];
 };
 
 type ImageChipSessionManager = Pick<
@@ -756,7 +760,7 @@ export class UiHelpers {
 						? cached
 						: createAssistantMessageComponent(
 								this.ctx,
-								splitAssistantMessageToolTimeline(message).beforeTools,
+								splitAssistantMessageToolTimeline(message, options?.timelineBreaks).beforeTools,
 								getAssistantMessageLinkTargets(this.ctx),
 							);
 				if (cached !== assistantComponent) {
@@ -929,6 +933,17 @@ export class UiHelpers {
 		const backgroundCallIds = new Set<string>();
 		const messages = sessionContext.messages;
 		const count = messages.length;
+		// A steer the transport delivered mid-reply, or an IRC message that arrived mid-reply, draws inside that
+		// reply at the block it happened (the journal keeps it before or after the whole reply). One whose reply
+		// is still streaming is drawn by the live components a mid-stream rebuild carries over.
+		const placedRows = pairPlacedRows(messages);
+		const rowsDrawnElsewhere = new Set<AgentMessage>();
+		for (const rows of placedRows.values()) for (const row of rows) rowsDrawnElsewhere.add(row.message);
+		for (const message of messages) {
+			if (replyPlacement(message) && this.ctx.eventController?.ownsLiveRow(message)) {
+				rowsDrawnElsewhere.add(message);
+			}
+		}
 		for (let i = 0; i < count; i++) {
 			// Yield BEFORE each message (except the first) rather than after: the
 			// per-message body has several early `continue` paths (preserved live
@@ -942,8 +957,12 @@ export class UiHelpers {
 			if (message.role !== "toolResult") flushPendingUsage();
 			// Assistant messages need special handling for tool calls
 			if (message.role === "assistant") {
-				const timeline = splitAssistantMessageToolTimeline(message);
-				this.ctx.addMessageToChat(message, { reuseSettledComponent: options.reuseSettledComponents });
+				const rows = placedRows.get(message) ?? [];
+				const timeline = splitAssistantMessageToolTimeline(message, rows);
+				this.ctx.addMessageToChat(message, {
+					reuseSettledComponent: options.reuseSettledComponents,
+					timelineBreaks: rows,
+				});
 				const lastChild = this.ctx.chatContainer.children[this.ctx.chatContainer.children.length - 1];
 				const assistantComponent = lastChild instanceof AssistantMessageComponent ? lastChild : undefined;
 				if (assistantComponent) {
@@ -984,8 +1003,25 @@ export class UiHelpers {
 					return component;
 				};
 
+				const orderedRows = rows.toSorted((a, b) => a.contentIndex - b.contentIndex);
+				let nextRow = 0;
+				const drawRowsThrough = (contentIndex: number) => {
+					for (; nextRow < orderedRows.length; nextRow++) {
+						const row = orderedRows[nextRow]!;
+						if (row.contentIndex > contentIndex) return;
+						readGroup?.seal();
+						readGroup = null;
+						this.ctx.addMessageToChat(row.message, {
+							reuseSettledComponent: options.reuseSettledComponents,
+						});
+						appendAssistantSegment(row.id);
+					}
+				};
+
 				// Render tool call components
-				for (const content of message.content) {
+				for (let contentIndex = 0; contentIndex < message.content.length; contentIndex++) {
+					drawRowsThrough(contentIndex);
+					const content = message.content[contentIndex]!;
 					if (content.type === "displayTool") {
 						readGroup?.seal();
 						readGroup = null;
@@ -1102,6 +1138,7 @@ export class UiHelpers {
 					}
 					appendAssistantSegment(content.id);
 				}
+				drawRowsThrough(Number.POSITIVE_INFINITY);
 				// Dangling toolCalls (no result on the resolved path — failed or
 				// retried turns, results on sibling branches) were stripped by the
 				// context build; surface a placeholder so the turn's activity is
@@ -1262,7 +1299,9 @@ export class UiHelpers {
 					turnUsage.reset();
 				}
 				// All other messages use standard rendering
-				this.ctx.addMessageToChat(message, { reuseSettledComponent: options.reuseSettledComponents });
+				if (!rowsDrawnElsewhere.has(message)) {
+					this.ctx.addMessageToChat(message, { reuseSettledComponent: options.reuseSettledComponents });
+				}
 			}
 		}
 		flushPendingUsage();

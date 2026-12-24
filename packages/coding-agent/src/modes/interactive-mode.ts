@@ -307,6 +307,7 @@ import {
 } from "../vibe/runtime";
 import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
 import { setEmbedHost } from "@oh-my-pi/pi-tui/chat/embed-host";
+import type { TimelineBreak } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
 import { setSvgFigureRendering } from "@oh-my-pi/pi-tui/chat/svg-figure";
 import { setTableCharts } from "@oh-my-pi/pi-tui/chat/table-chart";
 import { setTranscriptActionHandler } from "@oh-my-pi/pi-tui/chat/transcript-actions";
@@ -5260,6 +5261,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (this.streamingComponent) liveSet.add(this.streamingComponent);
 			// Text after a tool call in the streaming reply is drawn by its own components.
 			for (const segment of this.#eventController.liveAssistantSegments()) liveSet.add(segment);
+			// Native display-tool cards and steers drawn inside the reply exist only on screen until it ends.
+			for (const component of this.#eventController.liveTimelineComponents()) liveSet.add(component);
 			// So are replies a still-executing call's commands wrote to `out://`.
 			for (const reply of this.#eventController.liveToolReplies()) liveSet.add(reply);
 			for (const [id, component] of this.pendingTools) {
@@ -9562,6 +9565,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		options?: {
 			imageLinks?: readonly (string | undefined)[];
 			reuseSettledComponent?: boolean;
+			timelineBreaks?: readonly TimelineBreak[];
 		},
 	): Component[] {
 		return this.#uiHelpers.addMessageToChat(message, options);

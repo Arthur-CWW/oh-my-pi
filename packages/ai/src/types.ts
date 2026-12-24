@@ -1426,6 +1426,17 @@ export interface ProviderInputTransformation {
 	[key: string]: unknown;
 }
 
+/**
+ * A point inside an assistant reply that was still streaming, such as where a live steer entered it
+ * ({@link UserMessage.steeredReply}). Display-only: the transcript draws the row there.
+ */
+export interface ReplyPosition {
+	/** `timestamp` of the assistant message. */
+	timestamp: number;
+	/** Number of that message's content blocks that came before the point. */
+	contentIndex: number;
+}
+
 export interface UserMessage {
 	role: "user";
 	content: string | (TextContent | ImageContent)[];
@@ -1437,6 +1448,12 @@ export interface UserMessage {
 	steering?: boolean;
 	/** True when the provider delivered this steer into the response it was streaming (`response.steer`). Display-only; never sent. */
 	liveSteered?: boolean;
+	/**
+	 * Live steer only: the reply it was delivered into, by that assistant message's `timestamp`, and how many of
+	 * its content blocks preceded the steer. Display-only: the transcript draws the steer at that point of the
+	 * reply instead of before all of it. Never sent.
+	 */
+	steeredReply?: ReplyPosition;
 	/** Timestamp of a client-side history rewrite represented by this message. */
 	historyRewriteAt?: number;
 	/** Who initiated this message for billing/attribution semantics. */

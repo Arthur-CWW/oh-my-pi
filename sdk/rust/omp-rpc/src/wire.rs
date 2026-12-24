@@ -1050,6 +1050,52 @@ impl<'de> Deserialize<'de> for ParentIrc {
 	}
 }
 
+/// A point inside an assistant reply that was still streaming, such as where a live steer entered it; the transcript draws the row there.
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ReplyPosition {
+	/// `timestamp` of the assistant message.
+	pub timestamp: Option<f64>,
+	/// Number of that message's content blocks that came before the point.
+	pub content_index: Option<i64>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for ReplyPosition {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.timestamp {
+			map.serialize_entry("timestamp", value)?;
+		}
+		if let Some(value) = &self.content_index {
+			map.serialize_entry("contentIndex", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"timestamp" if self.timestamp.is_some() => continue,
+				"contentIndex" if self.content_index.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for ReplyPosition {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			timestamp: take(&mut extra, "timestamp"),
+			content_index: take(&mut extra, "contentIndex"),
+			extra,
+		})
+	}
+}
+
 ///
 /// Open record: declared fields are decoded leniently (a value that does not fit stays
 /// in `extra`) and every other key is kept in `extra`.
@@ -1061,6 +1107,7 @@ pub struct UserMessage {
 	pub synthetic: Option<bool>,
 	pub steering: Option<bool>,
 	pub live_steered: Option<bool>,
+	pub steered_reply: Option<ReplyPosition>,
 	pub history_rewrite_at: Option<f64>,
 	pub attribution: Option<Attribution>,
 	pub provider_payload: Option<Map<String, Value>>,
@@ -1089,6 +1136,9 @@ impl Serialize for UserMessage {
 		if let Some(value) = &self.live_steered {
 			map.serialize_entry("liveSteered", value)?;
 		}
+		if let Some(value) = &self.steered_reply {
+			map.serialize_entry("steeredReply", value)?;
+		}
 		if let Some(value) = &self.history_rewrite_at {
 			map.serialize_entry("historyRewriteAt", value)?;
 		}
@@ -1106,6 +1156,7 @@ impl Serialize for UserMessage {
 				"synthetic" if self.synthetic.is_some() => continue,
 				"steering" if self.steering.is_some() => continue,
 				"liveSteered" if self.live_steered.is_some() => continue,
+				"steeredReply" if self.steered_reply.is_some() => continue,
 				"historyRewriteAt" if self.history_rewrite_at.is_some() => continue,
 				"attribution" if self.attribution.is_some() => continue,
 				"providerPayload" if self.provider_payload.is_some() => continue,
@@ -1127,6 +1178,7 @@ impl<'de> Deserialize<'de> for UserMessage {
 			synthetic: take(&mut extra, "synthetic"),
 			steering: take(&mut extra, "steering"),
 			live_steered: take(&mut extra, "liveSteered"),
+			steered_reply: take(&mut extra, "steeredReply"),
 			history_rewrite_at: take(&mut extra, "historyRewriteAt"),
 			attribution: take(&mut extra, "attribution"),
 			provider_payload: take(&mut extra, "providerPayload"),

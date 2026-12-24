@@ -317,6 +317,14 @@ ParentIrc = TypedDict("ParentIrc", {"from": "str", "body": "str"})
 """Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope."""
 
 
+class ReplyPosition(TypedDict):
+    """A point inside an assistant reply that was still streaming, such as where a live steer entered it; the transcript draws the row there."""
+    timestamp: float
+    """`timestamp` of the assistant message."""
+    contentIndex: int
+    """Number of that message's content blocks that came before the point."""
+
+
 class UserMessage(TypedDict):
     role: Literal["user"]
     content: MessageContent
@@ -325,6 +333,7 @@ class UserMessage(TypedDict):
     synthetic: NotRequired[bool]
     steering: NotRequired[bool]
     liveSteered: NotRequired[bool]
+    steeredReply: NotRequired[ReplyPosition]
     historyRewriteAt: NotRequired[float]
     attribution: NotRequired[Attribution]
     providerPayload: NotRequired[JsonObject]
@@ -1933,6 +1942,10 @@ parse_usage = cast("Decoder[Usage]", open_record(None, None))
 
 parse_parent_irc = cast("Decoder[ParentIrc]", open_record(None, None))
 """Decodes a `ParentIrc` open record: checks the discriminator and keeps every key."""
+
+
+parse_reply_position = cast("Decoder[ReplyPosition]", open_record(None, None))
+"""Decodes a `ReplyPosition` open record: checks the discriminator and keeps every key."""
 
 
 parse_user_message = cast("Decoder[UserMessage]", open_record("role", frozenset({"user"})))
@@ -4450,6 +4463,7 @@ __all__ = [
     "ReadyEvent",
     "RedactedThinkingContent",
     "RemoveQueuedMessageResult",
+    "ReplyPosition",
     "RestoredQueuedMessage",
     "RetryFallbackAppliedEvent",
     "RetryFallbackSucceededEvent",
@@ -4645,6 +4659,7 @@ __all__ = [
     "parse_ready_event",
     "parse_redacted_thinking_content",
     "parse_remove_queued_message_result",
+    "parse_reply_position",
     "parse_restored_queued_message",
     "parse_retry_fallback_applied_event",
     "parse_retry_fallback_succeeded_event",

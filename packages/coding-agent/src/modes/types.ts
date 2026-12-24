@@ -9,6 +9,7 @@ import type { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
 import type { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import type { TrackSegment } from "@oh-my-pi/pi-tui/chrome/segment-track";
+import type { TimelineBreak } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
 import type { Settings } from "../config/settings";
 import type {
 	AutocompleteProviderFactory,
@@ -575,6 +576,8 @@ export interface InteractiveModeContext {
 		options?: {
 			imageLinks?: readonly (string | undefined)[];
 			reuseSettledComponent?: boolean;
+			/** Assistant only: rows drawn inside this reply (live steers, IRC messages); its leading block ends at the first. */
+			timelineBreaks?: readonly TimelineBreak[];
 		},
 	): Component[];
 	renderSessionContext(sessionContext: SessionContext, options?: RenderSessionContextOptions): void;
