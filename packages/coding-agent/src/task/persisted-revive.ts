@@ -316,12 +316,6 @@ async function revivePersistedSubagentUntraced(
 			`Cannot revive subagent "${ref.id}": session file "${sessionFile}" has no persisted session contract. The agent was not revived.`,
 		);
 	}
-	if (init.forkLineage || reopened.getForkLineage()) {
-		await reopened.close();
-		throw new Error(
-			`Cannot revive forked subagent "${ref.id}": Slice 1 fork journals are transcript-only and cannot be cold-revived without a verified fork scope guard.`,
-		);
-	}
 	if (!hasConversationalHistory(entries)) {
 		await reopened.close();
 		throw new Error(

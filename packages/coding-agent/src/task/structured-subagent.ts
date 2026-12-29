@@ -164,7 +164,7 @@ export interface StructuredSubagentRequest {
 	extensionWorker?: boolean | InheritedWorkerRoute;
 	/** Frozen immutable fork seed prepared by `prepareForkBatch` (fork mode only). */
 	forkSeed?: ForkExecutionSeed;
-	/** Validated read-only agent profile resolved by `prepareForkBatch` (fork mode only). */
+	/** Agent resolved by `prepareForkBatch` (fork mode only). */
 	forkAgent?: AgentDefinition;
 
 	/** Presence, rather than truthiness, makes this the highest-priority schema. */
@@ -308,8 +308,8 @@ function trimToUndefined(value: string | undefined): string | undefined {
 	return trimmed || undefined;
 }
 
-function resolveSchema(
-	request: StructuredSubagentRequest,
+export function resolveSchema(
+	request: Pick<StructuredSubagentRequest, "session" | "outputSchema" | "schemaMode">,
 	agent: AgentDefinition,
 	schemasAllowed: boolean,
 ): StructuredSubagentSchemaResolution {
@@ -551,51 +551,6 @@ export async function resolveEffectiveSubagentPolicy(
 		diagnosticExit("omp.task.admission.settings", settingsStart, diagnosticData);
 	}
 	const spawnPolicy = resolveSpawnPolicy(request.session.getSessionSpawns());
-	if (request.forkSeed && request.forkAgent) {
-		const forkAgent = request.forkAgent;
-		const modelIdentity = formatModelStringWithRouting(request.forkSeed.model);
-		const allowYield = request.forkSeed.allowedToolNames.includes("yield");
-		const schema = resolveSchema(
-			request,
-			forkAgent,
-			allowYield && (request.structured !== false || forkAgent.structured === true),
-		);
-		const structured = allowYield && usesYield(schema.schema);
-		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
-		const oauthAccountPools = Object.hasOwn(agentAccountPools, forkAgent.name)
-			? agentAccountPools[forkAgent.name]
-			: undefined;
-		const forkIrcEnabled =
-			request.forkSeed.allowedToolNames.includes("irc") &&
-			request.enableIrc !== false &&
-			request.session.enableIrc !== false &&
-			isIrcEnabled(request.session.settings, (request.session.taskDepth ?? 0) + 1);
-		return {
-			discovery: { agents: [forkAgent], projectAgentsDir: null },
-			agentName: forkAgent.name,
-			agent: forkAgent,
-			effectiveAgent: forkAgent,
-			modelOverride: [modelIdentity],
-			modelRole: undefined,
-			modelSelectionExplicit: true,
-			modelSelection: { kind: "spawn", pattern: [modelIdentity] },
-			modelRoute: `fork: ${modelIdentity}`,
-			serviceTierOverride: undefined,
-			compactionThresholdOverride: undefined,
-			oauthAccountPools,
-			parentActiveModelPattern: undefined,
-			perCallModelGrants: request.forkSeed.perCallModelGrants,
-			structured,
-			schema,
-			planMode: request.session.getPlanModeState?.()?.enabled === true,
-			isIsolated: false,
-			mergeMode: "patch",
-			applyChanges: false,
-			enableLsp: false,
-			enableIrc: forkIrcEnabled,
-			effort: request.forkSeed.effort,
-		};
-	}
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
 	const planMode = request.session.getPlanModeState?.()?.enabled === true;
 	if (request.extensionWorker) {
@@ -604,7 +559,8 @@ export async function resolveEffectiveSubagentPolicy(
 		}
 	}
 	assertPlanControlsAllowed(request, planMode);
-	assertDepthAndSpawnAllowed(request, agentName);
+	// `prepareForkBatch` already admitted a fork's agent, which may be its built-in read-only one.
+	if (!request.forkAgent) assertDepthAndSpawnAllowed(request, agentName);
 
 	const discoveryData = diagnosticEnabled ? { agent: agentName } : undefined;
 	const discoveryStart = diagnosticEnter("omp.task.admission.discovery", discoveryData);
@@ -616,7 +572,7 @@ export async function resolveEffectiveSubagentPolicy(
 	}
 	const sessionAgents = request.session.getSessionAgents?.() ?? [];
 	const agents = [...discovery.agents, ...sessionAgents];
-	const agent = getAgent(agents, agentName);
+	const agent = request.forkAgent ?? getAgent(agents, agentName);
 	if (!agent) {
 		const available = agents.map(candidate => candidate.name).join(", ") || "none";
 		const searched = discovery.searchedDirs?.map(dir => shortenPath(dir)).join(", ") || "none";
@@ -717,7 +673,7 @@ export async function resolveEffectiveSubagentPolicy(
 			"Subagent isolated execution requires task.isolation.enabled; it is currently false.",
 		);
 	}
-	return {
+	const policy: EffectiveSubagentPolicy = {
 		discovery,
 		agentName,
 		agent,
@@ -753,6 +709,23 @@ export async function resolveEffectiveSubagentPolicy(
 					isIrcEnabled(request.session.settings, request.session.taskDepth ?? 0))),
 		effort: userTaggedEffort ? undefined : request.effort,
 	};
+	const { forkSeed } = request;
+	if (!forkSeed) return policy;
+	// A fork's model, account and effort were settled at admission; the agent type decides everything else.
+	const forkModel = formatModelStringWithRouting(forkSeed.model);
+	return {
+		...policy,
+		modelOverride: [forkModel],
+		modelRole: undefined,
+		modelSelectionExplicit: true,
+		modelSelection: { kind: "spawn", pattern: [forkModel] },
+		modelRoute: `fork: ${forkModel}`,
+		serviceTierOverride: undefined,
+		oauthAccountPools: forkSeed.oauthAccountPools,
+		parentActiveModelPattern: undefined,
+		perCallModelGrants: forkSeed.perCallModelGrants,
+		effort: forkSeed.effort,
+	};
 }
 
 /**
@@ -785,7 +758,7 @@ async function applySpawnHook(
 	const spawnJournalEntries = spawnResult?.journalEntries?.length
 		? [...(policy.spawnJournalEntries ?? []), ...spawnResult.journalEntries]
 		: policy.spawnJournalEntries;
-	if (spawnResult?.model === undefined || typeof request.extensionWorker === "object") {
+	if (spawnResult?.model === undefined || typeof request.extensionWorker === "object" || request.forkSeed) {
 		return spawnJournalEntries === policy.spawnJournalEntries ? policy : { ...policy, spawnJournalEntries };
 	}
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
@@ -872,9 +845,8 @@ function buildExecutorOptions(
 	const parentSession = new WeakRef(session);
 	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
-	const isFork = request.forkSeed !== undefined;
-	const restrictToolNames = isFork || policy.planMode || session.restrictToolNames === true;
-	const enableMCP = !isFork && !restrictToolNames && (session.enableMCP ?? true);
+	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
+	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
 	const steps = request.steps?.length ? renderStepPrompts(request.steps, policy.structured) : undefined;
 	return {
 		cwd,
@@ -886,13 +858,10 @@ function buildExecutorOptions(
 		forkSeed: request.forkSeed,
 		spawnJournalEntries: policy.spawnJournalEntries,
 		agent: policy.effectiveAgent,
-		// A forked child receives its suffix prompt (optional batch context + assignment) after the shared history.
-		task: request.forkSeed
-			? request.forkSeed.suffixPrompt
-			: renderSubagentUserPrompt(steps ? steps[0] : request.assignment),
+		task: renderSubagentUserPrompt(steps ? steps[0] : request.assignment),
 		steps,
 		assignment: request.assignment.trim(),
-		context: request.forkSeed ? undefined : request.context?.trim() || undefined,
+		context: request.context?.trim() || undefined,
 		planReference: undefined,
 		// Task `name` is the spawn handle (id allocation). Eval `label` is a
 		// real UI description. Copy it only for eval so generateTaskLabel can run.
@@ -978,7 +947,7 @@ function buildExecutorOptions(
 		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
 		parentTelemetry: session.getTelemetry?.(),
 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
-		parentPromptCacheKey: isFork ? undefined : session.getPromptCacheKey?.(),
+		parentPromptCacheKey: request.forkSeed ? undefined : session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
 	};
 }

@@ -449,7 +449,7 @@ export const cfgTaskForkEnabled = register({
 		group: "Subagents",
 		label: "Allow Forked Subagents",
 		description:
-			'Allow `task({ fork: "here" | entryId })` to seed read-only children from the caller\'s model context on supported routes. Project settings can turn it off, never on.',
+			'Allow `task({ fork: "here" | entryId })` to start subagents from the caller\'s conversation, reusing its prompt cache. Project settings can turn it off, never on.',
 	},
 });
 

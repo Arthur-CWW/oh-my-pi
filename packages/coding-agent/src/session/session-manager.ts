@@ -58,7 +58,7 @@ import {
 } from "./messages";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { createInterruptedToolResults, sessionExitFollowsLastMessage } from "./exit-diagnostics";
-import { extractForkLineage, type ForkSeedItem } from "./fork-seed";
+import { extractForkLineage } from "./fork-seed";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
 	type BuildSessionContextOptions,
@@ -4917,67 +4917,23 @@ export class SessionManager {
 	}
 
 	/**
-	 * Seed an independent child journal from an immutable fork seed before the
-	 * child session executes its first turn. Every inherited entry is stamped
-	 * `inheritedFromFork: true` so reopen/display/export can distinguish it and
-	 * usage accounting never double-counts parent history.
+	 * Start this journal from a fork's copied entries. They keep their IDs, timestamps and content, so
+	 * this session renders the source's request bytes, and are stamped `inheritedFromFork` so their
+	 * usage and work are never counted as this session's.
 	 */
 	seedFromFork(seed: {
-		items: readonly ForkSeedItem[];
+		entries: readonly SessionEntry[];
 		lineage: Omit<ForkLineageMetadata, "seedBoundaryId">;
 	}): ForkLineageMetadata {
-		for (const item of seed.items) {
-			if (item.kind === "message") {
-				const entry: SessionMessageEntry = {
-					type: "message",
-					...this.#freshEntryFields(),
-					inheritedFromFork: true,
-					message: structuredClone(item.message),
-				};
-				this.#recordEntry(entry);
-			} else if (item.kind === "custom_message") {
-				const entry: CustomMessageEntry = {
-					type: "custom_message",
-					...this.#freshEntryFields(),
-					timestamp: item.timestamp,
-					inheritedFromFork: true,
-					customType: item.customType,
-					content: structuredClone(item.content),
-					display: item.display,
-					...(item.attribution !== undefined ? { attribution: item.attribution } : {}),
-				};
-				this.#recordEntry(entry);
-			} else if (item.kind === "compaction") {
-				const entry: CompactionEntry = {
-					type: "compaction",
-					...this.#freshEntryFields(),
-					timestamp: item.timestamp,
-					inheritedFromFork: true,
-					summary: item.summary,
-					shortSummary: item.shortSummary,
-					firstKeptEntryId: "",
-					tokensBefore: item.tokensBefore,
-					tokensAfter: item.tokensAfter,
-					method: item.method,
-				};
-				this.#recordEntry(entry);
-			} else if (item.kind === "branch_summary") {
-				const entry: BranchSummaryEntry = {
-					type: "branch_summary",
-					...this.#freshEntryFields(),
-					timestamp: item.timestamp,
-					inheritedFromFork: true,
-					fromId: item.fromId,
-					summary: item.summary,
-				};
-				this.#recordEntry(entry);
-			}
+		for (const source of seed.entries) {
+			const entry = structuredClone(source);
+			entry.parentId = this.#index.leafId();
+			entry.inheritedFromFork = true;
+			delete entry.activeLeafId;
+			this.#recordEntry(entry);
 		}
 		const fields = this.#freshEntryFields();
-		const lineage: ForkLineageMetadata = {
-			...seed.lineage,
-			seedBoundaryId: fields.id,
-		};
+		const lineage: ForkLineageMetadata = { ...seed.lineage, seedBoundaryId: fields.id };
 		const boundary: CustomEntry<ForkLineageMetadata> = {
 			type: "custom",
 			...fields,

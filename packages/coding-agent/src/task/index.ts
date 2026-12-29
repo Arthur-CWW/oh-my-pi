@@ -53,15 +53,7 @@ import { agentRunOf } from "../async/job-control";
 import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { type DiscoveryResult, discoverAgents } from "./discovery";
-import {
-	buildForkExecutionSeed,
-	createForkSiblingLifecycle,
-	ForkAdmissionError,
-	type ForkExecutionSeed,
-	type ForkSiblingLifecycle,
-	type ForkSiblingPeer,
-	prepareForkBatch,
-} from "./fork";
+import { type PreparedForkArm, prepareForkBatch } from "./fork";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
@@ -81,11 +73,12 @@ import {
 	runStructuredSubagent,
 	StructuredSubagentError,
 	type StructuredSubagentRequest,
+	resolveSchema,
 } from "./structured-subagent";
 import { SpawnRun, type SpawnPermit } from "./spawn-run";
 import { type TaskLauncher, TaskLaunchSession } from "./speculative-launch";
 import type { TextTap } from "../job-widgets/text-tap";
-import type { SubagentToolResult } from "./executor";
+import { type SubagentToolResult, usesYield } from "./executor";
 import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
 
 import { cfgAsyncEnabled } from "../tools/settings";
@@ -496,7 +489,7 @@ interface SyncSpawnRef {
 	index: number;
 	run?: SpawnRun;
 	preAllocatedId?: string;
-	fork?: { seed: ForkExecutionSeed; agent: AgentDefinition };
+	fork?: PreparedForkArm;
 }
 
 /** Merged view of a sync spawn set's payloads: joined text plus flattened results/usage/paths. */
@@ -1348,7 +1341,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		agentId?: string;
 		detached: boolean;
 		extensionWorker?: boolean | InheritedWorkerRoute;
-		fork?: { seed: ForkExecutionSeed; agent: AgentDefinition };
+		fork?: PreparedForkArm;
 	}): SpawnRun {
 		return new SpawnRun(
 			this.#permit,
@@ -1419,7 +1412,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	#resolveSpawnPreflight(
 		params: TaskParams,
 		extensionWorker?: boolean | InheritedWorkerRoute,
-		fork?: { seed: ForkExecutionSeed; agent: AgentDefinition },
+		fork?: PreparedForkArm,
 	) {
 		return resolveEffectiveSubagentPolicy({
 			session: this.session,
@@ -1427,23 +1420,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			extensionWorker,
 			...(fork ? { forkSeed: fork.seed, forkAgent: fork.agent } : {}),
 			assignment: spawnAssignment(params),
-			context: fork
-				? undefined
-				: extensionWorker || this.#isBatchEnabled()
-					? params.context?.trim() || undefined
-					: undefined,
+			context: extensionWorker || this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined,
 			agent: fork ? fork.agent.name : params.agent,
 			...(fork ? {} : spawnModelFields(params)),
 			...this.#resultParams(params),
 			...(fork ? {} : this.#effortParams(params)),
-			...(!fork && "isolated" in params ? { isolation: { requested: params.isolated } } : {}),
+			...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
 			blockedAgent: this.#blockedAgent,
-			enableLsp: fork ? false : (this.session.enableLsp ?? true),
-			enableIrc: fork
-				? fork.seed.allowedToolNames.includes("irc") &&
-					this.session.enableIrc !== false &&
-					isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0)
-				: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
+			enableLsp: this.session.enableLsp ?? true,
+			enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
 			maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
 		});
 	}
@@ -1506,70 +1491,29 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const { params } = plan;
 		const spawnItems = plan.items;
 		const isFork = Object.hasOwn(params, "fork") && params.fork !== undefined;
-		let forkByIndex:
-			| Map<number, { seed: ForkExecutionSeed; agent: AgentDefinition; preAllocatedId?: string }>
-			| undefined;
-		let forkSiblingLifecycle: ForkSiblingLifecycle | undefined;
-		let forkAllocatedIds: string[] | undefined;
+		let forkArms: PreparedForkArm[] | undefined;
 		if (isFork) {
 			launchSession?.discard("fork batches disable speculative dispatch");
-			const outputManager = this.#outputManager();
 			try {
-				const plannedNames =
-					spawnItems.length > 1 ? spawnItems.map(item => item.name?.trim() || generateTaskName()) : undefined;
-				// Atomically reserve exact sibling IDs BEFORE `prepareForkBatch` preflights and
-				// renders `# IRC Peers`, so concurrent spawns cannot steal `"Alpha"` and shift
-				// the batch to `"Alpha-2"` after preflight. Released on any admission/preflight failure.
-				forkAllocatedIds = plannedNames ? await outputManager.allocateMany(plannedNames) : undefined;
-				const preparedFork = await prepareForkBatch({
+				forkArms = await prepareForkBatch({
 					session: this.session,
 					toolCallId,
 					params,
 					items: spawnItems,
 					blockedAgent: this.#blockedAgent,
-					siblingIds: forkAllocatedIds,
+					isStructured: (agent, item) => {
+						const result = this.#resultParams(item);
+						const schemasAllowed = result.structured !== false || agent.structured === true;
+						return usesYield(resolveSchema({ session: this.session, ...result }, agent, schemasAllowed).schema);
+					},
+					signal,
 				});
-				if (preparedFork.arms.length > 1 && forkAllocatedIds) {
-					forkSiblingLifecycle = createForkSiblingLifecycle(forkAllocatedIds);
-				}
-				forkByIndex = new Map(
-					preparedFork.arms.map((arm, armIdx) => {
-						const siblingPeers: ForkSiblingPeer[] | undefined = forkAllocatedIds
-							? preparedFork.arms.flatMap((peerArm, peerIdx) =>
-									peerIdx === armIdx
-										? []
-										: [{ id: forkAllocatedIds![peerIdx]!, displayName: peerArm.agent.name }],
-								)
-							: undefined;
-						return [
-							arm.index,
-							{
-								seed: buildForkExecutionSeed(preparedFork, arm, siblingPeers, forkSiblingLifecycle),
-								agent: arm.agent,
-								...(forkAllocatedIds ? { preAllocatedId: forkAllocatedIds[armIdx] } : {}),
-							},
-						];
-					}),
-				);
 			} catch (error) {
-				if (forkAllocatedIds) {
-					outputManager.release(forkAllocatedIds);
-					forkAllocatedIds = undefined;
-				}
-				const message =
-					error instanceof ForkAdmissionError
-						? error.message
-						: error instanceof Error
-							? error.message
-							: String(error);
-				return createTaskModeError(`Task fork failed: ${message}`);
+				return createTaskModeError(`Task fork failed: ${error instanceof Error ? error.message : String(error)}`);
 			}
 		}
-		const normalizedSpawnParams = spawnItems.map((item, index) => {
-			const forkArm = forkByIndex?.get(index);
-			return spawnParamsFor(params, item, forkArm ? forkArm.agent.name : defaultAgent);
-		});
-		const evalToolNames = isFork ? [] : spawnItems.flatMap(item => item.tools ?? []);
+		const normalizedSpawnParams = spawnItems.map(item => spawnParamsFor(params, item, defaultAgent));
+		const evalToolNames = spawnItems.flatMap(item => item.tools ?? []);
 		if (evalToolNames.length > 0) {
 			if (this.session.getPlanModeState?.()?.enabled === true) {
 				return createTaskModeError("Task execution failed: Eval-defined tools are unavailable in plan mode.");
@@ -1582,9 +1526,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				);
 			}
 		}
-		const resolvedAgents = normalizedSpawnParams.map(
-			(spawn, index) => forkByIndex?.get(index)?.agent.name ?? spawn.agent ?? defaultAgent,
-		);
+		const resolvedAgents = normalizedSpawnParams.map(spawn => spawn.agent ?? defaultAgent);
 		// Resolve every item before choosing an execution path. No executor or
 		// job manager may observe a batch unless every effective policy is valid.
 		const policyStart = diagnosticEnter("omp.task.admission.policy");
@@ -1593,7 +1535,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			preflights = await Promise.all(
 				normalizedSpawnParams.map(async (spawn, index) => {
 					try {
-						return { policy: await this.#resolveSpawnPreflight(spawn, undefined, forkByIndex?.get(index)) };
+						return { policy: await this.#resolveSpawnPreflight(spawn, undefined, forkArms?.[index]) };
 					} catch (error) {
 						return { error: error instanceof StructuredSubagentError ? error.message : String(error) };
 					}
@@ -1606,13 +1548,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			.map((preflight, index) => ("error" in preflight ? { index, error: preflight.error } : undefined))
 			.filter((failure): failure is { index: number; error: string } => failure !== undefined);
 		if (preflightFailures.length > 0) {
-			if (forkSiblingLifecycle && forkAllocatedIds) {
-				for (const id of forkAllocatedIds) forkSiblingLifecycle.markSettled(id);
-			}
-			if (forkAllocatedIds) {
-				this.#outputManager().release(forkAllocatedIds);
-				forkAllocatedIds = undefined;
-			}
 			if (!batchEnabled) {
 				return createTaskModeError(`Task execution failed: ${preflightFailures[0]!.error}`);
 			}
@@ -1674,16 +1609,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const result = await this.#executeSyncFanout(
 				toolCallId,
 				params,
-				spawnItems.map((item, index) => {
-					const forkArm = forkByIndex?.get(index);
-					return {
-						item,
-						index,
-						run: adopted.get(index),
-						...(forkArm?.preAllocatedId ? { preAllocatedId: forkArm.preAllocatedId } : {}),
-						fork: forkArm,
-					};
-				}),
+				spawnItems.map((item, index) => ({ item, index, run: adopted.get(index), fork: forkArms?.[index] })),
 				defaultAgent,
 				signal,
 				onUpdate,
@@ -1741,7 +1667,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			index: number;
 			blocking: boolean;
 			run: SpawnRun | undefined;
-			fork?: { seed: ForkExecutionSeed; agent: AgentDefinition };
+			fork?: PreparedForkArm;
 			progress: AgentProgress;
 		}> = [];
 		for (const [index, item] of spawnItems.entries()) {
@@ -1749,11 +1675,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const policy = policies[index]!;
 			const agentSource = policy.agent.source;
 			const run = adopted.get(index);
-			const fork = forkByIndex?.get(index);
+			const fork = forkArms?.[index];
 			const agentId =
-				run?.identity.agentId ??
-				fork?.preAllocatedId ??
-				(await outputManager.allocate(item.name?.trim() || generateTaskName()));
+				run?.identity.agentId ?? (await outputManager.allocate(item.name?.trim() || generateTaskName()));
 			const assignment = spawnAssignment(item);
 			spawns.push({
 				agentId,
@@ -1769,7 +1693,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentSource,
 					modelRole: policy.modelRole,
 					status: "pending",
-					task: fork ? fork.seed.suffixPrompt : renderSubagentUserPrompt(assignment),
+					task: renderSubagentUserPrompt(assignment),
 					assignment,
 					recentTools: [],
 					recentOutput: [],
@@ -1820,7 +1744,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const jobId = this.#registerSpawnJob({
 					manager,
 					toolCallId,
-					spawnParams: spawnParamsFor(params, spawn.item, spawn.fork ? spawn.fork.agent.name : defaultAgent),
+					spawnParams: spawnParamsFor(params, spawn.item, defaultAgent),
 					agentId: spawn.agentId,
 					run: spawn.run,
 					fork: spawn.fork,
@@ -2008,7 +1932,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		agentId: string;
 		/** Run already started while the call streamed; the job adopts it instead of launching. */
 		run?: SpawnRun;
-		fork?: { seed: ForkExecutionSeed; agent: AgentDefinition };
+		fork?: PreparedForkArm;
 		progress: AgentProgress;
 		ircEnabled: boolean;
 		buildDetails: () => TaskToolDetails;
@@ -2228,10 +2152,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// queued, or failed before its session opened) never takes the messages
 		// held for it; drop them so none reach a later agent of the same id.
 		const dropHeld = () => {
-			if (fork?.seed.siblingLifecycle) {
-				fork.seed.siblingLifecycle.markSettled(agentId);
-				return;
-			}
 			if (AgentRegistry.global().get(agentId)) return;
 			const bus = IrcBus.existing();
 			let held = bus?.take(agentId);
@@ -2262,20 +2182,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				spawn.run ??
 				this.#launch({
 					toolCallId,
-					params: spawnParamsFor(params, spawn.item, spawn.fork ? spawn.fork.agent.name : defaultAgent),
+					params: spawnParamsFor(params, spawn.item, defaultAgent),
 					index: spawn.index,
 					agentId: spawn.preAllocatedId,
 					detached: false,
 					fork: spawn.fork,
 				});
 			run.attach({ signal, onUpdate });
-			try {
-				return await run.result;
-			} finally {
-				if (spawn.preAllocatedId) {
-					spawn.fork?.seed.siblingLifecycle?.markSettled(spawn.preAllocatedId);
-				}
-			}
+			return await run.result;
 		}
 
 		const startTime = Date.now();
@@ -2347,7 +2261,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					spawn.run ??
 					this.#launch({
 						toolCallId,
-						params: spawnParamsFor(params, spawn.item, spawn.fork ? spawn.fork.agent.name : defaultAgent),
+						params: spawnParamsFor(params, spawn.item, defaultAgent),
 						index: spawn.index,
 						agentId: spawn.preAllocatedId,
 						detached: false,
@@ -2363,30 +2277,18 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						: undefined,
 				});
 				try {
-					try {
-						await run.started;
-					} catch (error) {
-						if (workerSignal.aborted) return undefined;
-						throw error;
-					}
-					return await run.result;
-				} finally {
-					if (spawn.preAllocatedId) {
-						spawn.fork?.seed.siblingLifecycle?.markSettled(spawn.preAllocatedId);
-					}
+					await run.started;
+				} catch (error) {
+					if (workerSignal.aborted) return undefined;
+					throw error;
 				}
+				return await run.result;
 			},
 			signal,
 		);
-		// A worker never invoked (call aborted first) never attached its adopted run
-		// and must settle its startup lifecycle + drop any parked startup mail.
+		// A worker never invoked (call aborted first) never attached its adopted run.
 		spawns.forEach((spawn, position) => {
-			if (!results[position]) {
-				spawn.run?.discard("task call aborted before the spawn started");
-				if (spawn.preAllocatedId) {
-					spawn.fork?.seed.siblingLifecycle?.markSettled(spawn.preAllocatedId);
-				}
-			}
+			if (!results[position]) spawn.run?.discard("task call aborted before the spawn started");
 		});
 		return results.map((settled, position) => {
 			if (!settled) return undefined;
@@ -2418,15 +2320,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
 		extensionWorker?: boolean | InheritedWorkerRoute,
-		fork?: { seed: ForkExecutionSeed; agent: AgentDefinition },
+		fork?: PreparedForkArm,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
-		const context = fork
-			? undefined
-			: extensionWorker || this.#isBatchEnabled()
-				? params.context?.trim() || undefined
-				: undefined;
+		const context = extensionWorker || this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined;
 		let latestProgress: AgentProgress | undefined;
 		try {
 			const execution = await runStructuredSubagent({
@@ -2436,13 +2334,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				...(fork ? { forkSeed: fork.seed, forkAgent: fork.agent } : {}),
 				assignment,
 				context,
-				steps: fork ? undefined : params.steps,
+				steps: params.steps,
 				agent: fork ? fork.agent.name : params.agent,
 				...(fork ? {} : spawnModelFields(params)),
 				...this.#resultParams(params),
 				...(fork ? {} : this.#effortParams(params)),
 				solutionSpace: params.solutionSpace,
-				...(!fork && params.tools?.length
+				...(params.tools?.length
 					? {
 							customTools: createEvalCustomTools(
 								this.session,
@@ -2465,14 +2363,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				...(onArtifactsRetained ? { onArtifactsRetained } : {}),
 				invokedAt: launchTiming?.invokedAt,
 				acquiredAt: launchTiming?.acquiredAt,
-				...(!fork && "isolated" in params ? { isolation: { requested: params.isolated } } : {}),
+				...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
 				blockedAgent: this.#blockedAgent,
-				enableLsp: fork ? false : (this.session.enableLsp ?? true),
-				enableIrc: fork
-					? fork.seed.allowedToolNames.includes("irc") &&
-						this.session.enableIrc !== false &&
-						isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0)
-					: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
+				enableLsp: this.session.enableLsp ?? true,
+				enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
 				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
 				signal,
 				...(tools ? { onToolResult: (result: SubagentToolResult) => appendToolResult(tools, result) } : {}),

@@ -245,25 +245,16 @@ import {
 	createSessionDateCwdReminderJournal,
 	DateCwdReminderInjector,
 	type DateCwdReminderJournal,
-	type DateCwdReminderSnapshot,
 } from "./session/date-cwd-reminder";
 import { createInterruptedToolResults, createInterruptedTurnAbortMessage } from "./session/exit-diagnostics";
 import { sessionMessagePersistenceKey } from "./session/turn-persistence";
-import {
-	canonicalJsonForWire,
-	computeDeliveredMessagesDigest,
-	computeWireInputDigest,
-	type ForkSourceCapture,
-	stripLeadingDeveloperItems,
-} from "./session/fork-seed";
+import { countSharedWireMessages, type ForkPromptPrefix, type ForkSourceCapture } from "./session/fork-seed";
 import {
 	type ForkDispatchScopeGuard,
-	type ForkSiblingLifecycle,
 	isSupportedForkRoute,
 	resolveForkDataScope,
 	validateNativeServingScopeAttestation,
 } from "./task/fork";
-import type { ForkFramingLabel } from "@oh-my-pi/pi-tui/tools/task";
 import { recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
 import {
 	type CustomMessage,
@@ -697,15 +688,14 @@ export interface CreateAgentSessionOptions {
 	preservePrompt?: boolean;
 	/** Live-captured source PromptSnapshot JSON, appended to the transcript when preserving a session that has none. */
 	promptSnapshotFile?: string;
-	/** Frozen fork framing, reminder state, sibling IDs, and per-request dispatch scope guard for a forked child session. */
+	/** Set on a forked child: the source's prompt prefix it sends, and the check every request passes. */
 	forkSeed?: {
-		readonly framing: ForkFramingLabel;
-		readonly preservedPromptSnapshot?: PromptSnapshot;
-		readonly dateCwdReminders?: DateCwdReminderSnapshot;
-		readonly reminderEnvironment?: { cwd: string; date: string };
-		readonly siblingIds?: readonly string[];
-		readonly siblingLifecycle?: ForkSiblingLifecycle;
-		readonly assertDispatchScope?: ForkDispatchScopeGuard;
+		readonly prefix: ForkPromptPrefix;
+		readonly assertDispatchScope: ForkDispatchScopeGuard;
+		/** The source request's messages as sent; read once, by the first request. */
+		readonly takeWireMessages?: () => readonly unknown[] | undefined;
+		/** How many of those messages the first request repeated exactly. */
+		readonly onWireChecked?: (match: { shared: number; total: number }) => void;
 	};
 	/** Working directory for project-local discovery. Default: getProjectDir() */
 	cwd?: string;
@@ -2938,6 +2928,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			  }
 			| undefined;
 		const forkSourceByToolCallId = new Map<string, ForkSourceCapture>();
+		// A sent request can be megabytes, so only the latest one keeps its messages.
+		let latestForkWire: { requestToken: string | undefined; messages: readonly unknown[] | undefined } | undefined;
 		let forkSourceMapSessionId = sessionManager.getSessionId();
 
 		const toolSession: ToolSession = {
@@ -2964,18 +2956,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			enableLsp,
 			lspReadOnly,
-			enableIrc: restrictToolNames && !options.forkSeed ? false : options.enableIrc,
-			...(options.forkSeed ? { isForkChild: true } : {}),
-			...(options.forkSeed?.siblingIds?.length ? { forkSiblingIds: new Set(options.forkSeed.siblingIds) } : {}),
-			...(options.forkSeed?.siblingLifecycle ? { forkSiblingLifecycle: options.forkSeed.siblingLifecycle } : {}),
-			...(options.forkSeed
-				? {
-						forkAllowedIrcRecipients: new Set<string>([
-							...(options.forkSeed.siblingIds ?? []).filter(siblingId => siblingId !== resolvedAgentId),
-							...(options.parentAgentId ? [options.parentAgentId] : []),
-						]),
-					}
-				: {}),
+			enableIrc: restrictToolNames ? false : options.enableIrc,
 			/**
 			 * Frozen at the last system-prompt rebuild: a mid-session `/skillful`
 			 * toggle rides the next turn's notice, never the tool prefix. The
@@ -3066,7 +3047,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					forkSourceMapSessionId = sessionManager.getSessionId();
 					return undefined;
 				}
-				return forkSourceByToolCallId.get(toolCallId);
+				const capture = forkSourceByToolCallId.get(toolCallId);
+				return capture && latestForkWire?.requestToken === capture.requestToken
+					? { ...capture, wireMessages: latestForkWire?.messages }
+					: capture;
 			},
 			getBaseSystemPrompt: () => session?.baseSystemPrompt ?? agent?.state.systemPrompt ?? [],
 			getActiveThinkingLevel: () => session?.thinkingLevel,
@@ -5242,19 +5226,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// unless the effective registry winner is hidden / defaultInactive. Restricted
 		// callers own the list except for the admitted local complaint tool. An SDK
 		// replacement with the same name must not inherit that automatic inclusion.
-		// Forked read-only children never widen their explicit tool allowlist with
-		// extension-registered tools (even when prepared extensions are bound for hooks).
-		const alwaysInclude: string[] = options.forkSeed
-			? []
-			: restrictToolNames
-				? registeredTools
-						.map(t => t.definition.name)
-						.filter(name => !sdkCustomToolNames.has(name) && !defaultInactiveToolNames.has(name))
-				: [
-						...sdkCustomTools.map(t => t.name),
-						...registeredTools.map(t => t.definition.name),
-						...settingsGatedCustomEntries.keys(),
-					].filter(name => !defaultInactiveToolNames.has(name));
+		const alwaysInclude: string[] = restrictToolNames
+			? registeredTools
+					.map(t => t.definition.name)
+					.filter(name => !sdkCustomToolNames.has(name) && !defaultInactiveToolNames.has(name))
+			: [
+					...sdkCustomTools.map(t => t.name),
+					...registeredTools.map(t => t.definition.name),
+					...settingsGatedCustomEntries.keys(),
+				].filter(name => !defaultInactiveToolNames.has(name));
 		for (const name of alwaysInclude) {
 			if (toolRegistry.has(name) && !initialToolNames.includes(name)) {
 				initialToolNames.push(name);
@@ -5407,10 +5387,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let dateCwdReminder = new DateCwdReminderInjector();
 		let seededPreservedReminder = false;
 		const forkSeedOptions = options.forkSeed;
-		const forkPreservedSnapshot = forkSeedOptions?.preservedPromptSnapshot;
-		let reminderEnvironment =
-			forkSeedOptions?.reminderEnvironment ?? sourceSnapshot?.reminderEnvironment ?? sourceSnapshot?.environment;
-		let reminderState = forkSeedOptions?.dateCwdReminders ?? sourceSnapshot?.dateCwdReminders;
+		/** The fork's inherited prefix, until this session compacts: its history then stops continuing the source's. */
+		const activeForkPrefix = (): ForkPromptPrefix | undefined =>
+			forkSeedOptions &&
+			newestCompactionEntryId(sessionManager.getBranchView()) === forkSeedOptions.prefix.compactionEntryId
+				? forkSeedOptions.prefix
+				: undefined;
+		const initialSnapshot = sourceSnapshot ?? activeForkPrefix()?.snapshot;
+		let reminderEnvironment = initialSnapshot?.reminderEnvironment ?? initialSnapshot?.environment;
+		let reminderState = initialSnapshot?.dateCwdReminders;
 		let requestSessionId = sessionManager.getSessionId();
 		// Always installed; the getter-backed options are snapshotted per request,
 		// so `snapcompact.*` changes apply on the next call (a no-op while both are off).
@@ -5497,24 +5482,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// The replayed prefix carries the reminders the transcript already
 			// answers; restore their state instead of anchoring new ones, so the
 			// message bytes before the new turn stay identical too.
-			const replayed = sourceSnapshot ?? forkPreservedSnapshot ?? resumedPrefixFor(transformModel);
-			if ((replayed || forkSeedOptions) && !seededPreservedReminder) {
-				const savedReminders = forkSeedOptions?.dateCwdReminders ?? replayed?.dateCwdReminders;
-				const savedReminderEnv =
-					forkSeedOptions?.reminderEnvironment ?? replayed?.reminderEnvironment ?? replayed?.environment;
-				if (savedReminders) {
-					dateCwdReminder.restore(transformed.messages, savedReminders);
-				} else if (replayed?.initialReminder) {
+			const replayed = sourceSnapshot ?? activeForkPrefix()?.snapshot ?? resumedPrefixFor(transformModel);
+			if (replayed && !seededPreservedReminder) {
+				const savedReminderEnv = replayed.reminderEnvironment ?? replayed.environment;
+				if (replayed.dateCwdReminders) {
+					dateCwdReminder.restore(transformed.messages, replayed.dateCwdReminders);
+				} else if (replayed.initialReminder) {
 					dateCwdReminder.restoreFirstUserReminder(transformed.messages, replayed.initialReminder);
 				} else if (savedReminderEnv) {
 					dateCwdReminder.transform(transformed, savedReminderEnv.date, savedReminderEnv.cwd);
 				}
 				seededPreservedReminder = true;
 			}
-			const effectiveReminderDate = forkSeedOptions?.reminderEnvironment?.date ?? formatLocalCalendarDate();
-			const effectiveReminderCwd =
-				forkSeedOptions?.reminderEnvironment?.cwd ?? normalizePromptPath(sessionManager.getCwd());
-			const reminded = dateCwdReminder.transform(transformed, effectiveReminderDate, effectiveReminderCwd);
+			const reminded = dateCwdReminder.transform(
+				transformed,
+				formatLocalCalendarDate(),
+				normalizePromptPath(sessionManager.getCwd()),
+			);
 			reminderState = dateCwdReminder.snapshot(transformed.messages);
 			return reminded;
 		};
@@ -5614,7 +5598,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						// request (never `previous_response_id` chaining, WebSocket delta anchors,
 						// or adapter-side retry model substitution).
 						...(forkSeedOptions
-							? { statefulResponses: false, preferWebsockets: false, disableModelSubstitution: true }
+							? {
+									statefulResponses: false,
+									preferWebsockets: false,
+									disableModelSubstitution: true,
+									parentSessionId: activeForkPrefix()?.affinitySessionId,
+								}
 							: {}),
 						thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
 					}),
@@ -5726,7 +5715,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			transformProviderContext,
 			pruneDisplayToolOutput: () => session.prunesToolOutput(),
 			prepareRequestContext: (context, requestModel, executionContext, request) => {
-				const replayed = sourceSnapshot ?? forkPreservedSnapshot ?? resumedPrefixFor(requestModel);
+				const replayed = sourceSnapshot ?? activeForkPrefix()?.snapshot ?? resumedPrefixFor(requestModel);
 				if (replayed && replayed.dialect !== request.dialect) {
 					// A moved session has no compatible prefix to preserve; a plain
 					// resume just renders current state instead of failing the turn.
@@ -5782,8 +5771,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const runDispatch = () => {
 					// The persisted prefix, not today's render: a resume replays the
 					// bytes the provider already cached (see `resumedPrefixFor`).
-					const replaySnapshot = sourceSnapshot ?? forkPreservedSnapshot ?? resumedPrefixFor(streamModel);
+					const replaySnapshot = sourceSnapshot ?? activeForkPrefix()?.snapshot ?? resumedPrefixFor(streamModel);
 					if (replaySnapshot) context = preservedRequestPrefix(context, replaySnapshot);
+					else {
+						const inherited = activeForkPrefix()?.systemPrompt;
+						if (inherited?.length) context = { ...context, systemPrompt: [...inherited] };
+					}
 					if (notifyFirstChatDispatch) {
 						const cb = notifyFirstChatDispatch;
 						notifyFirstChatDispatch = undefined;
@@ -5846,8 +5839,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					const deliveredLastMessageKey = lastDeliveredMessage
 						? sessionMessagePersistenceKey(lastDeliveredMessage)
 						: undefined;
-					const deliveredMessagesDigest =
-						context.messages.length > 0 ? computeDeliveredMessagesDigest(context.messages) : undefined;
 					const captureObj: { -readonly [K in keyof ForkSourceCapture]: ForkSourceCapture[K] } = {
 						sourceSessionId: dispatchedSessionId,
 						requestToken: Bun.randomUUIDv7(),
@@ -5855,13 +5846,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						branchEntryIds: currentBranch.map(entry => entry.id),
 						resetBoundaryId: currentResetBoundaryId,
 						...(deliveredLastMessageKey !== undefined ? { deliveredLastMessageKey } : {}),
-						...(deliveredMessagesDigest !== undefined ? { deliveredMessagesDigest } : {}),
 						model: streamModel,
 						thinkingLevel: session?.thinkingLevel,
 						serviceTier: session?.serviceTierByFamily,
 						promptCacheKey: requestSnapshot.promptCacheKey,
+						affinitySessionId:
+							activeForkPrefix()?.affinitySessionId ?? streamOptions?.sessionId ?? providerSessionId,
 						promptSnapshot: requestSnapshot,
-						compactionEntryId: requestSnapshot.compactionThroughEntryId,
 					};
 					pendingForkCapture = { capture: captureObj, sessionId: dispatchedSessionId };
 					// Observe the parent's ACTUAL serving transport attempt (credential resolver
@@ -5966,17 +5957,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							}
 						},
 						onPayload: async (payload, payloadModel, signal, metadata) => {
-							captureObj.providerHookMutatedInput = false;
-							captureObj.deliveredWireInputDigest = undefined;
-							captureObj.deliveredWireInputHistoryDigest = undefined;
-							const preHookPayloadArray =
-								isRecord(payload) && Array.isArray(payload.input)
-									? payload.input
-									: isRecord(payload) && Array.isArray(payload.messages)
-										? payload.messages
-										: undefined;
-							const preHookInputJson =
-								preHookPayloadArray !== undefined ? canonicalJsonForWire(preHookPayloadArray) : undefined;
 							const replaced = await (streamOptions?.onPayload ?? onPayload)(
 								payload,
 								payloadModel,
@@ -5987,27 +5967,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							if (wirePrefix && replaySnapshot) {
 								effective = applyProviderPromptPrefix(effective, wirePrefix, streamModel.api);
 							}
-							const postHookPayloadArray =
-								isRecord(effective) && Array.isArray(effective.input)
-									? effective.input
-									: isRecord(effective) && Array.isArray(effective.messages)
-										? effective.messages
-										: undefined;
-							const postHookInputJson =
-								postHookPayloadArray !== undefined ? canonicalJsonForWire(postHookPayloadArray) : undefined;
-							if (
-								(preHookInputJson !== undefined) !== (postHookInputJson !== undefined) ||
-								(preHookInputJson !== undefined &&
-									postHookInputJson !== undefined &&
-									preHookInputJson !== postHookInputJson)
-							) {
-								captureObj.providerHookMutatedInput = true;
-							}
-							if (postHookPayloadArray !== undefined) {
-								captureObj.deliveredWireInputDigest = computeWireInputDigest(postHookPayloadArray);
-								captureObj.deliveredWireInputHistoryDigest = computeWireInputDigest(
-									stripLeadingDeveloperItems(postHookPayloadArray),
-								);
+							const wire = isRecord(effective) ? (effective.input ?? effective.messages) : undefined;
+							// A stateful request sends only what its previous response lacks, which shows no prefix.
+							const isWholeRequest = isRecord(effective) && effective.previous_response_id === undefined;
+							captureObj.wireMessages = isWholeRequest && Array.isArray(wire) ? wire : undefined;
+							const sourceWire = forkSeedOptions?.takeWireMessages?.();
+							if (sourceWire && captureObj.wireMessages) {
+								const match = {
+									shared: countSharedWireMessages(sourceWire, captureObj.wireMessages),
+									total: sourceWire.length,
+								};
+								forkSeedOptions?.onWireChecked?.(match);
+								if (match.shared < match.total) {
+									logger.warn(
+										"forked request diverged from its source; the provider cannot reuse the rest",
+										match,
+									);
+								}
 							}
 							if (isSupportedForkSource) {
 								// Bind parent serving scope from THIS EXACT transport attempt (after
@@ -6161,7 +6137,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						// Bind emitted toolCallIds to the exact snapshot frozen at `streamFn` dispatch.
 						// Do NOT replace the dispatch cursor with the `message_end` leaf (mid-stream
 						// steering/queued entries appended after dispatch must stay excluded).
-						const frozen = Object.freeze({ ...pendingForkCapture.capture });
+						const { wireMessages, ...capture } = pendingForkCapture.capture;
+						latestForkWire = { requestToken: capture.requestToken, messages: wireMessages };
+						const frozen = Object.freeze(capture);
 						for (const toolCallId of emittedToolCallIds) {
 							forkSourceByToolCallId.set(toolCallId, frozen);
 							if (forkSourceByToolCallId.size > 128) {

@@ -1,57 +1,36 @@
 /**
- * Point-in-time fork selection, validation, projection, and immutable seed creation.
+ * Fork point selection: resolves where a fork starts and copies the entries the
+ * source model could see there.
  *
  * All operations here are strictly read-only against the source session: they
- * never move the source leaf, never copy unrelated artifacts, and never mutate
- * source messages or entries.
+ * never move the source leaf and never mutate source messages or entries.
  */
 import {
 	type AgentMessage,
-	canonicalJson,
 	MESSAGE_FRAMING_TOKENS,
 	MIN_FITTED_OUTPUT_TOKENS,
 	OUTPUT_FIT_HEADWAY_TOKENS,
 	Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
-import { findPortableCompactionSummary, getAnthropicCompactionPayload } from "@oh-my-pi/pi-agent-core/compaction";
-import type {
-	Api,
-	AssistantMessage,
-	ImageContent,
-	Message,
-	MessageAttribution,
-	Model,
-	ServiceTierByFamily,
-	TextContent,
-	Tool,
-	ToolResultMessage,
-	Usage,
-} from "@oh-my-pi/pi-ai";
-import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import {
+	canReplayRemoteCompaction,
+	findPortableCompactionSummary,
+	getAnthropicCompactionPayload,
+	PORTABLE_COMPACTION_SUMMARY_TYPE,
+} from "@oh-my-pi/pi-agent-core/compaction";
+import { collectUnadmittedInputs } from "@oh-my-pi/pi-agent-core/compaction/entries";
+import type { Api, Model, ServiceTierByFamily, Tool } from "@oh-my-pi/pi-ai";
+import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
 import { isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
-import * as snapcompact from "@oh-my-pi/snapcompact";
-import type { ModelRegistry } from "../config/model-registry";
-import type { CompactionMethod } from "./compaction-methods";
-import { DateCwdReminderInjector } from "./date-cwd-reminder";
-import { convertToLlm, isEmptyErrorTurn, sanitizeRehydratedOpenAIResponsesAssistantMessage } from "./messages";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "./context-notes";
+import { convertToLlm, isEmptyErrorTurn } from "./messages";
 import type { PromptSnapshot } from "./preserve-prompt";
+import { canonicalJson } from "./prompt-prefix-replay";
 import { buildSessionContext, getOpenAiRemoteCompactionPayload } from "./session-context";
 import type { CompactionEntry, ForkLineageMetadata, SessionEntry } from "./session-entries";
 import { sessionMessagePersistenceKey } from "./turn-persistence";
 
-/** Zeroed usage attached to inherited assistant turns so historical work is never billed or counted on reopen. */
-function zeroUsage(): Usage {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
-}
-
-/** Resolved provider/account/endpoint/project privacy scope for a fork source or destination arm. */
+/** Resolved provider/account/endpoint/project scope of a fork source or destination arm. */
 export interface ForkDataScope {
 	readonly provider: string;
 	readonly modelIdentity: string;
@@ -62,17 +41,17 @@ export interface ForkDataScope {
 	readonly credentialKind: "oauth" | "api_key" | "runtime" | "config" | "env" | "custom";
 	/** Pseudonymous OAuth account+scope hash (from `credentialPinHash`). */
 	readonly accountHash?: string;
-	/** In-memory-only SHA-256 of resolved key bytes; never logged, serialized, or surfaced in errors. */
+	/**
+	 * In-memory-only SHA-256 of resolved key bytes; never logged, serialized, or surfaced in errors.
+	 * Absent when `accountHash` identifies an OAuth account: its token rotates while the account stays.
+	 */
 	readonly credentialFingerprint?: string;
 }
 
-/**
- * Triggering model-request snapshot captured by the parent session right before
- * an assistant response emits a `task({ fork: "here" })` call.
- */
+/** The model request that emitted a tool call, captured as it was sent. */
 export interface ForkSourceCapture {
 	readonly sourceSessionId: string;
-	/** Monotonic request token tying this capture to one concrete provider dispatch. */
+	/** Token tying this capture to one concrete provider dispatch. */
 	readonly requestToken?: string;
 	readonly cutLeafId: string | null;
 	readonly branchEntryIds: readonly string[];
@@ -80,75 +59,40 @@ export interface ForkSourceCapture {
 	readonly resetBoundaryId?: string;
 	/** Persistence key of the final delivered message frozen at `streamFn` dispatch time. */
 	readonly deliveredLastMessageKey?: string;
-	/** SHA-256 digest of model-visible delivered messages frozen at `streamFn` dispatch (after `context` hooks). */
-	readonly deliveredMessagesDigest?: string;
-	/** SHA-256 digest of the final post-hook provider wire `input` array (all items, including developer prefix). */
-	readonly deliveredWireInputDigest?: string;
-	/** SHA-256 digest of the final post-hook provider wire `input` conversation items (excluding leading developer/system items). */
-	readonly deliveredWireInputHistoryDigest?: string;
-	/** True when a `before_provider_request` hook mutated/filtered the outgoing wire `input`. */
-	readonly providerHookMutatedInput?: boolean;
+	/** Provider messages as sent, after every hook. Held only for the session's latest request. */
+	readonly wireMessages?: readonly unknown[];
 	readonly model: Model;
 	readonly thinkingLevel?: string;
 	readonly serviceTier?: ServiceTierByFamily;
 	readonly promptCacheKey?: string;
+	/** Provider session the request was routed by. */
+	readonly affinitySessionId?: string;
 	readonly promptSnapshot?: PromptSnapshot;
 	readonly dataScope?: ForkDataScope;
-	readonly compactionEntryId?: string;
 }
 
-/** One replayable item persisted into a forked child's independent journal with `inheritedFromFork: true`. */
-export type ForkSeedItem =
-	| { readonly kind: "message"; readonly message: AgentMessage }
-	| {
-			readonly kind: "custom_message";
-			readonly customType: string;
-			readonly content: string | (TextContent | ImageContent)[];
-			readonly display: boolean;
-			readonly attribution?: MessageAttribution;
-			readonly timestamp: string;
-	  }
-	| {
-			readonly kind: "compaction";
-			readonly summary: string;
-			readonly shortSummary?: string;
-			readonly tokensBefore: number;
-			readonly tokensAfter?: number;
-			readonly method?: CompactionMethod;
-			readonly timestamp: string;
-	  }
-	| {
-			readonly kind: "branch_summary";
-			readonly fromId: string;
-			readonly summary: string;
-			readonly timestamp: string;
-	  };
-
-/** One immutable spill artifact materialized for independent child retention. */
-export interface PinnedForkArtifact {
-	readonly id: string;
-	readonly content: string;
-}
-
-/** Immutable projected seed ready to materialize into one or more forked child journals. */
+/** Fork point and the entries a child journal starts from. */
 export interface ProjectedForkSeed {
 	readonly sourceSessionId: string;
 	readonly requestedFork: string;
 	readonly actualEntryId: string;
-	readonly usedTriggerCapture: boolean;
-	/** True when projected through a portable text compaction summary or native provider projection. */
-	readonly usedPortableProjection: boolean;
-	/** Source native provider's cross-model token projection (`contextForOtherModels`), when provided. */
-	readonly portableContextProjection?: {
-		readonly tokens: number;
-		readonly throughEntryId: string;
-		readonly trailingMessages: readonly AgentMessage[];
-	};
-	readonly items: readonly ForkSeedItem[];
+	/** Copied from the source branch with their IDs and timestamps, so the child renders the same bytes. */
+	readonly entries: readonly SessionEntry[];
+	/** The source model's view at the fork point. */
 	readonly messages: readonly AgentMessage[];
-	readonly pinnedArtifactIds: readonly string[];
-	readonly pinnedArtifacts: readonly PinnedForkArtifact[];
-	readonly pinnedBlobRefs: readonly string[];
+	/** Compaction only its own provider can replay, with no portable text summary beside it. */
+	readonly nativeCompaction?: CompactionEntry;
+}
+
+/** What a forked child sends in front of its history, until that history is compacted. */
+export interface ForkPromptPrefix {
+	/** The source's own request prefix, replayed byte for byte. Absent when the child sends its own tools. */
+	readonly snapshot?: PromptSnapshot;
+	readonly systemPrompt: readonly string[];
+	/** Newest compaction in the copied history; a later one starts the child on its own prompt. */
+	readonly compactionEntryId?: string;
+	/** Provider session whose cache routing the child's requests share. */
+	readonly affinitySessionId?: string;
 }
 
 export class ForkSeedValidationError extends Error {
@@ -159,111 +103,43 @@ export class ForkSeedValidationError extends Error {
 }
 
 const NUMERIC_OFFSET_PATTERN = /^[+-]?\d+$/;
-const SPILL_URL_PATTERN = /\blocal:\/\/(\d+)\.log\b/g;
-const BLOB_REF_PATTERN = /\bblob:sha256:[0-9a-f]{64}\b/gi;
-const DATE_CWD_REMINDER_PREFIX_RE = /^<system-reminder>\nToday: [^\n]+; current working directory:/;
 
-function isDateCwdReminderControlMessage(message: Message): boolean {
-	if (message.role !== "user") return false;
-	if (typeof message.content === "string") {
-		return DATE_CWD_REMINDER_PREFIX_RE.test(message.content);
-	}
-	return (
-		message.content.length === 1 &&
-		message.content[0]?.type === "text" &&
-		DATE_CWD_REMINDER_PREFIX_RE.test(message.content[0].text)
+/** JSON for comparing wire values: sorted keys, `undefined` omitted, cache breakpoints ignored. */
+export function canonicalJsonForWire(value: unknown): string {
+	return canonicalJson(
+		JSON.parse(JSON.stringify(value, (key, entry: unknown) => (key === "cache_control" ? undefined : entry))),
 	);
 }
 
-function normalizeDeliveredMessageForDigest(message: Message): unknown {
-	if (message.role === "user") {
-		if (typeof message.content === "string") {
-			return { role: "user", content: [{ type: "text", text: message.content }] };
-		}
-		const blocks = message.content
-			.filter(block => !(block.type === "text" && DATE_CWD_REMINDER_PREFIX_RE.test(block.text)))
-			.map(block => (block.type === "text" ? { type: "text", text: block.text } : block));
-		return { role: "user", content: blocks };
+function wireBlocks(message: unknown): { role: unknown; blocks: string[] } {
+	if (!isRecord(message) || !("content" in message))
+		return { role: undefined, blocks: [canonicalJsonForWire(message)] };
+	const content = message.content;
+	if (typeof content === "string") {
+		return { role: message.role, blocks: [canonicalJsonForWire({ type: "text", text: content })] };
 	}
-	if (message.role === "assistant") {
-		const blocks = message.content.map(block => {
-			if (block.type === "text") return { type: "text", text: block.text };
-			if (block.type === "toolCall") {
-				return { type: "toolCall", id: block.id, name: block.name, arguments: block.arguments };
-			}
-			if (block.type === "thinking") return { type: "thinking", thinking: block.thinking };
-			return block;
-		});
-		return { role: "assistant", content: blocks };
-	}
-	if (message.role === "toolResult") {
-		const blocks = message.content.map(block => (block.type === "text" ? { type: "text", text: block.text } : block));
-		return {
-			role: "toolResult",
-			toolCallId: message.toolCallId,
-			toolName: message.toolName,
-			isError: message.isError === true,
-			content: blocks,
-		};
-	}
-	return message;
-}
-
-/** Canonicalize any JSON-serializable value (omitting `undefined` object keys just like HTTP wire JSON). */
-export function canonicalJsonForWire(value: unknown): string {
-	return canonicalJson(JSON.parse(JSON.stringify(value)));
-}
-
-/** Deterministic SHA-256 digest of model-visible delivered messages (stripping date/cwd reminder headers and controls). */
-export function computeDeliveredMessagesDigest(messages: readonly Message[]): string {
-	const normalized = messages
-		.filter(message => !isDateCwdReminderControlMessage(message))
-		.map(normalizeDeliveredMessageForDigest);
-	return new Bun.CryptoHasher("sha256").update(canonicalJsonForWire(normalized)).digest("hex");
-}
-
-/** Strip leading top-level `developer`/`system` prompt items from a Responses wire `input` array. */
-export function stripLeadingDeveloperItems(input: readonly unknown[]): unknown[] {
-	let index = 0;
-	while (index < input.length) {
-		const item = input[index];
-		if (isRecord(item) && (item.role === "developer" || item.role === "system")) {
-			index++;
-			continue;
-		}
-		break;
-	}
-	return input.slice(index);
-}
-
-/** Deterministic SHA-256 digest of a final post-hook provider wire `input` array. */
-export function computeWireInputDigest(input: readonly unknown[]): string {
-	return new Bun.CryptoHasher("sha256").update(canonicalJsonForWire(input)).digest("hex");
+	return { role: message.role, blocks: Array.isArray(content) ? content.map(canonicalJsonForWire) : [] };
 }
 
 /**
- * Re-apply captured date/cwd reminder state onto LLM-converted seed messages so
- * adapter-level equivalence checks render the exact historical wire `input`.
+ * How many leading `parent` messages `child` repeats exactly. A provider caches by content block, so
+ * a child message that continues the parent's last one with more blocks still repeats it.
  */
-export function applyDateCwdRemindersToMessages(
-	messages: readonly Message[],
-	promptSnapshot: PromptSnapshot | undefined,
-): Message[] {
-	const cloned = messages.map(message => structuredClone(message));
-	if (!promptSnapshot) return cloned;
-	const reminderEnv = promptSnapshot.reminderEnvironment ?? promptSnapshot.environment;
-	if (!reminderEnv) return cloned;
-	const injector = new DateCwdReminderInjector();
-	if (promptSnapshot.dateCwdReminders) {
-		injector.restore(cloned, promptSnapshot.dateCwdReminders);
-	} else if (promptSnapshot.initialReminder) {
-		injector.restoreFirstUserReminder(cloned, promptSnapshot.initialReminder);
+export function countSharedWireMessages(parent: readonly unknown[], child: readonly unknown[]): number {
+	for (let index = 0; index < parent.length; index++) {
+		if (index >= child.length) return index;
+		const source = wireBlocks(parent[index]);
+		const copy = wireBlocks(child[index]);
+		const extended = index === parent.length - 1 && copy.blocks.length > source.blocks.length;
+		if (
+			source.role !== copy.role ||
+			(!extended && source.blocks.length !== copy.blocks.length) ||
+			source.blocks.some((block, position) => copy.blocks[position] !== block)
+		) {
+			return index;
+		}
 	}
-	return injector.transform(
-		{ systemPrompt: [...promptSnapshot.systemPrompt], messages: cloned },
-		reminderEnv.date,
-		reminderEnv.cwd,
-	).messages;
+	return parent.length;
 }
 
 /**
@@ -330,6 +206,27 @@ function isSelectableMessageEntry(entry: SessionEntry): boolean {
 		return true;
 	}
 	return false;
+}
+
+const MAX_LISTED_FORK_POINTS = 40;
+
+/** The latest entries a fork can start from, one per line, so a caller can name an earlier one. */
+function describeForkPoints(activeBranch: readonly SessionEntry[], minAllowedIdx: number): string {
+	const lines: string[] = [];
+	for (let index = activeBranch.length - 1; index >= minAllowedIdx && lines.length < MAX_LISTED_FORK_POINTS; index--) {
+		const entry = activeBranch[index]!;
+		if (entry.type !== "message" || !isSelectableMessageEntry(entry)) continue;
+		if (!checkCutCompleteness(activeBranch, index).complete) continue;
+		const { message } = entry;
+		if (message.role !== "user" && message.role !== "assistant" && message.role !== "toolResult") continue;
+		const text =
+			typeof message.content === "string"
+				? message.content
+				: message.content.map(block => (block.type === "text" ? block.text : "")).join(" ");
+		const speaker = message.role === "toolResult" ? `${message.toolName} result` : message.role;
+		lines.push(`- \`${entry.id}\` ${speaker}: ${oneLineLabel(text, 80)}`);
+	}
+	return lines.join("\n") || "- (none)";
 }
 
 function isCompactionOpaque(compaction: CompactionEntry): boolean {
@@ -461,281 +358,6 @@ export function findNearestCompleteCut(
 	}
 	return undefined;
 }
-
-function scanTextForRefs(text: string, artifacts: Set<string>, blobs: Set<string>): void {
-	for (const match of text.matchAll(SPILL_URL_PATTERN)) {
-		const id = match[1];
-		if (id) artifacts.add(id);
-	}
-	for (const match of text.matchAll(BLOB_REF_PATTERN)) {
-		const ref = match[0];
-		if (ref) blobs.add(ref);
-	}
-}
-
-function validateAndCollectContentRefs(content: unknown, artifacts: Set<string>, blobs: Set<string>): void {
-	if (typeof content === "string") {
-		scanTextForRefs(content, artifacts, blobs);
-		return;
-	}
-	if (!Array.isArray(content)) return;
-	for (const block of content) {
-		if (!isRecord(block)) continue;
-		const blockType = block.type;
-		if (blockType === "text" && typeof block.text === "string") {
-			scanTextForRefs(block.text, artifacts, blobs);
-			continue;
-		}
-		if (blockType === "thinking") {
-			if (typeof block.thinking === "string") scanTextForRefs(block.thinking, artifacts, blobs);
-			continue;
-		}
-		if (blockType === "redactedThinking") {
-			// Opaque provider-bound thinking; never replayed across models and stripped on cross-model forks.
-			continue;
-		}
-		if (blockType === "displayTool") {
-			if (isRecord(block.replay)) {
-				if (typeof block.replay.output === "string") scanTextForRefs(block.replay.output, artifacts, blobs);
-				if (block.replay.arguments !== undefined) {
-					try {
-						scanTextForRefs(JSON.stringify(block.replay.arguments), artifacts, blobs);
-					} catch {
-						// Ignore non-serializable displayTool arguments during ref scan.
-					}
-				}
-			}
-			if (isRecord(block.result) && block.result.content !== undefined) {
-				validateAndCollectContentRefs(block.result.content, artifacts, blobs);
-			}
-			continue;
-		}
-		if (blockType === "toolCall") {
-			if (block.arguments !== undefined) {
-				try {
-					scanTextForRefs(JSON.stringify(block.arguments), artifacts, blobs);
-				} catch {
-					// Ignore non-serializable tool arguments during ref scan.
-				}
-			}
-			continue;
-		}
-		if (
-			blockType === "image" ||
-			blockType === "file" ||
-			blockType === "document" ||
-			blockType === "audio" ||
-			blockType === "video" ||
-			blockType === "media"
-		) {
-			throw new ForkSeedValidationError(
-				`Fork Slice 1 supports text and historical tool-result text only; the selected cut contains unsupported "${String(blockType)}" media content.`,
-			);
-		}
-		throw new ForkSeedValidationError(
-			`Fork Slice 1 supports text and historical tool-result text only; the selected cut contains unsupported content block type "${String(blockType)}".`,
-		);
-	}
-}
-
-function sanitizeMessageForChild(message: AgentMessage): ForkSeedItem {
-	const cloned = structuredClone(message);
-	if (cloned.role === "assistant") {
-		const sanitized = sanitizeRehydratedOpenAIResponsesAssistantMessage(cloned as AssistantMessage);
-		const cleaned: AssistantMessage = {
-			...sanitized,
-			usage: zeroUsage(),
-			responseId: undefined,
-			providerPayload: undefined,
-		};
-		return { kind: "message", message: cleaned };
-	}
-	if (cloned.role === "toolResult") {
-		const toolResult = cloned as ToolResultMessage;
-		const cleaned: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: toolResult.toolCallId,
-			toolName: toolResult.toolName,
-			content: toolResult.content,
-			isError: toolResult.isError,
-			timestamp: toolResult.timestamp,
-		};
-		return { kind: "message", message: cleaned };
-	}
-	if (cloned.role === "compactionSummary") {
-		const method =
-			cloned.method === "handoff" ||
-			cloned.method === "remote" ||
-			cloned.method === "shake" ||
-			cloned.method === "snapcompact" ||
-			cloned.method === "soft"
-				? cloned.method
-				: undefined;
-		return {
-			kind: "compaction",
-			summary: cloned.summary,
-			shortSummary: cloned.shortSummary,
-			tokensBefore: cloned.tokensBefore,
-			tokensAfter: cloned.tokensAfter,
-			method,
-			timestamp: new Date(cloned.timestamp).toISOString(),
-		};
-	}
-	if (cloned.role === "branchSummary") {
-		return {
-			kind: "branch_summary",
-			fromId: cloned.fromId,
-			summary: cloned.summary,
-			timestamp: new Date(cloned.timestamp).toISOString(),
-		};
-	}
-	if (cloned.role === "custom") {
-		return {
-			kind: "custom_message",
-			customType: cloned.customType,
-			content: cloned.content,
-			display: cloned.display,
-			attribution: cloned.attribution,
-			timestamp: new Date(cloned.timestamp).toISOString(),
-		};
-	}
-	if (cloned.role === "user" || cloned.role === "developer") {
-		if ("providerPayload" in cloned) {
-			delete (cloned as { providerPayload?: unknown }).providerPayload;
-		}
-		if (Array.isArray(cloned.content)) {
-			cloned.content = cloned.content.map(block => {
-				if (block.type === "text" && "textSignature" in block && block.textSignature !== undefined) {
-					const { textSignature: _sig, ...rest } = block;
-					return rest;
-				}
-				return block;
-			});
-		}
-		return { kind: "message", message: cloned };
-	}
-	return { kind: "message", message: cloned };
-}
-
-/**
- * Materialize {@link ForkSeedItem}s back into {@link AgentMessage}s so per-arm
- * preflight tokenizes the exact final sanitized projection.
- */
-export function forkSeedItemsToMessages(items: readonly ForkSeedItem[]): AgentMessage[] {
-	const messages: AgentMessage[] = [];
-	for (const item of items) {
-		if (item.kind === "message") {
-			messages.push(item.message);
-			continue;
-		}
-		if (item.kind === "compaction") {
-			messages.push({
-				role: "compactionSummary",
-				summary: item.summary,
-				shortSummary: item.shortSummary,
-				tokensBefore: item.tokensBefore,
-				tokensAfter: item.tokensAfter,
-				method: item.method,
-				timestamp: Date.parse(item.timestamp) || 0,
-			});
-			continue;
-		}
-		if (item.kind === "branch_summary") {
-			messages.push({
-				role: "branchSummary",
-				fromId: item.fromId,
-				summary: item.summary,
-				timestamp: Date.parse(item.timestamp) || 0,
-			});
-			continue;
-		}
-		messages.push({
-			role: "custom",
-			customType: item.customType,
-			content: item.content,
-			display: item.display,
-			attribution: item.attribution,
-			timestamp: Date.parse(item.timestamp) || 0,
-		});
-	}
-	return messages;
-}
-
-/**
- * Strip provider-bound payloads, signatures, and opaque reasoning blocks from
- * seed items unless per-turn serving-scope provenance is explicitly proven for
- * that specific assistant turn (`isTurnServingScopeProven(assistant) === true`)
- * AND the turn's provider/api/model matches `targetModel`. Never copies opaque
- * provider-native handles or mutates the shared seed.
- */
-export function sanitizeForkItemsForTargetModel(
-	items: readonly ForkSeedItem[],
-	targetModel: Model,
-	options?: { isTurnServingScopeProven?: (assistant: AssistantMessage) => boolean },
-): readonly ForkSeedItem[] {
-	return items.map(item => {
-		if (item.kind !== "message") return item;
-		if (item.message.role === "user" || item.message.role === "developer") {
-			const hasPayload = "providerPayload" in item.message && item.message.providerPayload !== undefined;
-			const hasTextSig =
-				Array.isArray(item.message.content) &&
-				item.message.content.some(
-					block => block.type === "text" && "textSignature" in block && block.textSignature !== undefined,
-				);
-			if (!hasPayload && !hasTextSig) return item;
-			const cloned = structuredClone(item.message);
-			delete (cloned as { providerPayload?: unknown }).providerPayload;
-			if (Array.isArray(cloned.content)) {
-				cloned.content = cloned.content.map(block => {
-					if (block.type === "text" && "textSignature" in block && block.textSignature !== undefined) {
-						const { textSignature: _sig, ...rest } = block;
-						return rest;
-					}
-					return block;
-				});
-			}
-			return { kind: "message", message: cloned };
-		}
-		if (item.message.role !== "assistant") return item;
-		const assistant = item.message;
-		const sameModel =
-			assistant.provider === targetModel.provider &&
-			assistant.api === targetModel.api &&
-			assistant.model === targetModel.id;
-		const turnScopeProven = sameModel && options?.isTurnServingScopeProven?.(assistant) === true;
-		if (turnScopeProven) return item;
-		const cleanedContent: AssistantMessage["content"] = [];
-		for (const block of assistant.content) {
-			if (block.type === "redactedThinking") continue;
-			if (block.type === "thinking") {
-				const { thinkingSignature: _sig, ...rest } = block;
-				if (!rest.thinking || rest.thinking.trim().length === 0) continue;
-				cleanedContent.push(rest);
-				continue;
-			}
-			if (block.type === "text" && "textSignature" in block && block.textSignature !== undefined) {
-				const { textSignature: _sig, ...rest } = block;
-				cleanedContent.push(rest);
-				continue;
-			}
-			if (block.type === "toolCall" && "thoughtSignature" in block && block.thoughtSignature !== undefined) {
-				const { thoughtSignature: _sig, ...rest } = block;
-				cleanedContent.push(rest);
-				continue;
-			}
-			cleanedContent.push(structuredClone(block));
-		}
-		const cleanedMessage: AssistantMessage = {
-			...assistant,
-			content: cleanedContent,
-			usage: zeroUsage(),
-			responseId: undefined,
-			providerPayload: undefined,
-		};
-		return { kind: "message", message: cleanedMessage };
-	});
-}
-
 export interface SelectAndProjectForkSeedInput {
 	requestedFork: unknown;
 	toolCallId: string;
@@ -743,10 +365,7 @@ export interface SelectAndProjectForkSeedInput {
 	sourceEntries: readonly SessionEntry[];
 	activeBranch: readonly SessionEntry[];
 	model: Model;
-	modelRegistry?: Pick<ModelRegistry, "getSessionCapabilities">;
 	triggerCapture?: ForkSourceCapture;
-	/** Read spill payload for `local://<id>.log` so it can be pinned into independent child storage. */
-	readArtifact?: (id: string) => Promise<string | null>;
 }
 
 /**
@@ -770,7 +389,6 @@ export async function selectAndProjectForkSeed(input: SelectAndProjectForkSeedIn
 	let actualEntryId: string;
 	let cutPath: SessionEntry[];
 	let cutIdxInPath: number;
-	let usedTriggerCapture = false;
 
 	if (selector === "here") {
 		if (input.triggerCapture) {
@@ -868,7 +486,6 @@ export async function selectAndProjectForkSeed(input: SelectAndProjectForkSeedIn
 				}
 			}
 			cutIdxInPath = cutPath.length - 1;
-			usedTriggerCapture = true;
 		} else {
 			// Check whether `toolCallId` was emitted by a live model assistant turn on the active branch.
 			// Model-emitted calls MUST have a captured triggering request snapshot; fail closed if missing.
@@ -904,8 +521,11 @@ export async function selectAndProjectForkSeed(input: SelectAndProjectForkSeedIn
 					`Invalid \`fork\` value ${JSON.stringify(selector)}: numeric offsets are not valid fork sources. Pass "here" or an exact session entry ID.`,
 				);
 			}
+			const points = describeForkPoints(activeBranch, currentMinAllowedIdx);
 			throw new ForkSeedValidationError(
-				`Cannot fork at "${selector}": entry ID was not found in the active session.`,
+				selector === "list"
+					? `Nothing was forked. Pass one of these entry IDs as \`fork\` (newest first):\n${points}`
+					: `Cannot fork at "${selector}": entry ID was not found in the active session. Entry IDs (newest first):\n${points}`,
 			);
 		}
 		const cutIdx = activeBranch.findIndex(entry => entry.id === selector);
@@ -937,7 +557,7 @@ export async function selectAndProjectForkSeed(input: SelectAndProjectForkSeedIn
 				const nearest = findNearestCompleteCut(activeBranch, currentCompactionIdx, currentCompactionIdx + 1);
 				const hint = nearest ? ` Nearest complete cut after compaction: "${nearest}".` : "";
 				throw new ForkSeedValidationError(
-					`Cannot fork at "${selector}": this cut precedes active compaction "${activeCompaction.id}" and would re-expose compacted history (raw-history fork is rejected in Slice 1).${hint}`,
+					`Cannot fork at "${selector}": this cut precedes active compaction "${activeCompaction.id}" and would re-expose compacted history.${hint}`,
 				);
 			}
 		}
@@ -968,244 +588,70 @@ export async function selectAndProjectForkSeed(input: SelectAndProjectForkSeedIn
 		);
 	}
 
-	// Reject opaque provider-native compaction unless a persisted portable text summary
-	// exists on the cut path; always reject image-backed snapcompact archives.
+	// A compaction only its own provider can replay needs a portable summary to reach another model.
 	const cutResetIdx = findLatestIndex(cutPath, entry => entry.type === "reset_boundary");
 	const cutCompactionIdx = findLatestIndex(cutPath, entry => entry.type === "compaction");
-	let usedPortableCompaction = false;
-	if (cutCompactionIdx > cutResetIdx) {
-		const cutCompaction = cutPath[cutCompactionIdx] as CompactionEntry;
-		if (isCompactionOpaque(cutCompaction)) {
-			const portableSummary = findPortableCompactionSummary(cutPath, cutCompaction.id);
-			if (portableSummary === undefined) {
-				throw new ForkSeedValidationError(
-					`Cannot fork across opaque provider-native compaction "${cutCompaction.id}"; no persisted portable text projection is available.`,
-				);
-			}
-			usedPortableCompaction = true;
-		}
-		const archive = snapcompact.getPreservedArchive(cutCompaction.preserveData);
-		if (archive && archive.frames.length > 0) {
-			throw new ForkSeedValidationError(
-				`Cannot fork across image-backed compaction "${cutCompaction.id}"; fork supports text projections only.`,
-			);
-		}
-	}
+	const cutCompaction = cutCompactionIdx > cutResetIdx ? (cutPath[cutCompactionIdx] as CompactionEntry) : undefined;
+	const nativeCompaction =
+		cutCompaction &&
+		isCompactionOpaque(cutCompaction) &&
+		findPortableCompactionSummary(cutPath, cutCompaction.id) === undefined
+			? cutCompaction
+			: undefined;
 
-	// Canonical projection through `buildSessionContext` (strictly non-mutating).
-	// Verify delivered-projection equivalence for triggering `"here"` captures
-	// against the ORIGINAL model projection FIRST (catching context-hook drift),
-	// then apply the persisted portable summary rerender when an opaque
-	// compaction is present so a valid portable summary is never false-rejected.
-	const originalProjected = buildSessionContext(entriesSnapshot, actualEntryId, byId, { model: input.model });
-	if (originalProjected.messages.length === 0) {
-		throw new ForkSeedValidationError(`Cannot fork at "${actualEntryId}": projected model context is empty.`);
-	}
-
-	// Verify delivered-projection equivalence for triggering `"here"` captures: if a `context`
-	// or `before_provider_request` hook mutated or filtered the delivered input, or if no
-	// delivered input digest was captured, fail closed rather than rebuilding from unfiltered
-	// journal history and reintroducing filtered text.
-	if (usedTriggerCapture && input.triggerCapture) {
-		if (input.triggerCapture.providerHookMutatedInput === true) {
-			throw new ForkSeedValidationError(
-				'Cannot fork from "here": a before_provider_request hook modified or filtered the delivered wire input; refusing to rebuild from unfiltered journal history.',
-			);
-		}
-		if (
-			input.triggerCapture.deliveredMessagesDigest === undefined &&
-			input.triggerCapture.deliveredWireInputHistoryDigest === undefined &&
-			input.triggerCapture.deliveredWireInputDigest === undefined
-		) {
-			throw new ForkSeedValidationError(
-				'Cannot fork from "here": triggering model request did not capture a verified post-hook input digest; refusing to admit without proving equivalence.',
-			);
-		}
-		if (input.triggerCapture.deliveredMessagesDigest !== undefined) {
-			const projectedDigest = computeDeliveredMessagesDigest(convertToLlm([...originalProjected.messages]));
-			if (projectedDigest !== input.triggerCapture.deliveredMessagesDigest) {
-				throw new ForkSeedValidationError(
-					'Cannot fork from "here": delivered model input diverged from the session journal projection (for example due to a context hook); refusing to reintroduce filtered or modified content.',
-				);
-			}
-		}
-	}
-
-	const projected = usedPortableCompaction
-		? buildSessionContext(entriesSnapshot, actualEntryId, byId, {
-				model: { ...input.model, api: "__fork-portable__" as Api, provider: "__fork-portable__" },
-			})
-		: originalProjected;
+	const projected = buildSessionContext(entriesSnapshot, actualEntryId, byId, { model: input.model });
 	if (projected.messages.length === 0) {
 		throw new ForkSeedValidationError(`Cannot fork at "${actualEntryId}": projected model context is empty.`);
-	}
-
-	// Validate media and collect immutable artifact/blob references.
-	const artifactIds = new Set<string>();
-	const blobRefs = new Set<string>();
-	for (const message of projected.messages) {
-		if (message.role === "compactionSummary") {
-			if (message.providerPayload !== undefined && !usedPortableCompaction) {
-				throw new ForkSeedValidationError(
-					"Cannot fork across opaque provider-native compaction payload without a persisted portable text projection.",
-				);
-			}
-			if (message.blocks && message.blocks.length > 0) {
-				validateAndCollectContentRefs(message.blocks, artifactIds, blobRefs);
-			}
-			scanTextForRefs(message.summary, artifactIds, blobRefs);
-			continue;
-		}
-		if (message.role === "branchSummary") {
-			scanTextForRefs(message.summary, artifactIds, blobRefs);
-			continue;
-		}
-		if (message.role === "bashExecution") {
-			if (typeof message.command === "string") scanTextForRefs(message.command, artifactIds, blobRefs);
-			if (typeof message.output === "string") scanTextForRefs(message.output, artifactIds, blobRefs);
-			continue;
-		}
-		if (message.role === "pythonExecution") {
-			if (typeof message.code === "string") scanTextForRefs(message.code, artifactIds, blobRefs);
-			if (typeof message.output === "string") scanTextForRefs(message.output, artifactIds, blobRefs);
-			continue;
-		}
-		if (message.role === "fileMention") {
-			for (const file of message.files) {
-				if (file.image) {
-					throw new ForkSeedValidationError(
-						'Fork Slice 1 supports text and historical tool-result text only; the selected cut contains an attached "image" file mention.',
-					);
-				}
-				if (typeof file.content === "string") scanTextForRefs(file.content, artifactIds, blobRefs);
-			}
-			continue;
-		}
-		validateAndCollectContentRefs(message.content, artifactIds, blobRefs);
-	}
-
-	// Materialize every referenced immutable spill artifact so children retain their own
-	// independent copy rather than adopting the parent's mutable artifact store.
-	const pinnedArtifactIds = Array.from(artifactIds).sort();
-	const pinnedArtifacts: PinnedForkArtifact[] = [];
-	for (const id of pinnedArtifactIds) {
-		const content = input.readArtifact ? await input.readArtifact(id) : null;
-		if (content === null) {
-			throw new ForkSeedValidationError(
-				`Cannot fork: referenced immutable artifact "local://${id}.log" is unavailable or cannot be pinned into independent child storage.`,
-			);
-		}
-		pinnedArtifacts.push(Object.freeze({ id, content }));
-	}
-	const pinnedBlobRefs = Array.from(blobRefs).sort();
-	if (pinnedBlobRefs.length > 0) {
-		throw new ForkSeedValidationError(
-			`Cannot fork: projected history references immutable blob(s) (${pinnedBlobRefs.join(", ")}); standalone child blob retention is not supported in fork Slice 1.`,
-		);
-	}
-
-	// Sanitize and deep-clone into immutable child seed items.
-	const items: ForkSeedItem[] = projected.messages.map(sanitizeMessageForChild);
-	const sanitizedMessages: AgentMessage[] = projected.messages.map(message => {
-		const item = sanitizeMessageForChild(message);
-		if (item.kind === "message") return item.message;
-		if (message.role === "compactionSummary" && message.providerPayload !== undefined) {
-			const { providerPayload: _payload, ...rest } = structuredClone(message);
-			return rest;
-		}
-		return structuredClone(message);
-	});
-
-	// Inspect native-context provider's cross-model portable projection (`contextForOtherModels`), if any.
-	const sourceCapabilities = input.modelRegistry?.getSessionCapabilities(input.model);
-	let portableContextProjection: ProjectedForkSeed["portableContextProjection"];
-	if (sourceCapabilities?.contextOwner === "native" && sourceCapabilities.contextForOtherModels) {
-		const nativeProjection = sourceCapabilities.contextForOtherModels(cutPath);
-		if (nativeProjection && Number.isFinite(nativeProjection.tokens) && nativeProjection.tokens >= 0) {
-			const throughIdx = cutPath.findIndex(entry => entry.id === nativeProjection.throughEntryId);
-			const throughEntry = throughIdx >= 0 ? cutPath[throughIdx] : undefined;
-			if (throughIdx > cutCompactionIdx && throughEntry?.type === "message") {
-				const msgPos = projected.messages.indexOf(throughEntry.message);
-				if (msgPos >= 0) {
-					portableContextProjection = Object.freeze({
-						tokens: nativeProjection.tokens,
-						throughEntryId: nativeProjection.throughEntryId,
-						trailingMessages: Object.freeze(sanitizedMessages.slice(msgPos + 1)),
-					});
-				}
-			}
-		}
-	}
-	const usedPortableProjection = usedPortableCompaction || sourceCapabilities?.contextOwner === "native";
-
-	// Verify full post-hook wire `input` equivalence on OpenAI Responses triggering `"here"` captures
-	// before admitting the seed (catches any earlier-message omission or transform divergence).
-	if (
-		usedTriggerCapture &&
-		input.triggerCapture &&
-		input.model.api === "openai-responses" &&
-		!usedPortableCompaction
-	) {
-		if (
-			input.triggerCapture.deliveredWireInputHistoryDigest === undefined &&
-			input.triggerCapture.deliveredWireInputDigest === undefined
-		) {
-			throw new ForkSeedValidationError(
-				'Cannot fork from "here": triggering OpenAI Responses request did not capture a verified post-hook wire `input` digest; refusing to admit without proving equivalence.',
-			);
-		}
-		const remindedSeedMessages = applyDateCwdRemindersToMessages(
-			convertToLlm([...sanitizedMessages]),
-			input.triggerCapture.promptSnapshot,
-		);
-		const renderedSeedParams = buildParams(
-			input.model as Model<"openai-responses">,
-			{
-				systemPrompt: input.triggerCapture.promptSnapshot?.systemPrompt
-					? [...input.triggerCapture.promptSnapshot.systemPrompt]
-					: [],
-				messages: remindedSeedMessages,
-			},
-			{ statefulResponses: false, preferWebsockets: false },
-			undefined,
-		).params;
-		const renderedInput = Array.isArray(renderedSeedParams.input) ? renderedSeedParams.input : [];
-		if (input.triggerCapture.deliveredWireInputHistoryDigest !== undefined) {
-			const expectedHistoryDigest = computeWireInputDigest(stripLeadingDeveloperItems(renderedInput));
-			if (expectedHistoryDigest !== input.triggerCapture.deliveredWireInputHistoryDigest) {
-				throw new ForkSeedValidationError(
-					'Cannot fork from "here": actual post-hook wire `input` diverged from the reconstructed fork seed; refusing to replay mismatched or previously omitted history.',
-				);
-			}
-		} else if (input.triggerCapture.deliveredWireInputDigest !== undefined) {
-			const expectedWireDigest = computeWireInputDigest(renderedInput);
-			if (expectedWireDigest !== input.triggerCapture.deliveredWireInputDigest) {
-				throw new ForkSeedValidationError(
-					'Cannot fork from "here": actual post-hook wire `input` diverged from the reconstructed fork seed; refusing to replay mismatched or previously omitted history.',
-				);
-			}
-		}
 	}
 
 	return Object.freeze({
 		sourceSessionId: input.sourceSessionId,
 		requestedFork: selector,
 		actualEntryId,
-		usedTriggerCapture,
-		usedPortableProjection,
-		...(portableContextProjection ? { portableContextProjection } : {}),
-		items: Object.freeze(items),
-		messages: Object.freeze(sanitizedMessages),
-		pinnedArtifactIds: Object.freeze(pinnedArtifactIds),
-		pinnedArtifacts: Object.freeze(pinnedArtifacts),
-		pinnedBlobRefs: Object.freeze(pinnedBlobRefs),
+		entries: Object.freeze(copyContextEntries(cutPath, cutResetIdx, cutCompactionIdx, cutCompaction, byId)),
+		messages: Object.freeze(projected.messages),
+		...(nativeCompaction ? { nativeCompaction } : {}),
 	});
 }
 
-/** Count exact tokens of `text` using the real model tokenizer (`strict` mode, never bytes/4). */
-export function estimateTextTokens(text: string, model?: Model): number {
-	const tokenizer = new Tokenizer(model, { nativeHistoryReplay: false });
-	return tokenizer.countTokens(text, "strict");
+/** Whether `seed` can be read by `model`: a native compaction without a portable summary is bound to its provider. */
+export function canModelReadSeed(seed: ProjectedForkSeed, model: Model): boolean {
+	return seed.nativeCompaction === undefined || canReplayRemoteCompaction(seed.nativeCompaction.preserveData, model);
+}
+
+/**
+ * The entries of `path` that build its model context. Everything that describes the source agent
+ * rather than its conversation stays behind: usage, model and mode changes, approvals, account
+ * pins, extension state, unsent inputs, and history a compaction or `/clear` already hid.
+ */
+function copyContextEntries(
+	path: readonly SessionEntry[],
+	resetIdx: number,
+	compactionIdx: number,
+	compaction: CompactionEntry | undefined,
+	byId: ReadonlyMap<string, SessionEntry>,
+): SessionEntry[] {
+	const start = resetIdx + 1;
+	// A context-notes rollover re-reads a request from before its kept tail, and another model may read
+	// an older compaction than a provider-native one; both need the hidden entries to stay resolvable.
+	const keepHidden =
+		compaction !== undefined &&
+		(isCompactionOpaque(compaction) ||
+			(isRecord(compaction.details) && compaction.details.kind === "experimental-context-rollover"));
+	const retainedStart =
+		compaction && !keepHidden ? Math.max(start, compactionRetainedStartIdx(path, compactionIdx, compaction)) : start;
+	const unadmitted = collectUnadmittedInputs(path, byId);
+	return path.filter((entry, index) => {
+		if (index < start || unadmitted?.has(entry.id)) return false;
+		if (entry.type === "custom") {
+			return entry.customType === CONTEXT_NOTES_ENTRY_TYPE || entry.customType === PORTABLE_COMPACTION_SUMMARY_TYPE;
+		}
+		if (entry.type === "compaction") return keepHidden || entry === compaction;
+		return (
+			index >= retainedStart &&
+			(entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary")
+		);
+	});
 }
 
 function effectiveOutputReserve(contextWindow: number, maxOutputTokens: number | undefined): number {
@@ -1216,25 +662,21 @@ function effectiveOutputReserve(contextWindow: number, maxOutputTokens: number |
 	return Math.min(4096, Math.max(MIN_FITTED_OUTPUT_TOKENS, Math.floor(contextWindow * 0.25)));
 }
 
+/** Rough cost of one image; its base64 bytes say nothing about its tokens. */
+const IMAGE_TOKENS = 1600;
+
 /**
- * Preflight tokens occupied by rendered framing (system prompt + tool schemas),
- * rendered seed messages, rendered suffix turn, per-message framing, and the
- * model's effective output cap using the real model {@link Tokenizer} in strict
- * mode (accurate on high-token Unicode, never char-count division).
+ * Whether a seed read by another model fits its window, counted with that model's own tokenizer.
+ * A child on the source's own prefix needs no estimate: the source just sent that request.
  */
 export function estimateForkPreflightBudget(input: {
-	model?: Model;
+	model: Model;
 	systemPrompt: readonly string[];
 	tools: readonly Tool[];
 	seedMessages: readonly AgentMessage[];
 	suffixText: string;
 	contextWindow: number;
 	maxOutputTokens?: number;
-	/** Optional provider-supplied cross-model projection size (`contextForOtherModels`) + trailing messages. */
-	portableContextProjection?: {
-		readonly tokens: number;
-		readonly trailingMessages: readonly AgentMessage[];
-	};
 }): {
 	framingTokens: number;
 	seedTokens: number;
@@ -1244,67 +686,26 @@ export function estimateForkPreflightBudget(input: {
 	fits: boolean;
 } {
 	const tokenizer = new Tokenizer(input.model, { nativeHistoryReplay: false });
-	const strictCount = (value: string | string[]): number => tokenizer.countTokens(value, "strict");
+	const count = (value: string | string[]): number => tokenizer.countTokens(value, "strict");
+	const toolFragments = input.tools.flatMap(tool => [
+		tool.name,
+		tool.description ?? "",
+		stringifyJson(tool.parameters) ?? "",
+	]);
+	const framingTokens = count([...input.systemPrompt, ...toolFragments]);
 
-	const suffixMessage: AgentMessage = {
-		role: "user",
-		content: [{ type: "text", text: input.suffixText }],
-		timestamp: 0,
-	};
 	const llmSeed = convertToLlm([...input.seedMessages]);
-	const llmAll = convertToLlm([...input.seedMessages, suffixMessage]);
-
-	let framingTokens = 0;
-	let seedTokens = 0;
-	let suffixTokens = 0;
-
-	if (input.portableContextProjection) {
-		const toolFragments: string[] = [];
-		for (const tool of input.tools) {
-			toolFragments.push(tool.name, tool.description ?? "", stringifyJson(tool.parameters) ?? "");
+	let images = 0;
+	const seedJson = JSON.stringify(llmSeed, (key, value: unknown) => {
+		if (key === "providerPayload" || key === "thinkingSignature" || key === "textSignature") return undefined;
+		if (isRecord(value) && value.type === "image") {
+			images++;
+			return "";
 		}
-		framingTokens = strictCount([...input.systemPrompt, ...toolFragments]);
-		const trailingLlm = convertToLlm([...input.portableContextProjection.trailingMessages]);
-		seedTokens =
-			input.portableContextProjection.tokens +
-			(trailingLlm.length > 0 ? strictCount(stringifyJson(trailingLlm) ?? "") : 0) +
-			trailingLlm.length * MESSAGE_FRAMING_TOKENS;
-		suffixTokens = strictCount(input.suffixText) + MESSAGE_FRAMING_TOKENS;
-	} else if (input.model?.api === "openai-responses") {
-		const rendered = buildParams(
-			input.model as Model<"openai-responses">,
-			{
-				systemPrompt: [...input.systemPrompt],
-				messages: llmAll,
-				tools: [...input.tools],
-			},
-			{ statefulResponses: false, preferWebsockets: false },
-			undefined,
-		).params;
-		const instructionText = typeof rendered.instructions === "string" ? rendered.instructions : "";
-		const toolsJson = rendered.tools?.length ? (stringifyJson(rendered.tools) ?? "") : "";
-		framingTokens = strictCount([instructionText, toolsJson]);
-
-		const renderedInput = Array.isArray(rendered.input) ? rendered.input : [];
-		const suffixItem = renderedInput.at(-1);
-		const seedItems = renderedInput.slice(0, -1);
-		seedTokens =
-			(seedItems.length > 0 ? strictCount(stringifyJson(seedItems) ?? "") : 0) +
-			llmSeed.length * MESSAGE_FRAMING_TOKENS;
-		suffixTokens =
-			(suffixItem !== undefined ? strictCount(stringifyJson(suffixItem) ?? "") : strictCount(input.suffixText)) +
-			MESSAGE_FRAMING_TOKENS;
-	} else {
-		const toolFragments: string[] = [];
-		for (const tool of input.tools) {
-			toolFragments.push(tool.name, tool.description ?? "", stringifyJson(tool.parameters) ?? "");
-		}
-		framingTokens = strictCount([...input.systemPrompt, ...toolFragments]);
-		seedTokens =
-			(llmSeed.length > 0 ? strictCount(stringifyJson(llmSeed) ?? "") : 0) + llmSeed.length * MESSAGE_FRAMING_TOKENS;
-		suffixTokens = strictCount(input.suffixText) + MESSAGE_FRAMING_TOKENS;
-	}
-
+		return value;
+	});
+	const seedTokens = count(seedJson) + images * IMAGE_TOKENS + llmSeed.length * MESSAGE_FRAMING_TOKENS;
+	const suffixTokens = count(input.suffixText) + MESSAGE_FRAMING_TOKENS;
 	const outputHeadroom =
 		effectiveOutputReserve(input.contextWindow, input.maxOutputTokens) + OUTPUT_FIT_HEADWAY_TOKENS;
 	const totalTokens = framingTokens + seedTokens + suffixTokens + outputHeadroom;

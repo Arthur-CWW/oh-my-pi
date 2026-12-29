@@ -11,7 +11,7 @@ import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "../session/async-job-delivery";
 import { escapeHarnessTags } from "../session/harness-tags";
 import { formatBytes, formatDuration } from "@oh-my-pi/pi-tui/render/render-utils";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import type { ForkRunMetadata, SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 
 /**
  * Largest output inlined whole. A cut output costs the parent a
@@ -46,6 +46,17 @@ function previewHead(output: string): string {
 	const slice = output.slice(0, PREVIEW_CHARS);
 	const lastNewline = slice.lastIndexOf("\n");
 	return lastNewline >= PREVIEW_CHARS / 2 ? slice.slice(0, lastNewline) : slice;
+}
+
+/** What a fork's first request reused, so its caller sees when a cache was cold. */
+function formatForkCache(first: ForkRunMetadata["firstRequest"]): string | undefined {
+	if (!first) return undefined;
+	const { sourcePrefixTokens: source, cacheRead, cacheWrite, input } = first;
+	const fresh = `${(input + cacheWrite).toLocaleString("en-US")} not cached`;
+	const read = cacheRead.toLocaleString("en-US");
+	if (!source) return `${read} input tokens read from cache, ${fresh}`;
+	const share = Math.min(100, (cacheRead / source) * 100).toFixed(1);
+	return `${read} of the ${source.toLocaleString("en-US")} forked tokens read from cache (${share}%), ${fresh}`;
 }
 
 /** Render the `<task-result>` envelope for a settled run. */
@@ -88,6 +99,7 @@ export function formatTaskResultSummary(
 						charSize: formatBytes(result.outputMeta.charCount),
 					}
 				: undefined,
+			forkCache: formatForkCache(result.fork?.firstRequest),
 			mergeSummary: options.mergeSummary === undefined ? "" : escapeHarnessTags(options.mergeSummary),
 		});
 	if (result.outputPath === undefined) return render(false);

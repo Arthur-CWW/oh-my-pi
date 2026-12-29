@@ -1,8 +1,62 @@
 # Fork a subagent from a session point
 
-**Status:** Slice 1 shipped (`e6e224916693`). Slice 2 (cross-model read-only forks + sibling IRC discussion) specified below.
+**Status:** shipped. The section below is the current design. Everything under "Earlier design" records how slices 1 and 2 were first built, with read-only children; where the two differ, this section wins.
 
-An ordinary `task` child starts with a brief. A forked child starts with what the caller could see in its model context at a selected point, then gets a new assignment. Forks are useful for independent exploration and controlled prompt comparisons without briefing each child by hand. They can also reuse a provider's prompt cache. OMP can preserve a prefix; it cannot copy GPU state or promise a cache hit.
+A fork is a subagent that starts as a copy of its caller at one point in the conversation, gets one more user turn (its assignment), and from then on is a normal subagent of its agent type. It costs little because it reads the caller's prompt cache.
+
+## Current design (2026-12-29)
+
+### The request
+
+A child on its caller's model sends the caller's own request again: same account, system prompt, tool list and order, thinking level, service tier and message bytes. One new user turn follows. `task/fork.ts` prepares this from what the caller really sent (`ForkSourceCapture`, taken in `sdk.ts` as the request leaves), not from a fresh render.
+
+- **System prompt and tools:** the captured provider prefix is replayed with the same code that keeps a resumed session's prefix stable (`preserve-prompt.ts`).
+- **History:** the child's journal starts with copies of the caller's own entries, with their IDs and timestamps (`copyContextEntries` in `fork-seed.ts`). It renders what a resume of the caller would, including images, signed thinking, encrypted reasoning and compactions. Usage, model changes, account pins, extension state, unsent inputs and history hidden by a compaction or `/clear` are not copied. Copies are marked `inheritedFromFork` and never counted as the child's spend or work.
+- **What makes the child different** (role, name, peers, unavailable tools, batch `context`, assignment) goes in its first turn (`fork-subagent-turn.md`), never in the system prompt.
+- **Cache routing:** the child uses the caller's `prompt_cache_key` and, on Codex, its `session-id`. Without the `session-id`, two children read 0 of 28,827 tokens.
+- **After a compaction** the child's history no longer continues the caller's, so it switches to its own system prompt and tools.
+
+Children of one call all read the entry the caller's last request wrote. None of them has to write it first.
+
+### Tools
+
+The model sees the caller's tool list. The child's session holds the tools a non-forked child of that agent type gets, under the same rules, and a call to any other tool fails when it is made. The first turn names the ones that will fail. Removing tools from the request instead would cost the whole cache, because providers cache tools before anything else: with the old read-only list, a child read 0 of 57,751 tokens.
+
+`agent: "fork-read-only"` gives a child that can only look.
+
+### Account
+
+The prompt cache belongs to an account, so a fork stays on the account that served the captured request. `prepareForkBatch` finds that credential row and restricts the child to it with the same mechanism as `task.agentAccountPools`, which covers retries, compaction and token refresh. If the account is at its limit or signed out, the call fails before any child starts and says so. It never moves to another account or provider by itself.
+
+The first version compared account hashes built from two different descriptions of the same account: a resolved key carries no email, a stored account does. Every OAuth account with an email therefore looked like a different one, and every such fork was refused. Both sides now read the stored row (`servingOAuthAccount`).
+
+### What gives up the cache
+
+- Another `model`. The child gets the same history under the caller's system prompt with its own tools. Other providers must be listed in `task.fork.allowedProviders`.
+- An agent type that returns a schema, because `yield` is not in the caller's tool list.
+- Another `effort`, after the system prompt.
+- An OpenAI caller whose effort changed earlier in the session: the provider keeps that baseline in the caller's process, and the child does not get it.
+- An earlier entry whose cache entry has expired.
+
+Each `<task-result>` reports the real figure from the child's first request in `<fork-cache>`. The child also compares its first request with its caller's, message by message, and logs a warning naming the first difference.
+
+### Earlier points
+
+`fork` takes an entry ID. `fork: "list"` launches nothing and names the latest ones. A cut must be complete: no tool call without its result.
+
+### Kept protections
+
+- The response that made the call, its other tool calls and their results are never in the copy, so nothing pending is replayed.
+- Approvals given to the caller do not carry over; the child follows subagent approval rules.
+- History behind `/clear` or a compaction cannot be brought back.
+- Every request is checked for model, endpoint, organization and account (`createForkDispatchScopeGuard`), and compaction stays on the child's own model.
+- The operator must enable forks and list other providers; project settings can only narrow that.
+
+### Removed
+
+The read-only allowlist, the `irc` tool and its sibling-only recipients (forks message like any agent, through `write agent://<id>`), pinned copies of spill files, the refusals for images and hooks, and the block on reviving a fork after a restart. After a restart a fork revives like any other subagent.
+
+## Earlier design
 
 ## What exists today
 
@@ -123,3 +177,9 @@ Extend Slice 1 (`task/settings.ts`, `config/settings.ts`, `config/model-registry
 2. Forking from supported routes (including `antigravity-cli` / native / prepared / `pi-native` sources) into verified host-rendered destinations (`openai-responses`, `openai-codex-responses`, verified `anthropic-messages`) and native/prepared/custom adapters implementing `sessionCapabilities.forkContract`, via portable context projection (`displayTool` replays, persisted portable compaction summaries) while stripping `providerPayload` across `user`, `developer`, and `assistant` messages and retaining assistant signatures only on proven matching serving scope.
 3. Per-arm `model` and `effort` overrides (read-only only; no `isolated: true`, no `compare`/judge/quorum; respecting firm agent model and user-tagged `:level` effort pins), exact final sanitized preflight (including the real dispatched `# IRC Peers` suffix), and honest per-arm framing labels (`parent-prefix`, `sibling-prefix`, `context-only`, `unverified`) with credential-fingerprinted cache grouping.
 4. Read-only sibling `irc` discussion (`# IRC Peers` in the per-sibling suffix, exact pre-allocated batch sibling IDs, `IrcBus` delivery/wakes, strictly scoped to batch siblings + spawning parent, with exact-spawn startup mail cleanup in both sync and async paths) with all write/edit/bash/checkpoint/rewind/task tools excluded.
+
+### 2026-12-29 — Forks are normal subagents that reuse the caller's cache
+
+Arthur's direction: `"they fork from this point and they are just normal subagents with another turn of instructions"`, and that reusing the caller's KV cache is the point of the feature.
+
+Measured on an isolated build, cached input tokens of each child's first request against the caller's prefix: Claude Opus 5.6, 56,998 of 57,002 for both children; GPT-6 Luna on Codex, 28,824 of 28,827 for both; a fork made by a subagent, 53,070 of 53,072 for both.

@@ -1,6 +1,6 @@
 /**
- * Fork-mode admission, §Privacy data-scope guard, read-only profile validation,
- * common child framing, and immutable batch seed preparation (`EGR-438`).
+ * Fork-mode admission for `task`: which point a child starts from, which model, account and prompt
+ * prefix it runs on, and the per-request check that keeps it there.
  */
 import {
 	type ApiKeyResolution,
@@ -16,14 +16,14 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { getCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
+import { type OAuthAccountIdentity, resolveCredentialIdentityKey } from "@oh-my-pi/pi-ai/auth-storage";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { resolveAnthropicCustomHeadersForBaseUrl } from "@oh-my-pi/pi-ai/providers/anthropic-headers";
 import { resolveAnthropicBaseUrl } from "@oh-my-pi/pi-ai/providers/anthropic-http-options";
 import { resolveCodexResponsesUrl } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { isFoundryEnabled } from "@oh-my-pi/pi-ai/utils/foundry";
-import { formatLocalCalendarDate } from "@oh-my-pi/pi-tui/chrome/local-date";
 import {
 	assertModelSupportsEffortCeiling,
 	clampThinkingLevelToCeiling,
@@ -33,7 +33,7 @@ import {
 	type TaskEffort,
 } from "@oh-my-pi/pi-tui/thinking";
 import type { ForkFramingLabel, TaskItem, TaskParams } from "@oh-my-pi/pi-tui/tools/task";
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { type OAuthAccountPools, SessionAccountPoolScope, validateAgentAccountPools } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -42,28 +42,20 @@ import {
 	resolveAgentModelSelection,
 	resolveModelOverride,
 } from "../config/model-resolver";
-import { IrcBus } from "../irc/bus";
-import { isIrcEnabled } from "../irc/messaging";
-import forkSubagentSuffixTemplate from "../prompts/system/fork-subagent-suffix.md" with { type: "text" };
-import { AgentRegistry } from "../registry/agent-registry";
 import type { AuthStorage } from "../session/auth-storage";
 import { credentialPinHash } from "../session/credential-pin";
-import type { DateCwdReminderSnapshot } from "../session/date-cwd-reminder";
 import {
-	applyDateCwdRemindersToMessages,
+	canModelReadSeed,
 	canonicalJsonForWire,
-	computeWireInputDigest,
 	estimateForkPreflightBudget,
 	type ForkDataScope,
-	type ForkSeedItem,
-	forkSeedItemsToMessages,
+	type ForkPromptPrefix,
 	ForkSeedValidationError,
 	type ProjectedForkSeed,
-	sanitizeForkItemsForTargetModel,
 	selectAndProjectForkSeed,
 } from "../session/fork-seed";
-import { convertToLlm } from "../session/messages";
-import type { PromptSnapshot } from "../session/preserve-prompt";
+import { newestCompactionEntryId } from "../session/prompt-prefix-replay";
+import type { SessionEntry } from "../session/session-entries";
 import type { ToolSession } from "../tools";
 import { discoverAgents, getAgent } from "./discovery";
 import {
@@ -86,19 +78,14 @@ import { resolveSpawnPolicy } from "./spawn-policy";
 import { invalidModelSelectorReason } from "./structured-subagent";
 import { type AgentDefinition, canSpawnAtDepth } from "./types";
 
-const CONTEXT_SLOT = "\u0000fork-context\u0000";
-const ASSIGNMENT_SLOT = "\u0000fork-assignment\u0000";
-
-/**
- * Dedicated fork-safe read-only tool allowlist for Slice 2.
- * Includes read-only sibling `irc` messaging (intersected with caller/operator
- * grants) while deliberately excluding filesystem/state-mutating and
- * session-control tools (`write`, `edit`, `bash`, `ast_edit`, `task`,
- * `checkpoint`, `rewind`, `todo`, `recall`, `reflect`, `retain`, `memory_edit`,
- * `ask`, `wait`, `yield`).
- */
-export const FORK_DEFAULT_READ_ONLY_TOOLS = ["read", "find", "grep", "glob", "ast_grep", "web_search", "irc"] as const;
-export const FORK_SAFE_READ_ONLY_TOOL_SET: ReadonlySet<string> = new Set(FORK_DEFAULT_READ_ONLY_TOOLS);
+/** Agent a caller names to fork a child that can look but not change anything. */
+export const FORK_READ_ONLY_AGENT: AgentDefinition = {
+	name: "fork-read-only",
+	description: "Forked child limited to read-only tools",
+	systemPrompt: "Investigate and report. Do not change files or other state.",
+	tools: ["read", "find", "grep", "glob", "ast_grep", "web_search"],
+	source: "bundled",
+};
 
 /** Built-in host-rendered APIs whose concrete serving route/credential/org/project `fork.ts` can verify and pin. */
 export const FORK_VERIFIABLE_DESTINATION_APIS: ReadonlySet<string> = new Set([
@@ -115,71 +102,11 @@ export const FORK_SUPPORTED_APIS: ReadonlySet<string> = new Set([
 	"antigravity-acp",
 ]);
 
-/** Single canonical full-history OpenAI Responses route from Slice 1 (kept exported for compatibility). */
-export const FORK_SLICE1_PROVIDER = "openai";
-export const FORK_SLICE1_ENDPOINT = "https://api.openai.com/v1";
-
-/** Compatible built-in read-only profile used when a fork call omits `agent`. */
-export const FORK_READ_ONLY_PROFILE: AgentDefinition = {
-	name: "fork",
-	description: "Read-only forked child inheriting the caller's model context",
-	systemPrompt: "",
-	tools: [...FORK_DEFAULT_READ_ONLY_TOOLS],
-	source: "bundled",
-	readSummarize: false,
-};
-
 export class ForkAdmissionError extends Error {
 	constructor(message: string, options?: ErrorOptions) {
 		super(message, options);
 		this.name = "ForkAdmissionError";
 	}
-}
-
-/**
- * Render the child's initial suffix prompt (placed AFTER the shared history,
- * never inside the inherited system prompt). Preserves interior whitespace.
- */
-export function renderForkSuffixPrompt(context: string | undefined, assignment: string): string {
-	const trimmedAssignment = assignment.trim().replace(/\r\n?/g, "\n");
-	const trimmedContext = context?.trim().replace(/\r\n?/g, "\n") || undefined;
-	return prompt
-		.render(forkSubagentSuffixTemplate, {
-			context: trimmedContext ? CONTEXT_SLOT : "",
-			assignment: ASSIGNMENT_SLOT,
-		})
-		.replace(CONTEXT_SLOT, () => trimmedContext ?? "")
-		.replace(ASSIGNMENT_SLOT, () => trimmedAssignment);
-}
-
-/**
- * Render the `# IRC Peers` block appended to a forked sibling's suffix prompt
- * (placed AFTER the shared history so sibling KV prefixes stay identical).
- */
-export function renderForkIrcPeersSection(
-	selfId: string,
-	peers: readonly { id: string; displayName: string; kind: string; status: string; activity?: string }[],
-	options?: { parkedCount?: number; omittedCount?: number },
-): string {
-	const lines: string[] = [
-		"# IRC Peers",
-		`You are \`${selfId}\`. Message peers directly via the \`irc\` tool (\`{ to: "<id>", message: "..." }\`) to discuss, compare POVs, or critique assumptions. Address peers by exact roster id:`,
-	];
-	if (peers.length > 0) {
-		for (const peer of peers) {
-			const activity = peer.activity ? `: ${peer.activity}` : "";
-			lines.push(`- \`${peer.id}\` — ${peer.displayName} (${peer.kind}, ${peer.status})${activity}`);
-		}
-		if (options?.omittedCount) {
-			lines.push(`${options.omittedCount} more live peer(s) omitted.`);
-		}
-	} else {
-		lines.push(`- (${options?.parkedCount ? "no live agents" : "no other agents"})`);
-	}
-	if (options?.parkedCount) {
-		lines.push(`${options.parkedCount} parked peer(s) omitted.`);
-	}
-	return lines.join("\n");
 }
 
 function isPreparedOrNativeForkModel(
@@ -233,10 +160,7 @@ function verifiableForkDestinationDeniedReason(
 	if (isNativeOrCustom) {
 		const forkContract = modelRegistry?.getSessionCapabilities(model)?.forkContract;
 		if (!forkContract || typeof forkContract.resolveServingScope !== "function") {
-			return `Cannot fork into ${model.provider}/${model.id}: native/prepared/custom adapter does not implement sessionCapabilities.forkContract (cannot prove/pin serving scope or enforce read-only native tools). Failing closed.`;
-		}
-		if (forkContract.enforcesReadOnlyTools !== true) {
-			return `Cannot fork into ${model.provider}/${model.id}: native/prepared/custom adapter does not enforce read-only native tool execution (forkContract.enforcesReadOnlyTools !== true). Failing closed.`;
+			return `Cannot fork into ${model.provider}/${model.id}: native/prepared/custom adapter does not implement sessionCapabilities.forkContract (cannot prove or pin its serving scope). Failing closed.`;
 		}
 		if (model.contextWindow === null || !Number.isFinite(model.contextWindow) || model.contextWindow <= 0) {
 			return `Cannot fork: model ${model.provider}/${model.id} has an unknown context window and cannot be preflighted safely.`;
@@ -292,7 +216,7 @@ export function assertVerifiableForkDestinationRoute(
 	}
 }
 
-/** Return true when `model` is on a supported Slice 2 fork source route (verifiable destination OR portable-context source). */
+/** Return true when `model` is on a supported fork source route (verifiable destination OR portable-context source). */
 export function isSupportedForkRoute(
 	model: Model | undefined,
 	modelRegistry?: Pick<ModelRegistry, "getSessionCapabilities">,
@@ -311,7 +235,7 @@ export function isSupportedForkRoute(
 }
 
 /**
- * Validate that `model` uses a supported Slice 2 fork source route
+ * Validate that `model` uses a supported fork source route
  * (`openai-responses`, `openai-codex-responses`, `anthropic-messages`, or a
  * portable-context source such as `antigravity-cli` / prepared / `pi-native`)
  * with an explicit HTTP(S) endpoint and positive finite context window.
@@ -455,7 +379,7 @@ export interface ResolveForkDataScopeOptions {
 	resolvedRequestCredential?: ApiKeyResolution;
 	/** Concrete per-request dynamic headers merged onto the outgoing transport request. */
 	requestHeaders?: Record<string, string>;
-	/** Exact read-only fork tool allowlist enforced for this arm. */
+	/** Tools the arm's agent type is limited to; absent when it has no such limit. */
 	allowedToolNames?: readonly string[];
 }
 
@@ -467,20 +391,43 @@ interface MaterializedForkScope {
 	readonly pinnedProviderOptions?: Readonly<Record<string, unknown>>;
 }
 
+/**
+ * The stored account behind a request. A resolved bearer names its credential row but carries only
+ * part of the account's identity (no email), and `credentialPinHash` covers all of it, so the row
+ * is what makes a captured request and a later lookup of the same account compare equal.
+ */
+function servingOAuthAccount(
+	authStorage: AuthStorage | undefined,
+	provider: string,
+	sessionId: string | undefined,
+	resolution?: ApiKeyResolution,
+): OAuthAccountIdentity | undefined {
+	const accounts = authStorage?.oauth.accounts(provider, sessionId) ?? [];
+	if (typeof resolution === "object") {
+		const served = accounts.find(account => account.credentialId === resolution.credentialId);
+		if (served) return served;
+		if (resolution.oauthIdentity) return resolution.oauthIdentity;
+	}
+	return (
+		authStorage?.oauth.identity(provider, sessionId) ??
+		accounts.find(account => account.active) ??
+		(accounts.length === 1 ? accounts[0] : undefined)
+	);
+}
+
 async function resolveForkDataScopeMaterialized(options: ResolveForkDataScopeOptions): Promise<MaterializedForkScope> {
 	const { model } = options;
 	assertVerifiableForkDestinationRoute(model, options.modelRegistry);
 	const modelIdentity = formatModelStringWithRouting(model);
 
 	// Native/prepared/custom adapters that passed `assertVerifiableForkDestinationRoute`
-	// implement `sessionCapabilities.forkContract` (proving serving scope and read-only
-	// native tool enforcement). Resolve actual request headers and bearer BEFORE invoking
+	// implement `sessionCapabilities.forkContract` (proving serving scope). Resolve actual request headers and bearer BEFORE invoking
 	// `forkContract.resolveServingScope`, bind any concrete bearer into the scope fingerprint,
-	// carry pinned account/read-only options via `pinnedProviderOptions`, and NEVER pass a
+	// carry pinned account options via `pinnedProviderOptions`, and NEVER pass a
 	// fingerprint as an outgoing bearer.
 	if (isPreparedOrNativeForkModel(model, options.modelRegistry) || getCustomApi(model.api) !== undefined) {
 		const forkContract = options.modelRegistry?.getSessionCapabilities(model)?.forkContract;
-		if (!forkContract || forkContract.enforcesReadOnlyTools !== true) {
+		if (!forkContract) {
 			throw new ForkAdmissionError(
 				`Cannot fork into ${model.provider}/${model.id}: native/prepared/custom adapter lacks verified forkContract. Failing closed.`,
 			);
@@ -794,12 +741,7 @@ async function resolveForkDataScopeMaterialized(options: ResolveForkDataScopeOpt
 		const hasPoolForProvider =
 			options.oauthAccountPools !== undefined && Object.hasOwn(options.oauthAccountPools, model.provider);
 		if (resolvedOAuthIdentity || (authStorage && (hasPoolForProvider || origin?.kind === "oauth"))) {
-			const accounts = authStorage?.oauth.accounts(model.provider, options.sessionId) ?? [];
-			const activeAccount =
-				resolvedOAuthIdentity ??
-				authStorage?.oauth.identity(model.provider, options.sessionId) ??
-				accounts.find(account => account.active) ??
-				(accounts.length === 1 ? accounts[0] : undefined);
+			const activeAccount = servingOAuthAccount(authStorage, model.provider, options.sessionId, capturedResolution);
 			if (!activeAccount) {
 				throw new ForkAdmissionError(
 					`Cannot fork: OAuth account identity for provider "${model.provider}" is unknown on materialized request. Failing closed.`,
@@ -846,7 +788,6 @@ async function resolveForkDataScopeMaterialized(options: ResolveForkDataScopeOpt
 					...(projectId !== undefined ? { projectId } : {}),
 					credentialKind: "oauth",
 					accountHash,
-					credentialFingerprint: sha256Hex(rawKey),
 				}),
 				rawKey,
 				resolution: capturedResolution ?? rawKey,
@@ -956,11 +897,7 @@ async function resolveForkDataScopeMaterialized(options: ResolveForkDataScopeOpt
 					`Cannot fork: no verifiable OAuth credential resolved for provider "${model.provider}" within the target account scope. Failing closed.`,
 				);
 			}
-			const accounts = authStorage.oauth.accounts(model.provider, probeSessionId);
-			const activeAccount =
-				authStorage.oauth.identity(model.provider, probeSessionId) ??
-				accounts.find(account => account.active) ??
-				(accounts.length === 1 ? accounts[0] : undefined);
+			const activeAccount = servingOAuthAccount(authStorage, model.provider, probeSessionId);
 			if (!activeAccount) {
 				throw new ForkAdmissionError(
 					`Cannot fork: OAuth account identity for provider "${model.provider}" is unknown. Failing closed.`,
@@ -1021,7 +958,6 @@ async function resolveForkDataScopeMaterialized(options: ResolveForkDataScopeOpt
 					...(projectId !== undefined ? { projectId } : {}),
 					credentialKind: "oauth",
 					accountHash,
-					credentialFingerprint: sha256Hex(resolvedKey),
 				}),
 				rawKey: resolvedKey,
 				resolvedHeaders,
@@ -1238,24 +1174,6 @@ export function assertMatchingForkDataScope(
 	}
 }
 
-function assertReadOnlyForkAgent(agent: AgentDefinition, label: string): void {
-	if (!agent.tools?.length || !agent.tools.every(tool => FORK_SAFE_READ_ONLY_TOOL_SET.has(tool))) {
-		const disallowed = (agent.tools ?? []).filter(tool => !FORK_SAFE_READ_ONLY_TOOL_SET.has(tool));
-		const detail =
-			disallowed.length > 0
-				? `non-fork-safe tools: ${disallowed.join(", ")}`
-				: "unrestricted default write-capable toolset";
-		throw new ForkAdmissionError(
-			`${label}: fork mode requires a strictly read-only agent profile; "${agent.name}" is not allowed (${detail}). Omit \`agent\` to use the built-in read-only fork profile, or choose a read-only agent.`,
-		);
-	}
-	if (agent.spawns !== undefined) {
-		throw new ForkAdmissionError(
-			`${label}: fork mode does not allow recursive spawning profiles ("${agent.name}" declares \`spawns\`).`,
-		);
-	}
-}
-
 function assertNoFirmModelPinConflict(options: {
 	agent: AgentDefinition;
 	isSessionAgent: boolean;
@@ -1298,7 +1216,7 @@ function assertNoFirmModelPinConflict(options: {
 		const resolvedIdentity = formatModelStringWithRouting(resolved.model);
 		if (resolvedIdentity !== targetIdentity) {
 			throw new ForkAdmissionError(
-				`${label}: firm model pin conflict on agent "${agent.name}" (${sourceDescription} resolves to ${resolvedIdentity}, target arm model is ${targetIdentity}). Omit \`agent\` or use a read-only profile without a conflicting pin.`,
+				`${label}: firm model pin conflict on agent "${agent.name}" (${sourceDescription} resolves to ${resolvedIdentity}, target arm model is ${targetIdentity}). A fork runs on its caller's model so it can reuse the prompt cache: omit \`agent\`, or spawn "${agent.name}" without \`fork\`.`,
 			);
 		}
 	};
@@ -1313,255 +1231,237 @@ function assertNoFirmModelPinConflict(options: {
 	}
 }
 
-export interface ForkSiblingPeer {
-	readonly id: string;
-	readonly displayName: string;
-}
-
-export type ForkSiblingStartupState = "pending" | "attached" | "settled";
-
 /**
- * Per-batch startup lifecycle binding for forked siblings: ensures startup IRC
- * parking is only allowed while a specific sibling spawn is still pending, and
- * drains/discards undelivered startup mail if that spawn settles before attaching.
+ * Check every request a forked child sends, retries included: same model, endpoint, organization and
+ * account as admitted. The transcript never moves to another provider or account on its own.
  */
-export interface ForkSiblingLifecycle {
-	getState(agentId: string): ForkSiblingStartupState | undefined;
-	markAttached(agentId: string): void;
-	markSettled(agentId: string): number;
-}
+function createForkDispatchScopeGuard(options: {
+	session: ToolSession;
+	credentialSessionId: string;
+	scope: ForkDataScope;
+	pinnedProviderOptions: Readonly<Record<string, unknown>> | undefined;
+	accountPools: OAuthAccountPools | undefined;
+	allowedToolNames: readonly string[] | undefined;
+	label: string;
+}): ForkDispatchScopeGuard {
+	const {
+		session,
+		credentialSessionId: parentCredentialSessionId,
+		scope: expectedScope,
+		pinnedProviderOptions: expectedPinnedProviderOptions,
+		accountPools: armPools,
+		allowedToolNames: armAllowedToolNames,
+		label: armLabel,
+	} = options;
+	const expectedPinnedOptionsJson =
+		expectedPinnedProviderOptions !== undefined ? canonicalJsonForWire(expectedPinnedProviderOptions) : undefined;
+	const assertMatchingPinnedOptions = (actual: Readonly<Record<string, unknown>> | undefined, phase: string): void => {
+		const actualJson = actual !== undefined ? canonicalJsonForWire(actual) : undefined;
+		if (actualJson !== expectedPinnedOptionsJson) {
+			throw new ForkAdmissionError(
+				`Cannot fork (${armLabel} ${phase}): adapter pinnedProviderOptions drifted from the admitted account policy. Failing closed.`,
+			);
+		}
+	};
+	return async (dispatchModel: Model, streamOptions?: ForkDispatchStreamOptions): Promise<ForkPinnedTransport> => {
+		const effectiveSessionId = streamOptions?.sessionId ?? parentCredentialSessionId;
+		const initial = await resolveForkDataScopeMaterialized({
+			model: dispatchModel,
+			sessionId: effectiveSessionId,
+			authStorage: session.authStorage,
+			modelRegistry: session.modelRegistry,
+			getApiKey: session.getApiKey,
+			oauthAccountPools: armPools,
+			credentialSourceSessionId: parentCredentialSessionId,
+			requestApiKey: streamOptions?.apiKey,
+			requestHeaders: streamOptions?.headers,
+			allowedToolNames: armAllowedToolNames,
+		});
+		assertMatchingForkDataScope(expectedScope, initial.scope, `${armLabel} dispatch`);
+		assertMatchingPinnedOptions(initial.pinnedProviderOptions, "dispatch");
 
-export function createForkSiblingLifecycle(siblingIds: readonly string[]): ForkSiblingLifecycle {
-	const states = new Map<string, ForkSiblingStartupState>(siblingIds.map(id => [id, "pending"]));
-	return {
-		getState(agentId: string): ForkSiblingStartupState | undefined {
-			return states.get(agentId);
-		},
-		markAttached(agentId: string): void {
-			if (states.get(agentId) === "pending") {
-				states.set(agentId, "attached");
-			}
-		},
-		markSettled(agentId: string): number {
-			const previous = states.get(agentId);
-			if (previous === undefined) return 0;
-			states.set(agentId, "settled");
-			// Discard any undelivered startup mail if this spawn never attached (or no
-			// live session is currently bound for it), preventing stale mail from ever
-			// reaching a later unrelated agent reusing the same id.
-			if (previous === "pending" || !AgentRegistry.global().get(agentId)?.session) {
-				const bus = IrcBus.existing();
-				let discarded = 0;
-				let held = bus?.take(agentId);
-				while (held) {
-					discarded++;
-					held = bus?.take(agentId);
+		const pinnedModel: Model = {
+			...dispatchModel,
+			baseUrl: initial.scope.endpoint,
+			headers: initial.resolvedHeaders,
+			resolveHeaders: undefined,
+		};
+
+		let pinnedApiKey: string | ApiKeyResolver | undefined = initial.rawKey;
+		if (isApiKeyResolver(streamOptions?.apiKey)) {
+			const underlyingResolver = streamOptions.apiKey;
+			const initialResolution = initial.resolution ?? initial.rawKey;
+			let initialPending = true;
+			pinnedApiKey = async ctx => {
+				if (initialPending && ctx.error === undefined) {
+					initialPending = false;
+					return initialResolution;
 				}
-				return discarded;
-			}
-			return 0;
-		},
+				initialPending = false;
+				let nextResolution: ApiKeyResolution;
+				try {
+					nextResolution = await underlyingResolver(ctx);
+				} catch (error) {
+					throw pinnedAccountError(error, dispatchModel.provider);
+				}
+				if (nextResolution === undefined) return undefined;
+				const nextMaterialized = await resolveForkDataScopeMaterialized({
+					model: pinnedModel,
+					sessionId: effectiveSessionId,
+					authStorage: session.authStorage,
+					modelRegistry: session.modelRegistry,
+					oauthAccountPools: armPools,
+					credentialSourceSessionId: parentCredentialSessionId,
+					resolvedRequestCredential: nextResolution,
+					requestHeaders: initial.resolvedHeaders,
+					allowedToolNames: armAllowedToolNames,
+				});
+				assertMatchingForkDataScope(expectedScope, nextMaterialized.scope, `${armLabel} retry`);
+				assertMatchingPinnedOptions(nextMaterialized.pinnedProviderOptions, "retry");
+				return nextResolution;
+			};
+		}
+
+		return {
+			model: pinnedModel,
+			...(pinnedApiKey !== undefined ? { apiKey: pinnedApiKey } : {}),
+			headers: initial.resolvedHeaders,
+			...(initial.pinnedProviderOptions !== undefined ? { providerOptions: initial.pinnedProviderOptions } : {}),
+		};
 	};
 }
 
-export interface PreparedForkArm {
-	readonly index: number;
-	readonly item: TaskItem;
-	readonly agent: AgentDefinition;
-	readonly items: readonly ForkSeedItem[];
+/** The stored account a fork must keep using, by row and by the key account pools match. */
+interface ForkAccount {
+	readonly credentialId: number;
+	readonly identityKey: string;
+}
+
+function accountUnavailable(
+	provider: string,
+	problem: string,
+	fix: string,
+	options?: ErrorOptions,
+): ForkAdmissionError {
+	return new ForkAdmissionError(
+		`Cannot fork: the ${provider} account that serves this conversation ${problem}. A fork stays on that account, because the prompt cache belongs to it and the conversation is never moved to another one. ${fix}, or spawn a normal subagent (no \`fork\`) with a written brief, which can use any account in the pool.`,
+		options,
+	);
+}
+
+/** A pinned account that can no longer produce a key reads as "no API key"; say what that means here. */
+function pinnedAccountError(error: unknown, provider: string): unknown {
+	if (error instanceof AIError.MissingApiKeyError) {
+		return accountUnavailable(provider, "cannot authenticate right now", "Sign in to it again with /login", {
+			cause: error,
+		});
+	}
+	return error;
+}
+
+/** Find the account a captured request ran on, and refuse up front when it cannot take another one. */
+async function requireSourceAccount(
+	authStorage: AuthStorage,
+	model: Model,
+	accountHash: string,
+	signal?: AbortSignal,
+): Promise<ForkAccount> {
+	const { provider } = model;
+	let account: ForkAccount | undefined;
+	for (const row of authStorage.credentials.list(provider)) {
+		if (row.credential.type !== "oauth" || credentialPinHash(provider, row.credential) !== accountHash) continue;
+		const identityKey = resolveCredentialIdentityKey(provider, row.credential);
+		if (identityKey !== null) account = { credentialId: row.id, identityKey };
+	}
+	if (!account) throw accountUnavailable(provider, "is no longer signed in", "Sign in to it again with /login");
+
+	// Only a recorded block refuses: an account can serve past a spent allowance (paid overage).
+	const { credentialId } = account;
+	const now = Date.now();
+	if (!authStorage.blocks.list([credentialId]).some(block => block.blockedUntilMs > now)) return account;
+	const health = await authStorage.health.model(provider, {
+		modelId: model.id,
+		baseUrl: model.baseUrl,
+		reserveFraction: 0,
+		signal,
+	});
+	const state = health.accounts.find(candidate => candidate.credentialId === credentialId);
+	if (state?.state === "depleted") {
+		const until = state.resetsAt === undefined ? "" : ` until ${new Date(state.resetsAt).toLocaleString()}`;
+		throw accountUnavailable(provider, `is at its usage limit${until}`, "Fork again after the reset");
+	}
+	return account;
+}
+
+/** What one forked child needs beyond a normal spawn, passed from `TaskTool` down to its session. */
+export interface ForkExecutionSeed {
+	readonly seed: ProjectedForkSeed;
 	readonly model: Model;
 	readonly thinkingLevel?: ConfiguredThinkingLevel;
 	readonly serviceTier?: ServiceTierByFamily;
 	readonly dataScope: ForkDataScope;
 	readonly framing: ForkFramingLabel;
 	readonly framingReason: string;
-	readonly systemPrompt: readonly string[];
-	readonly allowedToolNames: readonly string[];
-	readonly preservedPromptSnapshot?: PromptSnapshot;
+	readonly prefix: ForkPromptPrefix;
+	/** The source request's messages as sent, to check the child's first request against. */
+	readonly wireMessages?: readonly unknown[];
+	/** Input tokens of the source request that ended at the fork point, when known. */
+	readonly sourcePrefixTokens?: number;
 	readonly promptCacheKey?: string;
-	readonly suffixPrompt: string;
-	/** Exact suffix prompt preflighted and dispatched verbatim (includes `# IRC Peers` when multi-arm IRC is enabled). */
-	readonly dispatchedSuffixPrompt: string;
-	readonly assignment: string;
 	readonly oauthAccountPools?: OAuthAccountPools;
 	readonly perCallModelGrants?: PerCallModelGrants;
 	readonly effort?: TaskEffort;
 	readonly assertDispatchScope: ForkDispatchScopeGuard;
 }
 
-export interface PreparedForkBatch {
-	readonly seed: ProjectedForkSeed;
-	readonly model: Model;
-	readonly thinkingLevel?: ConfiguredThinkingLevel;
-	readonly serviceTier?: ServiceTierByFamily;
-	readonly dataScope: ForkDataScope;
-	readonly framing: ForkFramingLabel;
-	readonly framingReason: string;
-	readonly systemPrompt: readonly string[];
-	readonly allowedToolNames: readonly string[];
-	readonly preservedPromptSnapshot?: PromptSnapshot;
-	readonly promptCacheKey?: string;
-	readonly dateCwdReminders?: DateCwdReminderSnapshot;
-	readonly reminderEnvironment?: { cwd: string; date: string };
-	readonly arms: readonly PreparedForkArm[];
-}
-
-/** Per-child execution seed passed from `TaskTool` → `structured-subagent` → `executor` → `sdk`. */
-export interface ForkExecutionSeed {
-	readonly seed: ProjectedForkSeed;
-	readonly items: readonly ForkSeedItem[];
-	readonly model: Model;
-	readonly thinkingLevel?: ConfiguredThinkingLevel;
-	readonly serviceTier?: ServiceTierByFamily;
-	readonly dataScope: ForkDataScope;
-	readonly framing: ForkFramingLabel;
-	readonly framingReason: string;
-	readonly systemPrompt: readonly string[];
-	readonly allowedToolNames: readonly string[];
-	readonly preservedPromptSnapshot?: PromptSnapshot;
-	readonly promptCacheKey?: string;
-	readonly dateCwdReminders?: DateCwdReminderSnapshot;
-	readonly reminderEnvironment?: { cwd: string; date: string };
-	readonly suffixPrompt: string;
-	/** Exact preflighted suffix prompt dispatched verbatim (includes `# IRC Peers` when multi-arm IRC is enabled). */
-	readonly dispatchedSuffixPrompt: string;
-	readonly siblingPeers?: readonly ForkSiblingPeer[];
-	readonly siblingLifecycle?: ForkSiblingLifecycle;
-	readonly perCallModelGrants?: PerCallModelGrants;
-	readonly effort?: TaskEffort;
-	readonly assertDispatchScope: ForkDispatchScopeGuard;
+export interface PreparedForkArm {
+	readonly agent: AgentDefinition;
+	readonly seed: ForkExecutionSeed;
 }
 
 function rejectOutOfScopeForkParams(params: TaskParams, items: readonly TaskItem[]): void {
 	if (isRecord(params) && Object.hasOwn(params, "compare") && params.compare !== undefined) {
 		throw new ForkAdmissionError(
-			"`compare` / judge execution is out of scope for fork mode. Omit `compare` and use batch `tasks[]` (with optional sibling `irc` discussion) against one frozen seed.",
+			"`compare` / judge execution is out of scope for fork mode. Omit `compare` and use batch `tasks[]` against one fork point.",
 		);
 	}
-	if (params.isolated === true) {
+	for (const [index, item] of items.entries()) {
+		if (!item.tools?.length) continue;
 		throw new ForkAdmissionError(
-			"Isolated write workspaces (`isolated: true`) are not supported in fork mode; read-only child profiles only.",
+			`${taskLabel(index, item)}: eval-defined \`tools\` cannot be combined with \`fork\`; a fork sends its caller's tool list, which does not declare them.`,
 		);
 	}
-	for (let i = 0; i < items.length; i++) {
-		const item = items[i]!;
-		const label = `Task ${i + 1}${item.name ? ` (\`${item.name}\`)` : ""}`;
-		if (item.isolated === true) {
-			throw new ForkAdmissionError(
-				`${label}: isolated write workspaces (\`isolated: true\`) are not supported in fork mode; read-only child profiles only.`,
-			);
-		}
-		if (item.tools?.length) {
-			throw new ForkAdmissionError(`${label}: parent-kernel eval \`tools\` are not permitted in fork mode.`);
-		}
-		if (item.steps !== undefined) {
-			throw new ForkAdmissionError(
-				`${label}: multi-step \`steps\` are not supported in fork mode; provide a single \`task\` assignment.`,
-			);
-		}
-	}
 }
 
-function buildToolSchemasForEstimate(session: ToolSession, toolNames: readonly string[]): Tool[] {
-	const tools: Tool[] = [];
-	for (const name of toolNames) {
-		const registered = session.getToolByName?.(name) ?? session.toolRegistry?.get(name);
-		if (registered) {
-			tools.push({
-				name: registered.name,
-				description: registered.description,
-				parameters: registered.parameters,
-			});
-		} else {
-			tools.push({
-				name,
-				description: "",
-				parameters: { type: "object", properties: {} } as unknown as Tool["parameters"],
-			});
-		}
-	}
-	return tools;
+function taskLabel(index: number, item: TaskItem): string {
+	return `Task ${index + 1}${item.name ? ` (\`${item.name}\`)` : ""}`;
 }
 
-function callerGrantsForkIrc(session: ToolSession): boolean {
-	if (session.enableIrc === false) return false;
-	const childDepth = (session.taskDepth ?? 0) + 1;
-	if (!isIrcEnabled(session.settings, childDepth)) return false;
-	// Respect caller tool restrictions: outbound peer messaging requires `irc` or `write`
-	// on the caller (matching normal OMP subagent IRC gating).
-	if (session.isToolActive) {
-		return session.isToolActive("irc") || session.isToolActive("write");
-	}
-	if (session.toolRegistry) {
-		return session.toolRegistry.has("irc") || session.toolRegistry.has("write");
-	}
-	return true;
+/** Input tokens of the request whose context ended at `entryId`: what the reply after it was billed for. */
+function sourcePrefixTokens(branch: readonly SessionEntry[], entryId: string): number | undefined {
+	const cut = branch.findIndex(entry => entry.id === entryId);
+	if (cut < 0) return undefined;
+	const end = branch[cut]!;
+	if (end.type === "message" && end.message.role === "assistant") return end.message.usage.totalTokens || undefined;
+	const reply = branch.slice(cut + 1).find(entry => entry.type === "message");
+	if (reply?.type !== "message" || reply.message.role !== "assistant") return undefined;
+	const { input, cacheRead, cacheWrite } = reply.message.usage;
+	return input + cacheRead + cacheWrite || undefined;
 }
 
-function canonicalReadOnlyTools(tools: readonly string[] | undefined, session: ToolSession): string[] {
-	const safe = (tools ?? FORK_DEFAULT_READ_ONLY_TOOLS).filter(name => FORK_SAFE_READ_ONLY_TOOL_SET.has(name));
-	const intersected = safe.filter(name => {
-		if (name === "irc") return callerGrantsForkIrc(session);
-		if (session.isToolActive) return session.isToolActive(name);
-		if (session.toolRegistry) return session.toolRegistry.has(name);
-		return true;
-	});
-	return Array.from(new Set(intersected));
-}
-
-function inspectSnapshotTools(
-	snapshot: PromptSnapshot,
-	allowedToolSet: ReadonlySet<string>,
-): { unavailableTools: string[]; disallowedWireTools: string[] } {
-	const declaredNames = new Set<string>();
-	if (snapshot.toolSchemas) {
-		for (const tool of snapshot.toolSchemas) declaredNames.add(tool.name);
-	} else if (snapshot.activeToolNames) {
-		for (const name of snapshot.activeToolNames) declaredNames.add(name);
-	} else {
-		for (const tool of snapshot.executionToolSchemas) declaredNames.add(tool.name);
-	}
-	const unavailableTools = Array.from(declaredNames).filter(name => !allowedToolSet.has(name));
-
-	// Strictly validate EVERY post-hook wire tool declaration in `providerPrefix.fields.tools`:
-	// reject any unnamed, non-function, provider-executed (e.g. `code_interpreter`,
-	// `web_search_preview`, `file_search`, `mcp`), or disallowed tool before replay!
-	const disallowedWireTools: string[] = [];
-	const wireTools = snapshot.providerPrefix?.fields?.tools;
-	if (wireTools !== undefined && !Array.isArray(wireTools)) {
-		disallowedWireTools.push("<invalid-wire-tools>");
-	} else if (Array.isArray(wireTools)) {
-		for (const tool of wireTools) {
-			if (!isRecord(tool)) {
-				disallowedWireTools.push("<non-object-wire-tool>");
-				continue;
-			}
-			const toolType = typeof tool.type === "string" ? tool.type : "";
-			if (toolType !== "function") {
-				disallowedWireTools.push(toolType ? `provider-executed:${toolType}` : "<unnamed-wire-tool>");
-				continue;
-			}
-			const wireName =
-				typeof tool.name === "string"
-					? tool.name.trim()
-					: isRecord(tool.function) && typeof tool.function.name === "string"
-						? tool.function.name.trim()
-						: "";
-			if (!wireName) {
-				disallowedWireTools.push("<unnamed-function-tool>");
-				continue;
-			}
-			if (!FORK_SAFE_READ_ONLY_TOOL_SET.has(wireName) || !allowedToolSet.has(wireName)) {
-				disallowedWireTools.push(wireName);
-			}
-		}
-	}
-	return { unavailableTools, disallowedWireTools };
+function toolSchemasForEstimate(session: ToolSession, agent: AgentDefinition): Tool[] {
+	const allowed = agent.tools === undefined ? undefined : new Set(agent.tools);
+	return [...(session.toolRegistry?.values() ?? [])]
+		.filter(tool => allowed === undefined || allowed.has(tool.name))
+		.map(({ name, description, parameters }) => ({ name, description, parameters }));
 }
 
 /**
- * Validate, authorize, privacy-check, pin, project, and preflight a fork batch
- * BEFORE any child ID is allocated, journaled, or dispatched.
+ * Validate a fork call and prepare every child BEFORE any of them is journaled or dispatched.
+ *
+ * A child on its caller's own model sends the caller's request again (same account, system prompt,
+ * tool list and message bytes) followed by one new user turn, so it reads the caller's prompt cache.
+ * What the child may do is decided when it calls a tool, never by changing that request.
  */
 export async function prepareForkBatch(options: {
 	session: ToolSession;
@@ -1569,22 +1469,17 @@ export async function prepareForkBatch(options: {
 	params: TaskParams;
 	items: readonly TaskItem[];
 	blockedAgent?: string;
-	/** Exact sibling agent IDs (pre-computed without mutating storage) so preflight and dispatch render identical `# IRC Peers` blocks. */
-	siblingIds?: readonly string[];
-}): Promise<PreparedForkBatch> {
-	const { session, toolCallId, params, items, blockedAgent, siblingIds } = options;
+	/** Whether a child of this agent returns through `yield` rather than its final message. */
+	isStructured: (agent: AgentDefinition, item: TaskItem) => boolean;
+	signal?: AbortSignal;
+}): Promise<PreparedForkArm[]> {
+	const { session, toolCallId, params, items, blockedAgent, isStructured, signal } = options;
 
-	// 1. Reload operator settings and enforce operator opt-in gate (project cannot grant it).
 	await session.settings.reloadFromDisk({ includeParents: true });
 	const disabledReason = taskForkDisabledReason(session.settings);
-	if (disabledReason) {
-		throw new ForkAdmissionError(disabledReason);
-	}
-
-	// 2. Reject out-of-scope controls upfront (`compare`, `isolated: true`, eval `tools`, `steps`).
+	if (disabledReason) throw new ForkAdmissionError(disabledReason);
 	rejectOutOfScopeForkParams(params, items);
 
-	// 3. Enforce recursion depth and spawn policy.
 	const taskDepth = session.taskDepth ?? 0;
 	const maxDepth = cfgTaskMaxRecursionDepth.get(session.settings);
 	if (!canSpawnAtDepth(maxDepth, taskDepth)) {
@@ -1595,7 +1490,6 @@ export async function prepareForkBatch(options: {
 		throw new ForkAdmissionError(`Cannot fork: subagent spawning is disabled (${spawnPolicy.allowedErrorText}).`);
 	}
 
-	// 4. Verify source session journal exists and capture triggering request if available.
 	const sourceManager = session.sessionManager;
 	if (!sourceManager) {
 		throw new ForkAdmissionError("Cannot fork: the caller has no session journal available to project from.");
@@ -1604,58 +1498,25 @@ export async function prepareForkBatch(options: {
 	if (!sourceSessionId) {
 		throw new ForkAdmissionError("Cannot fork: the caller has no identifiable source session ID.");
 	}
-	const triggerCapture = params.fork === "here" ? session.getForkSourceSnapshot?.(toolCallId) : undefined;
-	const sourceModel = triggerCapture?.model ?? session.getActiveModel?.();
+	const capture = session.getForkSourceSnapshot?.(toolCallId);
+	const sourceModel = capture?.model ?? session.getActiveModel?.();
 	assertSupportedForkRoute(sourceModel, session.modelRegistry);
 
-	// 5. Resolve and validate source §Privacy data scope BEFORE journaling or dispatching any child.
-	// When the source model is on a verifiable host-rendered route, require its concrete scope
-	// (and matching triggering request capture if present). Opaque/native/prepared/pi-native
-	// sources may still fork their portable history into explicitly allowlisted verifiable
-	// host-rendered destinations, while any same-provider or opaque destination fails closed below.
+	// The account that served the captured request is the source of truth. Asking the credential pool
+	// again here could rank a different one.
+	const authStorage = session.authStorage ?? session.modelRegistry?.authStorage;
 	const parentCredentialSessionId = session.getCredentialSourceSessionId?.() ?? sourceSessionId;
 	const recordedCredentialPinHash = sourceManager.getCredentialPins?.().get(sourceModel.provider)?.hash;
-	const sourceIsNativeOrPrepared =
+	const sourceIsNative =
 		isPreparedOrNativeForkModel(sourceModel, session.modelRegistry) || getCustomApi(sourceModel.api) !== undefined;
-	const sourceIsVerifiableRoute = isVerifiableForkDestinationRoute(sourceModel, session.modelRegistry);
-	let sourceScope: ForkDataScope | undefined;
-	if (sourceIsVerifiableRoute && !sourceIsNativeOrPrepared) {
-		if (triggerCapture && !triggerCapture.dataScope) {
+	let sourceScope = capture?.dataScope;
+	if (isVerifiableForkDestinationRoute(sourceModel, session.modelRegistry)) {
+		if (capture && !sourceScope && !sourceIsNative) {
 			throw new ForkAdmissionError(
 				"Cannot fork: triggering model request did not capture a verified data scope. Failing closed.",
 			);
 		}
-		const liveParentScope = await resolveForkDataScope({
-			model: sourceModel,
-			sessionId: parentCredentialSessionId,
-			authStorage: session.authStorage,
-			modelRegistry: session.modelRegistry,
-			getApiKey: session.getApiKey,
-			recordedCredentialPinHash,
-		});
-		sourceScope = triggerCapture?.dataScope ?? liveParentScope;
-		if (triggerCapture?.dataScope) {
-			assertMatchingForkDataScope(triggerCapture.dataScope, liveParentScope, "source session");
-		}
-	} else if (sourceIsNativeOrPrepared && sourceIsVerifiableRoute) {
-		// Native/prepared sources may fork portable history cross-provider into allowlisted
-		// verifiable destinations even when their daemon cannot attest upstream endpoint/org/project.
-		// Same-provider arms still require a verified `sourceScope` (captured from the triggering
-		// native request's `onNativeServingScope` attestation when `triggerCapture` is present).
-		if (triggerCapture) {
-			sourceScope = triggerCapture.dataScope;
-			if (sourceScope) {
-				const liveParentScope = await resolveForkDataScope({
-					model: sourceModel,
-					sessionId: parentCredentialSessionId,
-					authStorage: session.authStorage,
-					modelRegistry: session.modelRegistry,
-					getApiKey: session.getApiKey,
-					recordedCredentialPinHash,
-				});
-				assertMatchingForkDataScope(sourceScope, liveParentScope, "source session");
-			}
-		} else {
+		if (!capture) {
 			try {
 				sourceScope = await resolveForkDataScope({
 					model: sourceModel,
@@ -1665,93 +1526,67 @@ export async function prepareForkBatch(options: {
 					getApiKey: session.getApiKey,
 					recordedCredentialPinHash,
 				});
-			} catch {
-				sourceScope = undefined;
+			} catch (error) {
+				// A native source whose daemon cannot attest its account may still fork to another provider.
+				if (!sourceIsNative) throw error;
 			}
 		}
 	}
-
-	const sourceThinkingLevel = (triggerCapture?.thinkingLevel ?? session.getActiveThinkingLevel?.()) as
+	const sourceThinkingLevel = (capture?.thinkingLevel ?? session.getActiveThinkingLevel?.()) as
 		| ConfiguredThinkingLevel
 		| undefined;
-	const sourceServiceTier = triggerCapture?.serviceTier ?? session.getServiceTierByFamily?.();
+	const sourceServiceTier = capture?.serviceTier ?? session.getServiceTierByFamily?.();
 	const sourceModelIdentity = formatModelStringWithRouting(sourceModel);
 	const parentGrantPattern = parentModelGrantPattern(sourceModel);
+	let sourceAccount: ForkAccount | undefined;
 
-	// 6. Discover and validate every arm's read-only agent profile, per-arm model/effort overrides,
-	//    firm pins, operator cross-provider privacy allowlist, and concrete destination §Privacy scope.
 	const discovery = await discoverAgents(session.cwd, undefined, session.effectiveExtensionRoots?.());
 	const sessionAgents = session.getSessionAgents?.() ?? [];
 	const allAgents = [...discovery.agents, ...sessionAgents];
 	const disabledAgents = cfgTaskDisabledAgents.get(session.settings);
 	const agentModelOverrides = cfgTaskAgentModelOverrides.get(session.settings);
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(session.settings));
-	const planMode = session.getPlanModeState?.()?.enabled === true;
 	const effortEnabled = cfgTaskEnableEffort.get(session.settings);
 	const maxEffortCeiling = cfgTaskMaxEffort.get(session.settings);
 
-	const resolvedArmProfiles: Array<{
-		index: number;
-		item: TaskItem;
+	const arms: Array<{
+		label: string;
 		agent: AgentDefinition;
 		model: Model;
+		sameModel: boolean;
 		thinkingLevel?: ConfiguredThinkingLevel;
 		serviceTier?: ServiceTierByFamily;
 		dataScope: ForkDataScope;
 		pinnedProviderOptions?: Readonly<Record<string, unknown>>;
-		allowedToolNames: string[];
 		oauthAccountPools?: OAuthAccountPools;
 		perCallModelGrants?: PerCallModelGrants;
 		effort?: TaskEffort;
-		assignment: string;
-		suffixPrompt: string;
+		structured: boolean;
+		suffixText: string;
 	}> = [];
 
-	for (let i = 0; i < items.length; i++) {
-		const item = items[i]!;
-		const label = `Task ${i + 1}${item.name ? ` (\`${item.name}\`)` : ""}`;
-		const explicitAgentName = item.agent?.trim() || undefined;
-
-		let agent: AgentDefinition;
-		let isSessionAgent = false;
-		if (explicitAgentName) {
-			if (blockedAgent && blockedAgent === explicitAgentName) {
-				throw new ForkAdmissionError(`${label}: cannot spawn "${blockedAgent}" from within itself.`);
-			}
-			if (spawnPolicy.allowedAgents !== null && !spawnPolicy.allowedAgents.includes(explicitAgentName)) {
-				throw new ForkAdmissionError(
-					`${label}: cannot spawn "${explicitAgentName}". Allowed: ${spawnPolicy.allowedErrorText}`,
-				);
-			}
-			const found = getAgent(allAgents, explicitAgentName);
-			if (!found) {
-				if (explicitAgentName === FORK_READ_ONLY_PROFILE.name) {
-					agent = FORK_READ_ONLY_PROFILE;
-				} else {
-					const available = allAgents.map(candidate => candidate.name).join(", ") || "none";
-					throw new ForkAdmissionError(`${label}: unknown agent "${explicitAgentName}". Available: ${available}`);
-				}
-			} else {
-				agent = found;
-				isSessionAgent = sessionAgents.includes(found);
-			}
-		} else if (spawnPolicy.allowedAgents !== null) {
-			const fallbackName = spawnPolicy.defaultAgent;
-			const found = getAgent(allAgents, fallbackName);
-			if (!found) {
-				throw new ForkAdmissionError(`${label}: default allowed agent "${fallbackName}" was not found.`);
-			}
-			agent = found;
-			isSessionAgent = sessionAgents.includes(found);
-		} else {
-			agent = FORK_READ_ONLY_PROFILE;
+	for (const [index, item] of items.entries()) {
+		const label = taskLabel(index, item);
+		const agentName = item.agent?.trim() || spawnPolicy.defaultAgent;
+		const isDefaultAgent = agentName === spawnPolicy.defaultAgent;
+		if (blockedAgent && blockedAgent === agentName) {
+			throw new ForkAdmissionError(`${label}: cannot spawn "${blockedAgent}" from within itself.`);
 		}
-		// Enforce disabled-agent policy uniformly for both explicit and implicit profiles.
+		const isBuiltInReadOnly = agentName === FORK_READ_ONLY_AGENT.name;
+		if (!isBuiltInReadOnly && spawnPolicy.allowedAgents !== null && !spawnPolicy.allowedAgents.includes(agentName)) {
+			throw new ForkAdmissionError(
+				`${label}: cannot spawn "${agentName}". Allowed: ${spawnPolicy.allowedErrorText}`,
+			);
+		}
+		const agent = getAgent(allAgents, agentName) ?? (isBuiltInReadOnly ? FORK_READ_ONLY_AGENT : undefined);
+		if (!agent) {
+			const available = allAgents.map(candidate => candidate.name).join(", ") || "none";
+			throw new ForkAdmissionError(`${label}: unknown agent "${agentName}". Available: ${available}`);
+		}
+		const isSessionAgent = sessionAgents.includes(agent);
 		if (disabledAgents.includes(agent.name)) {
 			throw new ForkAdmissionError(`${label}: agent "${agent.name}" is disabled in settings.`);
 		}
-
-		assertReadOnlyForkAgent(agent, label);
 
 		// Resolve per-arm model override (respecting operator perCallModel policy, grants, and firm agent pins).
 		let armModel: Model = sourceModel;
@@ -1808,20 +1643,21 @@ export async function prepareForkBatch(options: {
 			if (resolved.explicitThinkingLevel && resolved.thinkingLevel) {
 				armExplicitThinkingLevel = resolved.thinkingLevel as ConfiguredThinkingLevel;
 			}
-			assertVerifiableForkDestinationRoute(armModel, session.modelRegistry);
-		} else {
-			assertVerifiableForkDestinationRoute(armModel, session.modelRegistry);
 		}
+		assertVerifiableForkDestinationRoute(armModel, session.modelRegistry);
 
-		assertNoFirmModelPinConflict({
-			agent,
-			isSessionAgent,
-			targetModel: armModel,
-			settings: session.settings,
-			modelRegistry: session.modelRegistry,
-			agentModelOverrides,
-			label,
-		});
+		// The default agent takes the caller's model like any fork; only a type the caller picked can conflict.
+		if (!isDefaultAgent) {
+			assertNoFirmModelPinConflict({
+				agent,
+				isSessionAgent,
+				targetModel: armModel,
+				settings: session.settings,
+				modelRegistry: session.modelRegistry,
+				agentModelOverrides,
+				label,
+			});
+		}
 
 		// Validate & resolve per-arm effort override (respecting task.enableEffort, task.maxEffort, and session pins).
 		const explicitEffort = item.effort;
@@ -1894,591 +1730,207 @@ export async function prepareForkBatch(options: {
 			armThinkingLevel = undefined;
 		}
 
-		// Enforce operator-only cross-provider privacy allowlist BEFORE resolving/exposing destination credentials.
+		// Another provider sees the whole conversation, so the operator must have listed it.
 		const isCrossProvider = armModel.provider !== sourceModel.provider;
 		const isCrossModel =
 			formatModelStringWithRouting(armModel) !== sourceModelIdentity || armModel.api !== sourceModel.api;
 		if (isCrossProvider) {
 			const providerDenied = taskForkProviderDeniedReason(session.settings, sourceModel.provider, armModel.provider);
-			if (providerDenied) {
-				throw new ForkAdmissionError(`${label}: ${providerDenied}`);
-			}
-		}
-
-		const baseTools = canonicalReadOnlyTools(agent.tools, session);
-		const effectiveTools = planMode
-			? baseTools.filter(
-					name =>
-						name === "read" ||
-						name === "grep" ||
-						name === "glob" ||
-						name === "web_search" ||
-						name === "ast_grep" ||
-						name === "irc",
-				)
-			: baseTools;
-		if (effectiveTools.length === 0) {
+			if (providerDenied) throw new ForkAdmissionError(`${label}: ${providerDenied}`);
+		} else if (!sourceScope) {
 			throw new ForkAdmissionError(
-				`${label}: no fork-safe read-only tools permitted by both caller grants and agent "${agent.name}".`,
+				capture && sourceIsNative
+					? `${label}: triggering native model request (${sourceModel.provider}/${sourceModel.id}) did not attest a verified serving scope. Failing closed.`
+					: `${label}: cannot verify same-provider data scope for source route (${sourceModel.provider}/${sourceModel.id}). Failing closed.`,
 			);
 		}
 
-		const oauthAccountPools = Object.hasOwn(agentAccountPools, agent.name)
-			? agentAccountPools[agent.name]
-			: undefined;
-		const armMaterialized = await resolveForkDataScopeMaterialized({
-			model: armModel,
-			sessionId: parentCredentialSessionId,
-			authStorage: session.authStorage,
-			modelRegistry: session.modelRegistry,
-			getApiKey: session.getApiKey,
-			oauthAccountPools,
-			credentialSourceSessionId: parentCredentialSessionId,
-			recordedCredentialPinHash: isCrossProvider ? undefined : recordedCredentialPinHash,
-			allowedToolNames: effectiveTools,
-		});
-		const armScope = armMaterialized.scope;
-		if (!isCrossProvider) {
-			if (!sourceScope) {
+		let oauthAccountPools = Object.hasOwn(agentAccountPools, agent.name) ? agentAccountPools[agent.name] : undefined;
+		const pinnedAccountHash =
+			!isCrossProvider && !sourceIsNative && sourceScope?.credentialKind === "oauth"
+				? sourceScope.accountHash
+				: undefined;
+		if (pinnedAccountHash !== undefined && authStorage) {
+			sourceAccount ??= await requireSourceAccount(authStorage, armModel, pinnedAccountHash, signal);
+			const allowed = oauthAccountPools?.[armModel.provider];
+			if (allowed && !allowed.includes(sourceAccount.identityKey)) {
 				throw new ForkAdmissionError(
-					triggerCapture && sourceIsNativeOrPrepared
-						? `${label}: triggering native model request (${sourceModel.provider}/${sourceModel.id}) did not attest a verified serving scope. Failing closed.`
-						: `${label}: cannot verify same-provider data scope for source route (${sourceModel.provider}/${sourceModel.id}). Failing closed.`,
+					`${label}: \`task.agentAccountPools\` keeps agent "${agent.name}" off the ${armModel.provider} account that serves this conversation, and a fork stays on that account. Use another agent, or spawn "${agent.name}" without \`fork\`.`,
 				);
 			}
-			assertMatchingForkDataScope(sourceScope, armScope, label, { allowDifferentModel: isCrossModel });
+			oauthAccountPools = { ...oauthAccountPools, [armModel.provider]: [sourceAccount.identityKey] };
+		}
+		let armMaterialized: MaterializedForkScope;
+		try {
+			armMaterialized = await resolveForkDataScopeMaterialized({
+				model: armModel,
+				sessionId: parentCredentialSessionId,
+				authStorage: session.authStorage,
+				modelRegistry: session.modelRegistry,
+				getApiKey: session.getApiKey,
+				oauthAccountPools,
+				credentialSourceSessionId: parentCredentialSessionId,
+				allowedToolNames: agent.tools,
+			});
+		} catch (error) {
+			throw pinnedAccountHash === undefined ? error : pinnedAccountError(error, armModel.provider);
+		}
+		if (sourceScope && !isCrossProvider) {
+			assertMatchingForkDataScope(sourceScope, armMaterialized.scope, label, { allowDifferentModel: isCrossModel });
 		}
 
-		const assignment = (item.task ?? "").trim();
-		const suffixPrompt = renderForkSuffixPrompt(params.context, assignment);
-
-		resolvedArmProfiles.push({
-			index: i,
-			item,
-			agent: {
-				...agent,
-				tools: effectiveTools,
-				spawns: undefined,
-				prewalk: undefined,
-				advisor: undefined,
-				readSummarize: false,
-			},
+		arms.push({
+			label,
+			agent,
 			model: armModel,
+			sameModel: !isCrossModel,
 			thinkingLevel: armThinkingLevel,
 			serviceTier: isCrossProvider ? undefined : sourceServiceTier,
-			dataScope: armScope,
-			...(armMaterialized.pinnedProviderOptions !== undefined
-				? { pinnedProviderOptions: armMaterialized.pinnedProviderOptions }
-				: {}),
-			allowedToolNames: effectiveTools,
+			dataScope: armMaterialized.scope,
+			pinnedProviderOptions: armMaterialized.pinnedProviderOptions,
 			oauthAccountPools,
 			perCallModelGrants: armPerCallGrants,
 			effort: explicitEffort,
-			assignment,
-			suffixPrompt,
+			structured: isStructured(agent, item),
+			suffixText: [agent.systemPrompt, params.context ?? "", item.task ?? "", ...(item.steps ?? [])].join("\n\n"),
 		});
 	}
 
-	// 7. Select, freeze, and project the single immutable seed for the whole batch.
-	const sourceEntriesSnapshot = sourceManager.getEntries();
-	const activeBranchSnapshot = sourceManager.getBranch();
-	const artifactManager = session.getArtifactManager?.() ?? null;
-	const readArtifact = artifactManager
-		? async (id: string): Promise<string | null> => {
-				const artifactPath = await artifactManager.getPath(id);
-				if (!artifactPath) return null;
-				try {
-					return await Bun.file(artifactPath).text();
-				} catch {
-					return null;
-				}
-			}
-		: undefined;
-
+	const activeBranch = sourceManager.getBranch();
 	let seed: ProjectedForkSeed;
 	try {
 		seed = await selectAndProjectForkSeed({
 			requestedFork: params.fork,
 			toolCallId,
 			sourceSessionId,
-			sourceEntries: sourceEntriesSnapshot,
-			activeBranch: activeBranchSnapshot,
+			sourceEntries: sourceManager.getEntries(),
+			activeBranch,
 			model: sourceModel,
-			modelRegistry: session.modelRegistry,
-			triggerCapture,
-			readArtifact,
+			triggerCapture: params.fork === "here" ? capture : undefined,
 		});
 	} catch (error) {
-		if (error instanceof ForkSeedValidationError) {
-			throw new ForkAdmissionError(error.message, { cause: error });
-		}
+		if (error instanceof ForkSeedValidationError) throw new ForkAdmissionError(error.message, { cause: error });
 		throw error;
 	}
-	if (seed.pinnedArtifacts.length > 0 && !session.getSessionFile()) {
-		throw new ForkAdmissionError(
-			"Cannot fork: projected history references immutable spill artifact(s) that require persisted child storage for independent retention.",
-		);
-	}
 
-	// Race check: invalidate admission if the source session switched, reset, or dropped the cut from the active branch.
-	const currentSessionId = sourceManager.getSessionId?.() ?? session.getSessionId?.() ?? null;
-	if (currentSessionId !== sourceSessionId) {
-		throw new ForkAdmissionError(
-			"Source session changed during fork admission; aborting with zero children created.",
-		);
-	}
-	const currentActiveBranch = sourceManager.getBranch();
-	let currentResetIdx = -1;
-	for (let i = currentActiveBranch.length - 1; i >= 0; i--) {
-		if (currentActiveBranch[i]?.type === "reset_boundary") {
-			currentResetIdx = i;
-			break;
-		}
-	}
-	const currentCutIdx = currentActiveBranch.findIndex(entry => entry.id === seed.actualEntryId);
-	if (currentCutIdx < 0 || currentCutIdx <= currentResetIdx) {
-		throw new ForkAdmissionError(
-			`Source entry "${seed.actualEntryId}" is no longer on the active branch after /clear during fork admission; aborting with zero children created.`,
-		);
-	}
-
-	// 8. Resolve per-arm honest framing (`parent-prefix`, `sibling-prefix`, `context-only`, `unverified`).
-	const parentSnapshot = triggerCapture?.promptSnapshot;
-	const parentBaseSystemPrompt = parentSnapshot?.systemPrompt?.length
-		? [...parentSnapshot.systemPrompt]
-		: session.getBaseSystemPrompt?.().length
-			? [...session.getBaseSystemPrompt()]
-			: [];
-
-	const hasVerifiedRenderedPrefix =
-		parentSnapshot?.providerPrefix !== undefined &&
-		parentSnapshot.providerPrefix.api === sourceModel.api &&
-		triggerCapture?.providerHookMutatedInput !== true;
-
-	// Group arms by compatible rendered-prefix key (including credential kind and
-	// credential fingerprint so arms under different credentials never claim a shared
-	// provider KV prefix) so compatible siblings (`groupCount >= 2`) can honestly
-	// report `sibling-prefix` and share a scoped cache key.
-	const prefixGroupKeyFor = (arm: (typeof resolvedArmProfiles)[number]): string =>
+	const parentSnapshot = capture?.promptSnapshot;
+	const parentSystemPrompt = parentSnapshot?.systemPrompt ?? session.getBaseSystemPrompt?.() ?? [];
+	const compactionEntryId = newestCompactionEntryId(seed.entries);
+	// Children that render the same prefix read each other's cache under one routing key.
+	const groupKeys = arms.map(arm =>
 		[
 			formatModelStringWithRouting(arm.model),
 			arm.model.api,
 			arm.dataScope.endpoint,
-			arm.dataScope.orgId ?? "",
-			arm.dataScope.projectId ?? "",
-			arm.dataScope.accountHash ?? "",
+			arm.dataScope.orgId,
+			arm.dataScope.projectId,
+			arm.dataScope.accountHash,
 			arm.dataScope.credentialKind,
 			arm.dataScope.credentialFingerprint,
-			arm.thinkingLevel ?? "",
-			arm.allowedToolNames.join(","),
-		].join("\0");
+			arm.thinkingLevel,
+			arm.agent.name,
+			arm.structured,
+		].join("\0"),
+	);
 
-	const prefixGroupCounts = new Map<string, number>();
-	for (const arm of resolvedArmProfiles) {
-		const key = prefixGroupKeyFor(arm);
-		prefixGroupCounts.set(key, (prefixGroupCounts.get(key) ?? 0) + 1);
-	}
+	return arms.map((arm, index) => {
+		if (!canModelReadSeed(seed, arm.model)) {
+			throw new ForkAdmissionError(
+				`${arm.label}: ${arm.model.provider}/${arm.model.id} cannot read this conversation's provider-native compaction "${seed.nativeCompaction?.id}", and no portable text summary of it was saved.`,
+			);
+		}
+		const isNative = isPreparedOrNativeForkModel(arm.model, session.modelRegistry);
+		const groupKey = groupKeys[index]!;
+		const hasSiblings = groupKeys.filter(key => key === groupKey).length > 1;
+		const snapshot =
+			arm.sameModel &&
+			!isNative &&
+			!arm.structured &&
+			parentSnapshot?.providerPrefix?.api === arm.model.api &&
+			Array.isArray(parentSnapshot.toolSchemas)
+				? parentSnapshot
+				: undefined;
 
-	// Freeze date/cwd reminder state once per batch so compatible siblings share identical message prefixes.
-	const nowDate = formatLocalCalendarDate();
-	const reminderEnvironment = parentSnapshot?.reminderEnvironment ??
-		parentSnapshot?.environment ?? {
-			cwd: session.cwd,
-			date: nowDate,
-		};
-	const dateCwdReminders = parentSnapshot?.dateCwdReminders
-		? structuredClone(parentSnapshot.dateCwdReminders)
-		: undefined;
+		let framing: ForkFramingLabel;
+		let framingReason: string;
+		if (snapshot && arm.thinkingLevel === sourceThinkingLevel) {
+			framing = "parent-prefix";
+			framingReason =
+				seed.requestedFork === "here"
+					? "sends the caller's own request plus one new user turn"
+					: "sends the caller's own request up to an earlier entry; the provider may already have dropped that shorter prefix";
+		} else if (isNative) {
+			framing = "unverified";
+			framingReason = `${arm.model.provider} runs its own agent, so the request it sends cannot be compared with the caller's`;
+		} else {
+			framing = hasSiblings ? "sibling-prefix" : snapshot ? "unverified" : "context-only";
+			if (!arm.sameModel) {
+				framingReason = "a different model cannot read the caller's prompt cache";
+			} else if (snapshot) {
+				framingReason =
+					"thinking effort differs from the caller's, which can end cache reuse after the system prompt";
+			} else if (arm.structured) {
+				framingReason = `agent "${arm.agent.name}" returns through \`yield\`, which the caller's tool list lacks, so it sends its own tools`;
+			} else {
+				framingReason = "the caller's request was not captured, so its exact prefix cannot be replayed";
+			}
+		}
 
-	// 9. Resolve per-arm framing, run per-arm tokenizer/window preflight, and build per-arm dispatch guards.
-	const makeArmDispatchScopeGuard = (
-		expectedScope: ForkDataScope,
-		expectedPinnedProviderOptions: Readonly<Record<string, unknown>> | undefined,
-		armPools: OAuthAccountPools | undefined,
-		armAllowedToolNames: readonly string[],
-		armLabel: string,
-	): ForkDispatchScopeGuard => {
-		const expectedPinnedOptionsJson =
-			expectedPinnedProviderOptions !== undefined ? canonicalJsonForWire(expectedPinnedProviderOptions) : undefined;
-		const assertMatchingPinnedOptions = (
-			actual: Readonly<Record<string, unknown>> | undefined,
-			phase: string,
-		): void => {
-			const actualJson = actual !== undefined ? canonicalJsonForWire(actual) : undefined;
-			if (actualJson !== expectedPinnedOptionsJson) {
+		if (!snapshot) {
+			const budget = estimateForkPreflightBudget({
+				model: arm.model,
+				systemPrompt: parentSystemPrompt,
+				tools: toolSchemasForEstimate(session, arm.agent),
+				seedMessages: seed.messages,
+				suffixText: arm.suffixText,
+				contextWindow: arm.model.contextWindow!,
+				maxOutputTokens: arm.model.maxTokens ?? undefined,
+			});
+			if (!budget.fits) {
 				throw new ForkAdmissionError(
-					`Cannot fork (${armLabel} ${phase}): adapter pinnedProviderOptions drifted from admitted read-only/account policy. Failing closed.`,
+					`${arm.label}: fork seed + suffix + output headroom (~${budget.totalTokens} tokens: seed ~${budget.seedTokens}, framing ~${budget.framingTokens}, suffix ~${budget.suffixTokens}, output headroom ${budget.outputHeadroom}) exceeds ${arm.model.provider}/${arm.model.id} context window (${arm.model.contextWindow} tokens). Choose a larger-window model, or compact this session before forking.`,
 				);
 			}
-		};
-		return async (dispatchModel: Model, streamOptions?: ForkDispatchStreamOptions): Promise<ForkPinnedTransport> => {
-			const effectiveSessionId = streamOptions?.sessionId ?? parentCredentialSessionId;
-			const initial = await resolveForkDataScopeMaterialized({
-				model: dispatchModel,
-				sessionId: effectiveSessionId,
-				authStorage: session.authStorage,
-				modelRegistry: session.modelRegistry,
-				getApiKey: session.getApiKey,
-				oauthAccountPools: armPools,
-				credentialSourceSessionId: parentCredentialSessionId,
-				requestApiKey: streamOptions?.apiKey,
-				requestHeaders: streamOptions?.headers,
-				allowedToolNames: armAllowedToolNames,
-			});
-			assertMatchingForkDataScope(expectedScope, initial.scope, `${armLabel} dispatch`);
-			assertMatchingPinnedOptions(initial.pinnedProviderOptions, "dispatch");
-
-			const pinnedModel: Model = {
-				...dispatchModel,
-				baseUrl: initial.scope.endpoint,
-				headers: initial.resolvedHeaders,
-				resolveHeaders: undefined,
-			};
-
-			let pinnedApiKey: string | ApiKeyResolver | undefined = initial.rawKey;
-			if (isApiKeyResolver(streamOptions?.apiKey)) {
-				const underlyingResolver = streamOptions.apiKey;
-				const initialResolution = initial.resolution ?? initial.rawKey;
-				let initialPending = true;
-				pinnedApiKey = async ctx => {
-					if (initialPending && ctx.error === undefined) {
-						initialPending = false;
-						return initialResolution;
-					}
-					initialPending = false;
-					const nextResolution = await underlyingResolver(ctx);
-					if (nextResolution === undefined) return undefined;
-					const nextMaterialized = await resolveForkDataScopeMaterialized({
-						model: pinnedModel,
-						sessionId: effectiveSessionId,
-						authStorage: session.authStorage,
-						modelRegistry: session.modelRegistry,
-						oauthAccountPools: armPools,
-						credentialSourceSessionId: parentCredentialSessionId,
-						resolvedRequestCredential: nextResolution,
-						requestHeaders: initial.resolvedHeaders,
-						allowedToolNames: armAllowedToolNames,
-					});
-					assertMatchingForkDataScope(expectedScope, nextMaterialized.scope, `${armLabel} retry`);
-					assertMatchingPinnedOptions(nextMaterialized.pinnedProviderOptions, "retry");
-					return nextResolution;
-				};
-			}
-
-			return {
-				model: pinnedModel,
-				...(pinnedApiKey !== undefined ? { apiKey: pinnedApiKey } : {}),
-				headers: initial.resolvedHeaders,
-				...(initial.pinnedProviderOptions !== undefined ? { providerOptions: initial.pinnedProviderOptions } : {}),
-			};
-		};
-	};
-
-	const preparedArms: PreparedForkArm[] = [];
-	for (const arm of resolvedArmProfiles) {
-		const armModelIdentity = formatModelStringWithRouting(arm.model);
-		const isSameModelAsParent = armModelIdentity === sourceModelIdentity && arm.model.api === sourceModel.api;
-		const isSameThinkingAsParent = arm.thinkingLevel === sourceThinkingLevel;
-		// Historical assistant entries in the journal do not carry verified per-turn
-		// serving-scope provenance (earlier turns may have been served by a different
-		// account, org, project, or endpoint), so strip historical assistant signatures
-		// and opaque reasoning blocks unconditionally rather than inferring provenance
-		// from the current source scope.
-		const sanitizedArmItems = Object.freeze(sanitizeForkItemsForTargetModel(seed.items, arm.model));
-		const sanitizedArmMessages = forkSeedItemsToMessages(sanitizedArmItems);
-		const isNativeOrPrepared = isPreparedOrNativeForkModel(arm.model, session.modelRegistry);
-		const groupKey = prefixGroupKeyFor(arm);
-		const groupCount = prefixGroupCounts.get(groupKey) ?? 1;
-		const allowedToolSet = new Set(arm.allowedToolNames);
-
-		const inspectedTools = parentSnapshot
-			? inspectSnapshotTools(parentSnapshot, allowedToolSet)
-			: { unavailableTools: [], disallowedWireTools: [] };
-		const unavailableParentTools = Array.from(
-			new Set([...inspectedTools.unavailableTools, ...inspectedTools.disallowedWireTools]),
-		);
-
-		let armFraming: ForkFramingLabel;
-		let armFramingReason: string;
-		let armSystemPrompt: readonly string[];
-		let armPreservedSnapshot: PromptSnapshot | undefined;
-		let armPromptCacheKey: string | undefined;
-		let armToolSchemas: Tool[];
-
-		// Full post-hook wire equivalence check (`parent-prefix`) is only verified on `openai-responses`
-		// when same model, same thinking level, no portable compaction rerender, and no omitted tools.
-		let adapterPrefixMatches = false;
-		if (
-			isSameModelAsParent &&
-			isSameThinkingAsParent &&
-			!isNativeOrPrepared &&
-			!seed.usedPortableProjection &&
-			arm.model.api === "openai-responses" &&
-			seed.usedTriggerCapture &&
-			parentSnapshot &&
-			hasVerifiedRenderedPrefix &&
-			triggerCapture?.deliveredWireInputDigest !== undefined &&
-			parentSnapshot.systemPrompt.length > 0 &&
-			Array.isArray(parentSnapshot.toolSchemas) &&
-			inspectedTools.unavailableTools.length === 0 &&
-			inspectedTools.disallowedWireTools.length === 0
-		) {
-			const approvedChildTools = buildToolSchemasForEstimate(session, arm.allowedToolNames);
-			const remindedSeedMessages = applyDateCwdRemindersToMessages(
-				convertToLlm([...sanitizedArmMessages]),
-				parentSnapshot,
-			);
-			const childRendered = buildParams(
-				arm.model as Model<"openai-responses">,
-				{
-					systemPrompt: [...parentSnapshot.systemPrompt],
-					messages: remindedSeedMessages,
-					tools: approvedChildTools,
-				},
-				{ statefulResponses: false, preferWebsockets: false },
-				undefined,
-			).params;
-			const parentFields = parentSnapshot.providerPrefix!.fields;
-			const instructionsMatch =
-				(parentFields.instructions ?? undefined) === (childRendered.instructions ?? undefined);
-			const toolsMatch =
-				canonicalJsonForWire(parentFields.tools ?? []) === canonicalJsonForWire(childRendered.tools ?? []);
-			const systemMatch =
-				parentFields.system === undefined ||
-				canonicalJsonForWire(parentFields.system) ===
-					canonicalJsonForWire((childRendered as unknown as Record<string, unknown>).system);
-			const developerPrefixMatch =
-				parentSnapshot.providerPrefix!.messagePrefix === undefined ||
-				canonicalJsonForWire(parentSnapshot.providerPrefix!.messagePrefix) ===
-					canonicalJsonForWire(
-						Array.isArray(childRendered.input)
-							? childRendered.input.filter(
-									item => isRecord(item) && (item.role === "developer" || item.role === "system"),
-								)
-							: [],
-					);
-			const historicalInputMatch =
-				Array.isArray(childRendered.input) &&
-				computeWireInputDigest(childRendered.input) === triggerCapture.deliveredWireInputDigest;
-			adapterPrefixMatches =
-				instructionsMatch && toolsMatch && systemMatch && developerPrefixMatch && historicalInputMatch;
 		}
 
-		const scopedGroupCacheKey = (salt?: string): string =>
-			`fork:${sha256Hex(`${sourceSessionId}\0${seed.actualEntryId}\0${groupKey}${salt ? `\0${salt}` : ""}`).slice(0, 24)}`;
-
-		if (adapterPrefixMatches && parentSnapshot) {
-			armFraming = "parent-prefix";
-			armFramingReason = "matched post-hook adapter-rendered parent instructions, tool schemas, and history prefix";
-			armSystemPrompt = Object.freeze([...parentSnapshot.systemPrompt]);
-			armPreservedSnapshot = structuredClone(parentSnapshot);
-			armPromptCacheKey =
-				triggerCapture?.promptCacheKey ?? parentSnapshot.promptCacheKey ?? session.getPromptCacheKey?.();
-			armToolSchemas = parentSnapshot.toolSchemas!;
-		} else if (isNativeOrPrepared) {
-			armSystemPrompt = Object.freeze([...parentBaseSystemPrompt]);
-			armToolSchemas = buildToolSchemasForEstimate(session, arm.allowedToolNames);
-			armFraming = "unverified";
-			armFramingReason = `native/prepared route (${armModelIdentity}) does not expose verifiable wire prefix equivalence; replayed portable context`;
-			armPromptCacheKey = undefined;
-		} else if (!isSameModelAsParent) {
-			armSystemPrompt = Object.freeze([...parentBaseSystemPrompt]);
-			armToolSchemas = buildToolSchemasForEstimate(session, arm.allowedToolNames);
-			if (groupCount >= 2 && parentBaseSystemPrompt.length > 0) {
-				armFraming = "sibling-prefix";
-				armFramingReason = `cross-model siblings on ${armModelIdentity} share a common rendered read-only prefix`;
-				armPromptCacheKey = scopedGroupCacheKey();
-			} else {
-				armFraming = "context-only";
-				armFramingReason = `cross-model fork onto ${armModelIdentity}; replayed portable context with read-only child framing`;
-				armPromptCacheKey = scopedGroupCacheKey(`arm:${arm.index}`);
-			}
-		} else if (parentBaseSystemPrompt.length > 0) {
-			// Same model as parent on a host-rendered API where `parent-prefix` did not match.
-			// Claim `sibling-prefix` ONLY when a verified compatible group of >= 2 arms shares
-			// the rendered prefix; a unique arm whose wire equivalence is not established is
-			// honestly labeled `unverified`.
-			armSystemPrompt = Object.freeze([...parentBaseSystemPrompt]);
-			armToolSchemas = buildToolSchemasForEstimate(session, arm.allowedToolNames);
-			const canVerifyParentWire = arm.model.api === "openai-responses";
-			let detailReason: string;
-			if (!canVerifyParentWire && unavailableParentTools.length === 0 && seed.usedTriggerCapture) {
-				detailReason = `wire prefix equivalence is not established for ${arm.model.api}; re-rendered read-only child framing`;
-			} else if (seed.usedPortableProjection) {
-				detailReason = "re-rendered common read-only child framing from portable compaction/context projection";
-			} else if (!isSameThinkingAsParent) {
-				detailReason = "re-rendered common read-only child framing (arm effort differed from parent)";
-			} else if (!seed.usedTriggerCapture && seed.requestedFork !== "here") {
-				detailReason = "historical entry cut re-rendered with common read-only child framing";
-			} else if (unavailableParentTools.length > 0) {
-				detailReason = `re-rendered common read-only child framing (omitted unavailable parent tools: ${unavailableParentTools.join(", ")})`;
-			} else if (seed.usedTriggerCapture && parentSnapshot && !hasVerifiedRenderedPrefix) {
-				detailReason =
-					"re-rendered common read-only child framing (parent request lacked verified post-hook rendered prefix)";
-			} else if (seed.usedTriggerCapture && parentSnapshot && !adapterPrefixMatches) {
-				detailReason =
-					"re-rendered common read-only child framing (parent post-hook rendered instructions or tool schemas differed from approved read-only child framing)";
-			} else {
-				detailReason = "re-rendered common read-only child framing for fork batch";
-			}
-			armFraming = groupCount >= 2 ? "sibling-prefix" : "unverified";
-			armFramingReason = detailReason;
-			// Keep deterministic cache key across identical same-model runs (preserving AC4 compatibility)
-			// while still binding the key to the verified scope group.
-			armPromptCacheKey =
-				groupCount >= 2 || isSameThinkingAsParent ? scopedGroupCacheKey() : scopedGroupCacheKey(`arm:${arm.index}`);
-		} else {
-			armFraming = "context-only";
-			armFramingReason =
-				"no parent system prompt snapshot available; replayed visible context with read-only child framing";
-			armSystemPrompt = Object.freeze([]);
-			armPromptCacheKey = scopedGroupCacheKey();
-			armToolSchemas = buildToolSchemasForEstimate(session, arm.allowedToolNames);
+		let promptCacheKey: string | undefined;
+		if (snapshot) promptCacheKey = capture?.promptCacheKey ?? snapshot.promptCacheKey;
+		else if (!isNative) {
+			const group = sha256Hex(`${sourceSessionId}\0${seed.actualEntryId}\0${groupKey}`);
+			promptCacheKey = `fork:${group.slice(0, 24)}`;
 		}
-
-		// Per-arm tokenizer/window preflight against THIS arm's resolved model (reject whole batch on overflow).
-		// Always tokenize the actual final sanitized projection + the EXACT dispatched suffix (including
-		// the real `# IRC Peers` block when multi-arm sibling IRC is enabled) with the destination
-		// tokenizer — never substituting a native provider's token count or a mismatching preview roster.
-		const armContextWindow = arm.model.contextWindow!;
-		const armMaxOutputTokens = arm.model.maxTokens ?? undefined;
-		const childIrcEnabled =
-			resolvedArmProfiles.length > 1 &&
-			arm.allowedToolNames.includes("irc") &&
-			session.enableIrc !== false &&
-			isIrcEnabled(session.settings, taskDepth + 1);
-		let dispatchedSuffixPrompt = arm.suffixPrompt;
-		if (childIrcEnabled) {
-			const selfId = siblingIds?.[arm.index] ?? arm.item.name?.trim() ?? `fork-sibling-${arm.index + 1}`;
-			const exactPeers: Array<{
-				id: string;
-				displayName: string;
-				kind: string;
-				status: string;
-				activity?: string;
-			}> = [];
-			const parentAgentId = session.getAgentId?.();
-			if (parentAgentId) {
-				const parentRef = session.agentRegistry?.get(parentAgentId);
-				exactPeers.push({
-					id: parentRef?.id ?? parentAgentId,
-					displayName: parentRef?.displayName ?? parentAgentId,
-					kind: parentRef?.kind ?? "main",
-					status: parentRef?.status ?? "running",
-					...(parentRef?.activity ? { activity: parentRef.activity } : {}),
-				});
-			}
-			for (const sibling of resolvedArmProfiles) {
-				if (sibling.index === arm.index) continue;
-				const siblingId =
-					siblingIds?.[sibling.index] ?? sibling.item.name?.trim() ?? `fork-sibling-${sibling.index + 1}`;
-				exactPeers.push({
-					id: siblingId,
-					displayName: sibling.agent.name,
-					kind: "sub",
-					status: "running",
-				});
-			}
-			const peersBlock = renderForkIrcPeersSection(selfId, exactPeers);
-			dispatchedSuffixPrompt = `${arm.suffixPrompt}\n\n${peersBlock}`;
-		}
-		const budget = estimateForkPreflightBudget({
-			model: arm.model,
-			systemPrompt: armSystemPrompt,
-			tools: armToolSchemas,
-			seedMessages: sanitizedArmMessages,
-			suffixText: dispatchedSuffixPrompt,
-			contextWindow: armContextWindow,
-			maxOutputTokens: armMaxOutputTokens,
-		});
-		if (!budget.fits) {
-			const label = `Task ${arm.index + 1}${arm.item.name ? ` (\`${arm.item.name}\`)` : ""}`;
-			throw new ForkAdmissionError(
-				`${label}: fork seed + suffix + output headroom (~${budget.totalTokens} tokens: seed ~${budget.seedTokens}, framing ~${budget.framingTokens}, suffix ~${budget.suffixTokens}, output headroom ${budget.outputHeadroom}) exceeds ${arm.model.provider}/${arm.model.id} context window (${armContextWindow} tokens). Shorten the suffix, choose a larger-window model, fork from a later/compacted entry, or compact the parent session before forking.`,
-			);
-		}
-
-		const armLabel = `child arm ${arm.index + 1}${arm.item.name ? ` (${arm.item.name})` : ""}`;
-		preparedArms.push(
-			Object.freeze({
-				index: arm.index,
-				item: arm.item,
-				agent: arm.agent,
-				items: sanitizedArmItems,
+		return Object.freeze({
+			agent: arm.agent,
+			seed: Object.freeze({
+				seed,
 				model: arm.model,
 				thinkingLevel: arm.thinkingLevel,
 				serviceTier: arm.serviceTier,
 				dataScope: arm.dataScope,
-				framing: armFraming,
-				framingReason: armFramingReason,
-				systemPrompt: armSystemPrompt,
-				allowedToolNames: Object.freeze([...arm.allowedToolNames]),
-				preservedPromptSnapshot: armPreservedSnapshot,
-				promptCacheKey: armPromptCacheKey,
-				suffixPrompt: arm.suffixPrompt,
-				dispatchedSuffixPrompt,
-				assignment: arm.assignment,
+				framing,
+				framingReason,
+				prefix: {
+					snapshot,
+					systemPrompt: parentSystemPrompt,
+					compactionEntryId,
+					affinitySessionId: snapshot ? capture?.affinitySessionId : promptCacheKey,
+				},
+				wireMessages: snapshot && seed.requestedFork === "here" ? capture?.wireMessages : undefined,
+				sourcePrefixTokens: arm.sameModel ? sourcePrefixTokens(activeBranch, seed.actualEntryId) : undefined,
+				promptCacheKey,
 				oauthAccountPools: arm.oauthAccountPools,
 				perCallModelGrants: arm.perCallModelGrants,
 				effort: arm.effort,
-				assertDispatchScope: makeArmDispatchScopeGuard(
-					arm.dataScope,
-					arm.pinnedProviderOptions,
-					arm.oauthAccountPools,
-					arm.allowedToolNames,
-					armLabel,
-				),
+				assertDispatchScope: createForkDispatchScopeGuard({
+					session,
+					credentialSessionId: parentCredentialSessionId,
+					scope: arm.dataScope,
+					pinnedProviderOptions: arm.pinnedProviderOptions,
+					accountPools: arm.oauthAccountPools,
+					allowedToolNames: arm.agent.tools,
+					label: arm.label,
+				}),
 			}),
-		);
-	}
-
-	const firstArm = preparedArms[0]!;
-	return Object.freeze({
-		seed,
-		model: sourceModel,
-		thinkingLevel: sourceThinkingLevel,
-		serviceTier: sourceServiceTier,
-		dataScope: sourceScope ?? firstArm.dataScope,
-		framing: firstArm.framing,
-		framingReason: firstArm.framingReason,
-		systemPrompt: firstArm.systemPrompt,
-		allowedToolNames: firstArm.allowedToolNames,
-		preservedPromptSnapshot: firstArm.preservedPromptSnapshot,
-		promptCacheKey: firstArm.promptCacheKey,
-		dateCwdReminders,
-		reminderEnvironment,
-		arms: Object.freeze(preparedArms),
-	});
-}
-
-/** Build the per-arm {@link ForkExecutionSeed} sharing the immutable batch seed. */
-export function buildForkExecutionSeed(
-	batch: PreparedForkBatch,
-	arm: PreparedForkArm,
-	siblingPeers?: readonly ForkSiblingPeer[],
-	siblingLifecycle?: ForkSiblingLifecycle,
-): ForkExecutionSeed {
-	return Object.freeze({
-		seed: batch.seed,
-		items: arm.items,
-		model: arm.model,
-		thinkingLevel: arm.thinkingLevel,
-		serviceTier: arm.serviceTier,
-		dataScope: arm.dataScope,
-		framing: arm.framing,
-		framingReason: arm.framingReason,
-		systemPrompt: arm.systemPrompt,
-		allowedToolNames: arm.allowedToolNames,
-		preservedPromptSnapshot: arm.preservedPromptSnapshot,
-		promptCacheKey: arm.promptCacheKey,
-		dateCwdReminders: batch.dateCwdReminders,
-		reminderEnvironment: batch.reminderEnvironment,
-		suffixPrompt: arm.suffixPrompt,
-		dispatchedSuffixPrompt: arm.dispatchedSuffixPrompt,
-		...(siblingPeers && siblingPeers.length > 0 ? { siblingPeers: Object.freeze([...siblingPeers]) } : {}),
-		...(siblingLifecycle ? { siblingLifecycle } : {}),
-		...(arm.perCallModelGrants ? { perCallModelGrants: arm.perCallModelGrants } : {}),
-		...(arm.effort !== undefined ? { effort: arm.effort } : {}),
-		assertDispatchScope: arm.assertDispatchScope,
+		});
 	});
 }

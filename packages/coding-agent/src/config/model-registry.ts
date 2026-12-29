@@ -5113,13 +5113,13 @@ export interface ForkAdapterServingScope {
 	/**
 	 * Optional concrete outgoing bearer pinned by the adapter for bearer-authenticated routes.
 	 * Profile/daemon-authenticated native adapters (such as `omp-agy`) omit this (or pin their
-	 * concrete account selector) and carry their pinned account/profile + read-only tool policy
+	 * concrete account selector) and carry their pinned account/profile and tool policy
 	 * in {@link pinnedProviderOptions}. Never set this to a fingerprint.
 	 */
 	readonly pinnedBearer?: string;
 	/**
 	 * Adapter-specific pinned transport/runtime options (for example pinned profile/account and
-	 * enforced read-only native tool allowlist) merged directly onto outgoing `streamOptions.providerOptions`
+	 * the native tools the agent type allows) merged directly onto outgoing `streamOptions.providerOptions`
 	 * on every request and retry.
 	 */
 	readonly pinnedProviderOptions?: Readonly<Record<string, unknown>>;
@@ -5134,8 +5134,8 @@ export interface ForkAdapterContract {
 	/**
 	 * Resolve and prove the adapter's concrete serving scope for `model`/`sessionId` and the
 	 * actual materialized request inputs. Called at fork admission and on every dispatch/retry
-	 * attempt so the adapter cannot silently switch accounts, orgs, projects, endpoints, or
-	 * read-only tool policy after admission.
+	 * attempt so the adapter cannot silently switch accounts, orgs, projects or endpoints after
+	 * admission.
 	 */
 	readonly resolveServingScope: (context: {
 		readonly model: Model;
@@ -5144,14 +5144,9 @@ export interface ForkAdapterContract {
 		readonly requestBearer?: string;
 		/** Concrete per-request headers presented for this admission/dispatch/retry, if any. */
 		readonly requestHeaders?: Readonly<Record<string, string>>;
-		/** Exact read-only fork tool allowlist enforced for this arm. */
+		/** Tools the child's agent type is limited to; absent when it has no such limit. The adapter must hold its native tools to it. */
 		readonly allowedToolNames?: readonly string[];
 	}) => Promise<ForkAdapterServingScope | undefined> | ForkAdapterServingScope | undefined;
-	/**
-	 * Must be `true` to prove the adapter enforces OMP's read-only fork tool allowlist
-	 * natively inside its own execution boundary (never exposing mutating native tools).
-	 */
-	readonly enforcesReadOnlyTools: boolean;
 }
 
 /** Session mechanisms of a provider request adapter. */

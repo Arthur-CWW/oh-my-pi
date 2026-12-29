@@ -231,7 +231,6 @@ export class IrcBridge {
 		// steer. `details.message` keeps the raw body for the transcript card and inbox.
 		const envelopeBody = escapeHarnessTags(msg.body);
 		const senderLinks = readIrcSenderLinks(msg.senderLinks) ?? localIrcSenderLinks(msg.from);
-		const tools = this.#host.agent.state.tools;
 		// Shown on arrival but reaching the model only at a later boundary, a card observed mid-reply records
 		// where it arrived, so replay draws it there rather than after the whole reply.
 		const reply = streaming ? this.#host.agent.state.streamMessage : undefined;
@@ -239,7 +238,6 @@ export class IrcBridge {
 			reply?.role === "assistant" && reply.api === "omp-agy-acp"
 				? { timestamp: reply.timestamp, contentIndex: reply.content.length }
 				: undefined;
-		const useIrcTool = tools.some(t => t.name === "irc") && !tools.some(t => t.name === "write");
 		const record: CustomMessage = {
 			role: "custom",
 			customType: "irc:incoming",
@@ -250,7 +248,6 @@ export class IrcBridge {
 				progress: msg.progress === true,
 				interrupting: streaming && !quiet,
 				relayOnStop,
-				useIrcTool,
 			}),
 			// The parent steer becomes the transcript card when consumed; keep this
 			// observation available to listeners without also painting a live card.

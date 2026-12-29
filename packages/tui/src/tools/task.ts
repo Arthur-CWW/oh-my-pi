@@ -2347,7 +2347,7 @@ export interface TaskParams {
 	tasks?: TaskItem[];
 	/** Batch form: shared background prepended to every assignment; required by the batch schema (optional in fork mode). */
 	context?: string;
-	/** Fork a read-only child (or batch) from `"here"` or an exact active-branch session entry ID. */
+	/** Fork the child (or batch) from `"here"` or an exact active-branch session entry ID. */
 	fork?: string;
 	/** Run in an isolated worktree (flat form; per-item in batch form). */
 	isolated?: boolean;
@@ -2365,6 +2365,10 @@ export interface ForkRunMetadata {
 	framing: ForkFramingLabel;
 	framingReason?: string;
 	firstTokenMs?: number;
+	/** How many of the source request's messages the child's first request repeated exactly. */
+	wire?: { shared: number; total: number };
+	/** Input tokens of the child's first request, and of the source request it continues. */
+	firstRequest?: { sourcePrefixTokens?: number; cacheRead: number; cacheWrite: number; input: number };
 }
 
 /**

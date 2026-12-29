@@ -26,7 +26,6 @@ import {
 	prompt,
 	pushLoopPhase,
 	sanitizeText,
-	spillFileName,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
 import {
@@ -81,6 +80,7 @@ import { IrcBus } from "../irc/bus";
 import type { MCPManagerApi, MCPToolScope } from "../mcp/manager";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import { initializeExtensions } from "../modes/runtime-init";
+import forkSubagentTurnTemplate from "../prompts/system/fork-subagent-turn.md" with { type: "text" };
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
@@ -160,6 +160,7 @@ import {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "./types";
 import {
+	type ForkRunMetadata,
 	type AgentProgress,
 	type AgentStreaming,
 	type SingleResult,
@@ -1493,6 +1494,8 @@ interface SubagentRunMonitor {
 	sawAssistantMessage(): boolean;
 	/** Milliseconds to first streamed token on the first assistant turn, when available. */
 	firstTokenMs(): number | undefined;
+	/** Provider usage of the first request that reported any. */
+	firstRequestUsage(): Usage | undefined;
 	/** Final raw output: end-of-run assistant text when available, else accumulated chunks. */
 	rawOutput(): string;
 	scheduleProgress(flush?: boolean): void;
@@ -1640,6 +1643,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let sawAssistantMessage = false;
 	let firstAssistantStartMs: number | undefined;
 	let firstTokenMs: number | undefined;
+	let firstRequestUsage: Usage | undefined;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 
 	const abortActiveSession = (): Promise<void> => {
@@ -2407,6 +2411,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					if (reportedTtft !== undefined && reportedTtft >= 0 && !sawAssistantMessage) {
 						firstTokenMs = reportedTtft;
 					}
+					if (!firstRequestUsage && event.message.role === "assistant" && event.message.usage.totalTokens > 0) {
+						firstRequestUsage = event.message.usage;
+					}
 					assistantStreaming = false;
 					// Reasoning and prose end with the response; a call it wrote stays until it runs.
 					if (!streamingCall) setStreaming(undefined);
@@ -2772,6 +2779,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		lastReportTurnText: () => lastReportTurnText,
 		sawAssistantMessage: () => sawAssistantMessage,
 		firstTokenMs: () => firstTokenMs,
+		firstRequestUsage: () => firstRequestUsage,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
 		finish: () => {
@@ -3298,7 +3306,38 @@ interface FinalizeRunArgs {
 	publishMessageResult?: boolean;
 	sessionFile?: string;
 	startTime: number;
-	forkLineage?: ForkLineageMetadata;
+	fork?: {
+		lineage: ForkLineageMetadata;
+		wire: { shared: number; total: number } | undefined;
+		sourcePrefixTokens: number | undefined;
+	};
+}
+
+function forkRunMetadata(
+	{ lineage, wire, sourcePrefixTokens }: NonNullable<FinalizeRunArgs["fork"]>,
+	usage: Usage | undefined,
+	firstTokenMs: number | undefined,
+): ForkRunMetadata {
+	return {
+		sourceSessionId: lineage.sourceSessionId,
+		requestedFork: lineage.requestedFork,
+		actualEntryId: lineage.actualEntryId,
+		seedBoundaryId: lineage.seedBoundaryId,
+		framing: lineage.framing,
+		...(lineage.framingReason ? { framingReason: lineage.framingReason } : {}),
+		...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
+		...(wire ? { wire } : {}),
+		...(usage
+			? {
+					firstRequest: {
+						...(sourcePrefixTokens !== undefined ? { sourcePrefixTokens } : {}),
+						cacheRead: usage.cacheRead,
+						cacheWrite: usage.cacheWrite,
+						input: usage.input,
+					},
+				}
+			: {}),
+	};
 }
 
 /**
@@ -3516,19 +3555,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		retryFailure: progress.retryFailure,
 		outputMeta,
 		...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
-		...(args.forkLineage
-			? {
-					fork: {
-						sourceSessionId: args.forkLineage.sourceSessionId,
-						requestedFork: args.forkLineage.requestedFork,
-						actualEntryId: args.forkLineage.actualEntryId,
-						seedBoundaryId: args.forkLineage.seedBoundaryId,
-						framing: args.forkLineage.framing,
-						...(args.forkLineage.framingReason ? { framingReason: args.forkLineage.framingReason } : {}),
-						...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
-					},
-				}
-			: {}),
+		...(args.fork ? { fork: forkRunMetadata(args.fork, monitor.firstRequestUsage(), firstTokenMs) } : {}),
 	};
 }
 
@@ -4565,8 +4592,8 @@ interface SubagentPromptInputs {
 	ircRoster?: IrcPeerRosterData;
 	/** Set while a warm revive rebuilds the session. */
 	reviving: boolean;
-	/** Frozen system prompt blocks for a forked child; bypasses normal subagent system prompt wrapping. */
-	forkSystemPrompt?: readonly string[];
+	/** The subagent block of the prompt last rendered. A forked child is sent it in its first turn instead. */
+	rendered?: string;
 }
 
 /**
@@ -4626,48 +4653,64 @@ async function buildSubagentSessionOptions(
 		onFirstChatDispatch: launch?.onFirstChatDispatch,
 		// A launch prompts its assignment only after setup; a revive's turns are its IRC wakes.
 		awaitingAssignment: launch !== undefined,
-		systemPrompt: inputs.forkSystemPrompt
-			? () => [...inputs.forkSystemPrompt!]
-			: defaultPrompt => {
-					// A revive shows the roster the parked session's prompt held, and a rebuild that leaves the
-					// rest of the prompt unchanged keeps the roster the prompt it replaces showed: peer rows carry
-					// each peer's live activity, so a re-collected roster changed the prompt's bytes on every such
-					// rebuild and the provider wrote the whole conversation to its prompt cache again. A rebuild
-					// whose default blocks changed loses the cached prefix anyway, so it catches the roster up.
-					const ircRoster = !inputs.ircEnabled
-						? undefined
-						: inputs.reviving && inputs.ircRoster
-							? inputs.ircRoster
-							: (heldIrcRoster(inputs, defaultPrompt) ??
-								collectIrcPeerRoster(AgentRegistry.global(), inputs.id, inputs.ircRoot.sessionFile));
-					const subagentPrompt = prompt.render(subagentSystemPromptTemplate, {
-						agent: inputs.agentSystemPrompt,
-						context: inputs.context,
-						planReference: inputs.planReference,
-						planReferencePath: inputs.planReferencePath,
-						worktree: inputs.worktree,
-						structured: inputs.structured,
-						outputSchema: inputs.outputSchema,
-						outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
-						// Read the live item set through the registry instead of capturing the session, which
-						// would pin its whole graph past park. A revive builds while the registry session is
-						// null, so it renders the cleared set rather than the launch-time pooled instructions.
-						workPoolYieldItems:
-							ownAttachedSession(inputs.id)?.getWorkPoolYieldItems?.() ?? launch?.workPoolYieldItems ?? [],
-						ircPeers: ircRoster?.peers ?? [],
-						ircParkedCount: ircRoster?.parkedCount ?? 0,
-						ircOmittedCount: ircRoster?.omittedCount ?? 0,
-						ircSelfId: inputs.ircEnabled ? inputs.id : "",
-					});
-					if (ircRoster) recordIrcRender(inputs, subagentPrompt, ircRoster);
-					// Per-spawn text (context, worktree, IRC roster) goes after the trailing
-					// `<project-context>` block so spawns of the same agent share the static
-					// prompt prefix as a cache hit.
-					return [...defaultPrompt, subagentPrompt];
-				},
+		systemPrompt: defaultPrompt => {
+			// A revive shows the roster the parked session's prompt held, and a rebuild that leaves the
+			// rest of the prompt unchanged keeps the roster the prompt it replaces showed: peer rows carry
+			// each peer's live activity, so a re-collected roster changed the prompt's bytes on every such
+			// rebuild and the provider wrote the whole conversation to its prompt cache again. A rebuild
+			// whose default blocks changed loses the cached prefix anyway, so it catches the roster up.
+			const ircRoster = !inputs.ircEnabled
+				? undefined
+				: inputs.reviving && inputs.ircRoster
+					? inputs.ircRoster
+					: (heldIrcRoster(inputs, defaultPrompt) ??
+						collectIrcPeerRoster(AgentRegistry.global(), inputs.id, inputs.ircRoot.sessionFile));
+			const subagentPrompt = prompt.render(subagentSystemPromptTemplate, {
+				agent: inputs.agentSystemPrompt,
+				context: inputs.context,
+				planReference: inputs.planReference,
+				planReferencePath: inputs.planReferencePath,
+				worktree: inputs.worktree,
+				structured: inputs.structured,
+				outputSchema: inputs.outputSchema,
+				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
+				// Read the live item set through the registry instead of capturing the session, which
+				// would pin its whole graph past park. A revive builds while the registry session is
+				// null, so it renders the cleared set rather than the launch-time pooled instructions.
+				workPoolYieldItems:
+					ownAttachedSession(inputs.id)?.getWorkPoolYieldItems?.() ?? launch?.workPoolYieldItems ?? [],
+				ircPeers: ircRoster?.peers ?? [],
+				ircParkedCount: ircRoster?.parkedCount ?? 0,
+				ircOmittedCount: ircRoster?.omittedCount ?? 0,
+				ircSelfId: inputs.ircEnabled ? inputs.id : "",
+			});
+			if (ircRoster) recordIrcRender(inputs, subagentPrompt, ircRoster);
+			inputs.rendered = subagentPrompt;
+			// Per-spawn text (context, worktree, IRC roster) goes after the trailing
+			// `<project-context>` block so spawns of the same agent share the static
+			// prompt prefix as a cache hit.
+			return [...defaultPrompt, subagentPrompt];
+		},
 	};
 	await bindTaskFactoryAuthority(options, spec.sourceAuthority, sessionManager);
 	return options;
+}
+
+/**
+ * A forked child's first turn. Its request must repeat the source's up to the fork point, so what
+ * makes it a different agent (role, peers, limits, assignment) is said here instead of in the prompt.
+ */
+function renderForkTurn(
+	session: AgentSession,
+	fork: ForkExecutionSeed,
+	inputs: { id: string; agentName: string; role: string; task: string },
+): string {
+	const usable = new Set([...session.getEnabledToolNames(), ...session.getMountedToolCommandNames()]);
+	const unavailableTools = (fork.prefix.snapshot?.toolSchemas ?? [])
+		.map(tool => tool.name)
+		.filter(name => !usable.has(name));
+	const { task, ...rest } = inputs;
+	return `${prompt.render(forkSubagentTurnTemplate, { ...rest, unavailableTools })}\n\n${task}`;
 }
 
 /**
@@ -4996,6 +5039,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	} = options;
 	const forkSeed = options.forkSeed;
 	let forkLineage: ForkLineageMetadata | undefined;
+	let forkWireMatch: { shared: number; total: number } | undefined;
 	const cleanupGraceMs = options.cleanupGraceMs ?? TASK_ABORT_CLEANUP_GRACE_MS;
 	const structured = usesYield(outputSchema);
 	const startTime = Date.now();
@@ -5109,11 +5153,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	) {
 		toolNames = [...toolNames, "wait"];
 	}
-	// Inbound steering works without messaging; outbound peer coordination requires `write` (or read-only `irc` in fork mode).
+	// Inbound steering works without messaging; outbound peer coordination requires `write`.
 	const ircEnabled =
 		options.enableIrc !== false &&
 		isIrcEnabled(subagentSettings, childDepth) &&
-		(toolNames === undefined || toolNames.includes("write") || toolNames.includes("irc"));
+		(toolNames === undefined || toolNames.includes("write"));
 
 	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
 	const sessionFile = subtaskSessionFile ?? null;
@@ -5323,16 +5367,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			// Prepared requests require the extension hook in the child session.
 			const sessionCapabilities = model && modelRegistry.getSessionCapabilities(model);
-			const forkUsesPreparedExtensions =
-				forkSeed !== undefined &&
-				sessionCapabilities?.invocation === "prepared" &&
-				(options.preloadedPreparedExtensions?.length ?? 0) > 0;
-			if (
-				model &&
-				sessionCapabilities?.invocation === "prepared" &&
-				restrictToolNames &&
-				!forkUsesPreparedExtensions
-			) {
+			if (model && sessionCapabilities?.invocation === "prepared" && restrictToolNames) {
 				throw new Error(
 					`Agent type "${agent.name}" runs without extensions, but ${model.provider}/${model.id} requires extension request preparation. Choose a model that can run without extensions.`,
 				);
@@ -5362,8 +5397,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// exactly that model's family, and persists the result (even empty) so
 			// hot and cold revival restore it instead of re-deriving `tier.subagent`.
 			const serviceTierOverride = options.serviceTierOverride;
-			const resolveServiceTierByFamily =
-				serviceTierOverride === undefined
+			const forkServiceTier = forkSeed?.serviceTier;
+			// A fork keeps its source's tier: another tier is another prompt cache.
+			const resolveServiceTierByFamily = forkServiceTier
+				? () => forkServiceTier
+				: serviceTierOverride === undefined
 					? undefined
 					: (resolvedModel: Model | undefined) =>
 							resolveAgentServiceTierOverride(
@@ -5436,14 +5474,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel));
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
-			const sessionManagerPromise =
-				sessionFile && (!forkSeed || options.sessionFile !== null)
-					? SessionManager.open(sessionFile, undefined, undefined, {
-							initialCwd: effectiveCwd,
-							parentSession: forkSeed ? forkSeed.seed.sourceSessionId : (options.sessionFile ?? undefined),
-							suppressBreadcrumb: true,
-						})
-					: Promise.resolve(SessionManager.inMemory(effectiveCwd));
+			const sessionManagerPromise = sessionFile
+				? SessionManager.open(sessionFile, undefined, undefined, {
+						initialCwd: effectiveCwd,
+						parentSession: options.sessionFile ?? undefined,
+						suppressBreadcrumb: true,
+					})
+				: Promise.resolve(SessionManager.inMemory(effectiveCwd));
 			// Setup below can fail before this promise's consumption boundary.
 			// Observe rejection immediately while preserving it for the later await.
 			sessionManagerPromise.catch(() => {});
@@ -5557,6 +5594,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// Rebuilding an equivalent session from the same JSONL file re-invokes
 			// createAgentSession with this spec (same agent id, tools, model, system
 			// prompt, artifacts dir) — only the SessionManager and settings differ.
+			let forkWireMessages = forkSeed?.wireMessages;
 			const sessionSpec: SubagentSessionSpec = {
 				sourceAuthority: createTaskFactoryAuthority(options, sessionFile),
 				options: {
@@ -5568,7 +5606,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					getApiKey: options.getApiKey,
 					credentialSourceSessionId: options.credentialSourceSessionId,
 					oauthAccountPools: options.oauthAccountPools,
-					inheritedSessionAgents: forkSeed ? undefined : options.inheritedSessionAgents,
+					inheritedSessionAgents: options.inheritedSessionAgents,
 					model,
 					modelPattern: forkSeed || model || modelOverride === undefined ? undefined : modelPatterns,
 					modelPatternParentFallback:
@@ -5581,15 +5619,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					...(forkSeed
 						? {
 								forkSeed: {
-									framing: forkSeed.framing,
-									preservedPromptSnapshot: forkSeed.preservedPromptSnapshot,
-									dateCwdReminders: forkSeed.dateCwdReminders,
-									reminderEnvironment: forkSeed.reminderEnvironment,
-									...(forkSeed.siblingPeers?.length
-										? { siblingIds: forkSeed.siblingPeers.map(peer => peer.id) }
-										: {}),
-									...(forkSeed.siblingLifecycle ? { siblingLifecycle: forkSeed.siblingLifecycle } : {}),
+									prefix: forkSeed.prefix,
 									assertDispatchScope: forkSeed.assertDispatchScope,
+									takeWireMessages: () => {
+										const messages = forkWireMessages;
+										forkWireMessages = undefined;
+										return messages;
+									},
+									onWireChecked: (match: { shared: number; total: number }) => {
+										forkWireMatch = match;
+									},
 								},
 								...(forkSeed.promptCacheKey
 									? {
@@ -5626,51 +5665,47 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					thinkingLevelCeiling: spawnEffortCeiling,
 					// Bridge long tool waits (a third of them happen in subagents), but never
 					// warm after the subagent settles; the user's `off` still wins.
-					cacheWarming: forkSeed ? "off" : "streaming",
-					toolNames: forkSeed ? [...forkSeed.allowedToolNames] : toolNames,
+					cacheWarming: "streaming",
+					toolNames,
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
-					restrictToolNames: forkSeed ? true : restrictToolNames,
+					restrictToolNames,
 					requireYieldTool: structured,
-					contextFiles: forkSeed ? [] : options.contextFiles,
-					noContextFiles: forkSeed ? true : options.noContextFiles,
+					contextFiles: options.contextFiles,
+					noContextFiles: options.noContextFiles,
 					// Subagents never receive AGENTS.md, including from additional workspace roots they rediscover.
 					excludeAgentsMd: true,
-					skills: forkSeed ? [] : options.skills,
-					promptTemplates: forkSeed ? [] : options.promptTemplates,
-					workspaceTree: forkSeed ? undefined : options.workspaceTree,
-					rules: forkSeed ? [] : options.rules,
-					extensionRoots: forkSeed ? undefined : options.extensionRoots,
-					preloadedExtensionPaths: forkSeed || restrictToolNames ? [] : options.preloadedExtensionPaths,
-					preloadedPreparedExtensions: forkUsesPreparedExtensions
-						? options.preloadedPreparedExtensions
-						: forkSeed
-							? []
-							: options.preloadedPreparedExtensions,
-					preloadedCustomToolPaths: forkSeed || restrictToolNames ? [] : options.preloadedCustomToolPaths,
+					skills: options.skills,
+					promptTemplates: options.promptTemplates,
+					workspaceTree: options.workspaceTree,
+					rules: options.rules,
+					extensionRoots: options.extensionRoots,
+					preloadedExtensionPaths: restrictToolNames ? [] : options.preloadedExtensionPaths,
+					preloadedPreparedExtensions: options.preloadedPreparedExtensions,
+					preloadedCustomToolPaths: restrictToolNames ? [] : options.preloadedCustomToolPaths,
 					hasUI: false,
-					prewalk: forkSeed ? undefined : prewalk,
-					spawns: forkSeed ? "" : spawnsEnv,
+					prewalk,
+					spawns: spawnsEnv,
 					taskDepth: childDepth,
 					// The whole spawn tree shares the root session's observability bus,
 					// so nested lifecycle/progress/event frames reach its surfaces
 					// without leaking into another root session's traffic.
 					subagentEventBus: options.subagentEventBus,
-					parentHindsightSessionState: forkSeed ? undefined : options.parentHindsightSessionState,
-					parentMnemopiSessionState: forkSeed ? undefined : options.parentMnemopiSessionState,
+					parentHindsightSessionState: options.parentHindsightSessionState,
+					parentMnemopiSessionState: options.parentMnemopiSessionState,
 					parentTaskPrefix: id,
 					asyncJobManager: options.asyncJobManager,
 					parentAgentId: options.parentAgentId,
 					agentId: id,
 					agentDisplayName: agent.name,
 					agentName: agent.name,
-					enableLsp: forkSeed ? false : lspEnabled,
-					enableIrc: forkSeed ? ircEnabled : options.enableIrc,
-					skipPythonPreflight: forkSeed ? true : skipPythonPreflight,
-					enableMCP: forkSeed ? false : enableMCP,
-					mcpManager: forkSeed ? undefined : mcpManager,
+					enableLsp: lspEnabled,
+					enableIrc: options.enableIrc,
+					skipPythonPreflight,
+					enableMCP,
+					mcpManager,
 					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
-					customTools: forkSeed ? undefined : options.customTools,
+					customTools: options.customTools,
 					localProtocolOptions: options.localProtocolOptions,
 					telemetry: subagentTelemetry,
 				},
@@ -5678,9 +5713,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					id,
 					model: progress.resolvedModel,
 					agentSystemPrompt: agent.systemPrompt,
-					context: forkSeed ? "" : (options.context?.trim() ?? ""),
-					planReference: forkSeed ? "" : (options.planReference?.content ?? ""),
-					planReferencePath: forkSeed ? "" : (options.planReference?.path ?? ""),
+					context: options.context?.trim() ?? "",
+					planReference: options.planReference?.content ?? "",
+					planReferencePath: options.planReference?.path ?? "",
 					worktree: worktree ?? "",
 					structured,
 					outputSchema: normalizedOutputSchema,
@@ -5689,24 +5724,20 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					ircRoot: {},
 					ircRenders: new Map(),
 					reviving: false,
-					...(forkSeed ? { forkSystemPrompt: forkSeed.systemPrompt } : {}),
 				},
 			};
 
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
 			if (forkSeed) {
 				forkLineage = sessionManager.seedFromFork({
-					items: forkSeed.items,
+					entries: forkSeed.seed.entries,
 					lineage: {
 						sourceSessionId: forkSeed.seed.sourceSessionId,
 						requestedFork: forkSeed.seed.requestedFork,
 						actualEntryId: forkSeed.seed.actualEntryId,
 						framing: forkSeed.framing,
 						framingReason: forkSeed.framingReason,
-						seedMessageCount: forkSeed.items.length,
-						...(forkSeed.seed.pinnedArtifactIds.length > 0
-							? { pinnedArtifactIds: [...forkSeed.seed.pinnedArtifactIds] }
-							: {}),
+						seedMessageCount: forkSeed.seed.messages.length,
 					},
 				});
 				sessionManager.appendModelChange(formatModelStringWithRouting(forkSeed.model));
@@ -5737,24 +5768,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				};
 				sessionManager.appendCustomEntry(SUBAGENT_ASSIGNMENT_ENTRY, assignment);
 			}
-			if (forkSeed) {
-				// Forked children never adopt the parent's mutable artifact store. Materialize
-				// only the pinned spill dependencies into the child's own dedicated `local://`
-				// artifact root so reopen and retention stay completely independent of the parent.
-				if (forkSeed.seed.pinnedArtifacts.length > 0) {
-					const childArtifactsDir = sessionManager.getArtifactsDir();
-					if (!childArtifactsDir) {
-						throw new Error(
-							"Forked child cannot materialize pinned spill artifacts without a dedicated child artifact directory.",
-						);
-					}
-					const childLocalRoot = sessionManager.getArtifactManager().dir;
-					await fs.mkdir(childLocalRoot, { recursive: true });
-					for (const artifact of forkSeed.seed.pinnedArtifacts) {
-						await writeArtifact(path.join(childLocalRoot, spillFileName(artifact.id)), artifact.content);
-					}
-				}
-			} else if (options.parentArtifactManager) {
+			if (options.parentArtifactManager) {
 				sessionManager.adoptArtifactManager(options.parentArtifactManager);
 			}
 			sessionOpenedAt = performance.now();
@@ -5845,7 +5859,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// so adopted keep-alive lifecycle cannot get stuck during prompt unwind.
 			const registry = AgentRegistry.global();
 			registry.syncSessionStatus(id, session);
-			forkSeed?.siblingLifecycle?.markAttached(id);
 			// Messages parked while this agent waited for a spawn slot or was starting.
 			const bus = IrcBus.existing();
 			for (let parked = bus?.take(id); parked; parked = bus?.take(id)) await session.deliverIrcMessage(parked);
@@ -6038,7 +6051,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					if (!session.autoCompactionEnabled) session.setAutoCompactionEnabled(true);
 				};
 			}
-			const initialTaskPrompt = forkSeed ? forkSeed.dispatchedSuffixPrompt : task;
+			const initialTaskPrompt = forkSeed
+				? renderForkTurn(session, forkSeed, {
+						id,
+						agentName: agent.name,
+						role: sessionSpec.prompt.rendered ?? "",
+						task,
+					})
+				: task;
 			let outcome: DriveOutcome;
 			try {
 				outcome = await driveSessionToResult(session, monitor, initialTaskPrompt, {
@@ -6185,7 +6205,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				trackLateCleanup(completion, { id, resource: "subagent" });
 				options.onCleanupDeferred?.(completion);
 			}
-			forkSeed?.siblingLifecycle?.markSettled(id);
 		}
 
 		// Launch-latency breakdown (subagent invocation → first chat dispatch).
@@ -6252,7 +6271,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			detached: options.detached,
 			sessionFile: subtaskSessionFile,
 			startTime,
-			forkLineage,
+			...(forkLineage
+				? {
+						fork: {
+							lineage: forkLineage,
+							wire: forkWireMatch,
+							sourcePrefixTokens: forkSeed?.sourcePrefixTokens,
+						},
+					}
+				: {}),
 		});
 		AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
 		return result;

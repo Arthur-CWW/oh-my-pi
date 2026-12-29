@@ -4,6 +4,7 @@
 
 ### Changed
 
+- `task` forks (`fork: "here"` or an entry ID) are normal subagents: they get the tools and limits of their agent type, including `write`, `edit` and `bash`, instead of a fixed read-only set. They send the caller's own request plus one new turn, so they read its prompt cache; `<fork-cache>` in the result shows how much. `agent: "fork-read-only"` keeps the old limit, and `fork: "list"` names earlier entries to fork from. The fork-only `irc` tool is gone; forks message through `write agent://<id>`.
 - A cancelled subagent stays cancelled when a sibling messages it, a broadcast goes out, or an automatic wake relay reaches it. Only a direct message from its parent or an agent above it resumes it. Cancelling through an eval agent handle now stops the agent the same way as `proc://<id>/kill`.
 - Cancelling a subagent, or spawning one whose name repeats an existing child's (`FinalCut2` after `FinalCut`), names the `write agent://<id>` that redirects the existing agent with its context.
 - `read` splits YouTube transcripts into timestamped paragraphs (`**1:05** · …`) instead of one unbroken line, so long transcripts page by line and can be cited by time.
@@ -35,6 +36,7 @@
 
 ### Fixed
 
+- Forking from a session signed in with an OAuth account no longer fails with "destination credential account differs from source credential account". Forks stay on the account that serves the caller, and say so when it is at its limit or signed out.
 - Antigravity steers and IRC cards appear where they landed in the streaming reply, including after reopening the session. Display settings no longer drop that reply’s native tool cards or the prose between them.
 - `read` on a YouTube video with dubbed audio tracks returns its original auto-generated transcript instead of "No transcript available". Machine-translated caption tracks are never requested.
 - When yt-dlp finds or downloads no YouTube captions, `read` falls back to [Defuddle](https://github.com/kepano/defuddle)'s transcript extraction, which reads the caption tracks through YouTube's player API.

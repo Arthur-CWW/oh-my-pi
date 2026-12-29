@@ -32,10 +32,16 @@ Run one agent synchronously.
 {{/if}}
   - Prefer one agent to investigate + edit.
 {{#if batchEnabled}}
-- `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.{{#if forkEnabled}} Optional when `fork` is set (appended in the common suffix before each item's `task`).{{/if}}
+- `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.{{#if forkEnabled}} Optional when `fork` is set.{{/if}}
 {{/if}}
 {{#if forkEnabled}}
-- `fork`: `"here"` or an exact active-branch session entry ID; seeds read-only children from one frozen model-context cut (supporting per-arm `model`/`effort` overrides subject to operator policy and sibling `irc` discussion).
+- `fork`: children start as copies of you: same conversation, model and account, then `task` as their next turn. After that each is a normal subagent of its `agent` type, with that type's tools and limits.
+  - `"here"` = up to this call. An earlier entry ID = up to there; `"list"` launches nothing and names them.
+  - Fork when children need what you already know; it is cheap, since they read your prompt cache. Spawn normally when a brief is enough or an unbiased view matters.
+  - They know everything you do: `task` says only what is theirs to do, and which files are theirs.
+  - `agent: "fork-read-only"` for children that must not change anything.
+  - Another `model`{{#if effortEnabled}} or `effort`{{/if}} gives up the cache; so does an agent type that returns a schema.
+  - Results report how much of your prefix came from cache.
 {{/if}}
 {{#if steps}}
 - `steps`: ordered stages for one agent; each is sent only after it finishes the previous one. Earlier stages' reports arrive as progress messages; the last stage's result is returned.
@@ -46,7 +52,7 @@ Run one agent synchronously.
   - Independent work → separate tasks.
 {{else}}
 - `task`: self-contained (`# Target` files/non-goals, `# Change` steps/APIs, `# Acceptance` observable result).
-  - Children start blank;{{#if ircEnabled}} parent IRC steers immediately;{{/if}} large payloads via local://<path>, NEVER inline.
+  - Children start blank{{#if forkEnabled}} unless forked{{/if}};{{#if ircEnabled}} parent IRC steers immediately;{{/if}} large payloads via local://<path>, NEVER inline.
 {{/if}}
 - `name`: CamelCase ≤32, auto-generated if omitted; address agent by name.{{#if structured}} `outputSchema` overrides agent/session schemas.{{/if}}
 - `solutionSpace`: how open-ended the child's problem is: fix or design given, or which causes or designs remain open.

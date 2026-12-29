@@ -51,7 +51,6 @@ import type { UsageStatistics } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import { TaskTool } from "../task";
-import type { ForkSiblingLifecycle } from "../task/fork";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentOutputManager } from "../task/output-manager";
 import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
@@ -74,7 +73,6 @@ import { resolveEvalBackends } from "./eval-backends";
 import { GithubTool } from "./gh";
 import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
-import { IrcTool } from "./irc";
 import { isIrcEnabled } from "../irc/messaging";
 import { FindTool, isFindEnabled } from "./jfind";
 import { LearnTool } from "./learn";
@@ -340,14 +338,6 @@ export interface ToolSession {
 	lspReadOnly?: boolean;
 	/** Whether this invocation may expose IRC. `false` removes it even for subagents. */
 	enableIrc?: boolean;
-	/** Whether this session is a read-only forked child subject to strict fork data-scope pinning. */
-	isForkChild?: boolean;
-	/** Pre-allocated sibling agent IDs for a forked batch (allows parking IRC messages while siblings attach). */
-	forkSiblingIds?: ReadonlySet<string>;
-	/** Strict disclosure-scope IRC recipient allowlist for forked children (batch siblings + spawning parent only). */
-	forkAllowedIrcRecipients?: ReadonlySet<string>;
-	/** Exact per-batch startup lifecycle tracker binding startup IRC parking to still-pending fork siblings. */
-	forkSiblingLifecycle?: ForkSiblingLifecycle;
 	/**
 	 * Whether MCP capabilities may be forwarded to child sessions. `false`
 	 * prohibits inherited-manager and process-global MCP fallback.
@@ -711,7 +701,6 @@ export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
 	think: () => new ThinkTool(),
 	yield: s => new YieldTool(s),
 	goal: s => new GoalTool(s),
-	irc: s => new IrcTool(s),
 };
 
 export type ToolName = BuiltinToolName;
@@ -911,9 +900,6 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined) &&
 				["hindsight", "mnemopi", "local"].includes(cfgMemoryBackend.get(session.settings))
 			);
-		}
-		if (name === "irc") {
-			return session.enableIrc !== false && isIrcEnabled(session.settings, session.taskDepth ?? 0);
 		}
 		if (name === "task") {
 			return canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(session.settings), session.taskDepth ?? 0);

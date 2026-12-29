@@ -15,6 +15,9 @@
 {{preview}}
 </output>
 {{/if}}
+{{#if forkCache}}
+<fork-cache>{{forkCache}}</fork-cache>
+{{/if}}
 {{#if mergeSummary}}
 <merge-summary>
 {{mergeSummary}}

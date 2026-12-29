@@ -36,7 +36,6 @@ export interface ForkLineageMetadata {
 	framing: ForkFramingLabel;
 	framingReason?: string;
 	seedMessageCount: number;
-	pinnedArtifactIds?: string[];
 }
 
 export type SessionTitleSource = "auto" | "user";
